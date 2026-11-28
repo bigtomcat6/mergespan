@@ -1,0 +1,32 @@
+//! MergeSpan v0.1 core.
+//!
+//! This crate is a pure, deterministic queue state machine. It has no network,
+//! filesystem, clock or async-runtime dependency and compiles for both native
+//! tests and `wasm32-unknown-unknown`.
+//!
+//! Input is always an authoritative observation from the runtime, never a raw
+//! webhook. Output is the next [`state::State`] plus the durable
+//! [`command::Command`]s that the runtime must execute through its outbox.
+
+#![forbid(unsafe_code)]
+
+pub mod command;
+pub mod config;
+pub mod event;
+pub mod machine;
+pub mod model;
+pub mod state;
+
+pub use command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
+pub use config::{Config, ConfigError};
+pub use event::Event;
+pub use machine::{Transition, reduce};
+pub use model::{
+    CHECK_NAME, CheckConclusion, CheckObservation, CheckSource, CheckStatus, ChecksObservation,
+    CommandId, Generation, HeadActor, MergeReadinessObservation, PrNumber, PrState,
+    PullRequestObservation, Seq, Sha, candidate_branch,
+};
+pub use state::{
+    ActiveCandidate, CandidatePhase, CleanupRef, PauseReason, PublishedCheck, QueuePause,
+    QueuedPullRequest, State, TrackedPullRequest,
+};

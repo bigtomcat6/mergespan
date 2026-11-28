@@ -1,0 +1,19 @@
+{
+  "ref": "refs/heads/mergespan/queue/42",
+  "before": "0000000000000000000000000000000000000000",
+  "after": "cccccccccccccccccccccccccccccccccccccccc",
+  "created": true,
+  "deleted": false,
+  "forced": false,
+  "head_commit": { "id": "cccccccccccccccccccccccccccccccccccccccc" },
+  "repository": {
+    "id": 123,
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" },
+    "default_branch": "main",
+    "private": true
+  },
+  "installation": { "id": 456 },
+  "sender": { "login": "mergespan[bot]" }
+}

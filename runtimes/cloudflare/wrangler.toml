@@ -1,0 +1,30 @@
+# MergeSpan Cloudflare runtime (v0.1 platform layer)
+#
+# Build toolchain is pinned by worker-build 0.9.0:
+#   wasm-bindgen 0.2.130, wasm-opt 133, wasm32-unknown-unknown.
+# Rust is pinned by the repository's rust-toolchain.toml.
+
+name = "mergespan"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-11-28"
+workers_dev = true
+
+[build]
+command = "worker-build --release"
+
+[observability]
+enabled = true
+
+# Private namespace. Only verified webhook hints are sent to a stub.
+[[durable_objects.bindings]]
+name = "REPOSITORY"
+class_name = "RepositoryObject"
+
+# Workers Free requires SQLite-backed classes.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RepositoryObject"]
+
+# Set GITHUB_APP_ID in [vars] (or as a secret). Set only these as secrets:
+#   GITHUB_APP_PRIVATE_KEY       (PKCS#1 or PKCS#8 PEM)
+#   GITHUB_WEBHOOK_SECRET

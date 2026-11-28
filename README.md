@@ -1,0 +1,175 @@
+# MergeSpan v0.1
+
+MergeSpan is a GitHub App that replaces Mergify's queue for one repository and base branch. A non-draft PR enters by adding the `queue` label; MergeSpan builds `mergespan/queue/<pr>` from current base plus PR head, waits for required checks on that exact candidate SHA, then squash-merges.
+
+> **Status:** implementation and sandbox deployment notes. No end-to-end run has completed and no performance numbers have been measured. Items marked **pending** require confirmation from T2 (workers-rs/Free-plan verification) or T3 (GitHub behavior verification). Local validation does not require U1–U3; live deployment and webhooks start only after U1–U3.
+
+## 1. Sandbox prerequisites (U1–U3)
+
+| ID | Needed | Done when |
+| --- | --- | --- |
+| U1 | Cloudflare account (Free) and `wrangler login` | `wrangler whoami` shows the account |
+| U2 | Private sandbox repository `bigtomcat6/mergespan-sandbox` | repository exists |
+| U3 | GitHub App named `MergeSpan`, private key, webhook secret, installed only on the sandbox repository | installation lists only `mergespan-sandbox` |
+
+Do not deploy the Worker, send webhooks, or run a live queue test before all three are true. Never install the App on ModelRouter or on all repositories; the ModelRouter cutover is U6.
+
+## 2. GitHub App contract
+
+Create the App with:
+
+- Webhook URL `https://<worker-host>/webhook`, active, JSON.
+- The same webhook secret that is stored as `GITHUB_WEBHOOK_SECRET` (section 5).
+
+The Worker exposes:
+
+- `POST /webhook` — GitHub webhooks; verifies `X-Hub-Signature-256` and deduplicates `X-GitHub-Delivery`.
+- `GET /health` — unauthenticated liveness only; returns 200 when the Worker is reachable. Not a readiness or end-to-end test.
+
+### Permissions (expected; pending T3 §5.7)
+
+| Permission | Level | Use |
+| --- | --- | --- |
+| Metadata | Read | mandatory |
+| Contents | Read & write | create candidate branch/commit; squash merge |
+| Pull requests | Read & write | read PR state; merge |
+| Issues | Read & write | `queue`/`urgent` labels and PR comments |
+| Checks | Read & write | create/read the `mergespan` check run |
+| Actions | Read & write | cancel candidate workflow runs |
+| Workflows | Read & write | only if candidates change `.github/workflows/**`; pending T3 §5.5 |
+
+No Administration, Members, or organization permissions.
+
+### Events (expected; pending T3 §5.7)
+
+`push`, `pull_request`, `check_run`, `check_suite`, `workflow_run`.
+
+## 3. Sandbox repository
+
+### Config — `.github/mergespan.toml`
+
+```toml
+base = "main"
+queue_label = "queue"
+urgent_label = "urgent"
+required_checks = [
+  "verify / fast (internal Go + locked Bun TUI)",
+  "verify / integration (offline full-Core fault/security suite)",
+]
+timeout_minutes = 60
+same_repo_only = true
+```
+
+- `required_checks` are exact GitHub Actions check-run names from push suites bound to the candidate branch and SHA. Only completed `success` counts, not `neutral` or `skipped`.
+- This runtime bootstraps from `main`; its configuration is read from the exact base commit, never from the candidate.
+- `same_repo_only = true` is required in v0.1 (the parser defaults it to `false`): only PR heads from this repository are queued; fork heads are not.
+- `urgent` jumps the queue and interrupts the candidate being verified; the interrupted PR is re-queued.
+- v0.1 supports squash only; there is no merge-method option.
+
+The verification workflow must run on `push` to `mergespan/queue/**`, not only on `pull_request`:
+
+```yaml
+on:
+  push:
+    branches: ["mergespan/queue/**"]
+```
+
+Keep the existing same-repository guard on any remaining `pull_request` trigger; a push always belongs to the repository.
+
+### Ruleset — sandbox only
+
+`main`:
+
+- Require a pull request before merging; allow **squash only**.
+- Required status check **`mergespan`**, source limited to the MergeSpan App.
+- **Strict off**: leave "Require branches to be up to date before merging" disabled. MergeSpan validates the candidate itself; strict would invalidate the PR head whenever main moves.
+- No bypass actors.
+
+`mergespan/queue/**`:
+
+- Restrict creations, updates, and deletions to the MergeSpan App; no human bypass. MergeSpan owns these branches and deletes them after every candidate.
+
+Pending T3 §5.6: the App-issued check must satisfy the required check without bypass, and humans must not be able to merge without it. Do not apply these rulesets to ModelRouter.
+
+## 4. Deploy on Workers Free
+
+Use only Cloudflare Workers Free with SQLite-backed Durable Objects (`new_sqlite_classes`, one DO per repository). Do not add paid resources. Pending T2 §4: Free-plan limits and Alarm behavior.
+
+```sh
+cd runtimes/cloudflare
+wrangler login          # U1
+wrangler deploy         # [build] runs worker-build --release
+curl -fsS "https://<worker-host>/health"
+```
+
+Toolchain:
+
+- `worker-build` **0.9.0**, pinned: `cargo install worker-build --version 0.9.0 --locked`.
+- `wrangler`: no version has been verified here. Use the installed CLI, record `wrangler --version` before deploying, and do not upgrade during a test. Pin it once T2 confirms a version.
+- `wasm-bindgen` / `wasm-opt`: follow the versions required by worker-build 0.9.0; pending T2's build-chain result.
+- `GITHUB_APP_ID` is a non-secret identifier: set it as a plain `[vars]` entry in `runtimes/cloudflare/wrangler.toml`.
+
+## 5. Secrets
+
+Two values are secrets: `GITHUB_APP_PRIVATE_KEY` and `GITHUB_WEBHOOK_SECRET`. `GITHUB_APP_ID` is not a secret.
+
+| Name | Storage |
+| --- | --- |
+| `GITHUB_APP_ID` | Worker var (plain text) |
+| `GITHUB_APP_PRIVATE_KEY` | Wrangler secret |
+| `GITHUB_WEBHOOK_SECRET` | Wrangler secret; the same value in the App's webhook settings |
+
+```sh
+cd runtimes/cloudflare
+wrangler secret put GITHUB_APP_PRIVATE_KEY   # paste the full PEM at the prompt
+wrangler secret put GITHUB_WEBHOOK_SECRET    # or: ... < /path/outside/repo/secret
+```
+
+- Input through the prompt or a local file on stdin (`< file`). Never put a secret on the command line or in shell history, `wrangler.toml`, the repo, chat, a PR/issue, or logs.
+- Keep secret files outside the repository; do not commit `.dev.vars` or `.env`.
+- The PEM must include the `BEGIN`/`END` lines and keep its newlines.
+- Enter the same webhook secret in the GitHub App settings; do not send it through chat.
+- `wrangler tail` is safe only if the implementation does not log secrets, headers, or whole payloads.
+
+## 6. Security limits and fail-closed behavior
+
+**GitHub has no base CAS.** The merge API's `sha` pins PR head B, not the base branch. There is no atomic compare-and-swap on `main`. MergeSpan re-reads the PR and main immediately before merging, then reconciles: the squash commit's parent must be A and its tree must equal candidate C. A concurrent merge can still land first; reconciliation detects the mismatch and pauses that queue. Do not describe the merge as atomic.
+
+**Check success is not a lock.** Any actor with write/merge permission can merge the PR once the required check is green, and other Apps with `checks: write` can create check runs. MergeSpan verifies check name, source, exact candidate SHA, and candidate generation before merging, and rejects stale events, but it cannot stop another actor from merging first.
+
+**Same-repository code is trusted code.** Candidate C contains the repository's own workflows and scripts. On a self-hosted runner this is code execution with the runner host's credentials and network. `same_repo_only = true` blocks fork heads; it does not sandbox same-repository contributors. Use self-hosted runners only for repositories whose writers are trusted.
+
+**Fail closed.** A moved base requires a new candidate; a stale head or ineligible PR cannot merge. The outbox publishes the App-owned ruleset gate immediately before the guarded squash, then re-reads PR and refs. An unknown squash result permits read-back only; the Worker attempts to revoke the green gate and pauses if the result cannot be confirmed. After merging, a parent/tree mismatch pauses the queue and comments on the PR; it is never reported as success. Failed checks, timeouts, or conflicts dequeue the PR, remove `queue`, and comment with a failing-check link when available.
+
+Diagnose a pause without wiping state:
+
+1. Read the PR comment and the `mergespan` check run on the PR head.
+2. Inspect `mergespan/queue/<n>` and check runs on its SHA: `gh api repos/<owner>/<repo>/commits/<sha>/check-runs`.
+3. Check the App's Recent Deliveries for delivery IDs and response codes.
+4. Use `wrangler tail` for structured logs.
+5. DO SQLite state, labels, and branches are the recovery source: do not delete them or reinstall the App as a diagnostic. To stop one PR, remove `queue`; to retry an ordinary dequeue, re-add it. A hard pause is not cleared by re-labeling; there is no public resume endpoint. If GitHub was unavailable during revocation, verify the PR's gate manually before allowing merges again.
+
+## 7. Local validation
+
+These mirror the `ci` job; local runs do not need U1–U3.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo check --locked --workspace --target wasm32-unknown-unknown
+cargo install worker-build --version 0.9.0 --locked
+cd runtimes/cloudflare && worker-build --release
+```
+
+CI runs one job named `ci` on `pull_request` to `main` (same-repository branches only), with `contents: read`; `runs-on` comes from `vars.CI_RUNS_ON` (default `ubuntu-24.04`). It runs the same steps, records the compressed Worker size in the job summary, and fails above the 1 MB budget — a target, not a measurement. Self-hosted hosts must preinstall the pinned toolchain (U5).
+
+## 8. Live sandbox test (not run)
+
+After U1–U3, deployment, ruleset, and config:
+
+1. Open a non-draft PR to `main`; add `queue`.
+2. Expect a `mergespan` check run on the PR head, branch `mergespan/queue/<n>`, and the verification workflow on the candidate SHA.
+3. On green, expect a squash merge whose parent is the pre-merge `main` and whose tree equals candidate C, then deletion of the candidate branch.
+4. Then exercise the v0.1 scenarios: two queued PRs, failed check, push while queued, `urgent` interruption, close while verifying, main advance before merge, merge conflict, webhook replay, and redeploy mid-check.

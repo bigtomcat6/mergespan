@@ -1,0 +1,1177 @@
+use std::collections::BTreeSet;
+
+use mergespan_core::{
+    Action, CheckConclusion, CheckObservation, CheckSource, CheckState, CheckStatus,
+    ChecksObservation, Command, CommandId, CommandOutcome, CommandSettlement, Config, Event,
+    FailureKind, Generation, HeadActor, MergeReadinessObservation, PrNumber, PrState,
+    PullRequestObservation, Sha, State, reduce,
+};
+
+const BASE: &str = "a1";
+
+fn config() -> Config {
+    Config {
+        base: "main".into(),
+        queue_label: "queue".into(),
+        urgent_label: "urgent".into(),
+        required_checks: vec!["ci".into()],
+        timeout_minutes: 60,
+        same_repo_only: false,
+    }
+}
+
+fn labels(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+fn pr_obs(number: PrNumber, head: &str, seq: u64) -> PullRequestObservation {
+    PullRequestObservation {
+        number,
+        state: PrState::Open,
+        draft: false,
+        base_ref: "main".into(),
+        base_repo_full_name: "owner/repo".into(),
+        head_repo_full_name: "owner/repo".into(),
+        head_sha: head.into(),
+        base_sha: BASE.into(),
+        labels: labels(&["queue"]),
+        head_actor: HeadActor::Unknown,
+        seq,
+    }
+}
+
+fn with_labels(mut observation: PullRequestObservation, items: &[&str]) -> PullRequestObservation {
+    observation.labels = labels(items);
+    observation
+}
+
+struct Harness {
+    state: State,
+    commands: Vec<Command>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::with_config(config())
+    }
+
+    fn with_config(config: Config) -> Self {
+        Self {
+            state: State::new(config),
+            commands: Vec::new(),
+        }
+    }
+
+    fn apply(&mut self, event: Event) -> Vec<Command> {
+        let transition = reduce(self.state.clone(), event);
+        self.state = transition.state;
+        self.commands.extend(transition.commands.iter().cloned());
+        transition.commands
+    }
+
+    fn observe(&mut self, observation: PullRequestObservation) -> Vec<Command> {
+        self.apply(Event::PullRequestObserved(observation))
+    }
+
+    fn settle(
+        &mut self,
+        command_id: CommandId,
+        at_ms: u64,
+        outcome: CommandOutcome,
+    ) -> Vec<Command> {
+        self.apply(Event::CommandSettled(CommandSettlement {
+            command_id,
+            at_ms,
+            outcome,
+        }))
+    }
+
+    fn timer(&mut self, now_ms: u64) -> Vec<Command> {
+        self.apply(Event::Timer { now_ms })
+    }
+
+    fn active(&self) -> &mergespan_core::ActiveCandidate {
+        self.state.active.as_ref().expect("active candidate")
+    }
+
+    fn record(&self, pr: PrNumber) -> &mergespan_core::TrackedPullRequest {
+        self.state
+            .pull_requests
+            .get(&pr)
+            .expect("tracked pull request")
+    }
+}
+
+fn find_action<F>(commands: &[Command], predicate: F) -> Option<&Command>
+where
+    F: Fn(&Action) -> bool,
+{
+    commands.iter().find(|command| predicate(&command.action))
+}
+
+fn create_command(commands: &[Command]) -> &Command {
+    find_action(commands, |action| {
+        matches!(action, Action::CreateCandidate { .. })
+    })
+    .expect("create candidate command")
+}
+
+fn cleanup_commands(commands: &[Command]) -> Vec<&Command> {
+    commands
+        .iter()
+        .filter(|command| matches!(command.action, Action::CleanupCandidate { .. }))
+        .collect()
+}
+
+fn remove_label_command(commands: &[Command]) -> &Command {
+    find_action(commands, |action| {
+        matches!(action, Action::RemoveLabel { .. })
+    })
+    .expect("remove label command")
+}
+
+fn comment_commands(commands: &[Command]) -> Vec<&Command> {
+    commands
+        .iter()
+        .filter(|command| matches!(command.action, Action::Comment { .. }))
+        .collect()
+}
+
+fn check_states(commands: &[Command]) -> Vec<CheckState> {
+    commands
+        .iter()
+        .filter_map(|command| match &command.action {
+            Action::PublishCheckRun { state, .. } => Some(state.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn check_summaries(commands: &[Command]) -> Vec<String> {
+    commands
+        .iter()
+        .filter_map(|command| match &command.action {
+            Action::PublishCheckRun { summary, .. } => Some(summary.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn verify_command(commands: &[Command]) -> Option<&Command> {
+    find_action(commands, |action| {
+        matches!(action, Action::VerifyMergeReadiness { .. })
+    })
+}
+
+fn merge_command(commands: &[Command]) -> Option<&Command> {
+    find_action(commands, |action| {
+        matches!(action, Action::MergePullRequest { .. })
+    })
+}
+
+fn assert_no_merge(commands: &[Command]) {
+    assert!(
+        merge_command(commands).is_none(),
+        "checks alone must never emit a merge"
+    );
+}
+
+#[derive(Clone, Debug)]
+struct Started {
+    pr: PrNumber,
+    head_sha: Sha,
+    generation: Generation,
+    base_sha: Sha,
+    candidate_sha: Sha,
+    candidate_tree_sha: Sha,
+    create_id: CommandId,
+}
+
+fn start_candidate(
+    harness: &mut Harness,
+    pr: PrNumber,
+    head: &str,
+    candidate: &str,
+    tree: &str,
+) -> Started {
+    let commands = harness.observe(pr_obs(pr, head, 1));
+    let create = create_command(&commands).clone();
+    let base_sha = match &create.action {
+        Action::CreateCandidate { base_sha, .. } => base_sha.clone(),
+        _ => unreachable!(),
+    };
+    let generation = create.generation;
+    harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreated {
+            base_sha: base_sha.clone(),
+            candidate_sha: candidate.into(),
+            candidate_tree_sha: tree.into(),
+        },
+    );
+    Started {
+        pr,
+        head_sha: head.into(),
+        generation,
+        base_sha,
+        candidate_sha: candidate.into(),
+        candidate_tree_sha: tree.into(),
+        create_id: create.id,
+    }
+}
+
+fn check(
+    name: &str,
+    head_sha: &str,
+    conclusion: CheckConclusion,
+    started_at_ms: u64,
+    details_url: Option<&str>,
+) -> CheckObservation {
+    CheckObservation {
+        name: name.into(),
+        head_sha: head_sha.into(),
+        source: CheckSource::GitHubActions,
+        started_at_ms,
+        status: CheckStatus::Completed { conclusion },
+        details_url: details_url.map(str::to_owned),
+    }
+}
+
+fn pass_checks(harness: &mut Harness, started: &Started, seq: u64) -> Option<CommandId> {
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: started.pr,
+        generation: started.generation,
+        candidate_sha: started.candidate_sha.clone(),
+        checks: vec![check(
+            "ci",
+            &started.candidate_sha,
+            CheckConclusion::Success,
+            10,
+            None,
+        )],
+        seq,
+    }));
+    assert_no_merge(&commands);
+    verify_command(&commands).map(|command| command.id)
+}
+
+fn ready_observation(
+    started: &Started,
+    request_id: CommandId,
+    seq: u64,
+) -> MergeReadinessObservation {
+    MergeReadinessObservation {
+        request_id,
+        pr: started.pr,
+        generation: started.generation,
+        pull_request: pr_obs(started.pr, &started.head_sha, seq),
+        base_sha: started.base_sha.clone(),
+        candidate_ref_sha: started.candidate_sha.clone(),
+        candidate_tree_sha: started.candidate_tree_sha.clone(),
+    }
+}
+
+fn merge_success(harness: &mut Harness, started: &Started, command: &Command) -> Vec<Command> {
+    harness.settle(
+        command.id,
+        2_000,
+        CommandOutcome::PullRequestMerged {
+            merge_sha: "m1".into(),
+            parent_sha: started.base_sha.clone(),
+            tree_sha: started.candidate_tree_sha.clone(),
+        },
+    )
+}
+
+fn acknowledge_cleanup(harness: &mut Harness, commands: &[Command]) -> Vec<Command> {
+    let mut emitted = Vec::new();
+    for command in cleanup_commands(commands) {
+        emitted.extend(harness.settle(command.id, 3_000, CommandOutcome::CandidateCleaned));
+    }
+    emitted
+}
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+#[test]
+fn config_parses_confirmed_migration_schema() {
+    let parsed = Config::from_toml(
+        r#"
+base = "main"
+queue_label = "queue"
+urgent_label = "urgent"
+required_checks = ["ci", "build"]
+timeout_minutes = 15
+same_repo_only = true
+"#,
+    )
+    .expect("valid config");
+    assert_eq!(parsed.base, "main");
+    assert_eq!(parsed.queue_label, "queue");
+    assert_eq!(parsed.urgent_label, "urgent");
+    assert_eq!(parsed.required_checks, vec!["ci", "build"]);
+    assert_eq!(parsed.timeout_minutes, 15);
+    assert!(parsed.same_repo_only);
+}
+
+#[test]
+fn config_applies_documented_defaults() {
+    let parsed = Config::from_toml(r#"required_checks = ["ci"]"#).expect("defaults");
+    assert_eq!(parsed.base, "main");
+    assert_eq!(parsed.queue_label, "queue");
+    assert_eq!(parsed.urgent_label, "urgent");
+    assert_eq!(parsed.timeout_minutes, 60);
+    assert!(!parsed.same_repo_only);
+}
+
+#[test]
+fn config_rejects_unsafe_or_unknown_settings() {
+    assert!(Config::from_toml("required_checks = []").is_err());
+    assert!(
+        Config::from_toml(
+            r#"
+queue_label = "same"
+urgent_label = "same"
+required_checks = ["ci"]
+"#
+        )
+        .is_err()
+    );
+    assert!(Config::from_toml("required_checks = [\"ci\"]\nunknown = 1").is_err());
+    assert!(Config::from_toml("required_checks = [\"ci\"]\ntimeout_minutes = 0").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Enqueue and candidate creation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn enqueue_requires_label_draft_base_and_same_repo_rules() {
+    let mut harness = Harness::new();
+
+    harness.observe(with_labels(pr_obs(1, "b1", 1), &[]));
+    assert!(harness.state.pull_requests.is_empty());
+
+    harness.observe({
+        let mut observation = pr_obs(2, "b2", 1);
+        observation.draft = true;
+        observation
+    });
+    assert!(harness.state.active.is_none());
+
+    harness.observe({
+        let mut observation = pr_obs(3, "b3", 1);
+        observation.base_ref = "release".into();
+        observation
+    });
+    assert!(harness.state.active.is_none());
+
+    let mut fork_config = config();
+    fork_config.same_repo_only = true;
+    let mut fork_harness = Harness::with_config(fork_config);
+    fork_harness.observe({
+        let mut observation = pr_obs(4, "b4", 1);
+        observation.head_repo_full_name = "someone/fork".into();
+        observation
+    });
+    assert!(fork_harness.state.active.is_none());
+
+    let commands = harness.observe(pr_obs(5, "b5", 1));
+    let create = create_command(&commands);
+    assert_eq!(
+        create.action,
+        Action::CreateCandidate {
+            branch: "mergespan/queue/5".into(),
+            base_ref: "main".into(),
+            base_sha: BASE.into(),
+            head_sha: "b5".into(),
+        }
+    );
+    assert_eq!(create.generation, 1);
+    assert!(harness.state.queue.is_empty());
+    assert_eq!(harness.active().generation, 1);
+    assert_eq!(harness.active().pr_head_sha, "b5");
+    assert_eq!(harness.active().base_sha.as_deref(), Some(BASE));
+    assert!(check_states(&commands).contains(&CheckState::Validating));
+}
+
+#[test]
+fn same_repo_only_false_allows_forks() {
+    let mut harness = Harness::new();
+    harness.observe({
+        let mut observation = pr_obs(9, "b9", 1);
+        observation.head_repo_full_name = "someone/fork".into();
+        observation
+    });
+    assert_eq!(harness.active().pr, 9);
+}
+
+#[test]
+fn candidate_creation_records_exact_abc_and_tree() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 7, "b7", "c7", "tree7");
+
+    let active = harness.active();
+    assert_eq!(active.pr, 7);
+    assert_eq!(active.pr_head_sha, "b7");
+    assert_eq!(active.base_sha.as_deref(), Some("a1"));
+    assert_eq!(active.candidate_sha.as_deref(), Some("c7"));
+    assert_eq!(active.candidate_tree_sha.as_deref(), Some("tree7"));
+    assert_eq!(active.validation_started_at_ms, Some(1_000));
+    assert!(matches!(
+        active.phase,
+        mergespan_core::CandidatePhase::Validating
+    ));
+
+    let commands = harness
+        .commands
+        .iter()
+        .filter(|command| {
+            matches!(
+                command.action,
+                Action::VerifyCandidateChecks { candidate_sha: ref sha } if sha == "c7"
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(started.create_id, 1);
+}
+
+#[test]
+fn candidate_created_from_wrong_base_fails_closed() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(8, "b8", 1));
+    let create = create_command(&commands).clone();
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreated {
+            base_sha: "wrong-base".into(),
+            candidate_sha: "c8".into(),
+            candidate_tree_sha: "t8".into(),
+        },
+    );
+    assert!(harness.state.active.is_none());
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    let remove = remove_label_command(&commands);
+    assert_eq!(
+        remove.action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("did not match the exact base commit"));
+    assert_no_merge(&commands);
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn required_checks_must_be_actions_results_on_the_candidate_sha() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 10, "b10", "c10", "t10");
+
+    let mut other_source = check("ci", "c10", CheckConclusion::Success, 1, None);
+    other_source.source = CheckSource::Other;
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 10,
+        generation: started.generation,
+        candidate_sha: "c10".into(),
+        checks: vec![other_source],
+        seq: 1,
+    }));
+    assert!(verify_command(&commands).is_none());
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 10,
+        generation: started.generation,
+        candidate_sha: "c10".into(),
+        checks: vec![check(
+            "ci",
+            "not-the-candidate",
+            CheckConclusion::Success,
+            1,
+            None,
+        )],
+        seq: 2,
+    }));
+    assert!(verify_command(&commands).is_none());
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 10,
+        generation: started.generation + 1,
+        candidate_sha: "c10".into(),
+        checks: vec![check("ci", "c10", CheckConclusion::Success, 1, None)],
+        seq: 3,
+    }));
+    assert!(verify_command(&commands).is_none());
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 10,
+        generation: started.generation,
+        candidate_sha: "c10".into(),
+        checks: vec![CheckObservation {
+            name: "ci".into(),
+            head_sha: "c10".into(),
+            source: CheckSource::GitHubActions,
+            started_at_ms: 4,
+            status: CheckStatus::InProgress,
+            details_url: None,
+        }],
+        seq: 4,
+    }));
+    assert!(verify_command(&commands).is_none());
+
+    let verify_id = pass_checks(&mut harness, &started, 5).expect("freshness request");
+    assert!(verify_id > 0);
+    assert_no_merge(&harness.commands);
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::Verifying { .. }
+    ));
+}
+
+#[test]
+fn check_failure_dequeues_comments_with_link_and_waits_for_acks() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 11, "b11", "c11", "t11");
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 11,
+        generation: started.generation,
+        candidate_sha: "c11".into(),
+        checks: vec![check(
+            "ci",
+            "c11",
+            CheckConclusion::Failure,
+            1,
+            Some("https://ci.example/run/1"),
+        )],
+        seq: 1,
+    }));
+
+    assert!(harness.state.active.is_none());
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    let remove = remove_label_command(&commands);
+    assert_eq!(
+        remove.action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+    assert_eq!(harness.record(11).unlabel_pending, Some(remove.id));
+
+    let comments = comment_commands(&commands);
+    assert_eq!(comments.len(), 1);
+    let Action::Comment { body } = &comments[0].action else {
+        unreachable!()
+    };
+    assert!(body.contains("required check `ci` failed"));
+    assert!(body.contains("https://ci.example/run/1"));
+
+    let failure = commands
+        .iter()
+        .find_map(|command| match &command.action {
+            Action::PublishCheckRun {
+                state: CheckState::Failure,
+                details_url,
+                ..
+            } => Some(details_url.clone()),
+            _ => None,
+        })
+        .expect("failure check");
+    assert_eq!(failure.as_deref(), Some("https://ci.example/run/1"));
+    assert_no_merge(&commands);
+
+    let old_generation = started.generation;
+    harness.settle(remove.id, 2_000, CommandOutcome::Completed);
+    let commands = harness.observe(pr_obs(11, "b11", 2));
+    assert!(create_command_or_none(&commands).is_none());
+    // Re-enqueued, but the previous candidate branch is still being cleaned.
+    assert!(harness.state.queue.contains(&11));
+    assert!(harness.state.active.is_none());
+    assert!(harness.state.pending_cleanup.len() == 1);
+    assert!(harness.record(11).generation > old_generation);
+
+    let cleanup_id = *harness.state.pending_cleanup.keys().next().unwrap();
+    let commands = harness.settle(cleanup_id, 3_000, CommandOutcome::CandidateCleaned);
+    let create = create_command(&commands);
+    assert!(matches!(
+        create.action,
+        Action::CreateCandidate { ref branch, .. } if branch == "mergespan/queue/11"
+    ));
+    assert!(create.generation > old_generation);
+}
+
+// ---------------------------------------------------------------------------
+// Timeout and conflict
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timeout_dequeues_and_removes_label() {
+    let mut harness = Harness::new();
+    let _started = start_candidate(&mut harness, 12, "b12", "c12", "t12");
+
+    let commands = harness.timer(1_000 + 60 * 60_000 - 1);
+    assert!(commands.is_empty());
+    assert!(harness.state.active.is_some());
+
+    let commands = harness.timer(1_000 + 60 * 60_000);
+    assert!(harness.state.active.is_none());
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert_eq!(remove_label_command(&commands).generation, 1);
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("timed out after 60 minutes"));
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary.contains("timed out after 60 minutes"))
+    );
+}
+
+#[test]
+fn merge_conflict_dequeues_without_auto_retry() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(13, "b13", 1));
+    let create = create_command(&commands).clone();
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::Failed {
+            kind: FailureKind::MergeConflict,
+            message: "conflict".into(),
+        },
+    );
+
+    assert!(harness.state.active.is_none());
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("conflicts with the base branch"));
+    assert_no_merge(&commands);
+}
+
+// ---------------------------------------------------------------------------
+// Serial queue and urgent
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_pull_requests_are_validated_serially() {
+    let mut harness = Harness::new();
+    let first = start_candidate(&mut harness, 20, "b20", "c20", "t20");
+
+    let commands = harness.observe(pr_obs(21, "b21", 1));
+    assert!(create_command_or_none(&commands).is_none());
+    assert_eq!(harness.state.queue, vec![21]);
+    assert_eq!(
+        check_states(&commands),
+        vec![CheckState::Queued { position: 1 }]
+    );
+
+    let request_id = pass_checks(&mut harness, &first, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &first, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge command").clone();
+    let commands = merge_success(&mut harness, &first, &merge);
+    assert!(check_states(&commands).contains(&CheckState::Success));
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert_eq!(harness.state.queue, vec![21]);
+    assert!(harness.state.active.is_none());
+
+    let cleanup_commands = acknowledge_cleanup(&mut harness, &commands);
+    let create = create_command(&cleanup_commands);
+    assert_eq!(create.pr, 21);
+    assert_eq!(create.generation, 2);
+}
+
+#[test]
+fn urgent_enqueue_preempts_and_reorders_behind_urgent() {
+    let mut harness = Harness::new();
+    let first = start_candidate(&mut harness, 30, "b30", "c30", "t30");
+
+    let commands = harness.observe(with_labels(pr_obs(31, "b31", 1), &["queue", "urgent"]));
+    let cleanups = cleanup_commands(&commands);
+    assert_eq!(cleanups.len(), 1);
+    assert_eq!(cleanups[0].pr, 30);
+    assert!(harness.state.active.is_none());
+    assert_eq!(harness.state.queue, vec![31, 30]);
+    assert!(harness.record(30).generation > first.generation);
+    assert!(harness.state.pending_cleanup.len() == 1);
+    assert!(create_command_or_none(&commands).is_none());
+    assert_eq!(
+        check_states(&commands),
+        vec![
+            CheckState::Queued { position: 1 },
+            CheckState::Queued { position: 2 }
+        ]
+    );
+    let summaries = check_summaries(&commands);
+    assert!(summaries.iter().any(|summary| summary.contains("urgent")));
+
+    let cleanup_id = *harness.state.pending_cleanup.keys().next().unwrap();
+    let commands = harness.settle(cleanup_id, 2_000, CommandOutcome::CandidateCleaned);
+    let create = create_command(&commands);
+    assert_eq!(create.pr, 31);
+    assert_eq!(create.generation, 2);
+    assert_eq!(harness.state.queue, vec![30]);
+    assert_eq!(
+        check_states(&commands),
+        vec![CheckState::Validating, CheckState::Queued { position: 1 }]
+    );
+}
+
+#[test]
+fn urgent_label_added_to_a_queued_pr_preempts_the_active_candidate() {
+    let mut harness = Harness::new();
+    let first = start_candidate(&mut harness, 40, "b40", "c40", "t40");
+    let commands = harness.observe(pr_obs(41, "b41", 1));
+    assert_eq!(harness.state.queue, vec![41]);
+    assert!(create_command_or_none(&commands).is_none());
+
+    let commands = harness.observe(with_labels(pr_obs(41, "b41", 2), &["queue", "urgent"]));
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert!(harness.state.active.is_none());
+    assert_eq!(harness.state.queue, vec![41, 40]);
+    assert!(harness.record(40).generation > first.generation);
+    assert!(harness.state.pending_cleanup.len() == 1);
+}
+
+#[test]
+fn urgent_arrival_while_merging_does_not_abort_the_merge() {
+    let mut harness = Harness::new();
+    let first = start_candidate(&mut harness, 50, "b50", "c50", "t50");
+    let request_id = pass_checks(&mut harness, &first, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &first, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+    assert!(harness.state.mark_squash_sent(merge.id));
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::Merging { .. }
+    ));
+
+    let commands = harness.observe(with_labels(pr_obs(51, "b51", 1), &["queue", "urgent"]));
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(harness.state.active.is_some());
+    assert_eq!(harness.state.queue, vec![51]);
+
+    let commands = merge_success(&mut harness, &first, &merge);
+    assert!(cleanup_commands(&commands).len() == 1);
+    let started_next = acknowledge_cleanup(&mut harness, &commands);
+    let start = create_command(&started_next);
+    assert_eq!(start.pr, 51);
+}
+
+// ---------------------------------------------------------------------------
+// Final freshness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn final_freshness_success_merges_with_b() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 60, "b60", "c60", "t60");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+    assert_eq!(
+        merge.action,
+        Action::MergePullRequest {
+            branch: "mergespan/queue/60".into(),
+            head_sha: "b60".into(),
+            base_sha: "a1".into(),
+            candidate_sha: "c60".into(),
+            candidate_tree_sha: "t60".into(),
+        }
+    );
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::PreparingMerge { .. }
+    ));
+
+    let commands = merge_success(&mut harness, &started, &merge);
+    assert!(check_states(&commands).contains(&CheckState::Success));
+    assert!(harness.state.active.is_none());
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+}
+
+#[test]
+fn main_moved_before_merge_rebuilds_with_new_base() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 61, "b61", "c61", "t61");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+
+    let mut readiness = ready_observation(&started, request_id, 2);
+    readiness.base_sha = "a2".into();
+    readiness.pull_request.base_sha = "a2".into();
+    let commands = harness.apply(Event::MergeReadinessObserved(readiness));
+
+    assert_no_merge(&commands);
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert!(harness.state.active.is_none());
+    assert_eq!(harness.state.queue, vec![61]);
+    assert!(harness.record(61).generation > started.generation);
+    assert_eq!(harness.record(61).base_sha, "a2");
+    assert!(harness.state.pending_cleanup.len() == 1);
+
+    // An old-generation readiness response cannot revive the discarded candidate.
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 3,
+    )));
+    assert!(commands.is_empty());
+
+    let cleanup_id = *harness.state.pending_cleanup.keys().next().unwrap();
+    let commands = harness.settle(cleanup_id, 3_000, CommandOutcome::CandidateCleaned);
+    let create = create_command(&commands);
+    assert_eq!(
+        create.action,
+        Action::CreateCandidate {
+            branch: "mergespan/queue/61".into(),
+            base_ref: "main".into(),
+            base_sha: "a2".into(),
+            head_sha: "b61".into(),
+        }
+    );
+}
+
+#[test]
+fn candidate_branch_moved_before_merge_rebuilds() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 62, "b62", "c62", "t62");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+
+    let mut readiness = ready_observation(&started, request_id, 2);
+    readiness.candidate_ref_sha = "c62-moved".into();
+    let commands = harness.apply(Event::MergeReadinessObserved(readiness));
+    assert_no_merge(&commands);
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert_eq!(harness.state.queue, vec![62]);
+}
+
+#[test]
+fn head_mismatch_with_unknown_actor_is_external_and_dequeues() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 63, "b63", "c63", "t63");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+
+    let mut readiness = ready_observation(&started, request_id, 2);
+    readiness.pull_request.head_sha = "b63-new".into();
+    readiness.pull_request.head_actor = HeadActor::Unknown;
+    let commands = harness.apply(Event::MergeReadinessObserved(readiness));
+
+    assert_no_merge(&commands);
+    assert!(harness.state.active.is_none());
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("new commits were pushed by someone other than MergeSpan"));
+    assert!(check_states(&commands).contains(&CheckState::Failure));
+}
+
+#[test]
+fn queued_head_change_by_unknown_actor_dequeues_without_touching_active() {
+    let mut harness = Harness::new();
+    let _first = start_candidate(&mut harness, 64, "b64", "c64", "t64");
+    harness.observe(pr_obs(65, "b65", 1));
+    assert_eq!(harness.state.queue, vec![65]);
+
+    let mut changed = pr_obs(65, "b65-new", 2);
+    changed.head_actor = HeadActor::Unknown;
+    let commands = harness.observe(changed);
+    assert!(harness.state.active.is_some());
+    assert!(harness.state.queue.is_empty());
+    assert_eq!(cleanup_commands(&commands).len(), 0);
+    assert_eq!(remove_label_command(&commands).generation, 2);
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("new commits were pushed by someone other than MergeSpan"));
+}
+
+// ---------------------------------------------------------------------------
+// Post-merge reconciliation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn post_merge_mismatch_pauses_and_fails_closed() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 70, "b70", "c70", "t70");
+    harness.observe(pr_obs(71, "b71", 1));
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+
+    let commands = harness.settle(
+        merge.id,
+        2_000,
+        CommandOutcome::PullRequestMerged {
+            merge_sha: "m70".into(),
+            parent_sha: "wrong-parent".into(),
+            tree_sha: "wrong-tree".into(),
+        },
+    );
+
+    assert!(harness.state.active.is_none());
+    assert_eq!(harness.state.queue, vec![71]);
+    let pause = harness.state.paused.as_ref().expect("paused queue");
+    assert_eq!(pause.reason, mergespan_core::PauseReason::PostMergeMismatch);
+    assert_eq!(pause.pr, Some(70));
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("post-merge verification failed"));
+    assert!(body.contains("wrong-parent"));
+    assert!(check_states(&commands).contains(&CheckState::Failure));
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+
+    let cleanup_id = *harness.state.pending_cleanup.keys().next().unwrap();
+    let commands = harness.settle(cleanup_id, 3_000, CommandOutcome::CandidateCleaned);
+    assert!(create_command_or_none(&commands).is_none());
+    assert_eq!(harness.state.queue, vec![71]);
+    assert!(harness.state.active.is_none());
+
+    let commands = harness.apply(Event::ResumeQueue);
+    let create = create_command(&commands);
+    assert_eq!(create.pr, 71);
+}
+
+#[test]
+fn mergespan_head_push_rebuilds_instead_of_dequeuing() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 85, "b85", "c85", "t85");
+
+    let mut changed = pr_obs(85, "b85-new", 2);
+    changed.head_actor = HeadActor::MergeSpan;
+    let commands = harness.observe(changed);
+
+    assert!(harness.state.active.is_none());
+    assert_eq!(harness.state.queue, vec![85]);
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert!(
+        find_action(&commands, |action| matches!(
+            action,
+            Action::RemoveLabel { .. }
+        ))
+        .is_none()
+    );
+    assert!(comment_commands(&commands).is_empty());
+    assert!(harness.record(85).generation > started.generation);
+
+    let cleanup_id = *harness.state.pending_cleanup.keys().next().unwrap();
+    let commands = harness.settle(cleanup_id, 3_000, CommandOutcome::CandidateCleaned);
+    let create = create_command(&commands);
+    assert_eq!(
+        create.action,
+        Action::CreateCandidate {
+            branch: "mergespan/queue/85".into(),
+            base_ref: "main".into(),
+            base_sha: BASE.into(),
+            head_sha: "b85-new".into(),
+        }
+    );
+}
+
+#[test]
+fn newest_rerun_of_a_required_check_wins() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 86, "b86", "c86", "t86");
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 86,
+        generation: started.generation,
+        candidate_sha: "c86".into(),
+        checks: vec![
+            check("ci", "c86", CheckConclusion::Failure, 10, None),
+            check("ci", "c86", CheckConclusion::Success, 20, None),
+        ],
+        seq: 1,
+    }));
+    assert!(verify_command(&commands).is_some());
+    assert_no_merge(&commands);
+}
+
+// ---------------------------------------------------------------------------
+// Duplicates, ordering, fencing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn duplicate_and_out_of_order_observations_are_ignored() {
+    let mut harness = Harness::new();
+    harness.observe(pr_obs(80, "b80", 2));
+    let baseline = harness.commands.len();
+
+    let commands = harness.observe(pr_obs(80, "b80", 2));
+    assert!(commands.is_empty());
+    let commands = harness.observe(pr_obs(80, "b80", 1));
+    assert!(commands.is_empty());
+    assert_eq!(harness.commands.len(), baseline);
+}
+
+#[test]
+fn stale_check_sequences_and_generations_are_fenced() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 81, "b81", "c81", "t81");
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 81,
+        generation: started.generation,
+        candidate_sha: "c81".into(),
+        checks: vec![CheckObservation {
+            name: "ci".into(),
+            head_sha: "c81".into(),
+            source: CheckSource::GitHubActions,
+            started_at_ms: 1,
+            status: CheckStatus::InProgress,
+            details_url: None,
+        }],
+        seq: 1,
+    }));
+    assert!(verify_command(&commands).is_none());
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 81,
+        generation: started.generation,
+        candidate_sha: "c81".into(),
+        checks: vec![check("ci", "c81", CheckConclusion::Success, 1, None)],
+        seq: 1,
+    }));
+    assert!(verify_command(&commands).is_none(), "duplicate seq");
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 81,
+        generation: started.generation,
+        candidate_sha: "c81".into(),
+        checks: vec![check("ci", "c81", CheckConclusion::Success, 1, None)],
+        seq: 2,
+    }));
+    assert!(verify_command(&commands).is_some());
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 81,
+        generation: started.generation + 1,
+        candidate_sha: "c81".into(),
+        checks: vec![check("ci", "c81", CheckConclusion::Success, 1, None)],
+        seq: 3,
+    }));
+    assert!(commands.is_empty());
+}
+
+#[test]
+fn duplicate_command_settlements_are_ignored() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(82, "b82", 1));
+    let create = create_command(&commands).clone();
+    let outcome = CommandOutcome::CandidateCreated {
+        base_sha: BASE.into(),
+        candidate_sha: "c82".into(),
+        candidate_tree_sha: "t82".into(),
+    };
+    harness.settle(create.id, 1_000, outcome.clone());
+    let commands = harness.settle(create.id, 1_100, outcome);
+    assert!(commands.is_empty());
+    assert_eq!(harness.active().candidate_sha.as_deref(), Some("c82"));
+}
+
+#[test]
+fn label_removal_and_draft_dequeue_without_unlabel_side_effects() {
+    let mut harness = Harness::new();
+    let _started = start_candidate(&mut harness, 83, "b83", "c83", "t83");
+
+    let commands = harness.observe(pr_obs(84, "b84", 1));
+    assert!(create_command_or_none(&commands).is_none());
+    assert_eq!(harness.state.queue, vec![84]);
+
+    let mut closed = pr_obs(84, "b84", 2);
+    closed.state = PrState::Closed;
+    let commands = harness.observe(closed);
+    assert!(harness.state.queue.is_empty());
+    assert!(harness.state.active.is_some(), "active PR is untouched");
+    assert!(
+        find_action(&commands, |action| matches!(
+            action,
+            Action::RemoveLabel { .. }
+        ))
+        .is_none()
+    );
+    assert!(comment_commands(&commands).is_empty());
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(check_states(&commands).contains(&CheckState::Failure));
+
+    let commands = harness.observe(with_labels(pr_obs(83, "b83", 2), &[]));
+    assert!(harness.state.active.is_none());
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert!(
+        find_action(&commands, |action| matches!(
+            action,
+            Action::RemoveLabel { .. }
+        ))
+        .is_none()
+    );
+    assert!(comment_commands(&commands).is_empty());
+    assert!(check_states(&commands).contains(&CheckState::Failure));
+}
+
+// ---------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn state_and_commands_round_trip_through_json() {
+    let mut harness = Harness::new();
+    let _started = start_candidate(&mut harness, 90, "b90", "c90", "t90");
+    let json = serde_json::to_string(&harness.state).expect("serialize state");
+    let restored: State = serde_json::from_str(&json).expect("deserialize state");
+    assert_eq!(restored, harness.state);
+
+    let json = serde_json::to_string(&Event::Timer { now_ms: 42 }).expect("event");
+    let restored: Event = serde_json::from_str(&json).expect("event back");
+    assert_eq!(restored, Event::Timer { now_ms: 42 });
+
+    let json = serde_json::to_string(&harness.commands).expect("commands");
+    let restored: Vec<Command> = serde_json::from_str(&json).expect("commands back");
+    assert_eq!(restored, harness.commands);
+}
+
+// Helpers for commands produced by the harness' internal history.
+fn create_command_or_none(commands: &[Command]) -> Option<&Command> {
+    find_action(commands, |action| {
+        matches!(action, Action::CreateCandidate { .. })
+    })
+}

@@ -1,0 +1,49 @@
+[package]
+name = "mergespan-runtime-cloudflare"
+version = "0.9.0"
+edition = "2021"
+rust-version = "1.91.1"
+license = "AGPL-3.0-only"
+description = "Cloudflare Workers runtime for MergeSpan v0.1 (SQLite-backed Durable Objects, WebCrypto RS256, HTTPS fetch helper)."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+mergespan-core = { path = "../../crates/core" }
+mergespan-github = { path = "../../crates/github" }
+serde = "1.0.229"
+serde_json = "1.0.154"
+base64 = "0.22.1"
+hmac = "0.12.1"
+sha2 = "0.10.9"
+url = "2.5.9"
+
+# The Workers runtime and its WebAssembly bindings are only linked for
+# wasm32-unknown-unknown. Keeping them target-specific lets the SQL/state
+# modules (and their native tests) be exercised on the host without pulling in
+# JavaScript host bindings.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = { version = "=0.9.0", default-features = false }
+# worker-build 0.9.0 pins wasm-bindgen 0.2.130 and wasm-opt 133.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+js-sys = "0.3.107"
+web-sys = { version = "0.3.107", default-features = false, features = [
+    "Crypto",
+    "CryptoKey",
+    "SubtleCrypto",
+] }
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Native-only. SQL semantics (UNIQUE constraints, transactions) are important
+# enough to test against a real SQLite engine rather than a hand-written fake.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+# worker-build reads this wasm-pack profile. -Oz keeps the compressed Worker
+# under the v0.1 1 MiB budget; wasm-opt's name section is intentionally dropped.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]

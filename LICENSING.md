@@ -23,7 +23,7 @@ added to this table in the same change that adds the files.
 
 | Path | License |
 | --- | --- |
-| _(none yet)_ | |
+| `examples/mergespan.toml` | `0BSD` |
 
 ## Contributions
 

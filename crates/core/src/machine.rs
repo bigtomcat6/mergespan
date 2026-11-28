@@ -1,0 +1,1095 @@
+//! Pure queue reducer. `reduce(state, event)` is the entire behaviour of
+//! MergeSpan v0.1: no clock, no network, no async runtime.
+
+use crate::command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
+use crate::event::Event;
+use crate::model::{
+    CHECK_NAME, CheckObservation, CheckSource, CheckStatus, ChecksObservation, CommandId,
+    MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Sha, candidate_branch,
+};
+use crate::state::{
+    ActiveCandidate, CandidatePhase, CleanupRef, PublishedCheck, QueuePause, QueuedPullRequest,
+    State, TrackedPullRequest,
+};
+
+/// New state plus every durable command the runtime must enqueue. Persist both
+/// in the same transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transition {
+    pub state: State,
+    pub commands: Vec<Command>,
+}
+
+/// Apply one event. This function is pure and deterministic.
+pub fn reduce(state: State, event: Event) -> Transition {
+    Reducer::new(state).run(event)
+}
+
+struct Reducer {
+    state: State,
+    commands: Vec<Command>,
+}
+
+impl Reducer {
+    fn new(state: State) -> Self {
+        Self {
+            state,
+            commands: Vec::new(),
+        }
+    }
+
+    fn run(mut self, event: Event) -> Transition {
+        self.apply(event);
+        self.pump();
+        self.refresh_waiting_statuses();
+        Transition {
+            state: self.state,
+            commands: self.commands,
+        }
+    }
+
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::PullRequestObserved(observation) => {
+                self.on_pull_request_observed(observation);
+            }
+            Event::ChecksObserved(observation) => self.on_checks_observed(observation),
+            Event::MergeReadinessObserved(observation) => {
+                self.on_merge_readiness_observed(observation);
+            }
+            Event::CommandSettled(settlement) => self.on_command_settled(settlement),
+            Event::Timer { now_ms } => self.on_timer(now_ms),
+            Event::ResumeQueue => self.state.paused = None,
+        }
+    }
+
+    fn emit(&mut self, pr: PrNumber, generation: u64, action: Action) -> CommandId {
+        let command = self.state.make_command(pr, generation, action);
+        let id = command.id;
+        self.commands.push(command);
+        id
+    }
+
+    fn publish_check(
+        &mut self,
+        pr: PrNumber,
+        generation: u64,
+        head_sha: &str,
+        state: CheckState,
+        summary: String,
+        details_url: Option<String>,
+    ) {
+        let Some(record) = self.state.pull_requests.get(&pr) else {
+            return;
+        };
+        let view = PublishedCheck {
+            generation,
+            head_sha: head_sha.to_owned(),
+            state: state.clone(),
+            summary: summary.clone(),
+            details_url: details_url.clone(),
+        };
+        if record.last_check.as_ref() == Some(&view) {
+            return;
+        }
+        if let Some(record) = self.state.pull_requests.get_mut(&pr) {
+            record.last_check = Some(view);
+        }
+        let command = self.state.make_command(
+            pr,
+            generation,
+            Action::PublishCheckRun {
+                name: CHECK_NAME.into(),
+                head_sha: head_sha.to_owned(),
+                state,
+                summary,
+                details_url,
+            },
+        );
+        self.commands.push(command);
+    }
+
+    fn refresh_waiting_statuses(&mut self) {
+        let queue = self.state.queue.clone();
+        for (index, pr) in queue.iter().enumerate() {
+            let Some(record) = self.state.pull_requests.get(pr) else {
+                continue;
+            };
+            let generation = record.generation;
+            let head_sha = record.head_sha.clone();
+            let urgent = record.queue.is_some_and(|entry| entry.urgent);
+            let position = index + 1;
+            let summary = if urgent {
+                format!("Queued at position {position} (urgent)")
+            } else {
+                format!("Queued at position {position}")
+            };
+            self.publish_check(
+                *pr,
+                generation,
+                &head_sha,
+                CheckState::queued(position),
+                summary,
+                None,
+            );
+        }
+    }
+
+    fn on_pull_request_observed(&mut self, observation: PullRequestObservation) {
+        if self.state.active.as_ref().is_some_and(|active| {
+            active.pr == observation.number
+                && matches!(active.phase, CandidatePhase::Merging { .. })
+        }) {
+            return;
+        }
+        let Some(previous) = self.state.pull_requests.get(&observation.number).cloned() else {
+            if observation.state != PrState::Open
+                || !observation.has_label(&self.state.config.queue_label)
+                || self
+                    .state
+                    .pruned_observations_through
+                    .is_some_and(|seq| observation.seq <= seq)
+            {
+                return;
+            }
+            self.state.pull_requests.insert(
+                observation.number,
+                TrackedPullRequest {
+                    number: observation.number,
+                    state: observation.state,
+                    draft: observation.draft,
+                    base_ref: observation.base_ref.clone(),
+                    base_repo_full_name: observation.base_repo_full_name.clone(),
+                    head_repo_full_name: observation.head_repo_full_name.clone(),
+                    head_sha: observation.head_sha.clone(),
+                    base_sha: observation.base_sha.clone(),
+                    labels: observation.labels.clone(),
+                    last_seq: observation.seq,
+                    generation: 0,
+                    queue: None,
+                    unlabel_pending: None,
+                    last_check: None,
+                },
+            );
+            self.consider_enqueue(observation.number);
+            return;
+        };
+
+        // Duplicate or out-of-order snapshots are hints only: ignore them.
+        if observation.seq <= previous.last_seq || previous.state == PrState::Merged {
+            return;
+        }
+
+        let head_changed = observation.head_sha != previous.head_sha;
+        let was_active = self
+            .state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.pr == observation.number);
+        let was_queued = previous.queue.is_some();
+
+        self.update_record_from_observation(&observation);
+
+        if head_changed && (was_queued || was_active) {
+            if observation.head_actor.is_external() {
+                self.external_push_dequeue(
+                    observation.number,
+                    &previous.head_sha,
+                    &observation.head_sha,
+                );
+                return;
+            }
+            if was_active {
+                // MergeSpan itself moved the head; the candidate is stale but
+                // this is not a user push. Rebuild rather than dequeue.
+                self.requeue_active();
+                return;
+            }
+        }
+
+        let Some(record) = self.state.pull_requests.get(&observation.number).cloned() else {
+            return;
+        };
+        let active_here = self
+            .state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.pr == observation.number);
+
+        if active_here {
+            if !record.is_eligible(&self.state.config) {
+                self.invalidate_active_ineligible();
+            } else if self.state.active.as_ref().is_some_and(|active| {
+                !observation.base_sha.is_empty()
+                    && active
+                        .base_sha
+                        .as_deref()
+                        .is_some_and(|base| base != observation.base_sha)
+            }) {
+                self.requeue_active();
+            }
+            return;
+        }
+
+        if record.queue.is_some() {
+            if !record.is_eligible(&self.state.config) {
+                self.dequeue_waiting_ineligible(observation.number);
+                return;
+            }
+            let urgent_now = observation.has_label(&self.state.config.urgent_label);
+            let was_urgent = record.queue.is_some_and(|entry| entry.urgent);
+            if urgent_now && !was_urgent {
+                self.set_queued_urgent(observation.number, true);
+                self.promote_urgent(observation.number);
+            } else if !urgent_now && was_urgent {
+                self.set_queued_urgent(observation.number, false);
+            }
+            return;
+        }
+
+        self.consider_enqueue(observation.number);
+    }
+
+    fn update_record_from_observation(&mut self, observation: &PullRequestObservation) {
+        if let Some(record) = self.state.pull_requests.get_mut(&observation.number) {
+            record.state = observation.state;
+            record.draft = observation.draft;
+            record.base_ref = observation.base_ref.clone();
+            record.base_repo_full_name = observation.base_repo_full_name.clone();
+            record.head_repo_full_name = observation.head_repo_full_name.clone();
+            record.head_sha = observation.head_sha.clone();
+            record.base_sha = observation.base_sha.clone();
+            record.labels = observation.labels.clone();
+            record.last_seq = observation.seq;
+        }
+    }
+
+    fn consider_enqueue(&mut self, pr: PrNumber) {
+        let Some(record) = self.state.pull_requests.get(&pr) else {
+            return;
+        };
+        if record.queue.is_some() || record.unlabel_pending.is_some() {
+            return;
+        }
+        if !record.is_eligible(&self.state.config) {
+            return;
+        }
+
+        let urgent = record.has_label(&self.state.config.urgent_label);
+        let generation = self.state.allocate_generation();
+        if let Some(record) = self.state.pull_requests.get_mut(&pr) {
+            record.generation = generation;
+            record.queue = Some(QueuedPullRequest { urgent });
+        }
+        if urgent {
+            self.state.queue.insert(0, pr);
+            self.maybe_preempt(pr);
+        } else {
+            self.state.queue.push(pr);
+        }
+    }
+
+    fn set_queued_urgent(&mut self, pr: PrNumber, urgent: bool) {
+        if let Some(record) = self.state.pull_requests.get_mut(&pr)
+            && let Some(entry) = &mut record.queue
+        {
+            entry.urgent = urgent;
+        }
+    }
+
+    fn promote_urgent(&mut self, pr: PrNumber) {
+        if let Some(index) = self.state.queue.iter().position(|queued| *queued == pr) {
+            self.state.queue.remove(index);
+        }
+        self.state.queue.insert(0, pr);
+        self.maybe_preempt(pr);
+    }
+
+    fn is_urgent(&self, pr: PrNumber) -> bool {
+        self.state
+            .pull_requests
+            .get(&pr)
+            .and_then(|record| record.queue)
+            .is_some_and(|entry| entry.urgent)
+    }
+
+    fn maybe_preempt(&mut self, urgent_pr: PrNumber) {
+        let Some(active) = self.state.active.as_ref() else {
+            return;
+        };
+        if active.pr == urgent_pr {
+            return;
+        }
+        if matches!(active.phase, CandidatePhase::Merging { .. }) {
+            return;
+        }
+        self.requeue_active();
+    }
+
+    fn requeue_active(&mut self) {
+        let Some(active) = self.state.active.take() else {
+            return;
+        };
+        self.emit_cleanup(&active);
+        let urgent = self
+            .state
+            .pull_requests
+            .get(&active.pr)
+            .is_some_and(|record| record.has_label(&self.state.config.urgent_label));
+        let generation = self.state.allocate_generation();
+        if let Some(record) = self.state.pull_requests.get_mut(&active.pr) {
+            record.generation = generation;
+            record.queue = Some(QueuedPullRequest { urgent });
+        } else {
+            return;
+        }
+        let insert_at = self
+            .state
+            .queue
+            .iter()
+            .position(|queued| !self.is_urgent(*queued))
+            .unwrap_or(self.state.queue.len());
+        self.state.queue.insert(insert_at, active.pr);
+    }
+
+    fn emit_cleanup(&mut self, active: &ActiveCandidate) {
+        let id = self.emit(
+            active.pr,
+            active.generation,
+            Action::CleanupCandidate {
+                branch: active.branch.clone(),
+                candidate_sha: active.candidate_sha.clone(),
+            },
+        );
+        self.state.pending_cleanup.insert(
+            id,
+            CleanupRef {
+                pr: active.pr,
+                generation: active.generation,
+            },
+        );
+    }
+
+    fn end_active_with_cleanup(&mut self) -> Option<ActiveCandidate> {
+        let active = self.state.active.take()?;
+        self.emit_cleanup(&active);
+        Some(active)
+    }
+
+    fn remove_from_queue(&mut self, pr: PrNumber) {
+        if let Some(index) = self.state.queue.iter().position(|queued| *queued == pr) {
+            self.state.queue.remove(index);
+        }
+        if let Some(record) = self.state.pull_requests.get_mut(&pr) {
+            record.queue = None;
+        }
+    }
+
+    fn remove_queue_label(&mut self, pr: PrNumber) {
+        let Some(record) = self.state.pull_requests.get(&pr) else {
+            return;
+        };
+        if record.unlabel_pending.is_some() || !record.has_label(&self.state.config.queue_label) {
+            return;
+        }
+        let generation = record.generation;
+        let label = self.state.config.queue_label.clone();
+        let id = self.emit(pr, generation, Action::RemoveLabel { label });
+        if let Some(record) = self.state.pull_requests.get_mut(&pr) {
+            record.unlabel_pending = Some(id);
+        }
+    }
+
+    fn emit_comment(&mut self, pr: PrNumber, generation: u64, body: String) {
+        self.emit(pr, generation, Action::Comment { body });
+    }
+
+    fn pause(&mut self, reason: crate::state::PauseReason, pr: Option<PrNumber>, message: String) {
+        if self.state.paused.is_none() {
+            self.state.paused = Some(QueuePause {
+                reason,
+                pr,
+                message,
+            });
+        }
+    }
+
+    fn external_push_dequeue(&mut self, pr: PrNumber, old_head: &str, new_head: &str) {
+        if self
+            .state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.pr == pr)
+        {
+            self.end_active_with_cleanup();
+        }
+        self.remove_from_queue(pr);
+
+        let (generation, check_head) = match self.state.pull_requests.get(&pr) {
+            Some(record) => (record.generation, record.head_sha.clone()),
+            None => return,
+        };
+        let summary =
+            format!("Head moved from {old_head} to {new_head} by someone other than MergeSpan");
+        self.publish_check(
+            pr,
+            generation,
+            &check_head,
+            CheckState::Failure,
+            summary,
+            None,
+        );
+        self.remove_queue_label(pr);
+        let label = self.state.config.queue_label.clone();
+        let body = format!(
+            "This pull request was removed from the queue because new commits were pushed by \
+             someone other than MergeSpan. Revise and finalize the pull request, then add the \
+             `{label}` label again."
+        );
+        self.emit_comment(pr, generation, body);
+    }
+
+    fn invalidate_active_ineligible(&mut self) {
+        let Some(active) = self.state.active.clone() else {
+            return;
+        };
+        self.end_active_with_cleanup();
+        self.remove_from_queue(active.pr);
+        let summary = "Pull request is no longer eligible for the queue".to_owned();
+        self.publish_check(
+            active.pr,
+            active.generation,
+            &active.pr_head_sha,
+            CheckState::Failure,
+            summary,
+            None,
+        );
+    }
+
+    fn dequeue_waiting_ineligible(&mut self, pr: PrNumber) {
+        let Some(record) = self.state.pull_requests.get(&pr).cloned() else {
+            return;
+        };
+        self.remove_from_queue(pr);
+        let summary = "Pull request is no longer eligible for the queue".to_owned();
+        self.publish_check(
+            pr,
+            record.generation,
+            &record.head_sha,
+            CheckState::Failure,
+            summary,
+            None,
+        );
+    }
+
+    fn fail_active(
+        &mut self,
+        summary: String,
+        details_url: Option<String>,
+        comment: String,
+        remove_label: bool,
+    ) {
+        let Some(active) = self.state.active.clone() else {
+            return;
+        };
+        self.end_active_with_cleanup();
+        self.remove_from_queue(active.pr);
+        self.publish_check(
+            active.pr,
+            active.generation,
+            &active.pr_head_sha,
+            CheckState::Failure,
+            summary,
+            details_url,
+        );
+        if remove_label {
+            self.remove_queue_label(active.pr);
+        }
+        self.emit_comment(active.pr, active.generation, comment);
+    }
+
+    fn on_checks_observed(&mut self, observation: ChecksObservation) {
+        let Some(active) = self.state.active.clone() else {
+            return;
+        };
+        if active.pr != observation.pr
+            || active.generation != observation.generation
+            || active.candidate_sha.as_deref() != Some(observation.candidate_sha.as_str())
+            || !matches!(active.phase, CandidatePhase::Validating)
+            || observation.seq <= active.checks_seq
+        {
+            return;
+        }
+
+        if let Some(current) = &mut self.state.active {
+            current.checks_seq = observation.seq;
+        }
+
+        let required = self.state.config.required_checks.clone();
+        match evaluate_checks(&required, &observation.candidate_sha, &observation.checks) {
+            CheckEvaluation::Pending => {}
+            CheckEvaluation::Ready => self.begin_verify(active),
+            CheckEvaluation::Failed {
+                summary,
+                details_url,
+            } => {
+                let body = match &details_url {
+                    Some(url) => format!(
+                        "MergeSpan removed this pull request from the queue because a required \
+                         check failed.\n\n- {summary}: {url}\n\nFix the failure, then add the \
+                         `{}` label again.",
+                        self.state.config.queue_label
+                    ),
+                    None => format!(
+                        "MergeSpan removed this pull request from the queue because a required \
+                         check failed.\n\n- {summary}\n\nFix the failure, then add the `{}` label \
+                         again.",
+                        self.state.config.queue_label
+                    ),
+                };
+                self.fail_active(summary, details_url, body, true);
+            }
+        }
+    }
+
+    fn begin_verify(&mut self, active: ActiveCandidate) {
+        let (Some(base_sha), Some(candidate_sha)) =
+            (active.base_sha.clone(), active.candidate_sha.clone())
+        else {
+            return;
+        };
+        let request_id = self.emit(
+            active.pr,
+            active.generation,
+            Action::VerifyMergeReadiness {
+                branch: active.branch.clone(),
+                base_ref: active.base_ref.clone(),
+                head_sha: active.pr_head_sha.clone(),
+                base_sha,
+                candidate_sha,
+            },
+        );
+        if let Some(current) = &mut self.state.active {
+            current.phase = CandidatePhase::Verifying { request_id };
+        }
+        self.publish_check(
+            active.pr,
+            active.generation,
+            &active.pr_head_sha,
+            CheckState::Validating,
+            "Required checks passed; verifying merge freshness".to_owned(),
+            None,
+        );
+    }
+
+    fn on_merge_readiness_observed(&mut self, observation: MergeReadinessObservation) {
+        let Some(active) = self.state.active.clone() else {
+            return;
+        };
+        let CandidatePhase::Verifying { request_id } = active.phase else {
+            return;
+        };
+        if observation.request_id != request_id
+            || observation.pr != active.pr
+            || observation.generation != active.generation
+        {
+            return;
+        }
+        let Some(record) = self.state.pull_requests.get(&observation.pr).cloned() else {
+            return;
+        };
+        if observation.pull_request.seq < record.last_seq {
+            return;
+        }
+
+        self.update_record_from_observation(&observation.pull_request);
+        if let Some(record) = self.state.pull_requests.get_mut(&observation.pr) {
+            record.base_sha = observation.base_sha.clone();
+        }
+
+        let Some(record) = self.state.pull_requests.get(&observation.pr).cloned() else {
+            return;
+        };
+        if !record.is_eligible(&self.state.config) {
+            self.invalidate_active_ineligible();
+            return;
+        }
+
+        if observation.pull_request.head_sha != active.pr_head_sha {
+            if observation.pull_request.head_actor.is_external() {
+                self.external_push_dequeue(
+                    observation.pr,
+                    &active.pr_head_sha,
+                    &observation.pull_request.head_sha,
+                );
+            } else {
+                self.requeue_active();
+            }
+            return;
+        }
+
+        let expected_candidate = active.candidate_sha.clone().unwrap_or_default();
+        let expected_tree = active.candidate_tree_sha.clone().unwrap_or_default();
+        let expected_base = active.base_sha.clone().unwrap_or_default();
+        if expected_candidate.is_empty()
+            || expected_tree.is_empty()
+            || expected_base.is_empty()
+            || observation.candidate_ref_sha != expected_candidate
+            || observation.candidate_tree_sha != expected_tree
+            || observation.base_sha != expected_base
+        {
+            self.requeue_active();
+            return;
+        }
+
+        let command_id = self.emit(
+            active.pr,
+            active.generation,
+            Action::MergePullRequest {
+                branch: active.branch.clone(),
+                head_sha: active.pr_head_sha.clone(),
+                base_sha: expected_base,
+                candidate_sha: expected_candidate,
+                candidate_tree_sha: expected_tree,
+            },
+        );
+        if let Some(current) = &mut self.state.active {
+            current.phase = CandidatePhase::PreparingMerge { command_id };
+        }
+        self.publish_check(
+            active.pr,
+            active.generation,
+            &active.pr_head_sha,
+            CheckState::Validating,
+            "Required checks passed; merging".to_owned(),
+            None,
+        );
+    }
+
+    fn on_command_settled(&mut self, settlement: CommandSettlement) {
+        let command_id = settlement.command_id;
+        if let Some(active) = self.state.active.clone() {
+            match active.phase {
+                CandidatePhase::Creating {
+                    command_id: expected,
+                } if expected == command_id => {
+                    self.settle_create(active, settlement);
+                    return;
+                }
+                CandidatePhase::PreparingMerge {
+                    command_id: expected,
+                }
+                | CandidatePhase::Merging {
+                    command_id: expected,
+                } if expected == command_id => {
+                    self.settle_merge(active, settlement);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(cleanup) = self.state.pending_cleanup.remove(&command_id) {
+            self.settle_cleanup(cleanup, settlement);
+            return;
+        }
+
+        if let Some(pr) = self.pr_with_unlabel(command_id) {
+            self.settle_unlabel(pr, settlement);
+        }
+    }
+
+    fn pr_with_unlabel(&self, command_id: CommandId) -> Option<PrNumber> {
+        self.state
+            .pull_requests
+            .iter()
+            .find_map(|(pr, record)| (record.unlabel_pending == Some(command_id)).then_some(*pr))
+    }
+
+    fn settle_create(&mut self, active: ActiveCandidate, settlement: CommandSettlement) {
+        match settlement.outcome {
+            CommandOutcome::CandidateCreated {
+                base_sha,
+                candidate_sha,
+                candidate_tree_sha,
+            } => {
+                let expected_base = active.base_sha.clone().unwrap_or_default();
+                if base_sha != expected_base
+                    || expected_base.is_empty()
+                    || candidate_sha.is_empty()
+                    || candidate_tree_sha.is_empty()
+                {
+                    self.fail_active(
+                        "Candidate was created from an unexpected base commit".to_owned(),
+                        None,
+                        "MergeSpan removed this pull request from the queue because the merge \
+                         candidate did not match the exact base commit it requested."
+                            .to_owned(),
+                        true,
+                    );
+                    return;
+                }
+                if let Some(current) = &mut self.state.active {
+                    current.base_sha = Some(base_sha);
+                    current.candidate_sha = Some(candidate_sha.clone());
+                    current.candidate_tree_sha = Some(candidate_tree_sha);
+                    current.phase = CandidatePhase::Validating;
+                    current.validation_started_at_ms = Some(settlement.at_ms);
+                    current.checks_seq = 0;
+                }
+                self.publish_check(
+                    active.pr,
+                    active.generation,
+                    &active.pr_head_sha,
+                    CheckState::Validating,
+                    "Required checks running".to_owned(),
+                    None,
+                );
+                self.emit(
+                    active.pr,
+                    active.generation,
+                    Action::VerifyCandidateChecks { candidate_sha },
+                );
+            }
+            CommandOutcome::Failed {
+                kind: FailureKind::Stale,
+                ..
+            } => self.requeue_active(),
+            CommandOutcome::Failed {
+                kind: FailureKind::MergeConflict,
+                ..
+            } => {
+                let body = "MergeSpan removed this pull request from the queue because the merge \
+                            candidate could not be created: the pull request conflicts with the \
+                            base branch."
+                    .to_owned();
+                self.fail_active(
+                    "Merge conflict while building candidate".to_owned(),
+                    None,
+                    body,
+                    true,
+                );
+            }
+            CommandOutcome::Failed { message, .. } => {
+                let summary = format!("Could not build a merge candidate: {message}");
+                let body = format!(
+                    "MergeSpan removed this pull request from the queue because it could not \
+                     build a merge candidate: {message}"
+                );
+                self.fail_active(summary, None, body, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn settle_merge(&mut self, active: ActiveCandidate, settlement: CommandSettlement) {
+        match settlement.outcome {
+            CommandOutcome::PullRequestMerged {
+                merge_sha,
+                parent_sha,
+                tree_sha,
+            } => self.reconcile_merge(active, merge_sha, parent_sha, tree_sha),
+            CommandOutcome::PostMergeMismatch { message } => {
+                self.finish_merged(&active);
+                self.pause_post_merge(&active, message);
+            }
+            CommandOutcome::RevalidateChecks
+                if matches!(active.phase, CandidatePhase::PreparingMerge { .. }) =>
+            {
+                if let Some(current) = &mut self.state.active {
+                    current.phase = CandidatePhase::Validating;
+                }
+            }
+            CommandOutcome::Failed {
+                kind: FailureKind::Stale,
+                ..
+            } => self.requeue_active(),
+            CommandOutcome::Failed {
+                kind: FailureKind::MergeConflict,
+                ..
+            } => {
+                let body = "MergeSpan removed this pull request from the queue because the squash \
+                            merge reported a conflict."
+                    .to_owned();
+                self.fail_active(
+                    "Squash merge reported a conflict".to_owned(),
+                    None,
+                    body,
+                    true,
+                );
+            }
+            CommandOutcome::Failed { message, .. } => {
+                let summary = format!("Squash merge failed: {message}");
+                let body = format!(
+                    "MergeSpan removed this pull request from the queue because the squash merge \
+                     failed: {message}"
+                );
+                self.fail_active(summary, None, body, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn reconcile_merge(
+        &mut self,
+        active: ActiveCandidate,
+        merge_sha: Sha,
+        parent_sha: Sha,
+        tree_sha: Sha,
+    ) {
+        let expected_base = active.base_sha.clone().unwrap_or_default();
+        let expected_tree = active.candidate_tree_sha.clone().unwrap_or_default();
+        self.finish_merged(&active);
+
+        let is_match = !expected_base.is_empty()
+            && !expected_tree.is_empty()
+            && parent_sha == expected_base
+            && tree_sha == expected_tree;
+        if is_match {
+            self.publish_check(
+                active.pr,
+                active.generation,
+                &active.pr_head_sha,
+                CheckState::Success,
+                format!("Merged as {merge_sha}"),
+                None,
+            );
+            return;
+        }
+
+        self.pause_post_merge(
+            &active,
+            format!(
+                "Expected parent `{expected_base}` and tree `{expected_tree}`, got parent \
+             `{parent_sha}` and tree `{tree_sha}`."
+            ),
+        );
+    }
+
+    fn finish_merged(&mut self, active: &ActiveCandidate) {
+        self.end_active_with_cleanup();
+        if let Some(record) = self.state.pull_requests.get_mut(&active.pr) {
+            record.state = PrState::Merged;
+            record.queue = None;
+        }
+    }
+
+    fn pause_post_merge(&mut self, active: &ActiveCandidate, reason: String) {
+        self.publish_check(
+            active.pr,
+            active.generation,
+            &active.pr_head_sha,
+            CheckState::Failure,
+            "Post-merge verification failed; queue paused".into(),
+            None,
+        );
+        let message = format!(
+            "MergeSpan paused the queue after merging this pull request: post-merge verification failed.\n\n{reason}\n\nA human must investigate before the queue resumes."
+        );
+        self.pause(
+            crate::state::PauseReason::PostMergeMismatch,
+            Some(active.pr),
+            message.clone(),
+        );
+        self.emit_comment(active.pr, active.generation, message);
+    }
+
+    fn settle_cleanup(&mut self, cleanup: CleanupRef, settlement: CommandSettlement) {
+        if let CommandOutcome::Failed { message, .. } = settlement.outcome {
+            let body = format!(
+                "MergeSpan could not clean up the candidate branch for pull request #{}: {message}",
+                cleanup.pr
+            );
+            self.pause(
+                crate::state::PauseReason::CommandFailure,
+                Some(cleanup.pr),
+                body.clone(),
+            );
+            self.emit_comment(cleanup.pr, cleanup.generation, body);
+        }
+    }
+
+    fn settle_unlabel(&mut self, pr: PrNumber, settlement: CommandSettlement) {
+        let generation = self
+            .state
+            .pull_requests
+            .get(&pr)
+            .map(|record| record.generation)
+            .unwrap_or_default();
+        if let Some(record) = self.state.pull_requests.get_mut(&pr) {
+            record.unlabel_pending = None;
+            if settlement.outcome == CommandOutcome::Completed {
+                record.labels.remove(&self.state.config.queue_label);
+            }
+        }
+        if let CommandOutcome::Failed { message, .. } = settlement.outcome {
+            let body = format!(
+                "MergeSpan could not remove the queue label from pull request #{pr}: {message}"
+            );
+            self.pause(
+                crate::state::PauseReason::CommandFailure,
+                Some(pr),
+                body.clone(),
+            );
+            self.emit_comment(pr, generation, body);
+        }
+    }
+
+    fn on_timer(&mut self, now_ms: u64) {
+        let Some(active) = self.state.active.clone() else {
+            return;
+        };
+        if !matches!(
+            active.phase,
+            CandidatePhase::Validating
+                | CandidatePhase::Verifying { .. }
+                | CandidatePhase::PreparingMerge { .. }
+        ) {
+            return;
+        }
+        let Some(started_at) = active.validation_started_at_ms else {
+            return;
+        };
+        let timeout = self.state.config.timeout_ms();
+        if now_ms < started_at.saturating_add(timeout) {
+            return;
+        }
+        let minutes = self.state.config.timeout_minutes;
+        let summary = format!("Validation timed out after {minutes} minutes");
+        let body = format!(
+            "MergeSpan removed this pull request from the queue because validation timed out \
+             after {minutes} minutes."
+        );
+        self.fail_active(summary, None, body, true);
+    }
+
+    fn pump(&mut self) {
+        if self.state.paused.is_some()
+            || self.state.active.is_some()
+            || !self.state.pending_cleanup.is_empty()
+        {
+            return;
+        }
+
+        loop {
+            let Some(&pr) = self.state.queue.first() else {
+                return;
+            };
+            let Some(record) = self.state.pull_requests.get(&pr) else {
+                self.state.queue.remove(0);
+                continue;
+            };
+            if record.queue.is_none() || !record.is_eligible(&self.state.config) {
+                self.state.queue.remove(0);
+                if let Some(record) = self.state.pull_requests.get_mut(&pr) {
+                    record.queue = None;
+                }
+                continue;
+            }
+            if record.base_sha.is_empty() {
+                // Wait for an authoritative base-head observation.
+                return;
+            }
+
+            let generation = record.generation;
+            let head_sha = record.head_sha.clone();
+            let base_sha = record.base_sha.clone();
+            let base_ref = self.state.config.base.clone();
+            self.state.queue.remove(0);
+            if let Some(record) = self.state.pull_requests.get_mut(&pr) {
+                record.queue = None;
+            }
+
+            let branch = candidate_branch(pr);
+            let command_id = self.emit(
+                pr,
+                generation,
+                Action::CreateCandidate {
+                    branch: branch.clone(),
+                    base_ref: base_ref.clone(),
+                    base_sha: base_sha.clone(),
+                    head_sha: head_sha.clone(),
+                },
+            );
+            let mut active = ActiveCandidate::new(
+                pr,
+                generation,
+                base_ref,
+                head_sha.clone(),
+                CandidatePhase::Creating { command_id },
+            );
+            active.base_sha = Some(base_sha);
+            self.state.active = Some(active);
+            self.publish_check(
+                pr,
+                generation,
+                &head_sha,
+                CheckState::Validating,
+                "Validating merge candidate".to_owned(),
+                None,
+            );
+            return;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CheckEvaluation {
+    Pending,
+    Ready,
+    Failed {
+        summary: String,
+        details_url: Option<String>,
+    },
+}
+
+fn evaluate_checks(
+    required: &[String],
+    candidate_sha: &str,
+    checks: &[CheckObservation],
+) -> CheckEvaluation {
+    for name in required {
+        let mut latest: Option<&CheckObservation> = None;
+        for check in checks.iter().filter(|check| {
+            check.name == *name
+                && check.source == CheckSource::GitHubActions
+                && check.head_sha == candidate_sha
+        }) {
+            match latest {
+                None => latest = Some(check),
+                Some(current) if check.started_at_ms > current.started_at_ms => {
+                    latest = Some(check);
+                }
+                Some(current)
+                    if check.started_at_ms == current.started_at_ms
+                        && !is_failed(current)
+                        && is_failed(check) =>
+                {
+                    latest = Some(check);
+                }
+                _ => {}
+            }
+        }
+        let Some(check) = latest else {
+            return CheckEvaluation::Pending;
+        };
+        match check.status {
+            CheckStatus::Completed { conclusion } if conclusion.is_failure() => {
+                return CheckEvaluation::Failed {
+                    summary: format!("required check `{name}` failed"),
+                    details_url: check.details_url.clone(),
+                };
+            }
+            CheckStatus::Completed { conclusion } if conclusion.is_success() => {}
+            _ => return CheckEvaluation::Pending,
+        }
+    }
+    CheckEvaluation::Ready
+}
+
+fn is_failed(check: &CheckObservation) -> bool {
+    matches!(
+        check.status,
+        CheckStatus::Completed { conclusion } if conclusion.is_failure()
+    )
+}

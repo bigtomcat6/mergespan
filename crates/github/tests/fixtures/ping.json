@@ -1,0 +1,14 @@
+{
+  "zen": "Keep it logically awesome.",
+  "hook_id": 1234,
+  "repository": {
+    "id": 123,
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" },
+    "default_branch": "main",
+    "private": true
+  },
+  "installation": { "id": 456 },
+  "sender": { "login": "alice" }
+}

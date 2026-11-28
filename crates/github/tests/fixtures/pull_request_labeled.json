@@ -1,0 +1,32 @@
+{
+  "action": "labeled",
+  "pull_request": {
+    "number": 42,
+    "state": "open",
+    "draft": false,
+    "merged": false,
+    "head": {
+      "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ref": "feature/agent-work",
+      "repo": { "id": 123 }
+    },
+    "base": {
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ref": "main",
+      "repo": { "id": 123 }
+    },
+    "labels": [{ "name": "queue" }],
+    "user": { "login": "alice" },
+    "updated_at": "2026-11-28T00:00:00Z"
+  },
+  "repository": {
+    "id": 123,
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" },
+    "default_branch": "main",
+    "private": true
+  },
+  "installation": { "id": 456 },
+  "sender": { "login": "alice" }
+}

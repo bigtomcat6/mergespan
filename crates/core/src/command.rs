@@ -1,0 +1,158 @@
+//! Commands emitted by the core and their durable outcomes.
+//!
+//! The runtime persists state and commands in one transaction, then executes
+//! commands through its outbox. Command ids are stable across restarts and are
+//! the only acknowledgement currency: candidate refs are not reused until the
+//! previous create/cleanup work has been acknowledged.
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{CommandId, Generation, PrNumber, Sha};
+
+/// One durable side effect requested by the core.
+///
+/// `generation` identifies the queue attempt that produced the command. The
+/// runtime should drop stale queue-mutating commands from superseded attempts
+/// (in particular `PublishCheckRun`, so an old status cannot overwrite the
+/// current one). `CleanupCandidate` is the exception: it must still delete the
+/// candidate branch that its own generation created, because its acknowledgement
+/// is what releases the same-name ref gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Command {
+    pub id: CommandId,
+    pub pr: PrNumber,
+    pub generation: Generation,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    /// Create `branch` at exactly `base_sha` (A), then merge `head_sha` (B)
+    /// into it. The runtime reports C and C's tree when done.
+    CreateCandidate {
+        branch: String,
+        base_ref: String,
+        base_sha: Sha,
+        head_sha: Sha,
+    },
+    /// Read checks for the candidate commit and report them. This is the kick
+    /// for a durable polling task; the runtime keeps reporting snapshots until
+    /// the checks are terminal or the runtime-side wait budget is exhausted.
+    VerifyCandidateChecks {
+        candidate_sha: Sha,
+    },
+    /// Read PR + base + candidate branch atomically and report readiness.
+    VerifyMergeReadiness {
+        branch: String,
+        base_ref: String,
+        head_sha: Sha,
+        base_sha: Sha,
+        candidate_sha: Sha,
+    },
+    /// Squash-merge the pull request with `head_sha` as the guarded head.
+    MergePullRequest {
+        branch: String,
+        head_sha: Sha,
+        base_sha: Sha,
+        candidate_sha: Sha,
+        candidate_tree_sha: Sha,
+    },
+    /// Cancel any workflow runs for the candidate and delete its branch. This
+    /// is one durable multi-step task; its completion releases the ref gate.
+    /// A missing branch (404) counts as success.
+    CleanupCandidate {
+        branch: String,
+        candidate_sha: Option<Sha>,
+    },
+    RemoveLabel {
+        label: String,
+    },
+    PublishCheckRun {
+        name: String,
+        head_sha: Sha,
+        state: CheckState,
+        summary: String,
+        details_url: Option<String>,
+    },
+    Comment {
+        body: String,
+    },
+}
+
+/// Display state of the `mergespan` check run.
+///
+/// Runtime mapping: `Queued` and `Validating` are in-progress, `Success` is a
+/// completed success, `Failure` is a completed failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CheckState {
+    Queued { position: usize },
+    Validating,
+    Success,
+    Failure,
+}
+
+impl CheckState {
+    pub fn queued(position: usize) -> Self {
+        Self::Queued { position }
+    }
+}
+
+/// Terminal or intermediate result of one command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CommandOutcome {
+    CandidateCreated {
+        base_sha: Sha,
+        candidate_sha: Sha,
+        candidate_tree_sha: Sha,
+    },
+    CandidateCleaned,
+    /// The squash merge succeeded and the runtime read the resulting commit.
+    /// Only settle with this outcome after the parent and tree are known; if the
+    /// merge result is uncertain, keep retrying instead of reporting `Failed`.
+    PullRequestMerged {
+        merge_sha: Sha,
+        parent_sha: Sha,
+        tree_sha: Sha,
+    },
+    /// GitHub confirmed a merge, but its actual placement was not the intended one.
+    PostMergeMismatch {
+        message: String,
+    },
+    /// Evidence changed during preflight; wait on the existing candidate again.
+    RevalidateChecks,
+    Completed,
+    /// The task exhausted its retries or hit a permanent error. Do not use this
+    /// for an unknown merge outcome; keep retrying instead.
+    Failed {
+        #[serde(default = "FailureKind::other")]
+        kind: FailureKind,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    MergeConflict,
+    Stale,
+    #[default]
+    Other,
+}
+
+impl FailureKind {
+    fn other() -> Self {
+        Self::Other
+    }
+}
+
+/// Acknowledgement of a command, delivered as an event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandSettlement {
+    pub command_id: CommandId,
+    /// Runtime clock when the command settled; used as the validation start.
+    pub at_ms: u64,
+    pub outcome: CommandOutcome,
+}

@@ -1,0 +1,138 @@
+//! Queue configuration, loaded from `.github/mergespan.toml`.
+//!
+//! Parsing is pure: the runtime reads the file and hands its contents to
+//! [`Config::from_toml`]. v0.1 only supports squash merges, so there is no
+//! merge-method setting.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_BASE: &str = "main";
+pub const DEFAULT_QUEUE_LABEL: &str = "queue";
+pub const DEFAULT_URGENT_LABEL: &str = "urgent";
+pub const DEFAULT_TIMEOUT_MINUTES: u64 = 60;
+
+/// MergeSpan configuration for one repository and one target branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Branch that candidates are built from and merged into.
+    #[serde(default = "default_base")]
+    pub base: String,
+    /// Label that enqueues a pull request.
+    #[serde(default = "default_queue_label")]
+    pub queue_label: String,
+    /// Label that moves a pull request to the head of the queue.
+    #[serde(default = "default_urgent_label")]
+    pub urgent_label: String,
+    /// Required check names that must pass on the exact candidate commit.
+    pub required_checks: Vec<String>,
+    /// Candidate validation timeout. Defaults to 60 minutes.
+    #[serde(default = "default_timeout_minutes")]
+    pub timeout_minutes: u64,
+    /// When true, pull requests whose head branch lives in another repository
+    /// are ignored. Defaults to false.
+    #[serde(default)]
+    pub same_repo_only: bool,
+}
+
+impl Config {
+    /// Parse and validate the repository configuration file.
+    pub fn from_toml(source: &str) -> Result<Self, ConfigError> {
+        let config: Self =
+            toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Reject configurations that would silently merge without checks or with
+    /// ambiguous labels.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.base.trim().is_empty() {
+            return Err(ConfigError::Invalid("`base` must not be empty".into()));
+        }
+        if self.queue_label.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "`queue_label` must not be empty".into(),
+            ));
+        }
+        if self.urgent_label.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "`urgent_label` must not be empty".into(),
+            ));
+        }
+        if self.queue_label == self.urgent_label {
+            return Err(ConfigError::Invalid(
+                "`queue_label` and `urgent_label` must differ".into(),
+            ));
+        }
+        if self.required_checks.is_empty() {
+            return Err(ConfigError::Invalid(
+                "`required_checks` must list at least one check".into(),
+            ));
+        }
+
+        let mut seen = BTreeSet::new();
+        for name in &self.required_checks {
+            if name.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "`required_checks` must not contain an empty name".into(),
+                ));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(ConfigError::Invalid(format!(
+                    "`required_checks` contains `{name}` more than once"
+                )));
+            }
+        }
+
+        if self.timeout_minutes == 0 {
+            return Err(ConfigError::Invalid(
+                "`timeout_minutes` must be greater than zero".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Validation timeout in milliseconds, saturating on extreme values.
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_minutes.saturating_mul(60_000)
+    }
+}
+
+/// Configuration parse or validation failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    Parse(String),
+    Invalid(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(message) => write!(formatter, "invalid mergespan.toml: {message}"),
+            Self::Invalid(message) => write!(formatter, "invalid mergespan.toml: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+fn default_base() -> String {
+    DEFAULT_BASE.into()
+}
+
+fn default_queue_label() -> String {
+    DEFAULT_QUEUE_LABEL.into()
+}
+
+fn default_urgent_label() -> String {
+    DEFAULT_URGENT_LABEL.into()
+}
+
+fn default_timeout_minutes() -> u64 {
+    DEFAULT_TIMEOUT_MINUTES
+}

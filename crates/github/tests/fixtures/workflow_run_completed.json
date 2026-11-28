@@ -1,0 +1,26 @@
+{
+  "action": "completed",
+  "workflow_run": {
+    "id": 9001,
+    "name": "verify-pr",
+    "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "head_branch": "mergespan/queue/42",
+    "event": "push",
+    "status": "completed",
+    "conclusion": "success",
+    "workflow_id": 77,
+    "run_attempt": 1,
+    "run_number": 3,
+    "path": ".github/workflows/verify-pr.yml"
+  },
+  "repository": {
+    "id": 123,
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" },
+    "default_branch": "main",
+    "private": true
+  },
+  "installation": { "id": 456 },
+  "sender": { "login": "mergespan[bot]" }
+}

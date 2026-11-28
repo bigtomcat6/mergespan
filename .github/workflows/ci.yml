@@ -1,0 +1,199 @@
+# MergeSpan v0.1 — same-repository CI
+#
+# Triggered by pull requests targeting main. Only same-repository branches are
+# allowed to reach the runner; fork PRs are filtered out before any job starts.
+# The single `ci` job is intended to be the required status check on main.
+#
+# Toolchain:
+#   - Rust is pinned by rust-toolchain.toml at the repository root (currently
+#     1.91.1, with rustfmt, clippy and wasm32-unknown-unknown). GitHub-hosted
+#     images already ship rustup, which installs the pinned toolchain on first
+#     use. When moving to self-hosted runners (U5), preinstall that toolchain
+#     and its components/targets on the host, plus a C toolchain, pkg-config,
+#     OpenSSL development headers and gzip (worker-build's native-tls build
+#     needs the OpenSSL headers). Set the repository variable CI_RUNS_ON to
+#     ["self-hosted","linux","x64","mergespan-ci"].
+#   - worker-build 0.9.0 is installed here from crates.io with --locked, so
+#     its transitive dependencies cannot drift. It provisions the exact tool
+#     versions its source pins: wasm-bindgen 0.2.130 (or the Cargo.lock version
+#     within its supported range), wasm-opt from binaryen version_133, and
+#     esbuild 0.28.2. A self-hosted host needs network access to crates.io,
+#     GitHub releases and npmjs.org, or pre-seeded caches for those downloads.
+#
+# Cache:
+#   - Cargo registry + git fetches live under ~/.cargo/{registry,git}.
+#   - Compiled artifacts live under ./target; worker-build keeps its downloaded
+#     binaries under ~/.cache/worker-build.
+#   - Keys include hashes of rust-toolchain.toml and Cargo.lock so a toolchain
+#     or dependency change invalidates the matching cache.
+#
+# Security:
+#   - actions/checkout runs with persist-credentials: false so the default
+#     token is not left behind for later steps.
+#   - permissions grant only contents: read; nothing here writes to the repo,
+#     its settings, or its releases.
+#   - Third-party actions are pinned to immutable commit SHAs resolved from
+#     their official release tags; tags can move, commits cannot.
+#   - No credentials, secrets or tokens are referenced or exposed.
+
+name: ci
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: ci
+    # Same-repository branches only. Fork pull requests never reach the
+    # runner, which matters once self-hosted hosts are in use.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Restore cargo registry cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: mergespan-cargo-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            mergespan-cargo-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-
+
+      - name: Restore build artifact cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target
+          key: mergespan-target-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            mergespan-target-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-
+
+      - name: Restore worker-build and its downloaded tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/worker-build
+            ~/.cache/worker-build
+          key: mergespan-worker-build-0.9.0-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}
+          restore-keys: |
+            mergespan-worker-build-0.9.0-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}
+
+      - name: Verify pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          # rust-toolchain.toml is the single source of truth for the Rust
+          # version and its components/targets. Fail fast if it is missing
+          # rather than silently testing the runner's default toolchain.
+          test -f rust-toolchain.toml
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add rustfmt clippy
+          rustup target add wasm32-unknown-unknown
+          rustc --version --verbose
+          cargo --version
+
+      - name: cargo fmt --check
+        shell: bash
+        run: cargo fmt --all --check
+
+      - name: cargo clippy --locked
+        shell: bash
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: cargo test --locked
+        shell: bash
+        run: cargo test --locked --workspace
+
+      - name: Check workspace for wasm32-unknown-unknown
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked --workspace --target wasm32-unknown-unknown
+
+      - name: Install worker-build 0.9.0 (--locked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # --locked enforces the upstream Cargo.lock shipped with the crate,
+          # so worker-build's own dependencies cannot drift between runs.
+          # The binary is cached; reinstall only when the cached copy is
+          # missing or is not exactly 0.9.0.
+          if [ "$(worker-build --version 2>/dev/null || true)" != "0.9.0" ]; then
+            cargo install worker-build --version 0.9.0 --locked --force
+          fi
+          test "$(worker-build --version)" = "0.9.0"
+
+      - name: Build Worker release package and measure size
+        shell: bash
+        env:
+          BUDGET_BYTES: "1000000"
+        run: |
+          set -euo pipefail
+          # worker-build --release uses the versions pinned in worker-build
+          # 0.9.0's own source: wasm-bindgen from the workspace lockfile
+          # (0.2.130 here), binaryen version_133 for wasm-opt, and esbuild
+          # 0.28.2. Do not override WASM_BINDGEN_BIN/WASM_OPT_BIN, so those
+          # pins stay authoritative.
+          cd runtimes/cloudflare
+          worker-build --release
+
+          # A workers-rs release build produces:
+          #   build/index_bg.wasm   compiled module
+          #   build/index.js        esbuild-bundled JS glue
+          #   build/worker/shim.mjs deployment entry point
+          # Cloudflare counts the compressed upload, so gzip each deployable
+          # file and compare the sum with the budget.
+          total=0
+          measure() {
+            local file="$1" bytes
+            if [ ! -f "$file" ]; then
+              echo "::error title=Worker package missing::Expected $file after worker-build --release."
+              return 1
+            fi
+            bytes=$(gzip -9 -n -c "$file" | wc -c)
+            bytes=${bytes//[!0-9]/}
+            printf '%s: %s bytes gzipped\n' "$file" "$bytes"
+            total=$((total + bytes))
+          }
+          measure build/index_bg.wasm
+          measure build/index.js
+          measure build/worker/shim.mjs
+
+          printf 'Packaged Worker size (gzip): %s bytes\n' "$total"
+          printf 'Budget:                     %s bytes\n' "$BUDGET_BYTES"
+
+          {
+            echo '### Worker package size'
+            echo ''
+            echo '| Metric | Value |'
+            echo '| --- | --- |'
+            printf '| Gzipped package | %s bytes |\n' "$total"
+            printf '| Budget | %s bytes |\n' "$BUDGET_BYTES"
+            if [ "$total" -le "$BUDGET_BYTES" ]; then
+              echo '| Status | ✅ within budget |'
+            else
+              echo '| Status | ❌ over budget |'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$total" -gt "$BUDGET_BYTES" ]; then
+            echo "::error title=Worker package exceeds size budget::Gzipped size ${total} bytes exceeds budget ${BUDGET_BYTES} bytes."
+            exit 1
+          fi

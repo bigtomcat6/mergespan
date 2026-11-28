@@ -1,0 +1,22 @@
+{
+  "action": "completed",
+  "check_suite": {
+    "id": 8001,
+    "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "head_branch": "mergespan/queue/42",
+    "status": "completed",
+    "conclusion": "success",
+    "app": { "id": 15368, "slug": "github-actions" },
+    "pull_requests": [{ "number": 42 }]
+  },
+  "repository": {
+    "id": 123,
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" },
+    "default_branch": "main",
+    "private": true
+  },
+  "installation": { "id": 456 },
+  "sender": { "login": "mergespan[bot]" }
+}

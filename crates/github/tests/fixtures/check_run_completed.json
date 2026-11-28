@@ -1,0 +1,27 @@
+{
+  "action": "completed",
+  "check_run": {
+    "id": 7001,
+    "name": "mergespan",
+    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "status": "completed",
+    "conclusion": "success",
+    "external_id": "mergespan:42:7",
+    "app": { "id": 12345, "slug": "mergespan" },
+    "check_suite": { "id": 8001 },
+    "started_at": "2026-11-28T00:00:00Z",
+    "completed_at": "2026-11-28T00:00:05Z",
+    "details_url": "https://example.invalid/check/7001",
+    "pull_requests": [{ "number": 42 }]
+  },
+  "repository": {
+    "id": 123,
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" },
+    "default_branch": "main",
+    "private": true
+  },
+  "installation": { "id": 456 },
+  "sender": { "login": "mergespan[bot]" }
+}
