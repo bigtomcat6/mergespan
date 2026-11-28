@@ -36,7 +36,7 @@ The Worker exposes:
 | Issues | Read & write | `queue`/`urgent` labels and PR comments |
 | Checks | Read & write | create/read the `mergespan` check run |
 | Actions | Read & write | cancel candidate workflow runs |
-| Workflows | Read & write | only if candidates change `.github/workflows/**`; pending T3 §5.5 |
+| Workflows | Not required | T3 §5.5 tested only the candidate/merge path for a PR changing `.github/workflows/**`; direct workflow writes were not tested |
 
 No Administration, Members, or organization permissions.
 
@@ -66,15 +66,43 @@ same_repo_only = true
 - `urgent` jumps the queue and interrupts the candidate being verified; the interrupted PR is re-queued.
 - v0.1 supports squash only; there is no merge-method option.
 
-The verification workflow must run on `push` to `mergespan/queue/**`, not only on `pull_request`:
+The verification workflow must run on `push` to `mergespan/queue/**`, not only on `pull_request`. MergeSpan first creates `mergespan/queue/<n>` at base A and then pushes candidate C as an update to the same ref, so one queue entry produces two pushes. Skip the creation push and keep it out of the candidate run's concurrency group:
 
 ```yaml
 on:
   push:
     branches: ["mergespan/queue/**"]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  # created=true is the branch-creation push A; give it its own group so it
+  # cannot cancel the C run for the same ref. A later C push still cancels the
+  # older C run.
+  group: verify-pr-${{ github.ref }}-${{ github.event.created }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify
+    # Push runs only the non-creation candidate push. A pull_request run is
+    # allowed only when the PR head is in this repository; comparing the base
+    # repository would let fork PRs through.
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    uses: ./.github/workflows/verify.yml
 ```
 
-Keep the existing same-repository guard on any remaining `pull_request` trigger; a push always belongs to the repository.
+- Candidate push C runs (`created == false`); creation push A is skipped. Only C produces the required check runs.
+- A same-repository PR runs; a fork PR is skipped because its head repository differs. On a `pull_request` event, `github.event.repository.full_name` is the base repository, so it cannot make that distinction.
+- The concurrency group keeps a late A run from cancelling C. `cancel-in-progress` still replaces an obsolete C run when the candidate ref is pushed again.
+- Keep the caller and called job names unchanged: the required names carry the caller prefix, for example `verify / fast (...)` and `verify / integration (...)`.
+
+Push runs are exempt from the head-repository check: the ref already belongs to this repository, and `created == false` is the extra gate. The sandbox keeps both triggers; the ModelRouter migration branch uses `push` only.
 
 ### Ruleset — sandbox only
 
