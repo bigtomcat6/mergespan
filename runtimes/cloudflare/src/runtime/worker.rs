@@ -10,6 +10,13 @@ use crate::routes::{classify_public, PublicRoute};
 use serde_json::json;
 use worker::{Context, Env, Request, Response};
 
+/// Compile the synchronous webhook path during startup CPU instead of the
+/// first request. See [`crate::hint::warm_webhook_path`].
+#[worker::event(start)]
+pub fn start() {
+    let _ = crate::hint::warm_webhook_path();
+}
+
 #[worker::event(fetch)]
 pub async fn fetch(mut request: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
     match classify_public(request.method().as_ref(), &request.path()) {

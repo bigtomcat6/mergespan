@@ -19,6 +19,7 @@
 pub mod config;
 pub mod coordinator;
 pub mod crypto;
+pub mod hint;
 pub mod http;
 pub mod internal;
 pub mod queue_api;

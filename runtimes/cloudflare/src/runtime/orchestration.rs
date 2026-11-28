@@ -8,7 +8,7 @@ use mergespan_core::{
 use mergespan_github::api::{GitHubApi, Method, Transport, TransportRequest, TransportResponse};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::error::{SignerError, TransportError};
-use mergespan_github::model::{CreateInstallationTokenRequest, Repo, GITHUB_ACTIONS_APP_ID};
+use mergespan_github::model::{CreateInstallationTokenRequest, Repo};
 use serde::{Deserialize, Serialize};
 use worker::{Env, Error, Result};
 
@@ -17,8 +17,8 @@ use crate::coordinator::{
     Coordinator, CoordinatorState, PullRequestFetch, Signal, WebhookHint, Work, WorkOp, WorkResult,
 };
 use crate::crypto::RsaSigner;
+use crate::hint::HintEnvelope;
 use crate::http::{github_once, HttpMethod, HttpRequest};
-use crate::ingress::{HintData, HintEnvelope};
 use crate::queue_api::{
     CommandExecution, QueueError, QueueSession, SessionContext, SquashCheckpoint,
 };
@@ -94,29 +94,6 @@ impl Snapshot {
         self.failures = self.failures.saturating_add(1);
         let seconds = (10_u64 << self.failures.saturating_sub(1).min(6)).min(300);
         self.retry_at = retry_at.max(now.saturating_add(seconds * 1000));
-    }
-}
-
-impl Signal {
-    pub fn from_hint(hint: HintEnvelope) -> Option<Self> {
-        match hint.data {
-            HintData::PullRequest { number, .. } if number != 0 => Some(Self::Pull(number)),
-            HintData::Push { ref_name, .. } if ref_name == format!("refs/heads/{DEFAULT_BASE}") => {
-                Some(Self::Reconcile)
-            }
-            HintData::CheckRun {
-                head_sha,
-                app_id: Some(GITHUB_ACTIONS_APP_ID),
-                ..
-            }
-            | HintData::CheckSuite {
-                head_sha,
-                app_id: Some(GITHUB_ACTIONS_APP_ID),
-                ..
-            }
-            | HintData::WorkflowRun { head_sha, .. } => Some(Self::Checks(head_sha)),
-            _ => None,
-        }
     }
 }
 

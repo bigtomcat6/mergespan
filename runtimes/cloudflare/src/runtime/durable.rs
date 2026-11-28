@@ -1,7 +1,7 @@
 //! One SQLite checkpoint and one alarm driver per numeric repository identity.
 use crate::config::{DO_NOTIFY_PATH, GITHUB_WEBHOOK_SECRET, REPOSITORY_BINDING};
 use crate::coordinator::{Coordinator, Signal, WorkKey, WorkOp, WorkResult};
-use crate::ingress::HintEnvelope;
+use crate::hint::HintEnvelope;
 use crate::internal::InternalSigner;
 use crate::queue_api::{SessionContext, SquashCheckpoint};
 use crate::runtime::body::{read_bounded, BodyError, MAX_INTERNAL_BODY_BYTES};
@@ -170,7 +170,7 @@ impl RepositoryObject {
             return Response::error("identity mismatch", 403);
         }
         let delivery_id = hint.delivery_id.clone();
-        let Some(signal) = Signal::from_hint(hint) else {
+        let Some(signal) = Signal::from_hint(&hint) else {
             return Response::empty();
         };
         let _lock = self.checkpoint_lock.lock().await;

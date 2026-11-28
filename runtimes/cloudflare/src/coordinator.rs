@@ -336,7 +336,7 @@ pub enum WebhookHint {
 
 /// Coalesced signals in the durable ingress checkpoint. Keep the serialized
 /// shape stable across deployments.
-#[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Signal {
     Pull(PrNumber),
     Checks(Sha),

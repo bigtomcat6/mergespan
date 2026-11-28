@@ -11,14 +11,14 @@
 //! Durable Object because only its storage survives concurrent deliveries.
 
 use crate::config::{DO_NOTIFY_PATH, GITHUB_WEBHOOK_SECRET, REPOSITORY_BINDING};
+use crate::coordinator::Signal;
+use crate::hint::HintEnvelope;
 use crate::internal::{InternalSigner, HEADER_SIGNATURE, HEADER_TIMESTAMP};
 use crate::runtime::body::{read_bounded, BodyError, MAX_WEBHOOK_BODY_BYTES};
 use mergespan_github::error::WebhookError;
 use mergespan_github::webhook::{
-    verify_and_parse_webhook, Webhook, WebhookEvent, WebhookPayload, HEADER_DELIVERY, HEADER_EVENT,
-    HEADER_SIGNATURE_256,
+    verify_and_parse_webhook, WebhookEvent, HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256,
 };
-use serde::{Deserialize, Serialize};
 use worker::{wasm_bindgen::JsValue, Env, Headers, Method, Request, RequestInit, Response, Result};
 
 pub async fn handle_webhook(req: &mut Request, env: &Env) -> Result<Response> {
@@ -76,9 +76,17 @@ pub async fn handle_webhook(req: &mut Request, env: &Env) -> Result<Response> {
         return Response::ok("pong");
     }
 
-    let Some(hint) = HintEnvelope::from_webhook(&webhook) else {
+    let Some(hint) = HintEnvelope::from_webhook(webhook) else {
         return Response::error("invalid webhook", 400);
     };
+
+    // The Durable Object would acknowledge an ignored hint without persisting
+    // anything, so skip that cross-object request. Signature verification and
+    // all payload validation above still run first, and the DO re-classifies
+    // the hint for defence in depth.
+    if Signal::from_hint(&hint).is_none() {
+        return Ok(Response::empty()?.with_status(202));
+    }
 
     match notify_queue(env, &hint, &secret).await {
         Ok(true) => Ok(Response::empty()?.with_status(202)),
@@ -119,237 +127,4 @@ async fn notify_queue(env: &Env, hint: &HintEnvelope, secret: &str) -> Result<bo
     let response = stub.fetch_with_request(request).await?;
     let status = response.status_code();
     Ok((200..300).contains(&status))
-}
-
-/// Serialized internal hint posted to the repository Durable Object.
-///
-/// This is a fixed, versionless v0.1 envelope. It intentionally contains only
-/// identifiers and routing metadata: no raw webhook body, signature, secret,
-/// token, sender identity, arbitrary header, or URL chosen by the sender.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HintEnvelope {
-    /// `X-GitHub-Delivery`, the deduplication key.
-    pub delivery_id: String,
-    /// Wire event name, for example `pull_request`.
-    pub event: String,
-    /// Payload action, when the event has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<String>,
-    /// Authoritative numeric repository ID.
-    pub repository_id: u64,
-    /// Repository owner login from the signed repository object.
-    pub repository_owner: String,
-    /// Repository name from the signed repository object.
-    pub repository_name: String,
-    /// Authoritative installation ID.
-    pub installation_id: u64,
-    /// Event-specific routing metadata.
-    pub data: HintData,
-}
-
-/// Event-specific hint payload. Every field is a hint to re-read via REST.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HintData {
-    /// Pull request activity.
-    PullRequest {
-        /// Pull request number.
-        number: u64,
-        /// `open` or `closed`.
-        state: String,
-        /// Draft flag.
-        draft: bool,
-        /// Merged flag.
-        merged: bool,
-        /// Head commit SHA.
-        head_sha: String,
-        /// Head branch name.
-        head_ref: String,
-        /// Base commit SHA.
-        base_sha: String,
-        /// Base branch name.
-        base_ref: String,
-        /// Source repository ID, when the head still exists.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        head_repo_id: Option<u64>,
-        /// Target repository ID.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        base_repo_id: Option<u64>,
-        /// Label names carried by the delivery.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        labels: Vec<String>,
-    },
-    /// Push to a branch or tag.
-    Push {
-        /// Full ref name.
-        ref_name: String,
-        /// SHA before the push.
-        before: String,
-        /// SHA after the push.
-        after: String,
-        /// Ref was created.
-        created: bool,
-        /// Ref was deleted.
-        deleted: bool,
-        /// Push was forced.
-        forced: bool,
-        /// Head commit ID, when present.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        head_commit_id: Option<String>,
-    },
-    /// Check run activity.
-    CheckRun {
-        /// Check run ID.
-        id: u64,
-        /// Check name.
-        name: String,
-        /// Exact commit SHA.
-        head_sha: String,
-        /// Check status.
-        status: String,
-        /// Check conclusion, when completed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        conclusion: Option<String>,
-        /// Caller-defined correlation value.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        external_id: Option<String>,
-        /// Producing app ID.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        app_id: Option<u64>,
-        /// Check suite ID.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        check_suite_id: Option<u64>,
-        /// Associated pull request numbers.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pull_request_numbers: Vec<u64>,
-    },
-    /// Check suite activity.
-    CheckSuite {
-        /// Check suite ID.
-        id: u64,
-        /// Exact commit SHA.
-        head_sha: String,
-        /// Head branch, when present.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        head_branch: Option<String>,
-        /// Check status.
-        status: String,
-        /// Check conclusion, when completed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        conclusion: Option<String>,
-        /// Producing app ID.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        app_id: Option<u64>,
-        /// Associated pull request numbers.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pull_request_numbers: Vec<u64>,
-    },
-    /// Workflow run activity.
-    WorkflowRun {
-        /// Workflow run ID.
-        id: u64,
-        /// Workflow name.
-        name: String,
-        /// Exact commit SHA.
-        head_sha: String,
-        /// Head branch, when present.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        head_branch: Option<String>,
-        /// Triggering event.
-        event: String,
-        /// Run status, when present.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
-        /// Run conclusion, when completed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        conclusion: Option<String>,
-        /// Workflow ID.
-        workflow_id: u64,
-        /// Attempt number.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        run_attempt: Option<u64>,
-        /// Run number.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        run_number: Option<u64>,
-    },
-}
-
-impl HintEnvelope {
-    /// Convert a verified delivery into the small internal hint.
-    ///
-    /// Returns `None` for ping deliveries and for any non-ping delivery that
-    /// lacks the signed repository or installation context the DO needs.
-    pub fn from_webhook(webhook: &Webhook) -> Option<Self> {
-        let repository = webhook.repository.as_ref()?;
-        let installation_id = webhook.installation_id?;
-
-        let data = match &webhook.payload {
-            WebhookPayload::Ping(_) => return None,
-            WebhookPayload::PullRequest(hint) => HintData::PullRequest {
-                number: hint.number,
-                state: hint.state.clone(),
-                draft: hint.draft,
-                merged: hint.merged,
-                head_sha: hint.head_sha.clone(),
-                head_ref: hint.head_ref.clone(),
-                base_sha: hint.base_sha.clone(),
-                base_ref: hint.base_ref.clone(),
-                head_repo_id: hint.head_repo_id,
-                base_repo_id: hint.base_repo_id,
-                labels: hint.labels.clone(),
-            },
-            WebhookPayload::Push(hint) => HintData::Push {
-                ref_name: hint.ref_name.clone(),
-                before: hint.before.clone(),
-                after: hint.after.clone(),
-                created: hint.created,
-                deleted: hint.deleted,
-                forced: hint.forced,
-                head_commit_id: hint.head_commit_id.clone(),
-            },
-            WebhookPayload::CheckRun(hint) => HintData::CheckRun {
-                id: hint.id,
-                name: hint.name.clone(),
-                head_sha: hint.head_sha.clone(),
-                status: hint.status.as_str().to_owned(),
-                conclusion: hint.conclusion.map(|value| value.as_str().to_owned()),
-                external_id: hint.external_id.clone(),
-                app_id: hint.app_id,
-                check_suite_id: hint.check_suite_id,
-                pull_request_numbers: hint.pull_request_numbers.clone(),
-            },
-            WebhookPayload::CheckSuite(hint) => HintData::CheckSuite {
-                id: hint.id,
-                head_sha: hint.head_sha.clone(),
-                head_branch: hint.head_branch.clone(),
-                status: hint.status.as_str().to_owned(),
-                conclusion: hint.conclusion.map(|value| value.as_str().to_owned()),
-                app_id: hint.app_id,
-                pull_request_numbers: hint.pull_request_numbers.clone(),
-            },
-            WebhookPayload::WorkflowRun(hint) => HintData::WorkflowRun {
-                id: hint.id,
-                name: hint.name.clone(),
-                head_sha: hint.head_sha.clone(),
-                head_branch: hint.head_branch.clone(),
-                event: hint.event.clone(),
-                status: hint.status.map(|value| value.as_str().to_owned()),
-                conclusion: hint.conclusion.map(|value| value.as_str().to_owned()),
-                workflow_id: hint.workflow_id,
-                run_attempt: hint.run_attempt,
-                run_number: hint.run_number,
-            },
-        };
-
-        Some(Self {
-            delivery_id: webhook.delivery_id.clone(),
-            event: webhook.event.as_str().to_owned(),
-            action: webhook.action.clone(),
-            repository_id: repository.id,
-            repository_owner: repository.owner.clone(),
-            repository_name: repository.name.clone(),
-            installation_id,
-            data,
-        })
-    }
 }
