@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/github", "runtimes/cloudflare"]
+members = ["crates/core", "crates/engine", "crates/github", "runtimes/cloudflare"]
 
 [workspace.package]
 edition = "2024"

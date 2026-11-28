@@ -1,0 +1,27 @@
+[package]
+name = "mergespan-engine"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+description = "Runtime-neutral MergeSpan coordinator, queue adapter and durable store"
+publish = false
+
+[dependencies]
+mergespan-core = { path = "../core" }
+mergespan-github = { path = "../github" }
+serde = { workspace = true }
+serde_json = "1"
+hmac = "0.12"
+sha2 = "0.10"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Native-only. SQL semantics (UNIQUE constraints, transactions) are important
+# enough to test against a real SQLite engine rather than a hand-written fake.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"

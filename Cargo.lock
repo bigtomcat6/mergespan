@@ -458,6 +458,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mergespan-engine"
+version = "0.1.0"
+dependencies = [
+ "hmac",
+ "mergespan-core",
+ "mergespan-github",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "mergespan-github"
 version = "0.1.0"
 dependencies = [
@@ -474,14 +487,12 @@ version = "0.9.0"
 dependencies = [
  "base64",
  "futures-util",
- "hmac",
  "js-sys",
  "mergespan-core",
+ "mergespan-engine",
  "mergespan-github",
- "rusqlite",
  "serde",
  "serde_json",
- "sha2",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",

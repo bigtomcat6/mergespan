@@ -2708,25 +2708,8 @@ impl<S: Signer> Signer for ForwardSigner<'_, S> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 fn now_ms() -> Option<u64> {
-    let value = js_sys::Date::now();
-    (0.0..=8_640_000_000_000_000.0)
-        .contains(&value)
-        .then_some(value as u64)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn now_ms() -> Option<u64> {
-    #[cfg(test)]
-    if let Some(now) = tests::TEST_NOW_MS.get() {
-        return Some(now);
-    }
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis();
-    u64::try_from(millis).ok()
+    crate::platform::now_ms()
 }
 
 fn response_message(response: &TransportResponse) -> String {
@@ -2760,23 +2743,7 @@ fn safe_request_id(value: Option<&str>, secret: &str) -> Option<String> {
 }
 
 fn emit_log(line: String) {
-    #[cfg(test)]
-    TEST_LOGS.with(|logs| logs.borrow_mut().push(line.clone()));
-    #[cfg(target_arch = "wasm32")]
-    worker::console_log!("{}", line);
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = line;
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static TEST_LOGS: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(test)]
-fn take_test_logs() -> Vec<String> {
-    TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
+    crate::platform::log(line);
 }
 
 fn emit_command_result(
@@ -3233,9 +3200,7 @@ fn merge_failure_kind(error: &GitHubError) -> FailureKind {
 mod tests {
     use super::*;
 
-    std::thread_local! {
-        pub(super) static TEST_NOW_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    }
+    use crate::platform::{set_test_now, take_test_logs};
     use mergespan_github::api::{Method, TransportRequest, TransportResponse};
     use mergespan_github::error::{SignerError, TransportError};
     use mergespan_github::model::GitShaRef;
@@ -4180,7 +4145,7 @@ mod tests {
             ..Default::default()
         });
         let auth = Auth::installation_token("opaque!secret");
-        TEST_NOW_MS.set(Some(99));
+        set_test_now(Some(99));
         set_merge_deadline(&mut command, Some(100));
         let mut checkpoint = None;
         let retry = run_ready(session.execute_guarded(
@@ -4200,7 +4165,7 @@ mod tests {
         assert!(matches!(retry, CommandExecution::Retry(_)));
         let mut context = serde_json::from_str(&checkpoint.unwrap()).unwrap();
         session.api.transport().expect_revoke_first.set(true);
-        TEST_NOW_MS.set(Some(100));
+        set_test_now(Some(100));
         let settled = run_ready(session.execute_guarded(
             &auth,
             &command,
@@ -4210,7 +4175,7 @@ mod tests {
             async |_, _| panic!("known refusal cannot repeat PUT"),
         ))
         .unwrap();
-        TEST_NOW_MS.set(None);
+        set_test_now(None);
         assert_eq!(
             settled,
             settle_failed(
@@ -4352,7 +4317,7 @@ mod tests {
                 fail_revoke: std::cell::Cell::new(fail_revoke),
                 ..Default::default()
             });
-            TEST_NOW_MS.set(Some(99));
+            set_test_now(Some(99));
             set_merge_deadline(&mut command, Some(100));
             if fail_revoke {
                 context.squash_refusals.insert(
@@ -4375,7 +4340,7 @@ mod tests {
                 false,
                 async |stage, context| {
                     if stage == SquashCheckpoint::Handoff {
-                        TEST_NOW_MS.set(Some(100));
+                        set_test_now(Some(100));
                     }
                     if stage == SquashCheckpoint::DeadlineSkippedPut {
                         assert!(context.merges[&command.id].deadline_skipped_put);
@@ -4388,7 +4353,7 @@ mod tests {
             .unwrap();
             assert_eq!(transport.sent.get(), 0);
             assert_eq!(*transport.gate_writes.borrow(), ["success", "failure"]);
-            assert_eq!(TEST_NOW_MS.get(), Some(100));
+            assert_eq!(crate::platform::now_ms(), Some(100));
             let saved =
                 skipped_snapshot.expect("skipped PUT must be checkpointed before revocation");
             let outcome = if fail_revoke {
@@ -4420,7 +4385,7 @@ mod tests {
             }
             assert_eq!(transport.sent.get(), 0);
         }
-        TEST_NOW_MS.set(None);
+        set_test_now(None);
     }
 
     #[test]
@@ -4459,7 +4424,7 @@ mod tests {
             attempt: 1,
             ..Default::default()
         });
-        TEST_NOW_MS.set(Some(99));
+        set_test_now(Some(99));
         set_merge_deadline(&mut command, Some(100));
         let auth = Auth::installation_token("test-only");
         let transport = session.api.transport();
@@ -4473,7 +4438,7 @@ mod tests {
             async |stage, context| {
                 if stage == SquashCheckpoint::Handoff {
                     handoff_snapshot = Some(serde_json::to_string(context).unwrap());
-                    TEST_NOW_MS.set(Some(100));
+                    set_test_now(Some(100));
                 }
                 if stage == SquashCheckpoint::DeadlineSkippedPut {
                     return false;
@@ -4501,7 +4466,7 @@ mod tests {
             async |_, _| panic!("a missing skip proof must not hand off another PUT"),
         ))
         .unwrap();
-        TEST_NOW_MS.set(None);
+        set_test_now(None);
         assert!(
             matches!(resumed, CommandExecution::Retry(ref message) if message.contains("only read-back"))
         );

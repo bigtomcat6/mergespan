@@ -14,6 +14,7 @@ use worker::{Context, Env, Request, Response};
 /// first request. See [`crate::hint::warm_webhook_path`].
 #[worker::event(start)]
 pub fn start() {
+    crate::runtime::orchestration::install_adapters();
     let _ = crate::hint::warm_webhook_path();
 }
 

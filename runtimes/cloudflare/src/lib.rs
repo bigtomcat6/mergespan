@@ -12,19 +12,19 @@
 //! * [`internal`] — signed Worker -> Durable Object requests.
 //! * [`config`] — binding/secret names and public route paths.
 //!
-//! The Worker entrypoint and Durable Object class live under [`runtime`] and
-//! are compiled only for wasm32. No public request reaches the DO namespace;
-//! only `GET /health` and `POST /webhook` are public routes.
+//! The coordinator, GitHub command adapter, hint envelope, internal signer and
+//! durable persistence live in the runtime-neutral `mergespan-engine` crate and
+//! are re-exported here. The Worker entrypoint and Durable Object class live
+//! under [`runtime`] and are compiled only for wasm32. No public request
+//! reaches the DO namespace; only `GET /health` and `POST /webhook` are public
+//! routes.
 
 pub mod config;
-pub mod coordinator;
 pub mod crypto;
-pub mod hint;
 pub mod http;
-pub mod internal;
-pub mod queue_api;
 pub mod routes;
-pub mod store;
+
+pub use mergespan_engine::{coordinator, hint, internal, queue_api, store};
 
 #[cfg(target_arch = "wasm32")]
 mod ingress;
