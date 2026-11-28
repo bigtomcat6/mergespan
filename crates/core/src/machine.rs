@@ -12,6 +12,8 @@ use crate::state::{
     State, TrackedPullRequest,
 };
 
+const SQUASH_REFUSAL_PREFIX: &str = "squash refused:";
+
 /// New state plus every durable command the runtime must enqueue. Persist both
 /// in the same transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -577,7 +579,9 @@ impl Reducer {
             active.generation,
             &active.pr_head_sha,
             CheckState::Validating,
-            "Required checks passed; verifying merge freshness".to_owned(),
+            self.saved_squash_refusal(&active)
+                .unwrap_or("Required checks passed; verifying merge freshness")
+                .to_owned(),
             None,
         );
     }
@@ -651,6 +655,9 @@ impl Reducer {
                 base_sha: expected_base,
                 candidate_sha: expected_candidate,
                 candidate_tree_sha: expected_tree,
+                validation_deadline_at_ms: active
+                    .validation_started_at_ms
+                    .map(|start| start.saturating_add(self.state.config.timeout_ms())),
             },
         );
         if let Some(current) = &mut self.state.active {
@@ -661,7 +668,9 @@ impl Reducer {
             active.generation,
             &active.pr_head_sha,
             CheckState::Validating,
-            "Required checks passed; merging".to_owned(),
+            self.saved_squash_refusal(&active)
+                .unwrap_or("Required checks passed; merging")
+                .to_owned(),
             None,
         );
     }
@@ -757,14 +766,15 @@ impl Reducer {
             } => self.requeue_active(),
             CommandOutcome::Failed {
                 kind: FailureKind::MergeConflict,
-                ..
+                message,
             } => {
-                let body = "MergeSpan removed this pull request from the queue because the merge \
-                            candidate could not be created: the pull request conflicts with the \
-                            base branch."
-                    .to_owned();
+                let body = format!(
+                    "MergeSpan removed this pull request from the queue because the merge \
+                     candidate could not be created: the pull request conflicts with the base \
+                     branch.\n\n{message}"
+                );
                 self.fail_active(
-                    "Merge conflict while building candidate".to_owned(),
+                    format!("Merge conflict while building candidate: {message}"),
                     None,
                     body,
                     true,
@@ -793,9 +803,52 @@ impl Reducer {
                 self.finish_merged(&active);
                 self.pause_post_merge(&active, message);
             }
+            CommandOutcome::SquashRefused {
+                message,
+                unmerged_confirmed,
+            } => {
+                let summary = if message.starts_with(SQUASH_REFUSAL_PREFIX) {
+                    message
+                } else {
+                    format!("{SQUASH_REFUSAL_PREFIX} {message}")
+                };
+                let expired = active
+                    .validation_started_at_ms
+                    .map(|start| start.saturating_add(self.state.config.timeout_ms()))
+                    .is_some_and(|deadline| settlement.at_ms >= deadline);
+                if expired && unmerged_confirmed {
+                    self.fail_squash_refusal(summary);
+                } else {
+                    if let Some(current) = &mut self.state.active {
+                        current.phase = CandidatePhase::Validating;
+                    }
+                    let summary = if unmerged_confirmed {
+                        summary
+                    } else {
+                        self.saved_squash_refusal(&active).map_or_else(
+                            || format!("Squash read-back unconfirmed; {summary}"),
+                            str::to_owned,
+                        )
+                    };
+                    self.publish_check(
+                        active.pr,
+                        active.generation,
+                        &active.pr_head_sha,
+                        CheckState::Validating,
+                        summary,
+                        None,
+                    );
+                }
+            }
             CommandOutcome::RevalidateChecks
-                if matches!(active.phase, CandidatePhase::PreparingMerge { .. }) =>
+                if matches!(
+                    active.phase,
+                    CandidatePhase::PreparingMerge { .. } | CandidatePhase::Merging { .. }
+                ) =>
             {
+                // A refusal after handoff never reached a merge commit. Returning
+                // to validation rebuilds the gate with fresh checks before the
+                // next squash attempt.
                 if let Some(current) = &mut self.state.active {
                     current.phase = CandidatePhase::Validating;
                 }
@@ -806,20 +859,25 @@ impl Reducer {
             } => self.requeue_active(),
             CommandOutcome::Failed {
                 kind: FailureKind::MergeConflict,
-                ..
+                message,
             } => {
-                let body = "MergeSpan removed this pull request from the queue because the squash \
-                            merge reported a conflict."
-                    .to_owned();
+                let body = format!(
+                    "MergeSpan removed this pull request from the queue because the squash merge \
+                     reported a conflict.\n\n{message}"
+                );
                 self.fail_active(
-                    "Squash merge reported a conflict".to_owned(),
+                    format!("Squash merge reported a conflict: {message}"),
                     None,
                     body,
                     true,
                 );
             }
             CommandOutcome::Failed { message, .. } => {
-                let summary = format!("Squash merge failed: {message}");
+                let summary = if message.starts_with(SQUASH_REFUSAL_PREFIX) {
+                    message.clone()
+                } else {
+                    format!("Squash merge failed: {message}")
+                };
                 let body = format!(
                     "MergeSpan removed this pull request from the queue because the squash merge \
                      failed: {message}"
@@ -828,6 +886,32 @@ impl Reducer {
             }
             _ => {}
         }
+    }
+
+    fn saved_squash_refusal(&self, active: &ActiveCandidate) -> Option<&str> {
+        // The previous format did not distinguish confirmed from unconfirmed read-back.
+        let check = self
+            .state
+            .pull_requests
+            .get(&active.pr)?
+            .last_check
+            .as_ref()?;
+        (check.generation == active.generation
+            && check.head_sha == active.pr_head_sha
+            && check.state == CheckState::Validating
+            && check.summary.starts_with(SQUASH_REFUSAL_PREFIX)
+            && !check
+                .summary
+                .ends_with("; retrying within the validation window"))
+        .then_some(check.summary.as_str())
+    }
+
+    fn fail_squash_refusal(&mut self, summary: String) {
+        let body = format!(
+            "MergeSpan removed this pull request from the queue because the squash was \
+             refused.\n\n{summary}"
+        );
+        self.fail_active(summary, None, body, true);
     }
 
     fn reconcile_merge(
@@ -952,6 +1036,10 @@ impl Reducer {
         };
         let timeout = self.state.config.timeout_ms();
         if now_ms < started_at.saturating_add(timeout) {
+            return;
+        }
+        if let Some(summary) = self.saved_squash_refusal(&active) {
+            self.fail_squash_refusal(summary.to_owned());
             return;
         }
         let minutes = self.state.config.timeout_minutes;

@@ -1,6 +1,6 @@
 //! One SQLite checkpoint and one alarm driver per numeric repository identity.
 use crate::config::{DO_NOTIFY_PATH, GITHUB_WEBHOOK_SECRET, REPOSITORY_BINDING};
-use crate::coordinator::{Coordinator, Signal, WorkKey, WorkOp, WorkResult};
+use crate::coordinator::{Coordinator, Signal, Work, WorkKey, WorkOp};
 use crate::hint::HintEnvelope;
 use crate::internal::InternalSigner;
 use crate::queue_api::{SessionContext, SquashCheckpoint};
@@ -132,11 +132,11 @@ impl RepositoryObject {
 
     async fn checkpoint_squash(
         &self,
-        key: WorkKey,
+        work: &Work,
         stage: SquashCheckpoint,
         context: &SessionContext,
     ) -> worker::Result<bool> {
-        let WorkKey::Command(id) = key else {
+        let WorkKey::Command(id) = work.key else {
             return Ok(false);
         };
         let _lock = self.checkpoint_lock.lock().await;
@@ -147,7 +147,7 @@ impl RepositoryObject {
             .ok_or_else(|| unavailable("coordinator missing"))?;
         let mut coordinator =
             Coordinator::from_state(state).map_err(|_| unavailable("invalid coordinator state"))?;
-        if !coordinator.checkpoint_squash(id, stage, &latest.pending) {
+        if !coordinator.checkpoint_squash(id, work.seq, stage, &latest.pending, context) {
             return Ok(false);
         }
         coordinator
@@ -265,29 +265,26 @@ impl RepositoryObject {
             self.checkpoint(revision, &latest, time)?;
             (coordinator, work, intent_error)
         };
-        if let Some(work) = work {
+        if let Some(work) = &work {
             let handed_off = Cell::new(false);
-            let result = if intent_error {
-                WorkResult::Command(Err("could not persist a valid command intent".into()))
-            } else {
-                orchestration::execute(
-                    &session,
-                    &auth,
-                    &mut coordinator,
-                    &work,
-                    async |stage, context| {
-                        let saved = self
-                            .checkpoint_squash(work.key, stage, context)
-                            .await
-                            .unwrap_or(false);
-                        if stage == SquashCheckpoint::Handoff {
-                            handed_off.set(saved);
-                        }
-                        saved
-                    },
-                )
-                .await
-            };
+            let result = orchestration::execute(
+                &session,
+                &auth,
+                &mut coordinator,
+                work,
+                intent_error,
+                async |stage, context| {
+                    let saved = self
+                        .checkpoint_squash(work, stage, context)
+                        .await
+                        .unwrap_or(false);
+                    if stage == SquashCheckpoint::Handoff {
+                        handed_off.set(saved);
+                    }
+                    saved
+                },
+            )
+            .await;
             if handed_off.get() {
                 let WorkKey::Command(id) = work.key else {
                     unreachable!()
@@ -302,6 +299,15 @@ impl RepositoryObject {
         }
         let _lock = self.checkpoint_lock.lock().await;
         let (revision, mut latest) = self.load()?.ok_or_else(|| unavailable("queue missing"))?;
+        if let Some(work) = &work {
+            if latest
+                .coordinator
+                .as_ref()
+                .is_none_or(|state| state.next_seq != work.seq)
+            {
+                return Err(unavailable("stale work checkpoint"));
+            }
+        }
         let time = now()?;
         // Merge webhooks accepted during network awaits into the new snapshot.
         coordinator.apply_pending_config(time);

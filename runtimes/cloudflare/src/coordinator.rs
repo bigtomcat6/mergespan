@@ -112,7 +112,7 @@ use mergespan_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::queue_api::{CommandExecution, SessionContext, SquashCheckpoint};
+use crate::queue_api::{refusal_key, CommandExecution, SessionContext, SquashCheckpoint};
 
 /// Current persisted-state schema version.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -623,17 +623,76 @@ impl Coordinator {
         &mut self.state.session
     }
 
-    /// Check queued ingress at both authorization boundaries, then advance the
-    /// state that the runner must persist under the ingress lock before I/O.
+    /// Fence the exact issued work. Ingress can veto a write, but must not
+    /// prevent recording what has already happened to that write.
     pub fn checkpoint_squash(
         &mut self,
         id: CommandId,
+        seq: Seq,
         stage: SquashCheckpoint,
         pending: &BTreeSet<Signal>,
+        context: &SessionContext,
     ) -> bool {
+        let Some(entry) = self.state.outbox.get(&id) else {
+            return false;
+        };
+        if self.state.next_seq != seq
+            || self.is_blocked()
+            || !matches!(entry.command.action, Action::MergePullRequest { .. })
+            || !self.command_is_relevant(&entry.command)
+        {
+            return false;
+        }
+        let command = &entry.command;
+        let key = refusal_key(command.pr, command.generation);
         let Some(intent) = self.state.session.merges.get_mut(&id) else {
             return false;
         };
+        match stage {
+            SquashCheckpoint::Refused if entry.phase == OutboxPhase::Sending => {
+                let Some(refusal) = context
+                    .squash_refusals
+                    .get(&key)
+                    .filter(|refusal| refusal.command_id == Some(id))
+                else {
+                    return false;
+                };
+                if !intent.gate_may_be_green
+                    || intent.deadline_skipped_put
+                    || intent.accepted_sha.is_some()
+                {
+                    return false;
+                }
+                let command = command.clone();
+                self.state
+                    .session
+                    .record_squash_refusal(&command, refusal.message.clone());
+                return true;
+            }
+            SquashCheckpoint::DeadlineSkippedPut
+                if matches!(entry.phase, OutboxPhase::Sending | OutboxPhase::Reading) =>
+            {
+                if !intent.gate_may_be_green
+                    || intent.accepted_sha.is_some()
+                    || self
+                        .state
+                        .session
+                        .squash_refusals
+                        .get(&key)
+                        .is_some_and(|refusal| refusal.command_id == Some(id))
+                    || !context
+                        .merges
+                        .get(&id)
+                        .is_some_and(|current| current.deadline_skipped_put)
+                {
+                    return false;
+                }
+                intent.deadline_skipped_put = true;
+                return true;
+            }
+            SquashCheckpoint::Gate | SquashCheckpoint::Handoff => {}
+            _ => return false,
+        }
         if !self.state.hints.is_empty()
             || pending.iter().any(|signal| match signal {
                 Signal::Pull(_) => true,
@@ -646,6 +705,7 @@ impl Coordinator {
         match stage {
             SquashCheckpoint::Gate => {
                 if intent.gate_may_be_green
+                    || intent.deadline_skipped_put
                     || !matches!(&self.state.core.active,
                     Some(active) if active.phase == (mergespan_core::CandidatePhase::PreparingMerge { command_id: id }))
                     || !self
@@ -659,7 +719,19 @@ impl Coordinator {
                 intent.gate_may_be_green = true;
                 true
             }
-            SquashCheckpoint::Handoff => intent.gate_may_be_green && self.mark_squash_sent(id),
+            SquashCheckpoint::Handoff => {
+                if !intent.gate_may_be_green
+                    || intent.deadline_skipped_put
+                    || !self.mark_squash_sent(id)
+                {
+                    return false;
+                }
+                if let Some(refusal) = self.state.session.squash_refusals.get_mut(&key) {
+                    refusal.command_id = None;
+                }
+                true
+            }
+            _ => unreachable!("post-write evidence handled above"),
         }
     }
 
@@ -810,9 +882,9 @@ impl Coordinator {
         if self.state.blocked.is_some() {
             return None;
         }
-        // A crash or failed revocation can leave green without a sent PUT.
-        // Revoke before applying even a timer that could discard its attempt.
-        if let Some(id) = self.unsent_green_gate() {
+        // Revoke and reconcile a skipped PUT before a timer or hint can
+        // discard its attempt, even if the gate has already been revoked.
+        if let Some(id) = self.unsent_squash_recovery() {
             return self.advance_outbox(id, now_ms);
         }
 
@@ -853,7 +925,7 @@ impl Coordinator {
         if self.state.blocked.is_some() {
             return None;
         }
-        if let Some(id) = self.unsent_green_gate() {
+        if let Some(id) = self.unsent_squash_recovery() {
             let entry = self.state.outbox.get(&id)?;
             return Some(entry.next_attempt_at_ms.max(now_ms));
         }
@@ -1015,8 +1087,16 @@ impl Coordinator {
     }
 
     fn issue_command(&mut self, id: CommandId, now_ms: u64, recovery: bool) -> Option<Work> {
-        let entry = self.state.outbox.get(&id)?.clone();
+        let mut entry = self.state.outbox.get(&id)?.clone();
         let class = action_class(&entry.command.action);
+        let deadline = self.squash_validation_deadline(&entry.command);
+        if let Action::MergePullRequest {
+            validation_deadline_at_ms,
+            ..
+        } = &mut entry.command.action
+        {
+            *validation_deadline_at_ms = deadline;
+        }
         let phase = if recovery {
             OutboxPhase::Recovering
         } else if class == ActionClass::Read
@@ -1293,21 +1373,49 @@ impl Coordinator {
         !self.state.hints.is_empty()
             && matches!(command.action, Action::MergePullRequest { .. })
             && self.unresolved_merge_pr().is_none()
-            && self.unsent_green_gate() != Some(command.id)
+            && self.unsent_squash_recovery() != Some(command.id)
     }
 
-    fn unsent_green_gate(&self) -> Option<CommandId> {
+    fn unsent_squash_recovery(&self) -> Option<CommandId> {
         let mergespan_core::CandidatePhase::PreparingMerge { command_id } =
             self.state.core.active.as_ref()?.phase
         else {
             return None;
         };
-        self.state
-            .session
-            .merges
-            .get(&command_id)?
-            .gate_may_be_green
-            .then_some(command_id)
+        let intent = self.state.session.merges.get(&command_id)?;
+        (intent.gate_may_be_green || intent.deadline_skipped_put).then_some(command_id)
+    }
+
+    fn squash_validation_deadline(&self, command: &Command) -> Option<u64> {
+        let Action::MergePullRequest {
+            branch,
+            head_sha,
+            base_sha,
+            candidate_sha,
+            candidate_tree_sha,
+            validation_deadline_at_ms,
+        } = &command.action
+        else {
+            return None;
+        };
+        if validation_deadline_at_ms.is_some() {
+            return *validation_deadline_at_ms;
+        }
+        // Legacy actions omitted the deadline. Use the original validation
+        // start only if this action still belongs to that exact candidate.
+        let active = self.state.core.active.as_ref()?;
+        if !self.command_is_relevant(command)
+            || active.branch != *branch
+            || active.pr_head_sha != *head_sha
+            || active.base_sha.as_ref() != Some(base_sha)
+            || active.candidate_sha.as_ref() != Some(candidate_sha)
+            || active.candidate_tree_sha.as_ref() != Some(candidate_tree_sha)
+        {
+            return None;
+        }
+        active
+            .validation_started_at_ms
+            .map(|start| start.saturating_add(self.state.config.timeout_ms()))
     }
 
     // -----------------------------------------------------------------------
@@ -1582,7 +1690,6 @@ impl Coordinator {
     // -----------------------------------------------------------------------
 
     fn retry_command(&mut self, now_ms: u64, id: CommandId, entry: &OutboxEntry, message: String) {
-        let revoking = self.unsent_green_gate() == Some(id);
         match action_class(&entry.command.action) {
             ActionClass::Read => {
                 // Reads are safe and the core timeout is the fail-closed bound.
@@ -1604,7 +1711,39 @@ impl Coordinator {
                 }
             }
             ActionClass::CriticalMutation => {
-                if entry.attempts >= MAX_ATTEMPTS && !revoking {
+                let mut next = now_ms.saturating_add(backoff_ms(entry.attempts));
+                let mut recovering_known_result = false;
+                if matches!(entry.command.action, Action::MergePullRequest { .. }) {
+                    let refusal = self
+                        .state
+                        .session
+                        .squash_refusals
+                        .get(&refusal_key(entry.command.pr, entry.command.generation))
+                        .is_some_and(|refusal| refusal.command_id == Some(id));
+                    if let Some(intent) = self.state.session.merges.get(&id) {
+                        recovering_known_result = intent.gate_may_be_green
+                            && (intent.deadline_skipped_put
+                                || refusal
+                                || self.unsent_squash_recovery() == Some(id));
+                        // Only a definitive refusal can wait past the cap for
+                        // its validation deadline. Give it a final read even
+                        // if the result of a pre-deadline slice is applied late.
+                        if let Some(deadline) = self
+                            .squash_validation_deadline(&entry.command)
+                            .filter(|deadline| {
+                                refusal
+                                    && !intent.deadline_skipped_put
+                                    && entry
+                                        .last_attempt_at_ms
+                                        .is_some_and(|start| start < *deadline)
+                            })
+                        {
+                            recovering_known_result = true;
+                            next = next.min(deadline.max(now_ms));
+                        }
+                    }
+                }
+                if entry.attempts >= MAX_ATTEMPTS && !recovering_known_result {
                     self.block(now_ms, id, &entry.command, message);
                 } else if let Some(current) = self.state.outbox.get_mut(&id) {
                     current.phase = if current.phase == OutboxPhase::Reading {
@@ -1612,8 +1751,7 @@ impl Coordinator {
                     } else {
                         OutboxPhase::Ambiguous
                     };
-                    current.next_attempt_at_ms =
-                        now_ms.saturating_add(backoff_ms(current.attempts));
+                    current.next_attempt_at_ms = next;
                     current.last_error = Some(message);
                 }
             }

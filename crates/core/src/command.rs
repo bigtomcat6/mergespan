@@ -51,12 +51,16 @@ pub enum Action {
         candidate_sha: Sha,
     },
     /// Squash-merge the pull request with `head_sha` as the guarded head.
+    /// `validation_deadline_at_ms` is the absolute end of the candidate's
+    /// validation window; the runtime must not start a squash after it.
     MergePullRequest {
         branch: String,
         head_sha: Sha,
         base_sha: Sha,
         candidate_sha: Sha,
         candidate_tree_sha: Sha,
+        #[serde(default)]
+        validation_deadline_at_ms: Option<u64>,
     },
     /// Cancel any workflow runs for the candidate and delete its branch. This
     /// is one durable multi-step task; its completion releases the ref gate.
@@ -78,6 +82,22 @@ pub enum Action {
     Comment {
         body: String,
     },
+}
+
+impl Action {
+    /// Stable lowercase command kind for structured logs.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::CreateCandidate { .. } => "create_candidate",
+            Self::VerifyCandidateChecks { .. } => "verify_candidate_checks",
+            Self::VerifyMergeReadiness { .. } => "verify_merge_readiness",
+            Self::MergePullRequest { .. } => "merge_pull_request",
+            Self::CleanupCandidate { .. } => "cleanup_candidate",
+            Self::RemoveLabel { .. } => "remove_label",
+            Self::PublishCheckRun { .. } => "publish_check_run",
+            Self::Comment { .. } => "comment",
+        }
+    }
 }
 
 /// Display state of the `mergespan` check run.
@@ -123,6 +143,16 @@ pub enum CommandOutcome {
     },
     /// Evidence changed during preflight; wait on the existing candidate again.
     RevalidateChecks,
+    /// A squash PUT was definitively refused (405/422), the gate was revoked,
+    /// but the pull request read-back may be inconclusive. The message is the
+    /// sanitized refusal detail. Confirmed detail is retained for validation
+    /// timeout; otherwise the core revalidates the candidate.
+    SquashRefused {
+        message: String,
+        /// True only when a fresh read confirmed the pull request is unmerged.
+        #[serde(default)]
+        unmerged_confirmed: bool,
+    },
     Completed,
     /// The task exhausted its retries or hit a permanent error. Do not use this
     /// for an unknown merge outcome; keep retrying instead.

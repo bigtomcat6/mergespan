@@ -668,7 +668,259 @@ fn merge_conflict_dequeues_without_auto_retry() {
         _ => unreachable!(),
     };
     assert!(body.contains("conflicts with the base branch"));
+    assert!(body.contains("conflict"));
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary.contains("Merge conflict while building candidate: conflict"))
+    );
     assert_no_merge(&commands);
+}
+
+#[test]
+fn squash_conflict_details_reach_summary_and_comment() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 14, "b14", "c14", "t14");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+    assert!(harness.state.mark_squash_sent(merge.id));
+
+    let commands = harness.settle(
+        merge.id,
+        2_000,
+        CommandOutcome::Failed {
+            kind: FailureKind::MergeConflict,
+            message: "GitHub refused the squash with HTTP 405 and reports mergeable=false".into(),
+        },
+    );
+    assert!(harness.state.active.is_none());
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("GitHub refused"));
+    assert!(body.contains("mergeable=false"));
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary.contains("Squash merge reported a conflict: GitHub refused"))
+    );
+    assert_eq!(
+        remove_label_command(&commands).generation,
+        started.generation
+    );
+}
+
+#[test]
+fn exhausted_squash_refusal_keeps_refusal_wording() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 15, "b15", "c15", "t15");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+
+    let commands = harness.settle(
+        merge.id,
+        2_000,
+        CommandOutcome::Failed {
+            kind: FailureKind::Other,
+            message: "squash refused: Required status check is expected".into(),
+        },
+    );
+    assert!(harness.state.active.is_none());
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("squash refused: Required status check is expected"));
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary == "squash refused: Required status check is expected")
+    );
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .all(|summary| !summary.starts_with("Squash merge failed: squash refused:"))
+    );
+}
+
+#[test]
+fn squash_revalidation_after_handoff_returns_to_validating() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 16, "b16", "c16", "t16");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+    assert!(harness.state.mark_squash_sent(merge.id));
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::Merging { .. }
+    ));
+
+    let commands = harness.settle(merge.id, 2_000, CommandOutcome::RevalidateChecks);
+    assert!(commands.is_empty());
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::Validating
+    ));
+    assert!(harness.state.active.is_some());
+}
+
+#[test]
+fn squash_refused_before_deadline_returns_to_validation() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 17, "b17", "c17", "t17");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+    assert!(harness.state.mark_squash_sent(merge.id));
+
+    let commands = harness.settle(
+        merge.id,
+        2_000,
+        CommandOutcome::SquashRefused {
+            message: "squash refused: Required status check is expected".into(),
+            unmerged_confirmed: true,
+        },
+    );
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::Validating
+    ));
+    assert!(harness.state.active.is_some());
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary == "squash refused: Required status check is expected")
+    );
+}
+
+#[test]
+fn timeout_keeps_confirmed_refusal_during_revalidation_and_merge_preflight() {
+    const REFUSAL: &str = "squash refused: Required status check is expected";
+    for subsequent_phase in 0..=2 {
+        let mut harness = Harness::new();
+        let started = start_candidate(&mut harness, 17, "b17", "c17", "t17");
+        let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+        let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+            &started, request_id, 2,
+        )));
+        let merge_id = merge_command(&commands).expect("merge").id;
+        assert!(harness.state.mark_squash_sent(merge_id));
+        let deadline = 1_000 + 60 * 60_000;
+        harness.settle(
+            merge_id,
+            deadline - 1,
+            CommandOutcome::SquashRefused {
+                message: REFUSAL.into(),
+                unmerged_confirmed: true,
+            },
+        );
+
+        if subsequent_phase >= 1 {
+            let request_id = pass_checks(&mut harness, &started, 3).expect("verify again");
+            if subsequent_phase == 2 {
+                let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+                    &started, request_id, 4,
+                )));
+                assert!(merge_command(&commands).is_some());
+            }
+        }
+
+        let commands = harness.timer(deadline);
+        assert!(harness.state.active.is_none());
+        assert!(commands.iter().any(|command| matches!(
+            &command.action,
+            Action::PublishCheckRun { state: CheckState::Failure, summary, .. } if summary == REFUSAL
+        )));
+        assert!(commands.iter().any(|command| matches!(
+            &command.action,
+            Action::Comment { body } if body.contains(REFUSAL)
+        )));
+        assert_eq!(
+            remove_label_command(&commands).generation,
+            started.generation
+        );
+    }
+}
+
+#[test]
+fn squash_refused_after_deadline_dequeues_with_saved_refusal() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 18, "b18", "c18", "t18");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+    assert!(harness.state.mark_squash_sent(merge.id));
+
+    let commands = harness.settle(
+        merge.id,
+        1_000 + 60 * 60_000,
+        CommandOutcome::SquashRefused {
+            message: "squash refused: Required status check is expected".into(),
+            unmerged_confirmed: true,
+        },
+    );
+    assert!(harness.state.active.is_none());
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary == "squash refused: Required status check is expected")
+    );
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("squash refused: Required status check is expected"));
+    assert_eq!(
+        remove_label_command(&commands).generation,
+        started.generation
+    );
+}
+
+#[test]
+fn unconfirmed_squash_refusal_after_deadline_does_not_mislabel_a_merge() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 19, "b19", "c19", "t19");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+    assert!(harness.state.mark_squash_sent(merge.id));
+
+    let commands = harness.settle(
+        merge.id,
+        1_000 + 60 * 60_000,
+        CommandOutcome::SquashRefused {
+            message: "squash refused: read-back failed".into(),
+            unmerged_confirmed: false,
+        },
+    );
+    assert!(harness.state.active.is_some());
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary.contains("squash refused: read-back failed"))
+    );
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::Validating
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +1058,7 @@ fn final_freshness_success_merges_with_b() {
             base_sha: "a1".into(),
             candidate_sha: "c60".into(),
             candidate_tree_sha: "t60".into(),
+            validation_deadline_at_ms: Some(1_000 + 60 * 60_000),
         }
     );
     assert!(cleanup_commands(&commands).is_empty());

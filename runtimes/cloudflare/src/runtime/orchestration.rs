@@ -219,111 +219,121 @@ pub async fn execute(
     auth: &Auth,
     coordinator: &mut Coordinator,
     work: &Work,
+    intent_error: bool,
     checkpoint: impl AsyncFnMut(SquashCheckpoint, &SessionContext) -> bool,
 ) -> WorkResult {
     match &work.op {
-        WorkOp::Command(command) => {
-            if let Action::CreateCandidate {
-                base_sha,
-                head_sha,
-                base_ref,
-                ..
-            } = &command.action
-            {
-                let read = session
-                    .observe_pull_request(auth, command.pr, work.seq, HeadActor::Unknown)
-                    .await;
-                match read {
-                    Ok(pr) if pr.number == command.pr => {
-                        let config = session.config();
-                        if pr.base_sha != *base_sha
-                            || pr.head_sha != *head_sha
-                            || pr.state != PrState::Open
-                            || pr.draft
-                            || pr.base_ref != *base_ref
-                            || !pr.has_label(&config.queue_label)
-                            || !pr
-                                .head_repo_full_name
-                                .eq_ignore_ascii_case(&session.repo().full_name())
-                            || !pr
-                                .base_repo_full_name
-                                .eq_ignore_ascii_case(&session.repo().full_name())
-                        {
-                            return WorkResult::Command(Ok(CommandExecution::Event(
-                                Event::PullRequestObserved(pr),
-                            )));
-                        }
-                        if session
-                            .load_config(auth, base_sha)
-                            .await
-                            .is_ok_and(|new_config| {
-                                new_config != *config
-                                    && new_config.same_repo_only
-                                    && new_config.base == *base_ref
-                                    && now().is_ok_and(|time| {
-                                        coordinator
-                                            .on_config(time, new_config, Some(base_sha.clone()))
-                                            .is_ok()
-                                    })
-                            })
-                        {
-                            return WorkResult::Command(Ok(CommandExecution::Settle(
-                                CommandOutcome::Failed {
-                                    kind: FailureKind::Stale,
-                                    message: "Baseline configuration changed".into(),
-                                },
-                            )));
-                        }
+        WorkOp::Command(command) => WorkResult::Command(
+            session
+                .log_command(auth, command, work.seq, async |session| {
+                    if intent_error {
+                        return Err("could not persist a valid command intent".into());
                     }
-                    Err(QueueError::GitHub(error)) if error.is_not_found() => {
-                        if let Some(pr) = coordinator.state().core.pull_requests.get(&command.pr) {
-                            return WorkResult::Command(Ok(CommandExecution::Event(
-                                Event::PullRequestObserved(
-                                    mergespan_core::PullRequestObservation {
-                                        number: command.pr,
-                                        state: PrState::Closed,
-                                        draft: pr.draft,
-                                        base_ref: pr.base_ref.clone(),
-                                        base_repo_full_name: pr.base_repo_full_name.clone(),
-                                        head_repo_full_name: pr.head_repo_full_name.clone(),
-                                        head_sha: pr.head_sha.clone(),
-                                        base_sha: pr.base_sha.clone(),
-                                        labels: BTreeSet::new(),
-                                        head_actor: HeadActor::Unknown,
-                                        seq: work.seq,
+                    if let Action::CreateCandidate {
+                        base_sha,
+                        head_sha,
+                        base_ref,
+                        ..
+                    } = &command.action
+                    {
+                        let read = session
+                            .observe_pull_request(auth, command.pr, work.seq, HeadActor::Unknown)
+                            .await;
+                        match read {
+                            Ok(pr) if pr.number == command.pr => {
+                                let config = session.config();
+                                if pr.base_sha != *base_sha
+                                    || pr.head_sha != *head_sha
+                                    || pr.state != PrState::Open
+                                    || pr.draft
+                                    || pr.base_ref != *base_ref
+                                    || !pr.has_label(&config.queue_label)
+                                    || !pr
+                                        .head_repo_full_name
+                                        .eq_ignore_ascii_case(&session.repo().full_name())
+                                    || !pr
+                                        .base_repo_full_name
+                                        .eq_ignore_ascii_case(&session.repo().full_name())
+                                {
+                                    return Ok(CommandExecution::Event(
+                                        Event::PullRequestObserved(pr),
+                                    ));
+                                }
+                                if session.load_config(auth, base_sha).await.is_ok_and(
+                                    |new_config| {
+                                        new_config != *config
+                                            && new_config.same_repo_only
+                                            && new_config.base == *base_ref
+                                            && now().is_ok_and(|time| {
+                                                coordinator
+                                                    .on_config(
+                                                        time,
+                                                        new_config,
+                                                        Some(base_sha.clone()),
+                                                    )
+                                                    .is_ok()
+                                            })
                                     },
-                                ),
-                            )));
+                                ) {
+                                    return Ok(CommandExecution::Settle(CommandOutcome::Failed {
+                                        kind: FailureKind::Stale,
+                                        message: "Baseline configuration changed".into(),
+                                    }));
+                                }
+                            }
+                            Err(QueueError::GitHub(error)) if error.is_not_found() => {
+                                if let Some(pr) =
+                                    coordinator.state().core.pull_requests.get(&command.pr)
+                                {
+                                    return Ok(CommandExecution::Event(
+                                        Event::PullRequestObserved(
+                                            mergespan_core::PullRequestObservation {
+                                                number: command.pr,
+                                                state: PrState::Closed,
+                                                draft: pr.draft,
+                                                base_ref: pr.base_ref.clone(),
+                                                base_repo_full_name: pr.base_repo_full_name.clone(),
+                                                head_repo_full_name: pr.head_repo_full_name.clone(),
+                                                head_sha: pr.head_sha.clone(),
+                                                base_sha: pr.base_sha.clone(),
+                                                labels: BTreeSet::new(),
+                                                head_actor: HeadActor::Unknown,
+                                                seq: work.seq,
+                                            },
+                                        ),
+                                    ));
+                                }
+                            }
+                            _ => {
+                                return Ok(CommandExecution::Retry(
+                                    "Pre-build PR observation unavailable".into(),
+                                ));
+                            }
                         }
                     }
-                    _ => {
-                        return WorkResult::Command(Ok(CommandExecution::Retry(
-                            "Pre-build PR observation unavailable".into(),
-                        )))
+                    let outcome = session
+                        .execute_dispatch(
+                            auth,
+                            command,
+                            work.seq,
+                            coordinator.session_mut(),
+                            work.recovery,
+                            checkpoint,
+                        )
+                        .await;
+                    match outcome {
+                        Ok(outcome) => Ok(outcome),
+                        Err(QueueError::GitHub(_)) => Ok(CommandExecution::Retry(
+                            "GitHub command could not be verified".into(),
+                        )),
+                        Err(_) if matches!(command.action, Action::MergePullRequest { .. }) => Ok(
+                            CommandExecution::Retry("merge could not be verified".into()),
+                        ),
+                        Err(_) => Err("invalid command state".into()),
                     }
-                }
-            }
-            let outcome = session
-                .execute_guarded(
-                    auth,
-                    command,
-                    work.seq,
-                    coordinator.session_mut(),
-                    work.recovery,
-                    checkpoint,
-                )
-                .await;
-            WorkResult::Command(match outcome {
-                Ok(outcome) => Ok(outcome),
-                Err(QueueError::GitHub(_)) => Ok(CommandExecution::Retry(
-                    "GitHub command could not be verified".into(),
-                )),
-                Err(_) if matches!(command.action, Action::MergePullRequest { .. }) => Ok(
-                    CommandExecution::Retry("merge could not be verified".into()),
-                ),
-                Err(_) => Err("invalid command state".into()),
-            })
-        }
+                })
+                .await,
+        ),
         WorkOp::ObservePullRequest { number } => WorkResult::PullRequest(
             match session
                 .observe_pull_request(auth, *number, work.seq, HeadActor::Unknown)

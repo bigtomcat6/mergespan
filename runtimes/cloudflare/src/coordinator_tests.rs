@@ -381,13 +381,14 @@ fn persisted_pr_hints_preempt_before_but_not_after_squash_handoff() {
 #[test]
 fn persisted_candidate_hint_fences_both_checkpoints_and_revocation_precedes_urgent_work() {
     let mut queue = coordinator();
-    let (_, merge) = create_and_reach_merge(&mut queue, 200);
+    let (work, merge) = create_and_reach_merge(&mut queue, 200);
     let Action::MergePullRequest {
         branch,
         head_sha,
         base_sha,
         candidate_sha,
         candidate_tree_sha,
+        ..
     } = &merge.action
     else {
         unreachable!()
@@ -404,6 +405,7 @@ fn persisted_candidate_hint_fences_both_checkpoints_and_revocation_precedes_urge
             candidate_tree_sha: candidate_tree_sha.clone(),
             accepted_sha: None,
             gate_may_be_green: false,
+            deadline_skipped_put: false,
         },
     );
     let candidate_signal = || Signal::Checks(candidate_sha.clone());
@@ -412,17 +414,80 @@ fn persisted_candidate_hint_fences_both_checkpoints_and_revocation_precedes_urge
     )
     .unwrap();
     assert_eq!(pending.len(), 1);
-    assert!(!queue.checkpoint_squash(merge.id, SquashCheckpoint::Gate, &pending));
-    assert!(queue.checkpoint_squash(
-        merge.id,
-        SquashCheckpoint::Gate,
-        &BTreeSet::from([Signal::Checks(head_sha.clone())])
-    ));
-    assert!(!queue.checkpoint_squash(merge.id, SquashCheckpoint::Handoff, &pending));
+    let context = queue.session().clone();
     assert!(!queue.checkpoint_squash(
         merge.id,
+        work.seq,
+        SquashCheckpoint::Gate,
+        &pending,
+        &context
+    ));
+    assert!(queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Gate,
+        &BTreeSet::from([Signal::Checks(head_sha.clone())]),
+        &context,
+    ));
+    assert!(!queue.checkpoint_squash(
+        merge.id,
+        work.seq,
         SquashCheckpoint::Handoff,
-        &BTreeSet::from([Signal::Pull(2)])
+        &pending,
+        &context
+    ));
+    assert!(!queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Handoff,
+        &BTreeSet::from([Signal::Pull(2)]),
+        &context,
+    ));
+
+    // Ingress vetoes a PUT, but not its result. An earlier work cursor cannot
+    // record evidence, and only the current command's exact proof is copied.
+    let mut sent = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    assert!(sent.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Handoff,
+        &BTreeSet::new(),
+        &context
+    ));
+    let mut response = sent.session().clone();
+    response.record_squash_refusal(&merge, "Required status check is expected".into());
+    assert!(!sent.checkpoint_squash(
+        merge.id,
+        work.seq - 1,
+        SquashCheckpoint::Refused,
+        &pending,
+        &response
+    ));
+    assert!(!sent.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Refused,
+        &pending,
+        &context
+    ));
+    assert!(sent.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Refused,
+        &pending,
+        &response
+    ));
+    let mut sent = Coordinator::decode(&sent.encode().unwrap()).unwrap();
+    assert_eq!(sent.session().squash_refusals, response.squash_refusals);
+    let (replay, command) = next_command(&mut sent, 201);
+    assert_eq!(command, merge);
+    assert!(replay.recovery);
+    assert!(!sent.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Refused,
+        &pending,
+        &response
     ));
 
     let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
@@ -466,6 +531,264 @@ fn persisted_candidate_hint_fences_both_checkpoints_and_revocation_precedes_urge
         queue.state.core.active.as_ref().unwrap().phase,
         mergespan_core::CandidatePhase::Validating
     ));
+}
+
+fn record_merge_intent(queue: &mut Coordinator, merge: &Command) {
+    let Action::MergePullRequest {
+        branch,
+        head_sha,
+        base_sha,
+        candidate_sha,
+        candidate_tree_sha,
+        ..
+    } = &merge.action
+    else {
+        unreachable!()
+    };
+    queue.session_mut().merges.insert(
+        merge.id,
+        crate::queue_api::MergeIntent {
+            pr: merge.pr,
+            generation: merge.generation,
+            branch: branch.clone(),
+            head_sha: head_sha.clone(),
+            base_sha: base_sha.clone(),
+            candidate_sha: candidate_sha.clone(),
+            candidate_tree_sha: candidate_tree_sha.clone(),
+            accepted_sha: None,
+            gate_may_be_green: false,
+            deadline_skipped_put: false,
+        },
+    );
+}
+
+#[test]
+fn deadline_skipped_put_checkpoint_survives_restart_without_reopening_handoff() {
+    let mut queue = coordinator();
+    let (work, merge) = create_and_reach_merge(&mut queue, 200);
+    record_merge_intent(&mut queue, &merge);
+    let gate = queue.session().clone();
+    assert!(queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Gate,
+        &BTreeSet::new(),
+        &gate,
+    ));
+    let handoff = queue.session().clone();
+    assert!(queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Handoff,
+        &BTreeSet::new(),
+        &handoff,
+    ));
+    assert!(matches!(
+        queue.state.core.active.as_ref().unwrap().phase,
+        mergespan_core::CandidatePhase::Merging { command_id } if command_id == merge.id
+    ));
+    assert_eq!(queue.state.outbox[&merge.id].phase, OutboxPhase::Sending);
+
+    let mut skipped = queue.session().clone();
+    skipped
+        .merges
+        .get_mut(&merge.id)
+        .unwrap()
+        .deadline_skipped_put = true;
+    let pending = BTreeSet::from([Signal::Pull(2)]);
+    assert!(
+        !queue.checkpoint_squash(
+            merge.id,
+            work.seq - 1,
+            SquashCheckpoint::DeadlineSkippedPut,
+            &pending,
+            &skipped,
+        ),
+        "stale work cannot record a skipped PUT"
+    );
+    assert!(
+        !queue.checkpoint_squash(
+            merge.id,
+            work.seq,
+            SquashCheckpoint::DeadlineSkippedPut,
+            &pending,
+            &handoff,
+        ),
+        "the caller must prove this exact attempt skipped its PUT"
+    );
+    assert!(
+        queue.checkpoint_squash(
+            merge.id,
+            work.seq,
+            SquashCheckpoint::DeadlineSkippedPut,
+            &pending,
+            &skipped,
+        ),
+        "ingress may veto writes, not already-known results"
+    );
+    assert!(queue.session().merges[&merge.id].gate_may_be_green);
+    assert!(queue.session().merges[&merge.id].deadline_skipped_put);
+
+    let mut restored = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    assert!(restored.session().merges[&merge.id].gate_may_be_green);
+    assert!(restored.session().merges[&merge.id].deadline_skipped_put);
+    let (replay, command) = next_command(&mut restored, 201);
+    assert_eq!(command, merge);
+    assert!(
+        replay.recovery,
+        "a persisted skipped PUT resumes through read-back only"
+    );
+    assert!(
+        !restored.checkpoint_squash(
+            merge.id,
+            work.seq,
+            SquashCheckpoint::DeadlineSkippedPut,
+            &pending,
+            &skipped,
+        ),
+        "the recovered attempt cannot re-record the old handoff"
+    );
+}
+
+#[test]
+fn skipped_put_read_back_is_capped_after_gate_revocation() {
+    for handed_off in [false, true] {
+        let mut queue = coordinator();
+        let (work, merge) = create_and_reach_merge(&mut queue, 200);
+        record_merge_intent(&mut queue, &merge);
+        let context = queue.session().clone();
+        let pending = BTreeSet::new();
+        assert!(queue.checkpoint_squash(
+            merge.id,
+            work.seq,
+            SquashCheckpoint::Gate,
+            &pending,
+            &context
+        ));
+        if handed_off {
+            assert!(queue.checkpoint_squash(
+                merge.id,
+                work.seq,
+                SquashCheckpoint::Handoff,
+                &pending,
+                &context
+            ));
+        }
+        let mut skipped = queue.session().clone();
+        skipped
+            .merges
+            .get_mut(&merge.id)
+            .unwrap()
+            .deadline_skipped_put = true;
+        assert!(queue.checkpoint_squash(
+            merge.id,
+            work.seq,
+            SquashCheckpoint::DeadlineSkippedPut,
+            &pending,
+            &skipped
+        ));
+        queue.state.outbox.get_mut(&merge.id).unwrap().attempts = MAX_ATTEMPTS;
+
+        let retry =
+            |message: &str| WorkResult::Command(Ok(CommandExecution::Retry(message.into())));
+        let now = 200 + queue.state.config.timeout_ms();
+        queue.on_webhook_hint(now, WebhookHint::PullRequest { number: 2 });
+        queue
+            .apply_work(now, work.key, retry("revocation unavailable"))
+            .unwrap();
+        assert!(
+            !queue.is_blocked(),
+            "the possible green must still be revoked"
+        );
+
+        let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+        let retry_at = now + backoff_ms(MAX_ATTEMPTS);
+        let (work, command) = next_command(&mut queue, retry_at);
+        assert_eq!(
+            command.id, merge.id,
+            "no timer or hints can discard skip reconciliation"
+        );
+        queue
+            .session_mut()
+            .merges
+            .get_mut(&merge.id)
+            .unwrap()
+            .gate_may_be_green = false;
+        queue
+            .apply_work(
+                retry_at,
+                work.key,
+                retry("Squash commit could not be read back"),
+            )
+            .unwrap();
+        assert!(queue.is_blocked());
+        assert_eq!(
+            queue.state.core.pull_requests[&merge.pr].state,
+            PrState::Open
+        );
+        assert!(queue.state.core.pending_cleanup.is_empty());
+        assert!(queue.next_alarm_at_ms(retry_at).is_none());
+    }
+}
+
+#[test]
+fn legacy_known_refusal_recovers_at_original_validation_deadline() {
+    let mut queue = coordinator();
+    let (_, merge) = create_and_reach_merge(&mut queue, 200);
+    record_merge_intent(&mut queue, &merge);
+    assert!(queue.mark_squash_sent(merge.id));
+    queue
+        .session_mut()
+        .record_squash_refusal(&merge, "Required check is pending".into());
+
+    let deadline = 200 + queue.state.config.timeout_ms();
+    let mut legacy = serde_json::to_value(queue.state()).unwrap();
+    let kind = &mut legacy["outbox"][merge.id.to_string()]["command"]["action"];
+    assert!(kind
+        .as_object_mut()
+        .unwrap()
+        .remove("validation_deadline_at_ms")
+        .is_some());
+    let mut mismatched = legacy.clone();
+    mismatched["core"]["active"]["candidate_tree_sha"] = "another-tree".into();
+    let mut queue = Coordinator::decode(&legacy.to_string()).unwrap();
+    let mut mismatched = Coordinator::decode(&mismatched.to_string()).unwrap();
+    let (_, stale) = next_command(&mut mismatched, deadline - 100);
+    assert!(matches!(
+        stale.action,
+        Action::MergePullRequest {
+            validation_deadline_at_ms: None,
+            ..
+        }
+    ));
+
+    let entry = queue.state.outbox.get_mut(&merge.id).unwrap();
+    entry.attempts = MAX_ATTEMPTS - 1;
+    let (retry, command) = next_command(&mut queue, deadline - 100);
+    assert!(retry.recovery);
+    assert_eq!(
+        command, merge,
+        "execution must inherit the exact absolute deadline"
+    );
+    for applied_at in [deadline - 100, deadline] {
+        let mut replay = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+        replay
+            .apply_work(
+                applied_at,
+                retry.key,
+                WorkResult::Command(Ok(CommandExecution::Retry("PR unavailable".into()))),
+            )
+            .unwrap();
+        assert!(
+            !replay.is_blocked(),
+            "known refusal may read back to its original deadline"
+        );
+        assert_eq!(replay.state.outbox[&merge.id].next_attempt_at_ms, deadline);
+        let mut restored = Coordinator::decode(&replay.encode().unwrap()).unwrap();
+        let (retry, command) = next_command(&mut restored, deadline);
+        assert!(retry.recovery);
+        assert_eq!(command, merge);
+    }
 }
 
 #[test]

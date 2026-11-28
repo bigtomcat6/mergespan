@@ -2,14 +2,15 @@
 //! Runtime-facing GitHub adapter for the pure MergeSpan queue.
 //!
 //! This module performs every GitHub read and mutation requested by
-//! [`mergespan_core::Action`]. It owns no storage, clock, SQL or Durable Object
-//! handle. The caller (the Durable Object runner) must:
+//! [`mergespan_core::Action`]. It owns no storage, SQL or Durable Object
+//! handle. It reads the runtime clock only to enforce the action's absolute
+//! validation deadline. The caller (the Durable Object runner) must:
 //!
 //! 1. persist the core [`mergespan_core::Command`] and the [`SessionContext`]
 //!    together, before any mutation is attempted;
 //! 2. call [`QueueSession::record_intent`] and persist the context again
-//!    before execution, and checkpoint both the gate and squash handoff before
-//!    their respective callbacks return true;
+//!    before execution, then checkpoint the gate, squash handoff and any
+//!    definitive result before proceeding past their respective callbacks;
 //! 3. persist the context again after `execute` returns, even on error,
 //!    before acknowledging or retrying the command;
 //! 4. treat [`CommandExecution::Blocked`] as a fail-closed pause: keep the
@@ -25,7 +26,9 @@
 //!   ref;
 //! - the exact squash request, so a lost merge response is resolved from the
 //!   authoritative pull request instead of being retried blindly;
-//! - check-run IDs already reconciled for deterministic external IDs.
+//! - check-run IDs already reconciled for deterministic external IDs;
+//! - the latest definitive squash refusal and the exact command it belongs to,
+//!   so a later ambiguous handoff can never reuse it as permission to PUT.
 //!
 //! Only [`mergespan_github::api::ApiRequest`] constructors are used for HTTP;
 //! every request is fixed to `https://api.github.com`.
@@ -33,19 +36,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::coordinator::SYNTHETIC_COMMAND_ID_BASE;
 use mergespan_core::{
     candidate_branch, Action, CheckConclusion as CoreConclusion, CheckObservation, CheckSource,
     CheckState, CheckStatus as CoreCheckStatus, ChecksObservation, Command, CommandId,
     CommandOutcome, Config, ConfigError, Event, FailureKind, Generation, HeadActor,
     MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Seq, Sha, CHECK_NAME,
 };
-use mergespan_github::api::{ApiRequest, GitHubApi, Transport};
+use mergespan_github::api::{
+    ApiRequest, GitHubApi, Transport, TransportRequest, TransportResponse,
+};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::{
     evaluate_required_checks, plan_check_run_upsert, RequiredCheckState,
 };
 use mergespan_github::endpoints;
-use mergespan_github::error::Error as GitHubError;
+use mergespan_github::error::{Error as GitHubError, SignerError, TransportError};
 use mergespan_github::model::{
     Branch, CheckConclusion as GitHubConclusion, CheckRun, CheckRunIdentity, CheckRunOutput,
     CheckRunUpsert, CheckStatus as GitHubCheckStatus, CreateCheckRun, GitCommit, GitRef,
@@ -186,6 +192,9 @@ pub struct MergeIntent {
     /// the marker, so treat their prepared squash as possibly green.
     #[serde(default = "legacy_gate_may_be_green")]
     pub gate_may_be_green: bool,
+    /// The deadline elapsed during this command's handoff, before its PUT.
+    #[serde(default)]
+    pub deadline_skipped_put: bool,
 }
 
 fn legacy_gate_may_be_green() -> bool {
@@ -197,6 +206,8 @@ fn legacy_gate_may_be_green() -> bool {
 pub enum SquashCheckpoint {
     Gate,
     Handoff,
+    Refused,
+    DeadlineSkippedPut,
 }
 
 impl MergeIntent {
@@ -221,6 +232,24 @@ impl MergeIntent {
     }
 }
 
+/// Per-generation history of a squash the API definitively refused without
+/// merging. `command_id` binds the "refusal is proven, not ambiguous" proof to
+/// the exact handoff that produced it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SquashRefusal {
+    /// Number of HTTP 405/422 squash refusals recorded for this generation.
+    /// Diagnostic; the absolute validation window, not this count, bounds
+    /// retries.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Latest sanitized GitHub message.
+    #[serde(default)]
+    pub message: String,
+    /// Command that received the latest definitive refusal, when known.
+    #[serde(default)]
+    pub command_id: Option<CommandId>,
+}
+
 /// Small serializable state the Durable Object must persist with the core
 /// command. No GitHub response body or credential belongs here.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -234,6 +263,11 @@ pub struct SessionContext {
     /// Check-run IDs keyed by deterministic external ID.
     #[serde(default)]
     pub check_runs: BTreeMap<String, u64>,
+    /// Definitive squash refusals keyed by `"<pr>:<generation>"`. This spans
+    /// rebuilt merge commands so the saved detail survives revalidation and
+    /// runtime restarts.
+    #[serde(default)]
+    pub squash_refusals: BTreeMap<String, SquashRefusal>,
 }
 
 /// Repository, configuration and exact base commit loaded for one queue.
@@ -478,6 +512,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 base_sha,
                 candidate_sha,
                 candidate_tree_sha,
+                validation_deadline_at_ms: _,
             } => {
                 ensure_candidate_branch(command.pr, branch)?;
                 ensure_commit_sha(head_sha, "merge head sha")?;
@@ -516,6 +551,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                                 candidate_tree_sha: candidate_tree_sha.clone(),
                                 accepted_sha: None,
                                 gate_may_be_green: false,
+                                deadline_skipped_put: false,
                             },
                         );
                     }
@@ -613,6 +649,54 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         recovery: bool,
         checkpoint: impl AsyncFnMut(SquashCheckpoint, &SessionContext) -> bool,
     ) -> Result<CommandExecution, QueueError> {
+        self.log_command(auth, command, seq, async |session| {
+            session
+                .execute_dispatch(auth, command, seq, context, recovery, checkpoint)
+                .await
+        })
+        .await
+    }
+
+    pub(crate) async fn log_command<E: fmt::Display>(
+        &self,
+        auth: &Auth,
+        command: &Command,
+        seq: Seq,
+        run: impl AsyncFnOnce(
+            &QueueSession<ObservedTransport<'_, T>, ForwardSigner<'_, S>>,
+        ) -> Result<CommandExecution, E>,
+    ) -> Result<CommandExecution, E> {
+        let http = std::cell::RefCell::new(CommandHttp::default());
+        let secret = auth.bearer();
+        let session = QueueSession {
+            api: GitHubApi::new(
+                ObservedTransport {
+                    inner: self.api.transport(),
+                    http: &http,
+                    command,
+                    seq,
+                    secret,
+                },
+                ForwardSigner(self.api.signer()),
+            ),
+            repo: self.repo.clone(),
+            app_id: self.app_id,
+            config: self.config.clone(),
+        };
+        let result = run(&session).await;
+        emit_command_result(command, &result, secret, seq, http.into_inner());
+        result
+    }
+
+    pub(crate) async fn execute_dispatch(
+        &self,
+        auth: &Auth,
+        command: &Command,
+        seq: Seq,
+        context: &mut SessionContext,
+        recovery: bool,
+        checkpoint: impl AsyncFnMut(SquashCheckpoint, &SessionContext) -> bool,
+    ) -> Result<CommandExecution, QueueError> {
         match &command.action {
             Action::CreateCandidate {
                 branch,
@@ -653,6 +737,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 base_sha,
                 candidate_sha,
                 candidate_tree_sha,
+                validation_deadline_at_ms,
             } => {
                 self.merge_pull_request(
                     auth,
@@ -662,6 +747,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     base_sha,
                     candidate_sha,
                     candidate_tree_sha,
+                    *validation_deadline_at_ms,
                     context,
                     recovery,
                     checkpoint,
@@ -902,17 +988,28 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                         }
                     }
                 }
-                Err(error) if error.is_conflict() || error.status() == Some(422) => {
+                Err(error) if error.is_conflict() => {
                     return Ok(settle_failed(
                         FailureKind::MergeConflict,
-                        format!("candidate merge conflicted: {error}"),
+                        format!(
+                            "candidate merge conflicted (HTTP {}): {}",
+                            error.status().unwrap_or(0),
+                            github_detail(&error, auth.bearer())
+                        ),
                     ));
                 }
                 Err(error) if is_transient(&error) => {
                     return Ok(CommandExecution::Retry(error.to_string()));
                 }
                 Err(error) => {
-                    return Ok(settle_failed(FailureKind::Other, error.to_string()));
+                    return Ok(settle_failed(
+                        FailureKind::Other,
+                        format!(
+                            "candidate merge failed (HTTP {}): {}",
+                            error.status().unwrap_or(0),
+                            github_detail(&error, auth.bearer())
+                        ),
+                    ));
                 }
             }
         }
@@ -1200,6 +1297,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         base_sha: &str,
         candidate_sha: &str,
         candidate_tree_sha: &str,
+        validation_deadline_at_ms: Option<u64>,
         context: &mut SessionContext,
         recovery: bool,
         mut checkpoint: impl AsyncFnMut(SquashCheckpoint, &SessionContext) -> bool,
@@ -1221,7 +1319,23 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 "merge command does not match the persisted merge intent".into(),
             ));
         }
-        if !recovery && intent.gate_may_be_green {
+        let key = refusal_key(command.pr, command.generation);
+        let expired = || {
+            validation_deadline_at_ms
+                .is_some_and(|deadline| now_ms().is_none_or(|now| now >= deadline))
+        };
+        let known_refusal = context
+            .squash_refusals
+            .get(&key)
+            .filter(|refusal| refusal.command_id == Some(command.id))
+            .cloned();
+        if intent.deadline_skipped_put {
+            let outcome = deadline_outcome(context.squash_refusals.get(&key));
+            return self
+                .finish_skipped_put(auth, command, &intent, context, outcome)
+                .await;
+        }
+        if !recovery && intent.gate_may_be_green && known_refusal.is_none() {
             return self
                 .revoke_merge_gate(
                     auth,
@@ -1245,6 +1359,13 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             return Ok(CommandExecution::Blocked(
                 "merge command does not match the persisted branch intent".into(),
             ));
+        }
+
+        if let Some(refusal) = known_refusal {
+            // An older refusal is diagnostic only, never proof about this PUT.
+            return self
+                .classify_squash_refusal(auth, command, &intent, &refusal.message, context, expired)
+                .await;
         }
 
         let pull = fetch_pull_request(&self.api, &self.repo, command.pr, auth).await;
@@ -1280,6 +1401,11 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         if intent.accepted_sha.is_some() {
             return Ok(CommandExecution::Retry(
                 "GitHub acknowledged the merge but the pull request is not merged yet".into(),
+            ));
+        }
+        if validation_deadline_at_ms.is_none() {
+            return Ok(CommandExecution::Blocked(
+                "Cannot authorize a squash without a validation deadline".into(),
             ));
         }
 
@@ -1435,16 +1561,41 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 )
                 .await;
         }
+        // The absolute validation window is owned by the core. Never start a
+        // squash after it; a definitive earlier refusal keeps its saved
+        // sanitized message for the final failure.
         let body = MergePullRequest::squash(head_sha)?;
-        if !checkpoint(SquashCheckpoint::Handoff, context).await {
+        let expired_before_handoff = expired();
+        if !expired_before_handoff {
+            if !checkpoint(SquashCheckpoint::Handoff, context).await {
+                return self
+                    .revoke_merge_gate(
+                        auth,
+                        command,
+                        head_sha,
+                        context,
+                        CommandExecution::Settle(CommandOutcome::RevalidateChecks),
+                    )
+                    .await;
+            }
+            if let Some(refusal) = context.squash_refusals.get_mut(&key) {
+                refusal.command_id = None;
+            }
+        }
+        if expired_before_handoff || expired() {
+            context
+                .merges
+                .get_mut(&command.id)
+                .unwrap()
+                .deadline_skipped_put = true;
+            if !checkpoint(SquashCheckpoint::DeadlineSkippedPut, context).await {
+                return self
+                    .revoke_merge_gate(auth, command, head_sha, context, squash_checkpoint_retry())
+                    .await;
+            }
+            let outcome = deadline_outcome(context.squash_refusals.get(&key));
             return self
-                .revoke_merge_gate(
-                    auth,
-                    command,
-                    head_sha,
-                    context,
-                    CommandExecution::Settle(CommandOutcome::RevalidateChecks),
-                )
+                .finish_skipped_put(auth, command, &intent, context, outcome)
                 .await;
         }
         match self
@@ -1484,8 +1635,28 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 )
                 .await
             }
+            Err(error) if is_squash_refusal(&error) => {
+                let detail = github_detail(&error, auth.bearer());
+                context.record_squash_refusal(command, detail.clone());
+                if !checkpoint(SquashCheckpoint::Refused, context).await {
+                    return self
+                        .revoke_merge_gate(
+                            auth,
+                            command,
+                            head_sha,
+                            context,
+                            squash_checkpoint_retry(),
+                        )
+                        .await;
+                }
+                self.classify_squash_refusal(auth, command, &intent, &detail, context, expired)
+                    .await
+            }
             Err(error) => {
-                let outcome = if is_transient(&error) {
+                let outcome = if is_transient(&error)
+                    || error.status() == Some(408)
+                    || matches!(error, GitHubError::MergeNotPerformed(_))
+                {
                     CommandExecution::Retry("Squash outcome unknown; reading back".into())
                 } else {
                     settle_failed(merge_failure_kind(&error), error.to_string())
@@ -1494,6 +1665,135 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     .await
             }
         }
+    }
+
+    async fn finish_skipped_put(
+        &self,
+        auth: &Auth,
+        command: &Command,
+        intent: &MergeIntent,
+        context: &mut SessionContext,
+        outcome: CommandExecution,
+    ) -> Result<CommandExecution, QueueError> {
+        if context.merges[&command.id].gate_may_be_green {
+            if let Err(retry) = self
+                .revoke_gate_first(auth, command, &intent.head_sha, context)
+                .await
+            {
+                return Ok(retry);
+            }
+        }
+        match fetch_pull_request(&self.api, &self.repo, command.pr, auth).await {
+            Ok(pull) if pull.number == command.pr && pull.merged => {
+                // The gate is already revoked. Only verify the observed merge.
+                Ok(self
+                    .read_squash(auth, command, intent, &pull, context)
+                    .await
+                    .0)
+            }
+            Ok(pull) if pull.number != command.pr => Ok(CommandExecution::Blocked(
+                "GitHub returned a different PR after skipping the squash".into(),
+            )),
+            Ok(_) => Ok(outcome),
+            // A failed read cannot rule out a merge by another actor, including
+            // one observed but not yet verified on a previous read-back.
+            Err(_) => Ok(CommandExecution::Retry(
+                "Pull request could not be read back after skipping the squash".into(),
+            )),
+        }
+    }
+
+    async fn refusal_base_and_candidate_current(
+        &self,
+        intent: &MergeIntent,
+        auth: &Auth,
+    ) -> Result<bool, QueueError> {
+        let base = fetch_branch_head(&self.api, &self.repo, &self.config.base, auth).await?;
+        if base.as_deref() != Some(intent.base_sha.as_str()) {
+            return Ok(false);
+        }
+        let candidate = fetch_branch_head(&self.api, &self.repo, &intent.branch, auth).await?;
+        Ok(candidate.as_deref() == Some(intent.candidate_sha.as_str()))
+    }
+
+    /// Classify a definitive 405/422 after revoking authorization, both on the
+    /// initial response and when recovering the same command from a snapshot.
+    async fn classify_squash_refusal(
+        &self,
+        auth: &Auth,
+        command: &Command,
+        intent: &MergeIntent,
+        detail: &str,
+        context: &mut SessionContext,
+        expired: impl Fn() -> bool,
+    ) -> Result<CommandExecution, QueueError> {
+        if context.merges[&command.id].gate_may_be_green {
+            if let Err(outcome) = self
+                .revoke_gate_first(auth, command, &intent.head_sha, context)
+                .await
+            {
+                return Ok(outcome);
+            }
+        }
+        let incomplete = |message: &str| {
+            if expired() {
+                settle_failed(FailureKind::Other, format!("squash refused: {detail}"))
+            } else {
+                CommandExecution::Retry(message.into())
+            }
+        };
+        let pull = match fetch_pull_request(&self.api, &self.repo, command.pr, auth).await {
+            Ok(pull) if pull.number == command.pr => pull,
+            Ok(pull) => {
+                return Ok(CommandExecution::Blocked(format!(
+                    "GitHub returned PR #{} for the requested PR #{} after a squash refusal",
+                    pull.number, command.pr
+                )));
+            }
+            Err(_) => {
+                return Ok(incomplete(
+                    "Could not read back the pull request after squash refusal",
+                ));
+            }
+        };
+        if pull.merged {
+            return self
+                .settle_squash(auth, command, intent, &pull, context)
+                .await;
+        }
+        if let Err((kind, message)) =
+            self.validate_merge_pull(&pull, &intent.branch, &intent.head_sha, &intent.base_sha)
+        {
+            return Ok(settle_failed(
+                kind,
+                format!("squash refused: {detail}; {message}"),
+            ));
+        }
+        let current = self.refusal_base_and_candidate_current(intent, auth).await;
+        match current {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(settle_failed(
+                    FailureKind::Stale,
+                    format!("squash refused: {detail}; base or candidate moved"),
+                ));
+            }
+            Err(_) => {
+                return Ok(incomplete(
+                    "Could not verify base and candidate after squash refusal",
+                ));
+            }
+        }
+        if pull.mergeable == Some(false) {
+            return Ok(settle_failed(
+                FailureKind::MergeConflict,
+                format!("GitHub refused the squash; the pull request is not mergeable (mergeable=false): {detail}"),
+            ));
+        }
+        Ok(CommandExecution::Settle(CommandOutcome::SquashRefused {
+            message: format!("squash refused: {detail}"),
+            unmerged_confirmed: true,
+        }))
     }
 
     async fn settle_squash(
@@ -1585,6 +1885,24 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         context: &mut SessionContext,
         outcome: CommandExecution,
     ) -> Result<CommandExecution, QueueError> {
+        match self
+            .revoke_gate_first(auth, command, head_sha, context)
+            .await
+        {
+            Ok(()) => Ok(outcome),
+            Err(failure) => Ok(failure),
+        }
+    }
+
+    /// Publish the revoked authorization before any follow-up read or retry.
+    /// On success the persisted intent can no longer claim a possible green.
+    async fn revoke_gate_first(
+        &self,
+        auth: &Auth,
+        command: &Command,
+        head_sha: &str,
+        context: &mut SessionContext,
+    ) -> Result<(), CommandExecution> {
         let gate = self
             .publish_check(
                 auth,
@@ -1604,9 +1922,9 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             if let Some(intent) = context.merges.get_mut(&command.id) {
                 intent.gate_may_be_green = false;
             }
-            Ok(outcome)
+            Ok(())
         } else {
-            Ok(CommandExecution::Retry(
+            Err(CommandExecution::Retry(
                 "Could not confirm that the merge gate was revoked".into(),
             ))
         }
@@ -1805,6 +2123,8 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         context
             .merges
             .retain(|_, intent| intent.pr != command.pr || intent.generation != command.generation);
+        let refusal = refusal_key(command.pr, command.generation);
+        context.squash_refusals.remove(&refusal);
         Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned))
     }
 
@@ -2131,6 +2451,461 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
     }
 }
 
+/// Key for the per-generation refusal budget.
+pub(crate) fn refusal_key(pr: PrNumber, generation: Generation) -> String {
+    format!("{pr}:{generation}")
+}
+
+impl SessionContext {
+    pub(crate) fn record_squash_refusal(&mut self, command: &Command, message: String) {
+        let key = refusal_key(command.pr, command.generation);
+        let prefix = format!("{}:", command.pr);
+        self.squash_refusals
+            .retain(|existing, _| existing == &key || !existing.starts_with(&prefix));
+        let refusal = self.squash_refusals.entry(key).or_insert(SquashRefusal {
+            attempts: 0,
+            message: String::new(),
+            command_id: None,
+        });
+        if refusal.command_id != Some(command.id) {
+            refusal.attempts = refusal.attempts.saturating_add(1);
+        }
+        refusal.message = message;
+        refusal.command_id = Some(command.id);
+    }
+}
+
+fn squash_checkpoint_retry() -> CommandExecution {
+    CommandExecution::Retry("Could not checkpoint the squash result".into())
+}
+
+fn deadline_outcome(refusal: Option<&SquashRefusal>) -> CommandExecution {
+    match refusal {
+        Some(refusal) => settle_failed(
+            FailureKind::Other,
+            format!("squash refused: {}", refusal.message),
+        ),
+        None => CommandExecution::Settle(CommandOutcome::RevalidateChecks),
+    }
+}
+
+/// A 405/422 from the squash PUT needs a fresh read before classification.
+fn is_squash_refusal(error: &GitHubError) -> bool {
+    matches!(error.status(), Some(405 | 422))
+}
+
+/// GitHub's message, stripped of markdown and credential-bearing URLs.
+fn github_detail(error: &GitHubError, secret: &str) -> String {
+    let message = match error {
+        GitHubError::Api(error) => error.message.clone(),
+        other => other.to_string(),
+    };
+    let sanitized = sanitize_detail_with_secret(&message, Some(secret));
+    if sanitized.is_empty() {
+        match error.status() {
+            Some(status) => format!("GitHub returned HTTP {status}"),
+            None => "GitHub request failed".to_owned(),
+        }
+    } else {
+        sanitized
+    }
+}
+
+const MAX_LOG_DETAIL_CHARS: usize = 300;
+
+/// Conservative single-line text for check summaries, PR comments and logs.
+///
+/// Removes the exact active credential first, then control characters,
+/// markdown syntax, token-like words and URL userinfo or credential query
+/// parameters, and bounds the result.
+#[cfg(test)]
+fn sanitize_detail(input: &str) -> String {
+    sanitize_detail_with_secret(input, None)
+}
+
+fn sanitize_detail_with_secret(input: &str, secret: Option<&str>) -> String {
+    let mut input = input.to_owned();
+    if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
+        if input.contains(secret) {
+            input = input.replace(secret, "REDACTED-CREDENTIAL");
+        }
+    }
+    let input = input.as_str();
+    // Redact credentials and URLs on the raw word boundaries first: markdown
+    // stripping would otherwise split `ghs_...` or `access_token=...` into
+    // harmless-looking fragments.
+    let flattened = input
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let redacted = flattened
+        .split_whitespace()
+        .map(redact_word)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let normalized = redacted.replace(
+        [
+            '`', '*', '~', '[', ']', '(', ')', '<', '>', '#', '|', '\\', '@',
+        ],
+        " ",
+    );
+    // Markdown wrappers can hide a credential prefix on the first pass.
+    let output = normalized
+        .split_whitespace()
+        .map(redact_word)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some((end, _)) = output.char_indices().nth(MAX_LOG_DETAIL_CHARS) {
+        format!("{}...", output[..end].trim_end())
+    } else {
+        output
+    }
+}
+
+fn redact_word(word: &str) -> String {
+    let lower = word.to_ascii_lowercase();
+    if [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "bearer",
+        "basic",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || (word.starts_with("eyJ") && word.matches('.').count() >= 2)
+    {
+        return "REDACTED-CREDENTIAL".to_owned();
+    }
+    if let Some(index) = word.find("http://").or_else(|| word.find("https://")) {
+        if url_is_credential_bearing(&word[index..]) {
+            return "REDACTED-URL".to_owned();
+        }
+    }
+    if let Some((name, _)) = word.split_once('=') {
+        let name = name.trim_start_matches(['(', '[']);
+        if is_sensitive_query_name(name) {
+            return format!("{name}=REDACTED-VALUE");
+        }
+    }
+    word.to_owned()
+}
+
+fn url_is_credential_bearing(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return true;
+    }
+    let query = url.split_once('?').map(|(_, query)| query).unwrap_or("");
+    let fragment = url
+        .split_once('#')
+        .map(|(_, fragment)| fragment)
+        .unwrap_or("");
+    has_sensitive_pair(query) || has_sensitive_pair(fragment)
+}
+
+fn has_sensitive_pair(segment: &str) -> bool {
+    segment.split('&').any(|pair| {
+        let name = pair.split('=').next().unwrap_or("");
+        is_sensitive_query_name(name)
+    })
+}
+
+const SENSITIVE_QUERY_NAMES: &[&str] = &[
+    "token",
+    "access_token",
+    "authorization",
+    "jwt",
+    "signature",
+    "sig",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "private_token",
+    "client_secret",
+    "api_key",
+    "apikey",
+    concat!("pass", "word"),
+    "pwd",
+    "secret",
+    "code",
+];
+
+fn is_sensitive_query_name(name: &str) -> bool {
+    SENSITIVE_QUERY_NAMES
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(name))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HttpObservation {
+    status: u16,
+    request_id: Option<String>,
+}
+
+#[derive(Default)]
+struct CommandHttp {
+    latest: Option<HttpObservation>,
+    failure: Option<HttpObservation>,
+}
+
+/// Transport decorator that records non-2xx responses without touching request
+/// headers, bodies or credentials.
+pub(crate) struct ObservedTransport<'a, T> {
+    inner: &'a T,
+    http: &'a std::cell::RefCell<CommandHttp>,
+    command: &'a Command,
+    seq: Seq,
+    secret: &'a str,
+}
+
+impl<T: Transport> Transport for ObservedTransport<'_, T> {
+    async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
+        let response = self.inner.send(request).await?;
+        let observed = HttpObservation {
+            status: response.status,
+            request_id: safe_request_id(response.header("x-github-request-id"), self.secret),
+        };
+        let mut http = self.http.borrow_mut();
+        if !(200..=299).contains(&response.status) {
+            log_record(
+                "github_non_2xx",
+                self.command,
+                None,
+                Some(response.status),
+                &response_message(&response),
+                observed.request_id.as_deref(),
+                self.secret,
+                self.seq,
+            );
+            http.failure = Some(observed.clone());
+        }
+        http.latest = Some(observed);
+        Ok(response)
+    }
+}
+
+/// Borrowed signer so the observing HTTP decorator can reuse the session's
+/// signer without storing a second credential.
+pub(crate) struct ForwardSigner<'a, S>(&'a S);
+
+impl<S: Signer> Signer for ForwardSigner<'_, S> {
+    async fn sign_rs256(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
+        self.0.sign_rs256(message).await
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn now_ms() -> Option<u64> {
+    let value = js_sys::Date::now();
+    (0.0..=8_640_000_000_000_000.0)
+        .contains(&value)
+        .then_some(value as u64)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn now_ms() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(now) = tests::TEST_NOW_MS.get() {
+        return Some(now);
+    }
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    u64::try_from(millis).ok()
+}
+
+fn response_message(response: &TransportResponse) -> String {
+    if response.body.len() > 16 * 1024 {
+        return format!("GitHub returned HTTP {}", response.status);
+    }
+    #[derive(serde::Deserialize)]
+    struct Body {
+        #[serde(default)]
+        message: Option<String>,
+    }
+    serde_json::from_slice::<Body>(&response.body)
+        .ok()
+        .and_then(|body| body.message)
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or_else(|| format!("GitHub returned HTTP {}", response.status))
+}
+
+fn safe_request_id(value: Option<&str>, secret: &str) -> Option<String> {
+    value
+        .filter(|value| {
+            !value.is_empty()
+                && (secret.is_empty() || !value.contains(secret))
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'))
+                && redact_word(value) == *value
+        })
+        .map(str::to_owned)
+}
+
+fn emit_log(line: String) {
+    #[cfg(test)]
+    TEST_LOGS.with(|logs| logs.borrow_mut().push(line.clone()));
+    #[cfg(target_arch = "wasm32")]
+    worker::console_log!("{}", line);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = line;
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LOGS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn take_test_logs() -> Vec<String> {
+    TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
+}
+
+fn emit_command_result(
+    command: &Command,
+    result: &Result<CommandExecution, impl fmt::Display>,
+    secret: &str,
+    seq: Seq,
+    http: CommandHttp,
+) {
+    let (result_kind, outcome_kind, message) = match result {
+        Ok(CommandExecution::Settle(outcome)) => (
+            "settled",
+            Some(outcome_kind(outcome)),
+            outcome_message(outcome),
+        ),
+        Ok(CommandExecution::Event(event)) => ("event", Some(event_kind(event)), String::new()),
+        Ok(CommandExecution::Retry(message)) => ("retry", None, message.clone()),
+        Ok(CommandExecution::Blocked(message)) => ("blocked", None, message.clone()),
+        Err(error) => ("error", None, error.to_string()),
+    };
+    let failed = matches!(
+        result,
+        Ok(CommandExecution::Settle(CommandOutcome::Failed { .. }))
+            | Ok(CommandExecution::Settle(
+                CommandOutcome::SquashRefused { .. }
+            ))
+            | Ok(CommandExecution::Retry(_))
+            | Ok(CommandExecution::Blocked(_))
+            | Err(_)
+    );
+    let observed = if failed {
+        http.failure.or(http.latest)
+    } else {
+        http.latest
+    };
+    log_record(
+        "outbox_result",
+        command,
+        Some((result_kind, outcome_kind)),
+        observed.as_ref().map(|observation| observation.status),
+        &message,
+        observed
+            .as_ref()
+            .and_then(|observation| observation.request_id.as_deref()),
+        secret,
+        seq,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_record(
+    event: &str,
+    command: &Command,
+    result: Option<(&str, Option<&str>)>,
+    http_status: Option<u16>,
+    message: &str,
+    request_id: Option<&str>,
+    secret: &str,
+    seq: Seq,
+) {
+    let (result_kind, outcome_kind) = result.unwrap_or(("", None));
+    let synthetic = command.id >= SYNTHETIC_COMMAND_ID_BASE;
+    let event = if event == "outbox_result" && synthetic {
+        "poll_result"
+    } else {
+        event
+    };
+    let value = serde_json::json!({
+        "event": event,
+        "command_id": command.id,
+        "command_kind": command.action.kind(),
+        "synthetic": synthetic,
+        "seq": seq,
+        "pr": command.pr,
+        "generation": command.generation,
+        "result": result_kind,
+        "outcome": outcome_kind,
+        "http_status": http_status,
+        "message": sanitize_detail_with_secret(message, Some(secret)),
+        "x_github_request_id": request_id,
+    });
+    if let Ok(line) = serde_json::to_string(&value) {
+        emit_log(line);
+    }
+}
+
+fn outcome_kind(outcome: &CommandOutcome) -> &'static str {
+    match outcome {
+        CommandOutcome::CandidateCreated { .. } => "candidate_created",
+        CommandOutcome::CandidateCleaned => "candidate_cleaned",
+        CommandOutcome::PullRequestMerged { .. } => "pull_request_merged",
+        CommandOutcome::PostMergeMismatch { .. } => "post_merge_mismatch",
+        CommandOutcome::RevalidateChecks => "revalidate_checks",
+        CommandOutcome::SquashRefused { .. } => "squash_refused",
+        CommandOutcome::Completed => "completed",
+        CommandOutcome::Failed { .. } => "failed",
+    }
+}
+
+fn outcome_message(outcome: &CommandOutcome) -> String {
+    match outcome {
+        CommandOutcome::CandidateCreated { .. } => "candidate created".into(),
+        CommandOutcome::CandidateCleaned => "candidate cleaned".into(),
+        CommandOutcome::PullRequestMerged { merge_sha, .. } => {
+            format!("pull request merged as {merge_sha}")
+        }
+        CommandOutcome::PostMergeMismatch { message } => message.clone(),
+        CommandOutcome::RevalidateChecks => "revalidate checks".into(),
+        CommandOutcome::SquashRefused { message, .. } => message.clone(),
+        CommandOutcome::Completed => "completed".into(),
+        CommandOutcome::Failed { kind, message } => match kind {
+            FailureKind::MergeConflict => format!("conflict: {message}"),
+            FailureKind::Stale => format!("stale: {message}"),
+            FailureKind::Other => message.clone(),
+        },
+    }
+}
+
+fn event_kind(event: &Event) -> &'static str {
+    match event {
+        Event::PullRequestObserved(_) => "pull_request_observed",
+        Event::ChecksObserved(_) => "checks_observed",
+        Event::MergeReadinessObserved(_) => "merge_readiness_observed",
+        Event::CommandSettled(_) => "command_settled",
+        Event::Timer { .. } => "timer",
+        Event::ResumeQueue => "resume_queue",
+    }
+}
+
 /// Authoritative merge commit object placement. The core reconciles exactly
 /// the values returned here.
 fn merged_outcome(merge_sha: Sha, commit: &GitCommit) -> CommandOutcome {
@@ -2444,18 +3219,23 @@ fn is_transient(error: &GitHubError) -> bool {
 }
 
 fn merge_failure_kind(error: &GitHubError) -> FailureKind {
+    // A 409 means the guarded head/base changed, not that the tree conflicts.
+    // 405/422 squash refusals are classified from a fresh mergeability read in
+    // `classify_squash_refusal`; they must never become a conflict by status.
     if error.is_conflict() {
-        return FailureKind::Stale;
-    }
-    match error.status() {
-        Some(405 | 422) => FailureKind::MergeConflict,
-        _ => FailureKind::Other,
+        FailureKind::Stale
+    } else {
+        FailureKind::Other
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        pub(super) static TEST_NOW_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
     use mergespan_github::api::{Method, TransportRequest, TransportResponse};
     use mergespan_github::error::{SignerError, TransportError};
     use mergespan_github::model::GitShaRef;
@@ -2521,6 +3301,15 @@ mod tests {
         fail_revoke: std::cell::Cell<bool>,
         expect_revoke_first: std::cell::Cell<bool>,
         gate_writes: std::cell::RefCell<Vec<String>>,
+        refuse_puts: std::cell::Cell<u32>,
+        refuse_status: std::cell::Cell<u16>,
+        refuse_message: std::cell::Cell<&'static str>,
+        mergeable: Option<bool>,
+        refused: std::cell::Cell<bool>,
+        fail_pull_after_refusal: std::cell::Cell<u32>,
+        externally_merged: bool,
+        fail_next_pull: std::cell::Cell<bool>,
+        unreadable_merge_commit: bool,
     }
 
     impl Transport for MergeFixture {
@@ -2551,6 +3340,18 @@ mod tests {
             }
             let body = if request.method == Method::Put {
                 assert!(url.ends_with("/pulls/7/merge"));
+                if self.refuse_puts.get() > 0 {
+                    self.refuse_puts.set(self.refuse_puts.get() - 1);
+                    self.refused.set(true);
+                    return Ok(TransportResponse {
+                        status: self.refuse_status.get(),
+                        body: serde_json::to_vec(
+                            &serde_json::json!({"message": self.refuse_message.get()}),
+                        )
+                        .unwrap(),
+                        headers: vec![("x-github-request-id".into(), "req:refusal-1".into())],
+                    });
+                }
                 self.sent.set(self.sent.get() + 1);
                 if self.lose_response {
                     return Err(TransportError::new("response lost"));
@@ -2573,9 +3374,20 @@ mod tests {
                 }
                 serde_json::json!({"id": 99, "name": "mergespan", "status": "completed", "head_sha": b})
             } else if url.ends_with("/pulls/7") {
-                let base = self.merged_base.filter(|_| self.sent.get() > 0);
+                if self.fail_next_pull.replace(false) {
+                    return Err(TransportError::new("read lost"));
+                }
+                if self.refused.get() && self.fail_pull_after_refusal.get() > 0 {
+                    self.fail_pull_after_refusal
+                        .set(self.fail_pull_after_refusal.get() - 1);
+                    return Err(TransportError::new("read lost"));
+                }
+                let base = self
+                    .merged_base
+                    .filter(|_| self.externally_merged || self.sent.get() > 0);
                 serde_json::json!({"number": 7, "state": if base.is_some() { "closed" } else { "open" },
                     "merged": base.is_some(), "merge_commit_sha": base.map(|_| &merge),
+                    "mergeable": self.mergeable,
                     "labels": [{"name": "queue"}], "head": {"sha": b, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
                     "base": {"sha": a, "ref": base.unwrap_or("main"), "repo": {"id": 1, "full_name": "acme/demo"}}})
             } else if url.ends_with("/branches/main") {
@@ -2608,6 +3420,9 @@ mod tests {
             } else if url.ends_with(&c) {
                 serde_json::json!({"sha": c, "tree": {"sha": tree}, "parents": [{"sha": a}, {"sha": b}]})
             } else if url.ends_with(&merge) {
+                if self.unreadable_merge_commit {
+                    return Err(TransportError::new("commit read lost"));
+                }
                 serde_json::json!({"sha": merge, "tree": {"sha": tree}, "parents": [{"sha": a}]})
             } else {
                 panic!("unexpected request {url}");
@@ -2653,6 +3468,7 @@ mod tests {
                 base_sha: a.clone(),
                 candidate_sha: c.clone(),
                 candidate_tree_sha: tree.clone(),
+                validation_deadline_at_ms: Some(u64::MAX),
             },
         };
         let mut context = SessionContext::default();
@@ -2766,6 +3582,7 @@ mod tests {
             CommandExecution::Settle(CommandOutcome::RevalidateChecks)
         ));
         assert_eq!(transport.sent.get(), 0);
+        let _ = take_test_logs();
         let result = run_ready(session.execute_guarded(
             &auth,
             &command,
@@ -2779,6 +3596,16 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(result, CommandExecution::Retry(_)));
+        assert!(context.squash_refusals.is_empty());
+        let logs = take_test_logs();
+        assert_eq!(logs.len(), 1);
+        let log: serde_json::Value = serde_json::from_str(&logs[0]).unwrap();
+        assert_eq!(log["event"], "outbox_result");
+        assert_eq!(log["result"], "retry");
+        // No non-2xx record for the PUT: the adapter returned no response.
+        // The result can still carry metadata from another request in the work.
+        assert_ne!(log["http_status"], 405);
+        assert_ne!(log["http_status"], 422);
         for seq in 3..6 {
             let result = run_ready(session.execute_guarded(
                 &auth,
@@ -2940,6 +3767,7 @@ mod tests {
                 base_sha: a.clone(),
                 candidate_sha: c.clone(),
                 candidate_tree_sha: tree.clone(),
+                validation_deadline_at_ms: Some(u64::MAX),
             },
         };
         let mut context = SessionContext::default();
@@ -3099,6 +3927,977 @@ mod tests {
         assert!(ensure_commit_sha(&"a".repeat(40), "sha").is_ok());
         assert!(ensure_commit_sha(&"a".repeat(64), "sha").is_ok());
         assert!(ensure_commit_sha("main", "sha").is_err());
+    }
+
+    fn next_merge_command(
+        session: &QueueSession<MergeFixture, NeverSign>,
+        command: &Command,
+        context: &mut SessionContext,
+        id: CommandId,
+    ) -> Command {
+        let mut next = command.clone();
+        next.id = id;
+        session.record_intent(&next, context).unwrap();
+        next
+    }
+
+    fn set_merge_deadline(command: &mut Command, deadline: Option<u64>) {
+        let Action::MergePullRequest {
+            validation_deadline_at_ms,
+            ..
+        } = &mut command.action
+        else {
+            unreachable!()
+        };
+        *validation_deadline_at_ms = deadline;
+    }
+
+    #[test]
+    fn known_refusal_recovery_revokes_gate_then_classifies_conflict() {
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            refuse_puts: std::cell::Cell::new(1),
+            refuse_status: std::cell::Cell::new(405),
+            refuse_message: std::cell::Cell::new("Pull Request is not mergeable"),
+            mergeable: Some(false),
+            fail_revoke: std::cell::Cell::new(true),
+            ..Default::default()
+        });
+        let auth = Auth::installation_token("test-only");
+        let mut handoff_snapshot = context.clone();
+        let mut refused_snapshot = None;
+        let first = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |stage, context| {
+                if stage == SquashCheckpoint::Gate {
+                    handoff_snapshot
+                        .merges
+                        .get_mut(&command.id)
+                        .unwrap()
+                        .gate_may_be_green = true;
+                }
+                handoff_snapshot.check_runs.clone_from(&context.check_runs);
+                if context.squash_refusals.contains_key("7:2") {
+                    assert_eq!(*session.api.transport().gate_writes.borrow(), ["success"]);
+                    refused_snapshot = Some(serde_json::to_string(context).unwrap());
+                }
+                true
+            },
+        ))
+        .unwrap();
+        assert!(matches!(first, CommandExecution::Retry(_)));
+        let refusal = &context.squash_refusals[&refusal_key(7, 2)];
+        assert_eq!(refusal.attempts, 1);
+        assert_eq!(refusal.command_id, Some(command.id));
+        assert!(refusal.message.contains("Pull Request is not mergeable"));
+        assert!(context.merges[&command.id].gate_may_be_green);
+
+        // Simulate losing the whole slice after the response checkpoint.
+        let persisted = refused_snapshot.expect("proof must be checkpointed before revocation");
+        let mut context: SessionContext = serde_json::from_str(&persisted).unwrap();
+        let transport = session.api.transport();
+        transport.expect_revoke_first.set(true);
+        let resumed = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            2,
+            &mut context,
+            true,
+            async |_, _| panic!("known refusal must not hand off another PUT"),
+        ))
+        .unwrap();
+        assert!(matches!(
+            resumed,
+            CommandExecution::Settle(CommandOutcome::Failed { kind: FailureKind::MergeConflict, ref message })
+                if message.contains("mergeable=false") && message.contains("Pull Request is not mergeable")
+        ));
+        assert_eq!(
+            *transport.gate_writes.borrow(),
+            ["success", "failure", "failure"]
+        );
+        assert_eq!(transport.sent.get(), 0);
+
+        // A crash before the end-of-slice write leaves only Handoff, which
+        // can't prove a refused PUT even when the PR now reports a conflict.
+        let replayed = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            3,
+            &mut handoff_snapshot,
+            true,
+            async |_, _| panic!("handed-off PUT must not be repeated"),
+        ))
+        .unwrap();
+        assert!(
+            matches!(replayed, CommandExecution::Retry(ref message) if message.contains("only read-back"))
+        );
+        assert_eq!(transport.sent.get(), 0);
+    }
+
+    #[test]
+    fn squash_405_with_mergeable_true_or_unknown_revalidates_then_new_command_merges() {
+        for mergeable in [Some(true), None] {
+            let (session, command, mut context) = merge_fixture(MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                refuse_puts: std::cell::Cell::new(1),
+                refuse_status: std::cell::Cell::new(405),
+                refuse_message: std::cell::Cell::new("Required status check \"ci\" is expected."),
+                mergeable,
+                ..Default::default()
+            });
+            let auth = Auth::installation_token("test-only");
+            let first = run_ready(session.execute_guarded(
+                &auth,
+                &command,
+                1,
+                &mut context,
+                false,
+                async |_, _| true,
+            ))
+            .unwrap();
+            assert!(matches!(
+                first,
+                CommandExecution::Settle(CommandOutcome::SquashRefused { ref message, .. })
+                    if message.starts_with("squash refused: ")
+            ));
+            let refusal = &context.squash_refusals[&refusal_key(7, 2)];
+            assert_eq!(refusal.attempts, 1);
+            assert_eq!(refusal.command_id, Some(command.id));
+            assert!(refusal.message.contains("Required status check"));
+
+            let next = next_merge_command(&session, &command, &mut context, 5);
+            let merged = run_ready(session.execute_guarded(
+                &auth,
+                &next,
+                2,
+                &mut context,
+                false,
+                async |_, _| true,
+            ))
+            .unwrap();
+            assert!(matches!(
+                merged,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
+            ));
+            assert_eq!(session.api.transport().sent.get(), 1);
+            assert_eq!(
+                context.squash_refusals[&refusal_key(7, 2)].command_id,
+                None,
+                "handoff must invalidate the old refusal proof"
+            );
+        }
+    }
+
+    #[test]
+    fn squash_405_with_mergeable_false_dequeues_as_conflict_with_details() {
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            refuse_puts: std::cell::Cell::new(1),
+            refuse_status: std::cell::Cell::new(405),
+            refuse_message: std::cell::Cell::new("Pull Request is not mergeable"),
+            mergeable: Some(false),
+            ..Default::default()
+        });
+        let auth = Auth::installation_token("test-only");
+        let transport = session.api.transport();
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        match outcome {
+            CommandExecution::Settle(CommandOutcome::Failed { kind, message }) => {
+                assert_eq!(kind, FailureKind::MergeConflict);
+                assert!(message.contains("mergeable=false"));
+                assert!(message.contains("Pull Request is not mergeable"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(*transport.gate_writes.borrow(), ["success", "failure"]);
+        assert_eq!(transport.sent.get(), 0);
+        assert_eq!(
+            context.squash_refusals[&refusal_key(7, 2)].command_id,
+            Some(command.id)
+        );
+    }
+
+    #[test]
+    fn squash_422_with_mergeable_true_is_squash_refused_for_core_deadline() {
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            refuse_puts: std::cell::Cell::new(1),
+            refuse_status: std::cell::Cell::new(422),
+            refuse_message: std::cell::Cell::new("Validation Failed: required check is pending"),
+            mergeable: Some(true),
+            ..Default::default()
+        });
+        let auth = Auth::installation_token("test-only");
+        let first = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        match first {
+            CommandExecution::Settle(CommandOutcome::SquashRefused { message, .. }) => {
+                assert!(message.starts_with("squash refused: "));
+                assert!(message.contains("Validation Failed"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let restored = serde_json::to_string(&context).unwrap();
+        let context: SessionContext = serde_json::from_str(&restored).unwrap();
+        let key = refusal_key(7, 2);
+        assert_eq!(context.squash_refusals[&key].attempts, 1);
+        assert_eq!(context.squash_refusals[&key].command_id, Some(command.id));
+        assert!(context.squash_refusals[&key]
+            .message
+            .contains("Validation Failed"));
+        assert!(!context.merges[&command.id].gate_may_be_green);
+        assert_eq!(session.api.transport().sent.get(), 0);
+    }
+
+    #[test]
+    fn definitive_refusal_retries_read_back_only_until_deadline() {
+        let (session, mut command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            refuse_puts: std::cell::Cell::new(1),
+            refuse_status: std::cell::Cell::new(422),
+            refuse_message: std::cell::Cell::new("Required check *build* is pending opaque!secret"),
+            fail_pull_after_refusal: std::cell::Cell::new(2),
+            ..Default::default()
+        });
+        let auth = Auth::installation_token("opaque!secret");
+        TEST_NOW_MS.set(Some(99));
+        set_merge_deadline(&mut command, Some(100));
+        let mut checkpoint = None;
+        let retry = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |stage, context| {
+                if stage == SquashCheckpoint::Refused {
+                    checkpoint = Some(serde_json::to_string(context).unwrap());
+                }
+                true
+            },
+        ))
+        .unwrap();
+        assert!(matches!(retry, CommandExecution::Retry(_)));
+        let mut context = serde_json::from_str(&checkpoint.unwrap()).unwrap();
+        session.api.transport().expect_revoke_first.set(true);
+        TEST_NOW_MS.set(Some(100));
+        let settled = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            2,
+            &mut context,
+            true,
+            async |_, _| panic!("known refusal cannot repeat PUT"),
+        ))
+        .unwrap();
+        TEST_NOW_MS.set(None);
+        assert_eq!(
+            settled,
+            settle_failed(
+                FailureKind::Other,
+                "squash refused: Required check build is pending".into()
+            )
+        );
+        assert_eq!(session.api.transport().sent.get(), 0);
+    }
+
+    #[test]
+    fn later_ambiguous_handoff_cannot_reuse_an_older_refusal_proof() {
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            refuse_puts: std::cell::Cell::new(1),
+            refuse_status: std::cell::Cell::new(405),
+            refuse_message: std::cell::Cell::new("Required status check is expected"),
+            mergeable: Some(true),
+            ..Default::default()
+        });
+        let auth = Auth::installation_token("test-only");
+        let first = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(matches!(
+            first,
+            CommandExecution::Settle(CommandOutcome::SquashRefused { .. })
+        ));
+        assert_eq!(
+            context.squash_refusals[&refusal_key(7, 2)].command_id,
+            Some(command.id)
+        );
+
+        let transport = session.api.transport();
+        transport.refuse_status.set(500);
+        transport.refuse_message.set("temporary server failure");
+        transport.refuse_puts.set(1);
+        let next = next_merge_command(&session, &command, &mut context, 5);
+        // Also exercise recovery from a legacy snapshot with the old binding.
+        let mut handoff_snapshot = context.clone();
+        let ambiguous = run_ready(session.execute_guarded(
+            &auth,
+            &next,
+            2,
+            &mut context,
+            false,
+            async |stage, context| {
+                if stage == SquashCheckpoint::Gate {
+                    handoff_snapshot
+                        .merges
+                        .get_mut(&next.id)
+                        .unwrap()
+                        .gate_may_be_green = true;
+                }
+                handoff_snapshot.check_runs.clone_from(&context.check_runs);
+                true
+            },
+        ))
+        .unwrap();
+        assert!(matches!(ambiguous, CommandExecution::Retry(_)));
+        assert_eq!(
+            context.squash_refusals[&refusal_key(7, 2)].command_id,
+            None,
+            "B's handoff must invalidate A's refusal proof before its PUT"
+        );
+
+        let persisted = serde_json::to_string(&handoff_snapshot).unwrap();
+        let mut context: SessionContext = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(
+            context.squash_refusals[&refusal_key(7, 2)].command_id,
+            Some(command.id)
+        );
+        let replayed = run_ready(session.execute_guarded(
+            &auth,
+            &next,
+            3,
+            &mut context,
+            true,
+            async |_, _| panic!("ambiguous handoff must stay read-only"),
+        ))
+        .unwrap();
+        assert!(
+            matches!(replayed, CommandExecution::Retry(ref message) if message.contains("only read-back"))
+        );
+        assert_eq!(transport.sent.get(), 0);
+    }
+
+    #[test]
+    fn deadline_blocks_put_and_uses_saved_refusal_detail() {
+        let (session, mut command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            merged_base: Some("main"),
+            ..Default::default()
+        });
+        set_merge_deadline(&mut command, Some(0));
+        let key = refusal_key(7, 2);
+        context.squash_refusals.insert(
+            key.clone(),
+            SquashRefusal {
+                attempts: 1,
+                message: "Required status check is expected".into(),
+                command_id: Some(3),
+            },
+        );
+        let auth = Auth::installation_token("test-only");
+        let transport = session.api.transport();
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        match outcome {
+            CommandExecution::Settle(CommandOutcome::Failed { kind, message }) => {
+                assert_eq!(kind, FailureKind::Other);
+                assert_eq!(message, "squash refused: Required status check is expected");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(transport.sent.get(), 0);
+        assert_eq!(*transport.gate_writes.borrow(), ["success", "failure"]);
+        assert_eq!(context.squash_refusals[&key].command_id, Some(3));
+    }
+
+    #[test]
+    fn deadline_crossed_at_handoff_revokes_gate_without_put() {
+        for fail_revoke in [false, true] {
+            let (session, mut command, mut context) = merge_fixture(MergeFixture {
+                attempt: 1,
+                fail_revoke: std::cell::Cell::new(fail_revoke),
+                ..Default::default()
+            });
+            TEST_NOW_MS.set(Some(99));
+            set_merge_deadline(&mut command, Some(100));
+            if fail_revoke {
+                context.squash_refusals.insert(
+                    refusal_key(command.pr, command.generation),
+                    SquashRefusal {
+                        attempts: 1,
+                        message: "HTTP 422: Required status check is expected".into(),
+                        command_id: Some(command.id - 1),
+                    },
+                );
+            }
+            let auth = Auth::installation_token("test-only");
+            let transport = session.api.transport();
+            let mut skipped_snapshot = None;
+            let outcome = run_ready(session.execute_guarded(
+                &auth,
+                &command,
+                1,
+                &mut context,
+                false,
+                async |stage, context| {
+                    if stage == SquashCheckpoint::Handoff {
+                        TEST_NOW_MS.set(Some(100));
+                    }
+                    if stage == SquashCheckpoint::DeadlineSkippedPut {
+                        assert!(context.merges[&command.id].deadline_skipped_put);
+                        assert_eq!(*transport.gate_writes.borrow(), ["success"]);
+                        skipped_snapshot = Some(serde_json::to_string(context).unwrap());
+                    }
+                    true
+                },
+            ))
+            .unwrap();
+            assert_eq!(transport.sent.get(), 0);
+            assert_eq!(*transport.gate_writes.borrow(), ["success", "failure"]);
+            assert_eq!(TEST_NOW_MS.get(), Some(100));
+            let saved =
+                skipped_snapshot.expect("skipped PUT must be checkpointed before revocation");
+            let outcome = if fail_revoke {
+                assert!(matches!(outcome, CommandExecution::Retry(_)));
+                let mut context: SessionContext = serde_json::from_str(&saved).unwrap();
+                transport.expect_revoke_first.set(true);
+                run_ready(session.execute_guarded(
+                    &auth,
+                    &command,
+                    2,
+                    &mut context,
+                    true,
+                    async |_, _| panic!("expired handoff must not be repeated"),
+                ))
+                .unwrap()
+            } else {
+                outcome
+            };
+            if fail_revoke {
+                assert!(matches!(outcome,
+                    CommandExecution::Settle(CommandOutcome::Failed { kind: FailureKind::Other, message })
+                    if message.contains("Required status check is expected")
+                ));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    CommandExecution::Settle(CommandOutcome::RevalidateChecks)
+                ));
+            }
+            assert_eq!(transport.sent.get(), 0);
+        }
+        TEST_NOW_MS.set(None);
+    }
+
+    #[test]
+    fn skipped_put_with_unreadable_merge_commit_retries_without_republishing_gate() {
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            merged_base: Some("main"),
+            externally_merged: true,
+            unreadable_merge_commit: true,
+            ..Default::default()
+        });
+        let transport = session.api.transport();
+        let intent = context.merges.get_mut(&command.id).unwrap();
+        intent.deadline_skipped_put = true;
+        intent.gate_may_be_green = true;
+        let auth = Auth::installation_token("test-only");
+        transport.expect_revoke_first.set(true);
+        let result =
+            run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, true))
+                .unwrap();
+        assert!(
+            matches!(result, CommandExecution::Retry(ref message) if message.contains("commit"))
+        );
+        assert!(!context.merges[&command.id].gate_may_be_green);
+        transport.fail_next_pull.set(true);
+        let result =
+            run_ready(session.execute_with_recovery(&auth, &command, 2, &mut context, true))
+                .unwrap();
+        assert!(matches!(result, CommandExecution::Retry(_)));
+        assert_eq!(*transport.gate_writes.borrow(), ["failure"]);
+        assert_eq!(transport.sent.get(), 0);
+    }
+
+    #[test]
+    fn crash_before_skipped_put_checkpoint_resumes_read_back_only() {
+        let (session, mut command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            ..Default::default()
+        });
+        TEST_NOW_MS.set(Some(99));
+        set_merge_deadline(&mut command, Some(100));
+        let auth = Auth::installation_token("test-only");
+        let transport = session.api.transport();
+        let mut handoff_snapshot = None;
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |stage, context| {
+                if stage == SquashCheckpoint::Handoff {
+                    handoff_snapshot = Some(serde_json::to_string(context).unwrap());
+                    TEST_NOW_MS.set(Some(100));
+                }
+                if stage == SquashCheckpoint::DeadlineSkippedPut {
+                    return false;
+                }
+                true
+            },
+        ))
+        .unwrap();
+        assert!(matches!(outcome, CommandExecution::Retry(_)));
+        assert_eq!(transport.sent.get(), 0);
+        assert_eq!(*transport.gate_writes.borrow(), ["success", "failure"]);
+
+        // The skip proof never reached the checkpoint. Only the armed handoff
+        // survives, so a restart must read back instead of trusting the clock.
+        let mut context: SessionContext =
+            serde_json::from_str(&handoff_snapshot.expect("handoff was armed")).unwrap();
+        assert!(!context.merges[&command.id].deadline_skipped_put);
+        assert!(context.merges[&command.id].gate_may_be_green);
+        let resumed = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            2,
+            &mut context,
+            true,
+            async |_, _| panic!("a missing skip proof must not hand off another PUT"),
+        ))
+        .unwrap();
+        TEST_NOW_MS.set(None);
+        assert!(
+            matches!(resumed, CommandExecution::Retry(ref message) if message.contains("only read-back"))
+        );
+        assert_eq!(transport.sent.get(), 0);
+        assert_eq!(
+            *transport.gate_writes.borrow(),
+            ["success", "failure", "failure"]
+        );
+    }
+
+    #[test]
+    fn structured_logs_redact_credentials_and_keep_request_id() {
+        const OPAQUE_TOKEN: &str = "opaque-active-bearer-value";
+        let _ = take_test_logs();
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            refuse_puts: std::cell::Cell::new(1),
+            refuse_status: std::cell::Cell::new(405),
+            refuse_message: std::cell::Cell::new(
+                "Refused for *markdown* opaque-active-bearer-value \
+                 https://user:password@example.com/x?token=leaked `ghs_synthetic_marker`",
+            ),
+            mergeable: Some(true),
+            ..Default::default()
+        });
+        let auth = Auth::installation_token(OPAQUE_TOKEN);
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::SquashRefused { .. })
+        ));
+
+        let logs = take_test_logs();
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line.contains("\"event\":\"github_non_2xx\""))
+                .count(),
+            1
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line.contains("\"event\":\"outbox_result\""))
+                .count(),
+            1
+        );
+        for line in &logs {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(value["command_kind"], "merge_pull_request");
+            assert_eq!(value["command_id"], command.id);
+            assert_eq!(value["pr"], 7);
+            assert_eq!(value["generation"], 2);
+            assert_eq!(value["http_status"], 405);
+            assert_eq!(value["x_github_request_id"], "req:refusal-1");
+        }
+        let joined = logs.join("\n");
+        assert!(!joined.contains(OPAQUE_TOKEN));
+        assert!(
+            !joined.contains("synthetic_marker"),
+            "Markdown-wrapped credential was not redacted"
+        );
+        assert!(!joined.contains("password"));
+        assert!(!joined.contains("leaked"));
+        assert!(!joined.contains("example.com"));
+        assert!(!joined.contains("user:"));
+        assert!(!joined.contains("*markdown*"));
+        assert!(!joined.to_ascii_lowercase().contains("authorization"));
+        assert!(joined.contains("REDACTED-CREDENTIAL"));
+        assert!(joined.contains("REDACTED-URL"));
+    }
+
+    #[test]
+    fn sanitize_detail_redacts_credentials_urls_and_markdown() {
+        let output = sanitize_detail(
+            "ghs_secret_token https://user:pass@example.com/x?token=leaked *markdown*",
+        );
+        assert!(!output.contains("secret_token"));
+        assert!(!output.contains("pass"));
+        assert!(!output.contains("user:"));
+        assert!(output.contains("REDACTED-CREDENTIAL"));
+        assert!(output.contains("REDACTED-URL"));
+        assert!(!output.contains("*markdown*"));
+    }
+
+    #[test]
+    fn synthetic_poll_result_is_not_labeled_as_outbox() {
+        let _ = take_test_logs();
+        let mut command = Command {
+            id: SYNTHETIC_COMMAND_ID_BASE,
+            pr: 7,
+            generation: 2,
+            action: Action::VerifyCandidateChecks {
+                candidate_sha: "c".repeat(40),
+            },
+        };
+        emit_command_result(
+            &command,
+            &Ok::<_, QueueError>(CommandExecution::Event(Event::Timer { now_ms: 0 })),
+            "test-only",
+            1,
+            CommandHttp::default(),
+        );
+        let logs = take_test_logs();
+        let value: serde_json::Value = serde_json::from_str(&logs[0]).unwrap();
+        assert_eq!(value["event"], "poll_result");
+        assert_eq!(value["synthetic"], true);
+        assert_eq!(value["command_id"], SYNTHETIC_COMMAND_ID_BASE);
+
+        command.id = 7;
+        let _ = take_test_logs();
+        emit_command_result(
+            &command,
+            &Ok::<_, QueueError>(CommandExecution::Event(Event::Timer { now_ms: 0 })),
+            "test-only",
+            1,
+            CommandHttp::default(),
+        );
+        let value: serde_json::Value = serde_json::from_str(&take_test_logs()[0]).unwrap();
+        assert_eq!(value["event"], "outbox_result");
+        assert_eq!(value["synthetic"], false);
+    }
+
+    #[test]
+    fn request_ids_allow_github_colon_form_and_reject_unsafe_values() {
+        assert_eq!(
+            safe_request_id(Some("req:abc-123_DEF"), "some-secret"),
+            Some("req:abc-123_DEF".into())
+        );
+        assert_eq!(safe_request_id(Some("req abc"), ""), None);
+        assert_eq!(safe_request_id(Some("req\nvalue"), ""), None);
+        assert_eq!(safe_request_id(Some(""), ""), None);
+        assert_eq!(
+            safe_request_id(Some("req:some-secret"), "some-secret"),
+            None
+        );
+    }
+
+    struct CreateFixture {
+        merge_status: u16,
+        merge_message: &'static str,
+        prebuild_failure: Option<(&'static str, u16)>,
+    }
+
+    impl Transport for CreateFixture {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            let url = request.url.split('?').next().unwrap();
+            if let Some((path, status)) = self
+                .prebuild_failure
+                .filter(|(path, _)| url.ends_with(path))
+            {
+                return Ok(TransportResponse {
+                    status,
+                    body: br#"{"message":"outage for [opaque!secret]"}"#.to_vec(),
+                    headers: if path == "/pulls/7" {
+                        vec![("x-github-request-id".into(), "ABCD:1234".into())]
+                    } else {
+                        vec![]
+                    },
+                });
+            }
+            let a = "a".repeat(40);
+            let b = "b".repeat(40);
+            let body = if url.ends_with("/pulls/7") {
+                serde_json::json!({"number": 7, "state": "open", "draft": false, "merged": false,
+                    "labels": [{"name": "queue"}],
+                    "head": {"sha": b, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
+                    "base": {"sha": a, "ref": "main", "repo": {"id": 1, "full_name": "acme/demo"}}})
+            } else if url.ends_with("/contents/.github/mergespan.toml") {
+                serde_json::json!({"type": "file", "encoding": "base64",
+                    "content": "cmVxdWlyZWRfY2hlY2tzID0gWydidWlsZCddCnNhbWVfcmVwb19vbmx5ID0gdHJ1ZQo=",
+                    "sha": "f".repeat(40), "path": ".github/mergespan.toml", "size": 51})
+            } else if url.ends_with("/branches/main")
+                || url.ends_with("/branches/mergespan%2Fqueue%2F7")
+            {
+                serde_json::json!({"name": url.rsplit('/').next().unwrap(), "commit": {"sha": a}})
+            } else if request.method == Method::Post && url.ends_with("/merges") {
+                return Ok(TransportResponse {
+                    status: self.merge_status,
+                    body: serde_json::to_vec(&serde_json::json!({"message": self.merge_message}))
+                        .unwrap(),
+                    headers: vec![],
+                });
+            } else {
+                panic!("unexpected request {url}");
+            };
+            Ok(TransportResponse {
+                status: 200,
+                body: serde_json::to_vec(&body).unwrap(),
+                headers: vec![],
+            })
+        }
+    }
+
+    fn create_fixture(
+        merge_status: u16,
+        merge_message: &'static str,
+    ) -> (
+        QueueSession<CreateFixture, NeverSign>,
+        Command,
+        SessionContext,
+    ) {
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(
+                CreateFixture {
+                    merge_status,
+                    merge_message,
+                    prebuild_failure: None,
+                },
+                NeverSign,
+            ),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let branch = candidate_branch(7);
+        let command = Command {
+            id: 4,
+            pr: 7,
+            generation: 2,
+            action: Action::CreateCandidate {
+                branch: branch.clone(),
+                base_ref: "main".into(),
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+            },
+        };
+        let mut context = SessionContext::default();
+        context.branches.insert(
+            branch,
+            BranchIntent {
+                pr: 7,
+                generation: 2,
+                base_sha: a,
+                head_sha: b,
+                candidate_sha: None,
+                candidate_tree_sha: None,
+            },
+        );
+        session.record_intent(&command, &mut context).unwrap();
+        (session, command, context)
+    }
+
+    #[test]
+    fn command_logging_covers_prebuild_reads_and_early_results() {
+        let (session, command, _) = create_fixture(200, "");
+        let auth = Auth::installation_token("opaque!secret");
+        for (path, status, request_id) in [
+            ("/pulls/7", 503, Some("ABCD:1234")),
+            ("/contents/.github/mergespan.toml", 404, None),
+        ] {
+            let _ = take_test_logs();
+            let session = QueueSession::new(
+                GitHubApi::new(
+                    CreateFixture {
+                        merge_status: 200,
+                        merge_message: "",
+                        prebuild_failure: Some((path, status)),
+                    },
+                    NeverSign,
+                ),
+                session.repo().clone(),
+                5,
+                session.config().clone(),
+            )
+            .unwrap();
+            let result = run_ready(session.log_command(&auth, &command, 1, async |session| {
+                match session
+                    .observe_pull_request(&auth, 7, 1, HeadActor::Unknown)
+                    .await
+                {
+                    Ok(_) => assert!(session.load_config(&auth, &"a".repeat(40)).await.is_err()),
+                    Err(_) => assert_eq!(path, "/pulls/7"),
+                }
+                Ok::<_, String>(CommandExecution::Retry("prebuild unavailable".into()))
+            }));
+            assert!(matches!(result, Ok(CommandExecution::Retry(_))));
+            let logs = take_test_logs();
+            assert_eq!(logs.len(), 2);
+            for (line, event) in logs.iter().zip(["github_non_2xx", "outbox_result"]) {
+                assert!(!line.contains(auth.bearer()));
+                let json: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(json["event"], event);
+                assert_eq!(json["command_kind"], "create_candidate");
+                assert_eq!(json["pr"], 7);
+                assert_eq!(json["generation"], 2);
+                assert_eq!(json["http_status"], status);
+                assert_eq!(json["x_github_request_id"].as_str(), request_id);
+            }
+        }
+        let result = run_ready(session.log_command(&auth, &command, 2, async |_| {
+            Err::<CommandExecution, _>("could not persist a valid command intent")
+        }));
+        assert!(result.is_err());
+        let logs = take_test_logs();
+        assert_eq!(logs.len(), 1);
+        let json: serde_json::Value = serde_json::from_str(&logs[0]).unwrap();
+        assert_eq!(json["event"], "outbox_result");
+        assert_eq!(json["result"], "error");
+        assert!(json["http_status"].is_null());
+        assert!(json["x_github_request_id"].is_null());
+    }
+
+    #[test]
+    fn candidate_merge_409_is_the_only_conflict_status() {
+        let (session, command, mut context) =
+            create_fixture(409, "Merge conflict between base and head");
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        match outcome {
+            CommandExecution::Settle(CommandOutcome::Failed { kind, message }) => {
+                assert_eq!(kind, FailureKind::MergeConflict);
+                assert!(message.contains("candidate merge conflicted (HTTP 409)"));
+                assert!(message.contains("Merge conflict between base and head"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let logs = take_test_logs();
+        let non_2xx: Vec<serde_json::Value> = logs
+            .iter()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|value: &serde_json::Value| value["event"] == "github_non_2xx")
+            .collect();
+        assert_eq!(non_2xx.len(), 1);
+        assert_eq!(non_2xx[0]["http_status"], 409);
+    }
+
+    #[test]
+    fn candidate_merge_422_is_not_a_conflict() {
+        let (session, command, mut context) =
+            create_fixture(422, "Validation Failed: tree is not mergeable");
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        match outcome {
+            CommandExecution::Settle(CommandOutcome::Failed { kind, message }) => {
+                assert_eq!(kind, FailureKind::Other);
+                assert!(message.contains("candidate merge failed (HTTP 422)"));
+                assert!(message.contains("Validation Failed"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_context_accepts_legacy_json_without_refusals() {
+        let legacy = r#"{"branches":{},"merges":{},"check_runs":{}}"#;
+        let context: SessionContext = serde_json::from_str(legacy).unwrap();
+        assert!(context.squash_refusals.is_empty());
+        let encoded = serde_json::to_string(&context).unwrap();
+        assert!(encoded.contains("\"squash_refusals\":{}"));
+    }
+
+    #[test]
+    fn legacy_merge_and_refusal_entries_default_new_proof_fields() {
+        let sha = "a".repeat(40);
+        let legacy = serde_json::json!({
+            "branches": {},
+            "merges": {
+                "4": {
+                    "pr": 7,
+                    "generation": 2,
+                    "branch": "mergespan/queue/7",
+                    "head_sha": sha,
+                    "base_sha": sha,
+                    "candidate_sha": sha,
+                    "candidate_tree_sha": sha,
+                }
+            },
+            "check_runs": {},
+            "squash_refusals": {"7:2": {}},
+        });
+        let context: SessionContext = serde_json::from_value(legacy).unwrap();
+        let merge = &context.merges[&4];
+        assert!(merge.accepted_sha.is_none());
+        assert!(
+            merge.gate_may_be_green,
+            "legacy prepared checkpoints are treated as possibly green"
+        );
+        assert!(!merge.deadline_skipped_put);
+        let refusal = &context.squash_refusals["7:2"];
+        assert_eq!(refusal.attempts, 0);
+        assert!(refusal.message.is_empty());
+        assert_eq!(refusal.command_id, None);
     }
 
     #[test]
