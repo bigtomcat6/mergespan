@@ -34,5 +34,6 @@ script_name = "mergespan"
 
 # Only the webhook secret is needed by the ingress. Set the SAME value as the
 # existing Worker with `wrangler secret put GITHUB_WEBHOOK_SECRET` in this
-# directory. Do not add GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, or any value to
-# this file.
+# directory. Do not add GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, SESSION_SECRET,
+# or any value to this file. The ingress never receives the dashboard session
+# secret, so it cannot sign the dashboard relay.

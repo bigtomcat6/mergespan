@@ -10,17 +10,61 @@
 //! per numeric repository ID. Deduplication by `delivery_id` belongs to the
 //! Durable Object because only its storage survives concurrent deliveries.
 
+#[cfg(target_arch = "wasm32")]
 use crate::config::{DO_NOTIFY_PATH, GITHUB_WEBHOOK_SECRET, REPOSITORY_BINDING};
 use crate::coordinator::Signal;
 use crate::hint::HintEnvelope;
+#[cfg(target_arch = "wasm32")]
 use crate::internal::{InternalSigner, HEADER_SIGNATURE, HEADER_TIMESTAMP};
+#[cfg(target_arch = "wasm32")]
 use crate::runtime::body::{read_bounded, BodyError, MAX_WEBHOOK_BODY_BYTES};
 use mergespan_github::error::WebhookError;
-use mergespan_github::webhook::{
-    verify_and_parse_webhook, WebhookEvent, HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256,
-};
+use mergespan_github::webhook::{verify_and_parse_webhook, WebhookEvent};
+#[cfg(target_arch = "wasm32")]
+use mergespan_github::webhook::{HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256};
+#[cfg(target_arch = "wasm32")]
 use worker::{wasm_bindgen::JsValue, Env, Headers, Method, Request, RequestInit, Response, Result};
 
+#[derive(Debug, PartialEq, Eq)]
+enum Unrouted {
+    Ping,
+    Ignore,
+    InvalidSignature,
+    InvalidWebhook,
+}
+
+fn verified_hint(
+    secret: &[u8],
+    event: &str,
+    delivery_id: &str,
+    signature: &str,
+    body: &[u8],
+) -> std::result::Result<HintEnvelope, Unrouted> {
+    let webhook =
+        verify_and_parse_webhook(secret, event, delivery_id, signature, body).map_err(|error| {
+            match error {
+                WebhookError::EmptySecret
+                | WebhookError::MissingSignature
+                | WebhookError::MalformedSignature
+                | WebhookError::InvalidSignature => Unrouted::InvalidSignature,
+                WebhookError::UnsupportedEvent(_) => Unrouted::Ignore,
+                _ => Unrouted::InvalidWebhook,
+            }
+        })?;
+    if webhook.event == WebhookEvent::Ping {
+        return Err(Unrouted::Ping);
+    }
+    let hint = HintEnvelope::from_webhook(webhook)
+        .ok_or(Unrouted::InvalidWebhook)?
+        .with_verified_label(body);
+    // An unroutable delivery must not spend an extra DO subrequest.
+    if Signal::from_hint(&hint).is_none() {
+        return Err(Unrouted::Ignore);
+    }
+    Ok(hint)
+}
+
+#[cfg(target_arch = "wasm32")]
 pub async fn handle_webhook(req: &mut Request, env: &Env) -> Result<Response> {
     let Some(signature) = header(req, HEADER_SIGNATURE_256) else {
         return Response::error("missing signature", 401);
@@ -49,44 +93,13 @@ pub async fn handle_webhook(req: &mut Request, env: &Env) -> Result<Response> {
         Err(BodyError::Read) => return Response::error("invalid request", 400),
     };
 
-    let webhook = match verify_and_parse_webhook(
-        secret.as_bytes(),
-        &event,
-        &delivery_id,
-        &signature,
-        &body,
-    ) {
-        Ok(webhook) => webhook,
-        Err(
-            WebhookError::EmptySecret
-            | WebhookError::MissingSignature
-            | WebhookError::MalformedSignature
-            | WebhookError::InvalidSignature,
-        ) => {
-            return Response::error("invalid signature", 401);
-        }
-        Err(WebhookError::UnsupportedEvent(_)) => {
-            // Signature was valid; ignore events this version does not model.
-            return Ok(Response::empty()?.with_status(202));
-        }
-        Err(_) => return Response::error("invalid webhook", 400),
+    let hint = match verified_hint(secret.as_bytes(), &event, &delivery_id, &signature, &body) {
+        Ok(hint) => hint,
+        Err(Unrouted::InvalidSignature) => return Response::error("invalid signature", 401),
+        Err(Unrouted::InvalidWebhook) => return Response::error("invalid webhook", 400),
+        Err(Unrouted::Ping) => return Response::ok("pong"),
+        Err(Unrouted::Ignore) => return Ok(Response::empty()?.with_status(202)),
     };
-
-    if webhook.event == WebhookEvent::Ping {
-        return Response::ok("pong");
-    }
-
-    let Some(hint) = HintEnvelope::from_webhook(webhook) else {
-        return Response::error("invalid webhook", 400);
-    };
-
-    // The Durable Object would acknowledge an ignored hint without persisting
-    // anything, so skip that cross-object request. Signature verification and
-    // all payload validation above still run first, and the DO re-classifies
-    // the hint for defence in depth.
-    if Signal::from_hint(&hint).is_none() {
-        return Ok(Response::empty()?.with_status(202));
-    }
 
     match notify_queue(env, &hint, &secret).await {
         Ok(true) => Ok(Response::empty()?.with_status(202)),
@@ -96,10 +109,12 @@ pub async fn handle_webhook(req: &mut Request, env: &Env) -> Result<Response> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn header(req: &Request, name: &str) -> Option<String> {
     req.headers().get(name).ok().flatten()
 }
 
+#[cfg(target_arch = "wasm32")]
 async fn notify_queue(env: &Env, hint: &HintEnvelope, secret: &str) -> Result<bool> {
     let namespace = env.durable_object(REPOSITORY_BINDING)?;
     // One Durable Object per repository: the numeric repository ID is the
@@ -127,4 +142,53 @@ async fn notify_queue(env: &Env, hint: &HintEnvelope, secret: &str) -> Result<bo
     let response = stub.fetch_with_request(request).await?;
     let status = response.status_code();
     Ok((200..300).contains(&status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hint::HintData;
+    use mergespan_github::webhook::webhook_signature_256;
+
+    const SECRET: &[u8] = b"fake webhook key";
+
+    #[test]
+    fn signed_notify_carries_only_the_verified_top_level_label() {
+        let mut body = serde_json::json!({
+            "action": "unlabeled",
+            "label": { "name": "urgent" },
+            "pull_request": {
+                "number": 7, "state": "open", "draft": false, "merged": false,
+                "head": { "sha": "b".repeat(40), "ref": "topic", "repo": { "id": 42 } },
+                "base": { "sha": "a".repeat(40), "ref": "main", "repo": { "id": 42 } },
+                "labels": [{ "name": "queue" }], "user": { "login": "alice" }
+            },
+            "repository": { "id": 42, "full_name": "acme/demo", "name": "demo",
+                            "owner": { "login": "acme" }, "default_branch": "main" },
+            "installation": { "id": 2 }, "sender": { "login": "bob" }
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let signature = webhook_signature_256(SECRET, &raw).unwrap();
+        let hint = verified_hint(SECRET, "pull_request", "d-1", &signature, &raw).unwrap();
+        let wire = serde_json::to_vec(&hint).unwrap();
+        let relayed: HintEnvelope = serde_json::from_slice(&wire).unwrap();
+        assert!(
+            matches!(relayed.data, HintData::PullRequestLabel { changed_label, sender_login, .. }
+            if changed_label == "urgent" && sender_login.as_deref() == Some("bob"))
+        );
+
+        body["label"]["name"] = serde_json::json!("tampered");
+        let tampered = serde_json::to_vec(&body).unwrap();
+        assert!(matches!(
+            verified_hint(SECRET, "pull_request", "d-1", &signature, &tampered),
+            Err(Unrouted::InvalidSignature)
+        ));
+
+        let ignored = br#"{"action":"completed","check_run":{"id":1,"name":"ci","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":"completed","app":{"id":7}},"repository":{"id":42,"full_name":"acme/demo","name":"demo","owner":{"login":"acme"}},"installation":{"id":2}}"#;
+        let signature = webhook_signature_256(SECRET, ignored).unwrap();
+        assert!(matches!(
+            verified_hint(SECRET, "check_run", "d-2", &signature, ignored),
+            Err(Unrouted::Ignore)
+        ));
+    }
 }

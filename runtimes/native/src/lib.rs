@@ -15,11 +15,18 @@
 //! * [`config`] — CLI/config-file loading and credential path resolution.
 //! * [`lock`] — advisory data-directory lock to prevent double-instance.
 //! * [`service`] — Tokio LocalSet driver: alarm loop, SIGTERM drain, restart.
+//! * [`dashboard`] — GitHub OAuth/session gateway for the runtime-neutral
+//!   dashboard service.
+//! * [`assets`] — the compile-time `web/` table (empty until task B lands).
+//! * [`entropy`] — `/dev/urandom` adapter for OAuth state and CSRF tokens.
 
 #![forbid(unsafe_code)]
 
+pub mod assets;
 pub mod config;
 pub mod crypto;
+pub mod dashboard;
+pub mod entropy;
 pub mod http;
 pub mod ingress;
 pub mod lock;

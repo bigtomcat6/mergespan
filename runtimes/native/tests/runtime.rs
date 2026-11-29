@@ -19,6 +19,9 @@ use mergespan_core::{
 use mergespan_engine::coordinator::{
     Coordinator, PullRequestFetch, WebhookHint, WorkOp, WorkResult,
 };
+use mergespan_engine::dashboard::{
+    Dashboard, DashboardConfig, Permission, Session, SessionSigner, StubBackend,
+};
 use mergespan_engine::durable::{AcceptOutcome, Durable};
 use mergespan_engine::hint::HintEnvelope;
 use mergespan_engine::orchestration::Identity;
@@ -32,7 +35,10 @@ use mergespan_github::webhook::{
     HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256, verify_and_parse_webhook,
     webhook_signature_256,
 };
+use mergespan_runtime_native::assets::EmbeddedAssets;
 use mergespan_runtime_native::config::CREDENTIAL_APP_PRIVATE_KEY;
+use mergespan_runtime_native::dashboard::NativeGateway;
+use mergespan_runtime_native::http::NativeTransport;
 use mergespan_runtime_native::ingress::{AppState, DeliverySink, MAX_WEBHOOK_BODY_BYTES, router};
 use mergespan_runtime_native::lock::{DataDirLock, LockError};
 use mergespan_runtime_native::platform::SqliteBackend;
@@ -72,6 +78,7 @@ fn synthetic_key_pem(bits: usize) -> String {
 /// withheld until the durable commit (simulated by a release oneshot).
 struct StubSink {
     calls: AtomicUsize,
+    last_hint: Mutex<Option<HintEnvelope>>,
     release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     outcome: Mutex<Result<AcceptOutcome, ServiceError>>,
 }
@@ -80,6 +87,7 @@ impl StubSink {
     fn new(outcome: Result<AcceptOutcome, ServiceError>) -> Self {
         Self {
             calls: AtomicUsize::new(0),
+            last_hint: Mutex::new(None),
             release: Mutex::new(None),
             outcome: Mutex::new(outcome),
         }
@@ -97,11 +105,12 @@ impl DeliverySink for StubSink {
     fn accept(
         &self,
         _identity: Identity,
-        _hint: HintEnvelope,
+        hint: HintEnvelope,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<AcceptOutcome, ServiceError>> + Send + '_>,
     > {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_hint.lock().unwrap() = Some(hint);
         let receiver = self.release.lock().unwrap().take();
         let outcome = self
             .outcome
@@ -163,6 +172,139 @@ fn signed_request(delivery: &str, secret: &str, payload: &[u8]) -> Request<Body>
 }
 
 #[tokio::test]
+async fn webhook_forwards_only_the_verified_top_level_label() {
+    let sink = Arc::new(StubSink::new(Ok(AcceptOutcome::Accepted)));
+    let app = router(AppState::new(test_secret().into(), sink.clone()));
+    let mut payload: serde_json::Value = serde_json::from_slice(&pr_payload("label-1")).unwrap();
+    payload["label"] = serde_json::json!({ "name": "urgent" });
+    let raw = serde_json::to_vec(&payload).unwrap();
+    let request = signed_request("label-1", test_secret(), &raw);
+    let (parts, _) = request.into_parts();
+    payload["label"]["name"] = serde_json::json!("tampered");
+    let invalid = Request::from_parts(parts, Body::from(serde_json::to_vec(&payload).unwrap()));
+    assert_eq!(
+        app.clone().oneshot(invalid).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(sink.calls.load(Ordering::SeqCst), 0);
+
+    let response = app
+        .oneshot(signed_request("label-1", test_secret(), &raw))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(matches!(
+        &sink.last_hint.lock().unwrap().as_ref().unwrap().data,
+        mergespan_engine::hint::HintData::PullRequestLabel { changed_label, .. }
+            if changed_label == "urgent"
+    ));
+}
+
+#[tokio::test]
+async fn configured_dashboard_enforces_session_and_security_headers() {
+    let sink = Arc::new(StubSink::new(Ok(AcceptOutcome::Accepted)));
+    let config = DashboardConfig::new(
+        "https://dashboard.example.com",
+        "Iv1.test",
+        "synthetic-client-secret",
+        [0x5au8; 32],
+    )
+    .unwrap();
+    let key = mergespan_runtime_native::crypto::SigningKey::from_pem(&test_key_pem()).unwrap();
+    let gateway = NativeGateway::new(42, key, NativeTransport::new().unwrap(), &config).unwrap();
+    let dashboard = Dashboard::new(
+        config,
+        StubBackend::idle(Permission::Read),
+        gateway,
+        EmbeddedAssets,
+    )
+    .unwrap();
+    let app =
+        router(AppState::new(test_secret().into(), sink).with_dashboard(Some(Arc::new(dashboard))));
+
+    for path in [
+        "/",
+        "/acme/demo",
+        "/acme/client.js",
+        "/acme/demo/events",
+        "/acme/demo/diagnostics",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(
+            response.headers().get("content-security-policy").is_some(),
+            "{path}"
+        );
+    }
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/me")
+                .header("cookie", "mergespan_session=not-a-session")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/repos/acme/demo/reconcile")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let signer = SessionSigner::new(&[0x5au8; 32]).unwrap();
+    let token = signer.issue(&Session {
+        user_id: 7,
+        login: "alice".into(),
+        csrf_token: "csrf".into(),
+        expires_at_ms: u64::MAX,
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/me")
+                .header("cookie", format!("mergespan_session={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["login"], "alice");
+    assert_eq!(json["csrf_token"], "csrf");
+
+    let response = app
+        .oneshot(
+            Request::post("/api/v1/repos/acme/demo/reconcile")
+                .header("cookie", format!("mergespan_session={token}"))
+                .header("origin", "https://evil.example.com")
+                .header("x-mergespan-csrf", "csrf")
+                .header("x-mergespan-request-id", "req-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn health_and_routing_match_the_worker() {
     let sink = Arc::new(StubSink::new(Ok(AcceptOutcome::Accepted)));
     let app = router(AppState::new(test_secret().into(), sink));
@@ -180,13 +322,48 @@ async fn health_and_routing_match_the_worker() {
     assert_eq!(json["status"], "ok");
     assert_eq!(json["service"], "mergespan");
 
-    for path in ["/", "/health/", "/internal/health", "/webhook"] {
+    for path in ["/health/", "/internal/health", "/webhook"] {
         let response = app
             .clone()
             .oneshot(Request::get(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // The dashboard page and static surface is public even when login is not
+    // configured; auth and API remain safely disabled. A dotted repository
+    // name is a page, while a missing embedded asset stays a 404 rather than
+    // returning index.html.
+    for path in ["/", "/acme/client.js"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(
+            response.headers().get("content-security-policy").is_some(),
+            "{path}"
+        );
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/assets/missing.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for path in ["/auth/login", "/api/v1/me", "/api/v1/repos/acme/demo/state"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
     }
     // HEAD and other verbs are rejected exactly like the Worker's router.
     for (method, path) in [
@@ -207,6 +384,51 @@ async fn health_and_routing_match_the_worker() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn actual_frontend_assets_are_embedded_and_served() {
+    let sink = Arc::new(StubSink::new(Ok(AcceptOutcome::Accepted)));
+    let app = router(AppState::new(test_secret().into(), sink));
+    let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    for (path, file, content_type) in [
+        (
+            "/acme/demo/events",
+            "index.html",
+            "text/html; charset=utf-8",
+        ),
+        (
+            "/js/main.js",
+            "js/main.js",
+            "text/javascript; charset=utf-8",
+        ),
+        (
+            "/js/views/events.js",
+            "js/views/events.js",
+            "text/javascript; charset=utf-8",
+        ),
+        ("/app.css", "app.css", "text/css; charset=utf-8"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.headers()["content-type"], content_type, "{path}");
+        assert!(
+            response.headers().contains_key("content-security-policy"),
+            "{path}"
+        );
+        let served = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            served.as_ref(),
+            std::fs::read(web.join(file)).unwrap(),
+            "{path}"
+        );
     }
 }
 
@@ -1021,6 +1243,7 @@ async fn sigterm_drains_an_inflight_accept_and_rejects_a_queued_one() {
         app_private_key_file: key_path,
         webhook_secret_file: secret_path,
         repository: Some(("acme".into(), "demo".into())),
+        dashboard: None,
     };
     let lock = DataDirLock::acquire(&config.data_dir).unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1261,6 +1484,7 @@ async fn two_repositories_are_isolated_and_both_survive_restart() {
         webhook_secret_file: secret_path,
         // No configured binding: routing is by the signed numeric ID.
         repository: None,
+        dashboard: None,
     };
 
     let listen_url = listen.clone();
@@ -1352,6 +1576,7 @@ async fn two_repositories_are_isolated_and_both_survive_restart() {
         app_private_key_file: directory.path().join(CREDENTIAL_APP_PRIVATE_KEY),
         webhook_secret_file: directory.path().join("github-webhook-secret"),
         repository: None,
+        dashboard: None,
     };
     let lock = DataDirLock::acquire(&data_dir).unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1416,6 +1641,7 @@ async fn legacy_database_in_the_data_directory_is_refused_without_modification()
         app_private_key_file: key_path,
         webhook_secret_file: secret_path,
         repository: None,
+        dashboard: None,
     };
     let lock = DataDirLock::acquire(&config.data_dir).unwrap();
     let local = tokio::task::LocalSet::new();
@@ -1459,6 +1685,7 @@ async fn sigterm_with_active_outbound_work_drains_or_persists_without_bogus_ack(
         app_private_key_file: key_path,
         webhook_secret_file: secret_path,
         repository: None,
+        dashboard: None,
     };
 
     let transport = std::rc::Rc::new(TestTransport {
@@ -1593,6 +1820,7 @@ async fn other_repository_ingress_progresses_during_a_blocked_outbound_call() {
         app_private_key_file: key_path,
         webhook_secret_file: secret_path,
         repository: None,
+        dashboard: None,
     };
 
     let transport = std::rc::Rc::new(TestTransport {
@@ -1717,6 +1945,7 @@ async fn orphaned_repository_sidecar_is_refused_without_modification() {
         app_private_key_file: key_path,
         webhook_secret_file: secret_path,
         repository: None,
+        dashboard: None,
     };
     let lock = DataDirLock::acquire(&config.data_dir).unwrap();
     let local = tokio::task::LocalSet::new();

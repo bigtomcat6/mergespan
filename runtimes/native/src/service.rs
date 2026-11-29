@@ -42,7 +42,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mergespan_engine::coordinator::Signal;
+use mergespan_engine::dashboard::BackendError;
+use mergespan_engine::dashboard::bridge::{self, DashboardOperation};
+use mergespan_engine::dashboard::gateway::RepoGrant;
 use mergespan_engine::durable::{AcceptOutcome, Alarm, Durable, Exclusive, RuntimeError};
 use mergespan_engine::hint::HintEnvelope;
 use mergespan_engine::orchestration::{Budget, Budgeted, Connector, Identity};
@@ -55,6 +57,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{RuntimeConfig, read_private_key, read_webhook_secret};
 use crate::crypto::SigningKey;
+use crate::dashboard::NativeGateway;
 use crate::http::NativeTransport;
 use crate::ingress::{AppState, DeliverySink, router};
 use crate::lock::DataDirLock;
@@ -347,7 +350,7 @@ fn repo_database_path(data_dir: &Path, repo_id: u64) -> PathBuf {
 /// Public handle used by the HTTP layer.
 #[derive(Clone)]
 pub struct RepositoryRuntime {
-    commands: mpsc::Sender<AcceptCommand>,
+    commands: mpsc::Sender<RepositoryCommand>,
     stop: watch::Receiver<bool>,
 }
 
@@ -363,7 +366,7 @@ impl RepositoryRuntime {
         tokio::select! {
             biased;
             () = wait_for_stop(&mut stop) => return Err(ServiceError::new(SHUTTING_DOWN)),
-            result = self.commands.send(AcceptCommand { identity, hint, reply }) => {
+            result = self.commands.send(RepositoryCommand::Accept(Box::new(AcceptCommand { identity, hint, reply }))) => {
                 result.map_err(|_| ServiceError::new("queue runtime is unavailable"))?;
             }
         }
@@ -375,6 +378,27 @@ impl RepositoryRuntime {
                 "queue runtime stopped"
             })
         })?
+    }
+
+    pub(crate) async fn dashboard<T: serde::de::DeserializeOwned>(
+        &self,
+        grant: &RepoGrant,
+        operation: DashboardOperation,
+    ) -> Result<T, BackendError> {
+        let (reply, response) = oneshot::channel();
+        let mut stop = self.stop.clone();
+        let command = RepositoryCommand::Dashboard {
+            grant: grant.clone(),
+            operation,
+            reply,
+        };
+        tokio::select! {
+            biased;
+            () = wait_for_stop(&mut stop) => return Err(BackendError::Unavailable),
+            result = self.commands.send(command) => result.map_err(|_| BackendError::Unavailable)?,
+        }
+        let value = response.await.map_err(|_| BackendError::Unavailable)??;
+        serde_json::from_value(value).map_err(|_| BackendError::Unavailable)
     }
 }
 
@@ -396,13 +420,23 @@ struct AcceptCommand {
     reply: oneshot::Sender<Result<AcceptOutcome, ServiceError>>,
 }
 
+// Dashboard operations share the same actor and checkpoint gate as deliveries.
+enum RepositoryCommand {
+    Accept(Box<AcceptCommand>),
+    Dashboard {
+        grant: RepoGrant,
+        operation: DashboardOperation,
+        reply: oneshot::Sender<Result<serde_json::Value, BackendError>>,
+    },
+}
+
 struct Registry {
     data_dir: PathBuf,
     app_id: u64,
     key: SigningKey,
     transport: RuntimeTransport,
     expected_repository: Option<(String, String)>,
-    repos: BTreeMap<u64, mpsc::Sender<AcceptCommand>>,
+    repos: BTreeMap<u64, mpsc::Sender<RepositoryCommand>>,
     actors: JoinSet<()>,
     stop: watch::Receiver<bool>,
     #[cfg(test)]
@@ -531,34 +565,71 @@ impl Registry {
         Ok(())
     }
 
-    async fn dispatch(mut self, mut inbox: mpsc::Receiver<AcceptCommand>) {
+    fn allows_repo(&self, owner: &str, name: &str) -> bool {
+        self.expected_repository
+            .as_ref()
+            .is_none_or(|(o, n)| owner.eq_ignore_ascii_case(o) && name.eq_ignore_ascii_case(n))
+    }
+
+    async fn dispatch(mut self, mut inbox: mpsc::Receiver<RepositoryCommand>) {
         loop {
-            let accept = tokio::select! {
+            let command = tokio::select! {
                 biased;
                 () = wait_for_stop(&mut self.stop) => break,
-                accept = inbox.recv() => accept,
+                command = inbox.recv() => command,
             };
-            let Some(accept) = accept else { break };
-            if let Some((owner, name)) = &self.expected_repository
-                && (!accept.hint.repository_owner.eq_ignore_ascii_case(owner)
-                    || !accept.hint.repository_name.eq_ignore_ascii_case(name))
-            {
-                let _ = accept.reply.send(Ok(AcceptOutcome::IdentityMismatch));
-                continue;
-            }
-            let id = accept.hint.repository_id;
-            if !self.repos.contains_key(&id)
-                && let Err(error) = self.start_repo(id)
-            {
-                let _ = accept.reply.send(Err(error));
-                continue;
-            }
+            let Some(command) = command else { break };
+            let (id, command) = match command {
+                RepositoryCommand::Accept(accept) => {
+                    if !self
+                        .allows_repo(&accept.hint.repository_owner, &accept.hint.repository_name)
+                    {
+                        let _ = accept.reply.send(Ok(AcceptOutcome::IdentityMismatch));
+                        continue;
+                    }
+                    let id = accept.hint.repository_id;
+                    if !self.repos.contains_key(&id)
+                        && let Err(error) = self.start_repo(id)
+                    {
+                        let _ = accept.reply.send(Err(error));
+                        continue;
+                    }
+                    (id, RepositoryCommand::Accept(accept))
+                }
+                RepositoryCommand::Dashboard {
+                    grant,
+                    operation,
+                    reply,
+                } => {
+                    let id = grant.repository_id;
+                    if !self.allows_repo(&grant.repo.owner, &grant.repo.repo)
+                        || !self.repos.contains_key(&id)
+                    {
+                        let _ = reply.send(Err(BackendError::NotFound));
+                        continue;
+                    }
+                    (
+                        id,
+                        RepositoryCommand::Dashboard {
+                            grant,
+                            operation,
+                            reply,
+                        },
+                    )
+                }
+            };
             // Forward the original reply; do not block other repos on a commit.
-            if let Err(error) = self.repos[&id].try_send(accept) {
-                let _ = error
-                    .into_inner()
-                    .reply
-                    .send(Err(ServiceError::new("repository queue is busy")));
+            if let Err(error) = self.repos[&id].try_send(command) {
+                match error.into_inner() {
+                    RepositoryCommand::Accept(accept) => {
+                        let _ = accept
+                            .reply
+                            .send(Err(ServiceError::new("repository queue is busy")));
+                    }
+                    RepositoryCommand::Dashboard { reply, .. } => {
+                        let _ = reply.send(Err(BackendError::Unavailable));
+                    }
+                }
             }
         }
 
@@ -635,12 +706,50 @@ where
     let secret = read_webhook_secret(&config.webhook_secret_file)
         .map_err(|_| ServiceError::new("webhook secret is unusable"))?;
 
+    let (stop_tx, stop) = watch::channel(false);
+    let (commands, inbox) = mpsc::channel(64);
+    let runtime = RepositoryRuntime {
+        commands,
+        stop: stop.clone(),
+    };
+    let dashboard = match &config.dashboard {
+        Some(settings) => {
+            let session_secret = read_webhook_secret(&settings.session_secret_file)
+                .map_err(|_| ServiceError::new("dashboard session secret is unusable"))?;
+            let client_secret = read_webhook_secret(&settings.client_secret_file)
+                .map_err(|_| ServiceError::new("GitHub OAuth client secret is unusable"))?;
+            let dashboard_config = mergespan_engine::dashboard::DashboardConfig::new(
+                settings.origin.clone(),
+                settings.client_id.clone(),
+                client_secret,
+                session_secret.as_bytes(),
+            )
+            .map_err(|_| ServiceError::new("dashboard configuration is invalid"))?;
+            let gateway = NativeGateway::new(
+                config.app_id,
+                key.clone(),
+                NativeTransport::new()
+                    .map_err(|_| ServiceError::new("dashboard GitHub transport is unavailable"))?,
+                &dashboard_config,
+            )
+            .map_err(|_| ServiceError::new("dashboard GitHub client is unavailable"))?;
+            let dashboard = mergespan_engine::dashboard::Dashboard::new(
+                dashboard_config,
+                runtime.clone(),
+                gateway,
+                crate::assets::EmbeddedAssets,
+            )
+            .map_err(|_| ServiceError::new("dashboard configuration is invalid"))?;
+            Some(Arc::new(dashboard))
+        }
+        None => None,
+    };
+
     let transport = build_transport()?;
 
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .map_err(|_| ServiceError::new("HTTP listener could not bind"))?;
-    let (stop_tx, stop) = watch::channel(false);
     let registry = Registry::startup(
         &config.data_dir,
         config.app_id,
@@ -658,12 +767,8 @@ where
         }));
     })?;
 
-    let (commands, inbox) = mpsc::channel(64);
-    let sink: Arc<dyn DeliverySink> = Arc::new(RepositoryRuntime {
-        commands,
-        stop: stop.clone(),
-    });
-    let state = AppState::new(secret, sink);
+    let sink: Arc<dyn DeliverySink> = Arc::new(runtime);
+    let state = AppState::new(secret, sink).with_dashboard(dashboard);
 
     diagnostic(&serde_json::json!({
         "event": "startup",
@@ -672,6 +777,7 @@ where
         "data_dir": config.data_dir.display().to_string(),
         "repository": config.repository.as_ref().map(|(o, n)| format!("{o}/{n}")),
         "repositories": registry.repos.len(),
+        "dashboard": config.dashboard.is_some(),
     }));
 
     let mut listener_stop = stop;
@@ -707,7 +813,7 @@ where
 /// Per-repository alarm loop.
 async fn actor_loop(
     core: Rc<Core>,
-    mut inbox: mpsc::Receiver<AcceptCommand>,
+    mut inbox: mpsc::Receiver<RepositoryCommand>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut slice: Option<std::pin::Pin<Box<dyn Future<Output = ()>>>> = None;
@@ -748,18 +854,30 @@ async fn actor_loop(
                     run_slice(core).await;
                 }));
             }
-            accept = inbox.recv() => {
-                let Some(accept) = accept else { break };
+            command = inbox.recv() => {
+                let Some(command) = command else { break };
+                let accept = match command {
+                    RepositoryCommand::Accept(accept) => accept,
+                    RepositoryCommand::Dashboard { operation, reply, .. } => {
+                        let durable = core.durable();
+                        let result = tokio::select! {
+                            biased;
+                            () = wait_for_stop(&mut stop) => Err(BackendError::Unavailable),
+                            result = bridge::dispatch(&durable, operation) => result,
+                        };
+                        let _ = reply.send(result);
+                        continue;
+                    }
+                };
                 let AcceptCommand {
                     identity,
                     hint,
                     reply,
-                } = accept;
+                } = *accept;
                 let durable = core.durable();
-                let commit = durable.accept(
+                let commit = durable.accept_hint(
                     identity,
-                    &hint.delivery_id,
-                    Signal::from_hint(&hint),
+                    &hint,
                     platform::now_ms().unwrap_or(0),
                 );
                 // A commit can wait for the gate, but once acquired it and the
@@ -826,22 +944,162 @@ mod tests {
     use mergespan_engine::orchestration::Snapshot;
     use tempfile::TempDir;
 
+    #[tokio::test]
+    async fn dashboard_api_replays_one_checkpoint_and_rejects_a_conflicting_request_id() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use mergespan_engine::dashboard::{
+            Dashboard, DashboardConfig, Permission, RepoRef, Session, SessionSigner, UserIdentity,
+            gateway::stub::StubGateway,
+        };
+        use mergespan_engine::hint::HintData;
+        use tower::ServiceExt;
+
+        tokio::task::LocalSet::new().run_until(async {
+            install_adapters();
+            let dir = TempDir::new().unwrap();
+            let path = repo_database_path(dir.path(), 42);
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            let mut config = test_config();
+            config.base = "trunk".into();
+            let coordinator = Coordinator::new("acme/demo", config, None);
+            let mut state = coordinator.state().clone();
+            for number in [6, 7] {
+                use mergespan_core::{Event, HeadActor, PrState, PullRequestObservation, reduce};
+                state.core = reduce(state.core, Event::PullRequestObserved(PullRequestObservation {
+                    number, state: PrState::Open, draft: false,
+                    base_ref: "trunk".into(), base_repo_full_name: "acme/demo".into(),
+                    head_repo_full_name: "acme/demo".into(), head_sha: "b".repeat(40),
+                    base_sha: "a".repeat(40), labels: [state.config.queue_label.clone()].into(),
+                    head_actor: HeadActor::Unknown, seq: number,
+                })).state;
+            }
+            let mut snapshot = pending_snapshot(42);
+            snapshot.pending.clear();
+            snapshot.coordinator = Some(state);
+            let store = SqlStore::open(SqliteBackend::open(&path).unwrap()).unwrap();
+            store.commit_inbound(mergespan_engine::store::InboundCommit {
+                delivery_id: "seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: vec![],
+            }).unwrap();
+            drop(store);
+
+            let (stop_tx, stop) = watch::channel(false);
+            let (commands, inbox) = mpsc::channel(64);
+            let (release, latch) = oneshot::channel();
+            let registry = Registry::startup(
+                dir.path(), 123, SigningKey::from_pem(&test_key_pem()).unwrap(),
+                RuntimeTransport::Test(Rc::new(TestTransport::default())), None, stop.clone(),
+                SliceProbe { runs: Rc::new(Cell::new(0)), gate: Rc::new(RefCell::new(Some(latch))) },
+            ).unwrap();
+            let runtime = RepositoryRuntime { commands, stop };
+            let dispatcher = tokio::task::spawn_local(registry.dispatch(inbox));
+
+            let mut hint = hint_for(42, "label-1");
+            hint.event = "pull_request".into();
+            hint.action = Some("labeled".into());
+            hint.data = HintData::PullRequestLabel {
+                number: 7, head_sha: "b".repeat(40), changed_label: "urgent".into(),
+                sender_login: Some("bob".into()),
+            };
+            assert_eq!(runtime.accept_delivery(snapshot.identity, hint).await.unwrap(), AcceptOutcome::Accepted);
+
+            let grant = RepoGrant {
+                user_id: 7, installation_id: 2, repository_id: 42,
+                repo: RepoRef::new("acme", "demo"), permission: Permission::Admin,
+            };
+            let gateway = StubGateway::new().allow_grant(
+                UserIdentity { id: 7, login: "alice".into() }, grant.clone(),
+            ).with_grants(vec![grant]);
+            let secret = [0x5a; 32];
+            let origin = "https://dashboard.example.com";
+            let config = DashboardConfig::new(origin, "synthetic-client-id", "synthetic-secret", secret).unwrap();
+            let dashboard = Dashboard::new(config, runtime.clone(), gateway, crate::assets::EmbeddedAssets).unwrap();
+            let app = router(AppState::new("fake-webhook-key".into(), Arc::new(runtime)).with_dashboard(Some(Arc::new(dashboard))));
+            let token = SessionSigner::new(&secret).unwrap().issue(&Session {
+                user_id: 7, login: "alice".into(), csrf_token: "csrf".into(), expires_at_ms: u64::MAX,
+            });
+            let request = |method, path: &str, request_id, body| app.clone().oneshot(Request::builder()
+                .method(method).uri(path).header("cookie", format!("mergespan_session={token}"))
+                .header("origin", origin).header("x-mergespan-csrf", "csrf")
+                .header("x-mergespan-request-id", request_id).header("content-type", "application/json")
+                .body(Body::from(body)).unwrap());
+            async fn json(response: axum::response::Response) -> serde_json::Value {
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
+            }
+            for _ in 0..2 {
+                let response = request("POST", "/api/v1/repos/acme/demo/reconcile", "req-1", "").await.unwrap();
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                assert_eq!(json(response).await, serde_json::json!({"request_id": "req-1"}));
+            }
+            for (suffix, request_id, body) in [
+                ("prs/7/urgent", "req-1", ""),
+                ("resume", "req-2", r#"{"pr":7,"acknowledged":true}"#),
+            ] {
+                let path = format!("/api/v1/repos/acme/demo/{suffix}");
+                let response = request("POST", &path, request_id, body).await.unwrap();
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+            }
+            let response = request("GET", "/api/v1/repos/acme/demo/events?kinds=reconcile_requested", "", "").await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let page = json(response).await;
+            let events = page["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["kind"], "reconcile_requested");
+            assert_eq!(events[0]["actor"], "alice");
+            assert_eq!(events[0]["request_id"], "req-1");
+
+            let response = request("GET", "/api/v1/repos/acme/demo/diagnostics", "", "").await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let diagnostics = json(response).await;
+            let delivery = &diagnostics["deliveries"][0];
+            assert_eq!(delivery["delivery_id"], "label-1");
+            assert_eq!(delivery["event"], "pull_request");
+            assert_eq!(delivery["action"], "labeled");
+            assert_eq!(delivery["result"], "processed");
+
+            let response = request("GET", "/api/v1/repos/acme/demo/diagnostics/state.json", "", "").await.unwrap();
+            let saved: Snapshot = serde_json::from_value(json(response).await).unwrap();
+            assert!(saved.pending.iter().any(|signal| matches!(signal,
+                mergespan_engine::coordinator::Signal::PullLabel { number: 7, activity }
+                    if activity.label.as_deref() == Some("urgent") && activity.login.as_deref() == Some("bob")
+            )));
+            let response = request("GET", "/api/v1/repos", "", "").await.unwrap();
+            let repos = json(response).await;
+            assert_eq!(repos[0]["base"], "trunk");
+            assert_eq!(repos[0]["status"], "running");
+            // The earlier urgent conflicted due to the ID, not queue state.
+            let response = request("POST", "/api/v1/repos/acme/demo/prs/7/urgent", "req-3", "").await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+            stop_tx.send_replace(true);
+            drop(release);
+            dispatcher.await.unwrap();
+        }).await;
+    }
+
     fn delivery(
         repo_id: u64,
         id: &'static str,
     ) -> (
-        AcceptCommand,
+        RepositoryCommand,
         oneshot::Receiver<Result<AcceptOutcome, ServiceError>>,
     ) {
         let hint = hint_for(repo_id, id);
         let identity = Identity::from_hint(&hint).unwrap();
         let (reply, response) = oneshot::channel();
         (
-            AcceptCommand {
+            RepositoryCommand::Accept(Box::new(AcceptCommand {
                 identity,
                 hint,
                 reply,
-            },
+            })),
             response,
         )
     }

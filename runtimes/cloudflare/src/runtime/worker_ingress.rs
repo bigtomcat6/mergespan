@@ -9,7 +9,7 @@
 //! owns deduplication.
 
 use crate::config::{HEALTH_PATH, WEBHOOK_PATH};
-use crate::routes::{classify_public, PublicRoute};
+use crate::routes::{classify_ingress, PublicRoute};
 use crate::runtime::response::{health, not_found};
 use worker::{Context, Env, Request, Response};
 
@@ -23,7 +23,7 @@ pub fn start() {
 
 #[worker::event(fetch)]
 pub async fn fetch(mut request: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
-    match classify_public(request.method().as_ref(), &request.path()) {
+    match classify_ingress(request.method().as_ref(), &request.path()) {
         PublicRoute::Health => {
             debug_assert_eq!(request.path(), HEALTH_PATH);
             health()
@@ -32,6 +32,12 @@ pub async fn fetch(mut request: Request, env: Env, _ctx: Context) -> worker::Res
             debug_assert_eq!(request.path(), WEBHOOK_PATH);
             crate::ingress::handle_webhook(&mut request, &env).await
         }
-        PublicRoute::NotFound => not_found(),
+        // The split ingress deliberately has no page, asset, auth or API
+        // route. Dashboard paths are the same 404 as any unknown path.
+        PublicRoute::Page
+        | PublicRoute::Asset
+        | PublicRoute::Auth
+        | PublicRoute::Api
+        | PublicRoute::NotFound => not_found(),
     }
 }

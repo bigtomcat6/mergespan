@@ -10,14 +10,17 @@
 //! * [`http`] — bounded, HTTPS-only fetch with controlled redirects and typed
 //!   rate-limit errors.
 //! * [`internal`] — signed Worker -> Durable Object requests.
+//! * [`dashboard`] — authenticated GitHub login/API, Workers Static Assets
+//!   fallback, and the signed Worker -> repository DO dashboard relay.
 //! * [`config`] — binding/secret names and public route paths.
 //!
 //! The coordinator, GitHub command adapter, hint envelope, internal signer and
 //! durable persistence live in the runtime-neutral `mergespan-engine` crate and
 //! are re-exported here. The Worker entrypoint and Durable Object class live
-//! under [`runtime`] and are compiled only for wasm32. No public request
-//! reaches the DO namespace; only `GET /health` and `POST /webhook` are public
-//! routes.
+//! under [`runtime`] and are compiled only for wasm32. The default Worker
+//! adds dashboard pages, `/auth/*` and `/api/v1/*`; only those authenticated
+//! API requests reach a repository DO, through a signed internal request. The
+//! ordinary webhook and `/health` routes are unchanged.
 //!
 //! With the `ingress-only` feature the artifact is the optional split ingress
 //! Worker: the Durable Object class, SQLite store, GitHub orchestration, and
@@ -27,6 +30,8 @@ pub mod config;
 #[cfg(not(feature = "ingress-only"))]
 pub mod crypto;
 #[cfg(not(feature = "ingress-only"))]
+pub mod dashboard;
+#[cfg(not(feature = "ingress-only"))]
 pub mod http;
 pub mod routes;
 #[cfg(all(not(feature = "ingress-only"), any(test, target_arch = "wasm32")))]
@@ -34,7 +39,7 @@ mod token_marker;
 pub use mergespan_engine::{coordinator, hint, internal};
 #[cfg(not(feature = "ingress-only"))]
 pub use mergespan_engine::{queue_api, store};
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod ingress;
 #[cfg(target_arch = "wasm32")]
 pub mod runtime;

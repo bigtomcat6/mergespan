@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Worker -> repository Durable Object dashboard protocol.
+//!
+//! The public Worker authenticates the browser session and resolves the
+//! GitHub collaborator permission before it signs one of these requests with
+//! the dashboard-only relay key. The Durable Object verifies the signature
+//! and re-checks that the claimed permission covers the operation, then
+//! answers with the section-3 JSON or a backend status.
+//!
+//! This is intentionally an internal, versioned contract owned by task C.
+//! The DO dispatches to the shared durable read/action API.
+
+use mergespan_engine::dashboard::backend::{EventQuery, EventQueryNeedle, PanelAction};
+use mergespan_engine::dashboard::gateway::RepoGrant;
+use mergespan_engine::dashboard::model::EventKind;
+use mergespan_engine::dashboard::policy::Permission;
+use serde::{Deserialize, Serialize};
+
+/// Wire protocol version. The DO rejects anything else.
+pub const PROTOCOL_VERSION: u8 = 1;
+
+/// One authenticated dashboard operation sent to a repository DO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardRequest {
+    pub version: u8,
+    /// Signed numeric GitHub user id from the verified grant.
+    pub user_id: u64,
+    /// Installation that owns the repository, from the exact grant.
+    pub installation_id: u64,
+    /// Numeric GitHub repository id, which is also the DO object name.
+    pub repository_id: u64,
+    pub owner: String,
+    pub repo: String,
+    /// Resolved collaborator permission. The DO enforces at least the
+    /// operation's minimum even though the Worker already checked it.
+    pub permission: Permission,
+    /// Display-only login for the current request (state/actions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    pub operation: DashboardOperation,
+}
+
+impl DashboardRequest {
+    /// The constructor mirrors the coherent grant fields one-for-one; all
+    /// production callers use [`Self::for_grant`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        user_id: u64,
+        installation_id: u64,
+        repository_id: u64,
+        owner: impl Into<String>,
+        repo: impl Into<String>,
+        permission: Permission,
+        actor: Option<String>,
+        operation: DashboardOperation,
+    ) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            user_id,
+            installation_id,
+            repository_id,
+            owner: owner.into(),
+            repo: repo.into(),
+            permission,
+            actor,
+            operation,
+        }
+    }
+
+    /// Build the relay request from one verified grant.
+    ///
+    /// The numeric repository id and canonical owner/repo come from the same
+    /// GitHub grant; no slug lookup or cache is involved.
+    pub fn for_grant(
+        grant: &RepoGrant,
+        actor: Option<String>,
+        operation: DashboardOperation,
+    ) -> Self {
+        Self::new(
+            grant.user_id,
+            grant.installation_id,
+            grant.repository_id,
+            grant.repo.owner.clone(),
+            grant.repo.repo.clone(),
+            grant.permission,
+            actor,
+            operation,
+        )
+    }
+}
+
+/// Operation selected by the engine service's backend call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DashboardOperation {
+    Summary {
+        now_ms: u64,
+    },
+    State {
+        now_ms: u64,
+    },
+    Events {
+        query: WireEventQuery,
+    },
+    PrEvents {
+        pr: u64,
+    },
+    Diagnostics {
+        now_ms: u64,
+    },
+    RawState,
+    Action {
+        action: WireAction,
+        request_id: String,
+        actor: String,
+        acknowledged: bool,
+    },
+}
+
+impl DashboardOperation {
+    /// Minimum permission the DO will enforce for this operation.
+    pub fn required_permission(&self) -> Permission {
+        match self {
+            Self::Summary { .. }
+            | Self::State { .. }
+            | Self::Events { .. }
+            | Self::PrEvents { .. }
+            | Self::Diagnostics { .. } => Permission::Read,
+            Self::RawState => Permission::Write,
+            Self::Action { action, .. } => action.required_permission(),
+        }
+    }
+}
+
+/// Serializable form of [`EventQuery`]; `q` is the original search text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireEventQuery {
+    pub kinds: Vec<EventKind>,
+    pub cursor: Option<String>,
+    pub limit: usize,
+    pub q: Option<String>,
+    pub since_ms: Option<u64>,
+}
+
+impl WireEventQuery {
+    pub fn from_query(query: &EventQuery) -> Self {
+        Self {
+            kinds: query.kinds.clone(),
+            cursor: query.cursor.clone(),
+            limit: query.limit,
+            q: query.q.as_ref().map(search_text),
+            since_ms: query.since_ms,
+        }
+    }
+
+    /// Rebuild the engine query. Invalid search text is a 400 at the DO; the
+    /// Worker's parser already rejected it once.
+    pub fn into_query(self) -> Option<EventQuery> {
+        let q = match self.q {
+            Some(value) if !value.is_empty() => Some(parse_search(&value)?),
+            _ => None,
+        };
+        Some(EventQuery {
+            kinds: self.kinds,
+            cursor: self.cursor,
+            limit: self.limit,
+            q,
+            since_ms: self.since_ms,
+        })
+    }
+}
+
+fn search_text(needle: &EventQueryNeedle) -> String {
+    match needle {
+        EventQueryNeedle::PullRequest(pr) => pr.to_string(),
+        EventQueryNeedle::Sha(sha) => sha.clone(),
+    }
+}
+
+fn parse_search(value: &str) -> Option<EventQueryNeedle> {
+    if value.chars().all(|ch| ch.is_ascii_digit()) {
+        let pr: u64 = value.parse().ok()?;
+        return (pr != 0).then_some(EventQueryNeedle::PullRequest(pr));
+    }
+    if (7..=40).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Some(EventQueryNeedle::Sha(value.to_ascii_lowercase()));
+    }
+    None
+}
+
+/// Serializable form of [`PanelAction`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WireAction {
+    Urgent { pr: u64 },
+    Dequeue { pr: u64 },
+    Reconcile,
+    Resume { pr: u64 },
+}
+
+impl WireAction {
+    pub fn from_action(action: &PanelAction) -> Self {
+        match action {
+            PanelAction::Urgent { pr } => Self::Urgent { pr: *pr },
+            PanelAction::Dequeue { pr } => Self::Dequeue { pr: *pr },
+            PanelAction::Reconcile => Self::Reconcile,
+            PanelAction::Resume { pr } => Self::Resume { pr: *pr },
+        }
+    }
+
+    pub fn into_action(self) -> PanelAction {
+        match self {
+            Self::Urgent { pr } => PanelAction::Urgent { pr },
+            Self::Dequeue { pr } => PanelAction::Dequeue { pr },
+            Self::Reconcile => PanelAction::Reconcile,
+            Self::Resume { pr } => PanelAction::Resume { pr },
+        }
+    }
+
+    pub fn required_permission(self) -> Permission {
+        match self {
+            Self::Urgent { .. } | Self::Dequeue { .. } | Self::Reconcile => Permission::Write,
+            Self::Resume { .. } => Permission::Admin,
+        }
+    }
+}
+
+/// 202 body returned by the DO after an accepted panel action.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionResponse {
+    pub request_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(request: &DashboardRequest) {
+        let json = serde_json::to_vec(request).unwrap();
+        let decoded: DashboardRequest = serde_json::from_slice(&json).unwrap();
+        assert_eq!(&decoded, request);
+    }
+
+    #[test]
+    fn request_round_trips_for_every_operation() {
+        let base = |operation| {
+            DashboardRequest::new(
+                7,
+                11,
+                42,
+                "acme",
+                "demo",
+                Permission::Write,
+                Some("alice".into()),
+                operation,
+            )
+        };
+        round_trip(&base(DashboardOperation::State { now_ms: 1 }));
+        round_trip(&base(DashboardOperation::Events {
+            query: WireEventQuery {
+                kinds: vec![EventKind::Enqueued, EventKind::Merged],
+                cursor: Some("7".into()),
+                limit: 50,
+                q: Some("127".into()),
+                since_ms: Some(1),
+            },
+        }));
+        round_trip(&base(DashboardOperation::PrEvents { pr: 127 }));
+        round_trip(&base(DashboardOperation::Diagnostics { now_ms: 2 }));
+        round_trip(&base(DashboardOperation::RawState));
+        round_trip(&base(DashboardOperation::Action {
+            action: WireAction::Urgent { pr: 127 },
+            request_id: "req-1".into(),
+            actor: "alice".into(),
+            acknowledged: false,
+        }));
+    }
+
+    #[test]
+    fn operation_minimum_permission_is_monotonic() {
+        assert_eq!(
+            DashboardOperation::State { now_ms: 0 }.required_permission(),
+            Permission::Read
+        );
+        assert_eq!(
+            DashboardOperation::RawState.required_permission(),
+            Permission::Write
+        );
+        assert_eq!(
+            DashboardOperation::Action {
+                action: WireAction::Reconcile,
+                request_id: "r".into(),
+                actor: "a".into(),
+                acknowledged: false,
+            }
+            .required_permission(),
+            Permission::Write
+        );
+        assert_eq!(
+            DashboardOperation::Action {
+                action: WireAction::Resume { pr: 1 },
+                request_id: "r".into(),
+                actor: "a".into(),
+                acknowledged: true,
+            }
+            .required_permission(),
+            Permission::Admin
+        );
+    }
+
+    #[test]
+    fn relay_uses_the_verified_grant_numeric_id_and_canonical_names() {
+        let grant = RepoGrant {
+            user_id: 7,
+            installation_id: 11,
+            repository_id: 42,
+            repo: mergespan_engine::dashboard::gateway::RepoRef::new("acme", "renamed.repository"),
+            permission: Permission::Write,
+        };
+        let request =
+            DashboardRequest::for_grant(&grant, Some("alice".into()), DashboardOperation::RawState);
+        assert_eq!(request.user_id, 7);
+        assert_eq!(request.installation_id, 11);
+        assert_eq!(request.repository_id, 42);
+        assert_eq!(request.owner, "acme");
+        assert_eq!(request.repo, "renamed.repository");
+        assert_eq!(request.permission, Permission::Write);
+    }
+
+    #[test]
+    fn event_search_text_rebuilds_pr_or_sha() {
+        let query = EventQuery {
+            kinds: vec![EventKind::Enqueued],
+            cursor: None,
+            limit: 50,
+            q: Some(EventQueryNeedle::PullRequest(127)),
+            since_ms: None,
+        };
+        let wire = WireEventQuery::from_query(&query);
+        assert_eq!(wire.q.as_deref(), Some("127"));
+        assert_eq!(wire.clone().into_query().unwrap().q, query.q);
+
+        let mut sha = query.clone();
+        sha.q = Some(EventQueryNeedle::Sha("abcdef0".into()));
+        let wire = WireEventQuery::from_query(&sha);
+        assert_eq!(wire.into_query().unwrap().q, sha.q);
+
+        let invalid = WireEventQuery {
+            kinds: Vec::new(),
+            cursor: None,
+            limit: 50,
+            q: Some("not a sha!".into()),
+            since_ms: None,
+        };
+        assert!(invalid.into_query().is_none());
+    }
+
+    #[test]
+    fn versions_are_explicit_and_stable() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+        let request = DashboardRequest::new(
+            7,
+            11,
+            42,
+            "acme",
+            "demo",
+            Permission::Read,
+            None,
+            DashboardOperation::RawState,
+        );
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["version"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["repository_id"],
+            serde_json::json!(42)
+        );
+    }
+}

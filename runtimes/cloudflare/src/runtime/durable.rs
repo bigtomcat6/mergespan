@@ -1,6 +1,9 @@
 //! One SQLite checkpoint and one alarm driver per numeric repository identity.
-use crate::config::{DO_NOTIFY_PATH, GITHUB_WEBHOOK_SECRET, REPOSITORY_BINDING};
-use crate::coordinator::Signal;
+use crate::config::{
+    DO_DASHBOARD_PATH, DO_NOTIFY_PATH, GITHUB_WEBHOOK_SECRET, REPOSITORY_BINDING, SESSION_SECRET,
+};
+use crate::dashboard::classify::valid_segment;
+use crate::dashboard::protocol::{DashboardOperation, DashboardRequest, PROTOCOL_VERSION};
 use crate::hint::HintEnvelope;
 use crate::internal::InternalSigner;
 use crate::runtime::body::{read_bounded, BodyError, MAX_INTERNAL_BODY_BYTES};
@@ -8,6 +11,10 @@ use crate::runtime::orchestration::{now, unavailable, CloudflareConnector, Ident
 use crate::runtime::sql::WorkerSql;
 use crate::store::SqlStore;
 use futures_util::lock::Mutex;
+use mergespan_engine::dashboard::backend::BackendError;
+use mergespan_engine::dashboard::bridge::{self, DashboardOperation as BridgeOperation};
+use mergespan_engine::dashboard::relay::do_relay_signer;
+use mergespan_engine::dashboard::RepoRef;
 use mergespan_engine::durable::{
     AcceptOutcome, Alarm, Durable, Exclusive, RuntimeError, BACKSTOP_MS,
 };
@@ -68,6 +75,125 @@ impl Alarm for RepositoryObject {
     }
 }
 
+impl RepositoryObject {
+    /// Signed, already-authorized dashboard read/action relay.
+    ///
+    /// The Worker resolves the browser session and collaborator permission
+    /// first; this handler verifies the internal HMAC and re-checks the
+    /// operation's minimum permission before dispatching on this repository.
+    async fn handle_dashboard(&self, mut request: Request) -> worker::Result<Response> {
+        let body = match read_bounded(&mut request, MAX_INTERNAL_BODY_BYTES).await {
+            Ok(body) => body,
+            Err(BodyError::TooLarge { .. }) => return Response::error("body too large", 413),
+            Err(BodyError::Read) => return Response::error("invalid body", 400),
+        };
+        let Ok(time) = now() else {
+            return Response::error("service unavailable", 503);
+        };
+        // The dashboard relay has its own key derived from SESSION_SECRET.
+        // Never fall back to GITHUB_WEBHOOK_SECRET: the ingress-only Worker
+        // must not be able to sign a dashboard operation.
+        let Some(signer) = self
+            .env
+            .secret(SESSION_SECRET)
+            .ok()
+            .and_then(|secret| do_relay_signer(secret.to_string().as_bytes()))
+        else {
+            return Response::error("service unavailable", 503);
+        };
+        if signer
+            .verify_headers(
+                |name| request.headers().get(name).ok().flatten(),
+                "POST",
+                DO_DASHBOARD_PATH,
+                &body,
+                time,
+            )
+            .is_err()
+        {
+            return Response::error("unauthorized", 401);
+        }
+        let Ok(request) = serde_json::from_slice::<DashboardRequest>(&body) else {
+            return Response::error("invalid dashboard request", 400);
+        };
+        if request.version != PROTOCOL_VERSION {
+            return Response::error("unsupported dashboard protocol", 400);
+        }
+        if request.user_id == 0 || request.installation_id == 0 || request.repository_id == 0 {
+            return Response::error("invalid repository", 400);
+        }
+        let Ok(binding) = self.env.durable_object(REPOSITORY_BINDING) else {
+            return Response::error("service unavailable", 503);
+        };
+        let Ok(expected_id) = binding.id_from_name(&request.repository_id.to_string()) else {
+            return Response::error("invalid repository", 400);
+        };
+        if expected_id.to_string() != self.state.id().to_string() {
+            return Response::error("identity mismatch", 403);
+        }
+        if !valid_segment(&request.owner) || !valid_segment(&request.repo) {
+            return Response::error("invalid repository", 400);
+        }
+        if !request
+            .permission
+            .allows(request.operation.required_permission())
+        {
+            return Response::error("forbidden", 403);
+        }
+
+        let durable = self.durable();
+        let permission = request.permission;
+        let operation = match request.operation {
+            DashboardOperation::Summary { now_ms } => BridgeOperation::Summary {
+                repo: RepoRef::new(request.owner, request.repo),
+                permission: permission.into(),
+                now_ms,
+            },
+            DashboardOperation::State { now_ms } => BridgeOperation::State {
+                permission: permission.into(),
+                now_ms,
+            },
+            DashboardOperation::Events { query } => {
+                let Some(query) = query.into_query() else {
+                    return Response::error("invalid dashboard query", 400);
+                };
+                if query.limit == 0 || query.limit > mergespan_engine::events::MAX_EVENT_PAGE {
+                    return Response::error("invalid dashboard query", 400);
+                }
+                BridgeOperation::Events { query }
+            }
+            DashboardOperation::PrEvents { pr } => {
+                if pr == 0 {
+                    return Response::error("invalid dashboard query", 400);
+                }
+                BridgeOperation::PrEvents { pr }
+            }
+            DashboardOperation::Diagnostics { now_ms } => BridgeOperation::Diagnostics {
+                permission: permission.into(),
+                now_ms,
+            },
+            DashboardOperation::RawState => BridgeOperation::RawState,
+            DashboardOperation::Action {
+                action,
+                request_id,
+                actor,
+                acknowledged,
+            } => BridgeOperation::action(
+                action.into_action(),
+                actor,
+                request_id,
+                permission.into(),
+                acknowledged,
+                time,
+            ),
+        };
+        match bridge::dispatch(&durable, operation).await {
+            Ok(value) => dashboard_response(value),
+            Err(error) => backend_response(error),
+        }
+    }
+}
+
 impl DurableObject for RepositoryObject {
     fn new(state: State, env: Env) -> Self {
         super::install_adapters();
@@ -86,6 +212,12 @@ impl DurableObject for RepositoryObject {
 
     async fn fetch(&self, mut request: Request) -> worker::Result<Response> {
         let url = request.url()?;
+        if request.method() == worker::Method::Post
+            && url.path() == DO_DASHBOARD_PATH
+            && url.query().is_none()
+        {
+            return self.handle_dashboard(request).await;
+        }
         if request.method() != worker::Method::Post
             || url.path() != DO_NOTIFY_PATH
             || url.query().is_some()
@@ -151,6 +283,31 @@ impl DurableObject for RepositoryObject {
     }
 }
 
+fn dashboard_response(value: serde_json::Value) -> worker::Result<Response> {
+    let mut response = Response::from_json(&value)?;
+    response.headers_mut().set("cache-control", "no-store")?;
+    response
+        .headers_mut()
+        .set("x-content-type-options", "nosniff")?;
+    Ok(response)
+}
+
+fn backend_response(error: BackendError) -> worker::Result<Response> {
+    let (status, code) = match error {
+        BackendError::Conflict => (409, "conflict"),
+        BackendError::NotFound => (404, "not_found"),
+        BackendError::Forbidden => (403, "forbidden"),
+        BackendError::Invalid => (400, "invalid_request"),
+        BackendError::Unavailable => (503, "unavailable"),
+    };
+    let mut response = Response::from_json(&serde_json::json!({ "error": code }))?;
+    response.headers_mut().set("cache-control", "no-store")?;
+    response
+        .headers_mut()
+        .set("x-content-type-options", "nosniff")?;
+    Ok(response.with_status(status))
+}
+
 struct Running<'a>(&'a Cell<bool>);
 
 impl Drop for Running<'_> {
@@ -170,17 +327,9 @@ impl RepositoryObject {
         {
             return Response::error("identity mismatch", 403);
         }
-        let delivery_id = hint.delivery_id.clone();
-        let Some(signal) = Signal::from_hint(&hint) else {
-            return Response::empty();
-        };
-        let durable = Durable {
-            store: &self.store,
-            gate: self,
-            alarm: self,
-        };
+        let durable = self.durable();
         let outcome = durable
-            .accept(identity, &delivery_id, Some(signal), time)
+            .accept_hint(identity, &hint, time)
             .await
             .map_err(CfRuntimeError::into_inner)?;
         match outcome {
@@ -188,6 +337,14 @@ impl RepositoryObject {
             AcceptOutcome::Accepted | AcceptOutcome::Duplicate | AcceptOutcome::Ignored => {
                 Response::empty()
             }
+        }
+    }
+
+    fn durable(&self) -> Durable<'_, WorkerSql, Self, Self> {
+        Durable {
+            store: &self.store,
+            gate: self,
+            alarm: self,
         }
     }
 }

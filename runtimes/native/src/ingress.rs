@@ -1,4 +1,5 @@
-//! Public HTTP ingress: `GET /health` and `POST /webhook`.
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Public HTTP ingress: `/health`, `/webhook` and the authenticated dashboard.
 //!
 //! The Worker contract is preserved exactly:
 //!
@@ -12,7 +13,11 @@
 //! * `ping` returns 200 `pong`.
 //! * A valid signature with no routable signal returns 202 without persisting.
 //!
-//! There is no public route that exposes repository state or triggers work.
+//! The dashboard adds only page, asset, `/auth/*` and `/api/v1/*` routes. Only
+//! the authenticated API reaches repository state; the webhook path never
+//! reaches the dashboard. When dashboard configuration is absent, pages and
+//! embedded assets still load but `/auth/*` and `/api/v1/*` answer 503 so login
+//! is disabled safely.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -22,6 +27,11 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use mergespan_engine::coordinator::Signal;
+use mergespan_engine::dashboard::{
+    Dashboard, DashboardBackend, GitHubGateway, PublicRoute as EngineRoute,
+    Request as DashboardRequest, Response as DashboardResponse, StaticAssets,
+    classify_public as classify_dashboard,
+};
 use mergespan_engine::durable::AcceptOutcome;
 use mergespan_engine::hint::HintEnvelope;
 use mergespan_engine::orchestration::Identity;
@@ -30,10 +40,16 @@ use mergespan_github::webhook::{
     HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256, WebhookEvent, verify_and_parse_webhook,
 };
 
+use crate::assets::EmbeddedAssets;
+use crate::entropy::OsEntropy;
 use crate::service::{SHUTTING_DOWN, ServiceError};
 
 /// Maximum accepted webhook body, matching the Worker.
 pub const MAX_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
+
+type DashboardHandler = dyn Fn(DashboardRequest, u64) -> Pin<Box<dyn Future<Output = DashboardResponse> + Send>>
+    + Send
+    + Sync;
 
 /// Durable acceptance boundary. The HTTP layer never touches SQLite directly;
 /// it forwards one verified hint and waits for the commit result before it
@@ -55,42 +71,76 @@ pub struct AppState {
     webhook_secret: Arc<String>,
     /// The single repository runtime.
     runtime: Arc<dyn DeliverySink>,
+    /// `None` means dashboard login is disabled; static pages remain available.
+    dashboard: Option<Arc<DashboardHandler>>,
 }
 
 impl AppState {
-    /// Build the HTTP state.
+    /// Build the webhook-only HTTP state. Dashboard routes are disabled until
+    /// [`Self::with_dashboard`] is called.
     pub fn new(webhook_secret: String, runtime: Arc<dyn DeliverySink>) -> Self {
         Self {
             webhook_secret: Arc::new(webhook_secret),
             runtime,
+            dashboard: None,
         }
+    }
+
+    /// Attach a configured dashboard. Existing webhook and health routes are
+    /// unaffected either way.
+    pub fn with_dashboard<B, G, A>(mut self, dashboard: Option<Arc<Dashboard<B, G, A>>>) -> Self
+    where
+        B: DashboardBackend + 'static,
+        G: GitHubGateway + 'static,
+        A: StaticAssets + 'static,
+    {
+        if let Some(dashboard) = dashboard {
+            self.dashboard = Some(Arc::new(move |request, now_ms| {
+                let dashboard = dashboard.clone();
+                Box::pin(async move { dashboard.handle(request, now_ms, &OsEntropy).await })
+            }));
+        }
+        self
     }
 }
 
 /// Route classifier shared with the tests and the axum fallback.
+///
+/// Dashboard page, asset, auth and API routes are public in the sense that
+/// they are reachable; the API authenticates before doing anything else. The
+/// existing `/health` and `/webhook` cases keep their exact method match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublicRoute {
     Health,
     Webhook,
+    Page,
+    Asset,
+    Auth,
+    Api,
     NotFound,
 }
 
 /// Classify a public request. Case-sensitive, exact-match, like Workers.
 pub fn classify_public(method: &str, path: &str) -> PublicRoute {
-    match (method, path) {
-        ("GET", "/health") => PublicRoute::Health,
-        ("POST", "/webhook") => PublicRoute::Webhook,
-        _ => PublicRoute::NotFound,
+    match classify_dashboard(method, path) {
+        EngineRoute::Health => PublicRoute::Health,
+        EngineRoute::Webhook => PublicRoute::Webhook,
+        EngineRoute::Page => PublicRoute::Page,
+        EngineRoute::Asset => PublicRoute::Asset,
+        EngineRoute::Auth => PublicRoute::Auth,
+        EngineRoute::Api => PublicRoute::Api,
+        EngineRoute::NotFound => PublicRoute::NotFound,
     }
 }
 
-/// Only the two Worker routes exist. Everything else — including `HEAD`, a
-/// lowercase verb, `/health/` or `POST /health` — is a JSON 404, exactly like
-/// the Worker's `classify_public`.
+/// The legacy 404 responder for methods or paths outside the public surface.
 pub async fn fallback(method: Method, uri: Uri) -> Response {
     match classify_public(method.as_str(), uri.path()) {
         PublicRoute::Health => health().await,
         PublicRoute::Webhook | PublicRoute::NotFound => {
+            json_error(StatusCode::NOT_FOUND, "not_found")
+        }
+        PublicRoute::Page | PublicRoute::Asset | PublicRoute::Auth | PublicRoute::Api => {
             json_error(StatusCode::NOT_FOUND, "not_found")
         }
     }
@@ -174,7 +224,8 @@ pub async fn webhook(State(state): State<AppState>, request: axum::extract::Requ
         return text_response(StatusCode::OK, "pong");
     }
 
-    let Some(hint) = HintEnvelope::from_webhook(webhook) else {
+    let Some(hint) = HintEnvelope::from_webhook(webhook).map(|hint| hint.with_verified_label(&raw))
+    else {
         return text_response(StatusCode::BAD_REQUEST, "invalid webhook");
     };
     // Signature verification and payload validation always run first. A
@@ -203,6 +254,156 @@ pub async fn webhook(State(state): State<AppState>, request: axum::extract::Requ
             text_response(StatusCode::SERVICE_UNAVAILABLE, SHUTTING_DOWN)
         }
         Err(_) => text_response(StatusCode::BAD_GATEWAY, "queue notification failed"),
+    }
+}
+
+/// Dashboard fallback. Every path that is not `/health` or `/webhook` lands
+/// here. With a dashboard configured the runtime-neutral service owns routing,
+/// authentication and policy; without one, pages/assets still load and
+/// auth/API answer 503.
+pub async fn dashboard_fallback(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> Response {
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    match classify_public(&method, &path) {
+        PublicRoute::Health => return health().await,
+        PublicRoute::Webhook | PublicRoute::NotFound => {
+            return json_error(StatusCode::NOT_FOUND, "not_found");
+        }
+        PublicRoute::Page | PublicRoute::Asset | PublicRoute::Auth | PublicRoute::Api => {}
+    }
+
+    if let Some(dashboard) = &state.dashboard {
+        return dashboard_request(dashboard.as_ref(), request).await;
+    }
+
+    let response = match classify_public(&method, &path) {
+        PublicRoute::Page => static_page(&path),
+        PublicRoute::Asset => static_asset(&path),
+        PublicRoute::Auth | PublicRoute::Api => disabled_response(),
+        _ => mergespan_engine::dashboard::Response::json(
+            404,
+            serde_json::json!({"error": {
+                "code": "not_found",
+                "message": "the requested resource does not exist"
+            }}),
+        ),
+    };
+    response.into_axum()
+}
+
+async fn dashboard_request(
+    dashboard: &DashboardHandler,
+    request: axum::extract::Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body =
+        match axum::body::to_bytes(body, mergespan_engine::dashboard::MAX_DASHBOARD_BODY_BYTES)
+            .await
+        {
+            Ok(body) => body.to_vec(),
+            Err(_) => {
+                return mergespan_engine::dashboard::Response::json(
+                    413,
+                    serde_json::json!({"error": {
+                        "code": "payload_too_large",
+                        "message": "the request body is too large"
+                    }}),
+                )
+                .into_axum();
+            }
+        };
+    let mut engine_request =
+        mergespan_engine::dashboard::Request::new(parts.method.as_str(), parts.uri.path());
+    engine_request.query = parts.uri.query().map(str::to_owned);
+    engine_request.body = body;
+    for (name, value) in &parts.headers {
+        match value.to_str() {
+            Ok(value) => engine_request
+                .headers
+                .push((name.as_str().to_ascii_lowercase(), value.to_owned())),
+            Err(_) => {
+                return mergespan_engine::dashboard::Response::json(
+                    400,
+                    serde_json::json!({"error": {
+                        "code": "invalid_request",
+                        "message": "a request header is invalid"
+                    }}),
+                )
+                .into_axum();
+            }
+        }
+    }
+    let now_ms = mergespan_engine::platform::now_ms().unwrap_or(0);
+    let response = dashboard(engine_request, now_ms).await;
+    response.into_axum()
+}
+
+fn static_page(path: &str) -> mergespan_engine::dashboard::Response {
+    let asset = mergespan_engine::dashboard::StaticAssets::get(&EmbeddedAssets, path)
+        .or_else(|| mergespan_engine::dashboard::StaticAssets::index(&EmbeddedAssets))
+        .unwrap_or(mergespan_engine::dashboard::Asset {
+            body: mergespan_engine::dashboard::assets::PLACEHOLDER_INDEX,
+            content_type: mergespan_engine::dashboard::assets::HTML_CONTENT_TYPE,
+        });
+    let mut response =
+        mergespan_engine::dashboard::Response::new(200, Some(asset.content_type), asset.body);
+    response.set_header("cache-control", "no-cache");
+    response
+}
+
+fn static_asset(path: &str) -> mergespan_engine::dashboard::Response {
+    match mergespan_engine::dashboard::StaticAssets::get(&EmbeddedAssets, path) {
+        Some(asset) => {
+            let mut response = mergespan_engine::dashboard::Response::new(
+                200,
+                Some(asset.content_type),
+                asset.body,
+            );
+            response.set_header("cache-control", "no-cache");
+            response
+        }
+        None => mergespan_engine::dashboard::Response::json(
+            404,
+            serde_json::json!({"error": {
+                "code": "not_found",
+                "message": "the requested resource does not exist"
+            }}),
+        ),
+    }
+}
+
+fn disabled_response() -> mergespan_engine::dashboard::Response {
+    mergespan_engine::dashboard::Response::json(
+        503,
+        serde_json::json!({"error": {
+            "code": "dashboard_unavailable",
+            "message": "dashboard login is not configured"
+        }}),
+    )
+}
+
+trait IntoAxum {
+    fn into_axum(self) -> Response;
+}
+
+impl IntoAxum for mergespan_engine::dashboard::Response {
+    fn into_axum(self) -> Response {
+        let mut builder = Response::builder()
+            .status(StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
+        for (name, value) in &self.headers {
+            if let (Ok(name), Ok(value)) = (
+                axum::http::header::HeaderName::from_bytes(name.as_bytes()),
+                axum::http::header::HeaderValue::from_str(value),
+            ) {
+                builder = builder.header(name, value);
+            }
+        }
+        builder
+            .body(axum::body::Body::from(self.body))
+            .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
     }
 }
 
@@ -239,13 +440,14 @@ fn text_response(status: StatusCode, body: &'static str) -> Response {
 /// route would answer `HEAD /health` with 200. The Worker answers 404 to every
 /// verb except `GET /health` and `POST /webhook`. [`classify_public`] is the
 /// single source of truth; a gate in front of routing rejects anything else
-/// before axum can rewrite it.
+/// before axum can rewrite it. Dashboard routes are allowed through to the
+/// fallback, which delegates to the engine service.
 pub fn router(state: AppState) -> axum::Router {
     use axum::routing::{get, post};
     axum::Router::new()
         .route("/health", get(health))
         .route("/webhook", post(webhook))
-        .fallback(fallback)
+        .fallback(dashboard_fallback)
         .layer(axum::middleware::from_fn(worker_method_gate))
         .with_state(state)
 }
@@ -269,7 +471,6 @@ mod tests {
     #[test]
     fn routing_matches_the_worker_exactly() {
         assert_eq!(classify_public("GET", "/health"), PublicRoute::Health);
-        assert_eq!(classify_public("GET", "/"), PublicRoute::NotFound);
         assert_eq!(classify_public("GET", "/health/"), PublicRoute::NotFound);
         assert_eq!(
             classify_public("GET", "/internal/health"),
@@ -282,6 +483,52 @@ mod tests {
         assert_eq!(classify_public("get", "/health"), PublicRoute::NotFound);
         assert_eq!(classify_public("POST", "/health"), PublicRoute::NotFound);
         assert_eq!(classify_public("HEAD", "/health"), PublicRoute::NotFound);
+    }
+
+    #[test]
+    fn dashboard_public_routes_are_classified_without_authentication() {
+        assert_eq!(classify_public("GET", "/"), PublicRoute::Page);
+        assert_eq!(classify_public("GET", "/acme/demo"), PublicRoute::Page);
+        assert_eq!(
+            classify_public("GET", "/acme/demo/events"),
+            PublicRoute::Page
+        );
+        assert_eq!(
+            classify_public("GET", "/acme/demo/diagnostics"),
+            PublicRoute::Page
+        );
+        assert_eq!(classify_public("GET", "/app.css"), PublicRoute::Asset);
+        assert_eq!(classify_public("GET", "/assets/app.js"), PublicRoute::Asset);
+        assert_eq!(classify_public("GET", "/acme/client.js"), PublicRoute::Page);
+        assert_eq!(classify_public("GET", "/auth/login"), PublicRoute::Auth);
+        assert_eq!(classify_public("GET", "/auth/callback"), PublicRoute::Auth);
+        assert_eq!(classify_public("POST", "/auth/logout"), PublicRoute::Auth);
+        assert_eq!(classify_public("GET", "/api/v1/me"), PublicRoute::Api);
+        assert_eq!(
+            classify_public("GET", "/api/v1/repos/o/r/state"),
+            PublicRoute::Api
+        );
+        assert_eq!(
+            classify_public("POST", "/api/v1/repos/o/r/reconcile"),
+            PublicRoute::Api
+        );
+    }
+
+    #[test]
+    fn unknown_paths_remain_404() {
+        for (method, path) in [
+            ("GET", "/auth/other"),
+            ("GET", "/api/other"),
+            ("POST", "/acme/demo"),
+            ("GET", "/acme/demo/other"),
+            ("GET", "/health/"),
+        ] {
+            assert_eq!(
+                classify_public(method, path),
+                PublicRoute::NotFound,
+                "{method} {path}"
+            );
+        }
     }
 
     #[test]

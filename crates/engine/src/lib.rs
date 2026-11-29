@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod coordinator;
+pub mod dashboard;
 pub mod durable;
 pub mod events;
 pub mod hint;

@@ -1,14 +1,16 @@
 //! Worker entrypoint and public routing for the default single Worker.
 //!
-//! The public surface is intentionally tiny: `GET /health` and
-//! `POST /webhook`. No public route reaches a Durable Object, and the DO
-//! namespace is only used through its private binding. Every request body
-//! that is read is bounded.
+//! `GET /health` and `POST /webhook` keep their exact old match. The default
+//! Worker additionally serves dashboard pages through Workers Static Assets,
+//! and routes `/auth/*` and `/api/v1/*` to the engine dashboard. Only an
+//! authenticated, permission-checked API request is relayed to a repository
+//! Durable Object through a signed internal request. Every body is bounded.
 //!
-//! The ingress-only build uses `worker_ingress.rs` instead; both call the same
-//! ingress handler and response helpers.
+//! The ingress-only build uses `worker_ingress.rs` instead; there the public
+//! surface remains health + webhook only.
 
 use crate::config::{HEALTH_PATH, WEBHOOK_PATH};
+use crate::dashboard::{handle_request, handle_static};
 use crate::routes::{classify_public, PublicRoute};
 use crate::runtime::response::{health, not_found};
 use worker::{Context, Env, Request, Response};
@@ -32,6 +34,8 @@ pub async fn fetch(mut request: Request, env: Env, _ctx: Context) -> worker::Res
             debug_assert_eq!(request.path(), WEBHOOK_PATH);
             crate::ingress::handle_webhook(&mut request, &env).await
         }
+        PublicRoute::Page | PublicRoute::Asset => handle_static(request, &env).await,
+        PublicRoute::Auth | PublicRoute::Api => handle_request(&mut request, &env).await,
         PublicRoute::NotFound => not_found(),
     }
 }

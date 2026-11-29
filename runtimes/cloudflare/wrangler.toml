@@ -15,6 +15,18 @@ command = "worker-build --release"
 [observability]
 enabled = true
 
+# Workers Static Assets stores the task B frontend from `web/` and owns its
+# SPA fallback. `wrangler deploy` requires `web/` to exist; `worker-build` does
+# not, so local Rust checks work before task B merges.
+[assets]
+directory = "../../web"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+# Run the Worker first so section-6 security headers can be attached to page
+# and asset responses. The Worker still fetches the files through the ASSETS
+# binding, so Workers Static Assets remains the storage/serving layer.
+run_worker_first = true
+
 # Private namespace. Only verified webhook hints are sent to a stub.
 [[durable_objects.bindings]]
 name = "REPOSITORY"
@@ -28,3 +40,17 @@ new_sqlite_classes = ["RepositoryObject"]
 # Set GITHUB_APP_ID in [vars] (or as a secret). Set only these as secrets:
 #   GITHUB_APP_PRIVATE_KEY       (PKCS#1 or PKCS#8 PEM)
 #   GITHUB_WEBHOOK_SECRET
+#
+# Dashboard (optional; pages still serve without it, auth/API answer 503):
+#   GITHUB_APP_CLIENT_ID         plaintext [vars] entry, not a secret
+#   GITHUB_APP_CLIENT_SECRET     secret from the GitHub App OAuth settings
+#   SESSION_SECRET               secret, at least 32 random bytes; the Worker
+#                                and the repository DO derive the internal
+#                                dashboard relay key from it with the fixed
+#                                purpose label `mergespan/dashboard-do/v1`.
+#                                The webhook key is never used for that relay.
+# The public origin is derived from the incoming HTTPS request URL, so the
+# GitHub App callback must be https://<this host>/auth/callback.
+#
+# The App needs its mandatory Metadata repository permission (read) for the
+# collaborator-permission check. No Administration permission is used.
