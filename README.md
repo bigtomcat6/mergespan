@@ -132,13 +132,18 @@ curl -fsS "https://<worker-host>/health"
 
 ### Ingress-only Worker (optional, private Free trial)
 
-The same Worker can also be split into an optional ingress-only Worker. It is
-built from the existing runtime crate with `--features ingress-only` and has
-no Durable Object class, SQLite store, GitHub orchestration, or RSA signing
-in its artifact. The `REPOSITORY` binding is a cross-script binding to the
-existing `mergespan` / `RepositoryObject` namespace, so it adds no migration,
-route, or authentication bypass. The Durable Object still owns deduplication,
-and `/internal/notify`, status/body-cap behavior are unchanged.
+The same Worker can also be split into an optional ingress-only Worker. Its
+Wrangler entry is a zero-npm JavaScript ES module
+(`runtimes/cloudflare-ingress/src/index.mjs`) with only `GET /health` and
+`POST /webhook`; there is no build command, npm install, Durable Object class,
+SQLite store, GitHub orchestration, RSA signing, or dashboard route. The
+`REPOSITORY` binding is a cross-script binding to the existing `mergespan` /
+`RepositoryObject` namespace, so it adds no migration, route, or authentication
+bypass. The Durable Object still owns deduplication, and `/internal/notify`,
+status/body-cap behavior are unchanged. The previous Rust
+`--features ingress-only` artifact remains available in `runtimes/cloudflare`
+and is untouched; see `runtimes/cloudflare-ingress/README.md` for the exact
+wire contract and the deliberate JS safe-integer rejection above `2^53 - 1`.
 
 The existing Worker stays the default and keeps serving `/webhook`; nothing is
 rerouted unless the App webhook URL is changed (do not change it in this
@@ -156,9 +161,9 @@ existing `mergespan` Worker first, because the binding targets it. Rollback is
 to delete the ingress Worker and point the App webhook back at the existing
 Worker; no data migration is involved.
 
-Status: trial scaffold. The split artifact is smaller and links no Durable
-Object, SQL, storage, or RSA/WebCrypto surface, but no local wall-clock
-comparison of this Rust split against an older artifact is evidence of a
+Status: trial scaffold. The JS entry defines no Durable Object class and
+links no SQL, storage, RSA, or dashboard surface, but no local wall-clock
+comparison of this split against an older artifact is evidence of a
 per-request CPU improvement; there is no per-request CPU claim until a live
 Free-plan trial. The DO alarm transport emits one non-secret marker
 `{"event":"installation_token","result":"ok"}` only when an App-JWT
@@ -282,6 +287,7 @@ rustup target add wasm32-unknown-unknown
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+node --test runtimes/cloudflare-ingress/test/webhook.test.mjs
 cargo check --locked \
   -p mergespan-core \
   -p mergespan-engine \

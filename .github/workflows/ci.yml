@@ -19,6 +19,8 @@
 #     within its supported range), wasm-opt from binaryen version_133, and
 #     esbuild 0.28.2. A self-hosted host needs network access to crates.io,
 #     GitHub releases and npmjs.org, or pre-seeded caches for those downloads.
+#   - Node.js 20+ is required for the zero-npm ingress test step. GitHub-hosted
+#     images ship it; self-hosted hosts must preinstall it.
 #
 # Cache:
 #   - Cargo registry + git fetches live under ~/.cargo/{registry,git}.
@@ -120,6 +122,13 @@ jobs:
       - name: cargo test --locked
         shell: bash
         run: cargo test --locked --workspace
+
+      - name: Node ingress entry tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          node --test runtimes/cloudflare-ingress/test/webhook.test.mjs
 
       - name: Check portable workspace packages for wasm32-unknown-unknown
         shell: bash

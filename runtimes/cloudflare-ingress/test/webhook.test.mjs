@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//
+// Zero-npm tests for the JavaScript ingress entry. They read the same vector
+// file and GitHub fixtures as the Rust portable test in
+// `runtimes/cloudflare/tests/ingress_vectors.rs`.
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+import {
+  handleRequest,
+  parseWebhook,
+  readBounded,
+  signInternalRequest,
+  signalFromHint,
+  verifyWebhookSignature,
+} from "../src/index.mjs";
+
+const root = new URL("../../../", import.meta.url);
+const vectors = JSON.parse(
+  readFileSync(
+    new URL("../test/vectors/webhook.json", import.meta.url),
+    "utf8",
+  ),
+);
+
+function bodyFor(testCase) {
+  if (testCase.body_hex !== undefined) {
+    return Uint8Array.from(Buffer.from(testCase.body_hex, "hex"));
+  }
+  if (testCase.body_fill !== undefined) {
+    return new Uint8Array(testCase.body_fill).fill(0x78);
+  }
+  let text;
+  if (testCase.fixture !== undefined) {
+    text = readFileSync(
+      new URL(
+        `crates/github/tests/fixtures/${testCase.fixture}`,
+        root,
+      ),
+      "utf8",
+    );
+  } else if (testCase.template !== undefined) {
+    text = vectors.templates[testCase.template];
+  } else {
+    text = testCase.body;
+  }
+  for (const [from, to] of testCase.replace ?? []) {
+    const index = text.indexOf(from);
+    assert.notEqual(index, -1, `${testCase.name}: replacement source missing`);
+    text = text.slice(0, index) + to + text.slice(index + from.length);
+  }
+  return new TextEncoder().encode(text);
+}
+
+function secretFor(testCase) {
+  return testCase.secret ?? vectors.secret;
+}
+
+async function signatureFor(testCase, secret, body) {
+  switch (testCase.signature) {
+    case "valid":
+      return signature256(secret, body);
+    case "uppercase":
+      return (await signature256(secret, body)).toUpperCase();
+    case "bad":
+      return signature256(`${secret}-wrong`, body);
+    case "malformed":
+      return "sha256=00";
+    case "missing":
+      return null;
+    case "present_empty":
+      return "";
+    default:
+      throw new Error(`${testCase.name}: unknown signature mode`);
+  }
+}
+
+async function signature256(secret, body) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const bytes = new Uint8Array(
+    await crypto.subtle.sign("HMAC", key, body),
+  );
+  let hex = "";
+  for (const byte of bytes) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return `sha256=${hex}`;
+}
+
+class FakeRepository {
+  constructor(failure) {
+    this.failure = failure;
+    this.calls = [];
+  }
+
+  idFromName(name) {
+    return { name };
+  }
+
+  get(id) {
+    return {
+      fetch: async (url, init) => {
+        this.calls.push({ id, url, init });
+        if (this.failure?.throw) {
+          throw new Error("simulated Durable Object failure");
+        }
+        return new Response(null, { status: this.failure?.status ?? 204 });
+      },
+    };
+  }
+}
+
+function expectedFor(testCase) {
+  return { ...testCase.expected, ...(testCase.js ?? {}) };
+}
+
+function makeRequest(testCase, body) {
+  const headers = {};
+  if (testCase.event !== undefined && testCase.event !== null) {
+    headers["x-github-event"] = testCase.event;
+  }
+  if (testCase.delivery !== undefined && testCase.delivery !== null) {
+    headers["x-github-delivery"] = testCase.delivery;
+  }
+  if (testCase.signature !== "missing") {
+    headers["x-hub-signature-256"] = testCase.signatureHeader;
+  }
+  if (testCase.content_length !== undefined) {
+    headers["content-length"] = testCase.content_length;
+  }
+  return new Request("https://ingress.test/webhook?ignored=1", {
+    method: "POST",
+    headers,
+    body,
+  });
+}
+
+async function runCase(testCase) {
+  const body = bodyFor(testCase);
+  const secret = secretFor(testCase);
+  const signature = await signatureFor(testCase, secret, body);
+  testCase.signatureHeader = signature ?? "";
+  const repository = new FakeRepository(testCase.do);
+  const env = { GITHUB_WEBHOOK_SECRET: secret, REPOSITORY: repository };
+  const response = await handleRequest(
+    makeRequest(testCase, body),
+    env,
+    () => vectors.timestamp_ms,
+  );
+  const expected = expectedFor(testCase);
+
+  assert.equal(response.status, expected.status, `${testCase.name}: status`);
+  assert.equal(await response.text(), expected.body, `${testCase.name}: body`);
+
+  if (expected.hint_json !== null) {
+    const parsed = parseWebhook(testCase.event, testCase.delivery, body);
+    assert.equal(parsed.kind, "hint", `${testCase.name}: hint kind`);
+    assert.notEqual(
+      parsed.hint.data.kind,
+      "pull_request_label",
+      `${testCase.name}: old backend rejects PullRequestLabel`,
+    );
+    const hintJson = JSON.stringify(parsed.hint);
+    assert.equal(hintJson, expected.hint_json, `${testCase.name}: hint wire`);
+    assert.equal(
+      signalFromHint(parsed.hint) !== null,
+      expected.forward,
+      `${testCase.name}: signal`,
+    );
+  }
+
+  if (expected.forward) {
+    assert.equal(repository.calls.length, 1, `${testCase.name}: one DO call`);
+    const call = repository.calls[0];
+    assert.equal(call.url, "https://internal/internal/notify");
+    assert.equal(call.init.method, "POST");
+    assert.equal(call.id.name, expected.object_name);
+    assert.equal(call.init.body, expected.hint_json);
+    assert.equal(
+      call.init.headers.get("x-mergespan-internal-timestamp"),
+      String(vectors.timestamp_ms),
+    );
+    assert.equal(
+      call.init.headers.get("x-mergespan-internal-signature"),
+      expected.internal_signature,
+    );
+    assert.equal(
+      call.init.headers.get("content-type"),
+      "application/json",
+    );
+    assert.equal(
+      await signInternalRequest(
+        secret,
+        vectors.timestamp_ms,
+        call.init.body,
+      ),
+      expected.internal_signature,
+    );
+  } else {
+    assert.equal(
+      repository.calls.length,
+      0,
+      `${testCase.name}: no DO call`,
+    );
+  }
+}
+
+test("shared vector contract matches the JS entry", () => {
+  assert.equal(vectors.contract, "mergespan-cloudflare-ingress-webhook-v1");
+  assert.equal(vectors.internal_path, "/internal/notify");
+  assert.ok(Number.isSafeInteger(vectors.timestamp_ms));
+});
+
+for (const testCase of vectors.cases) {
+  test(`vector: ${testCase.name}`, async () => {
+    await runCase(testCase);
+  });
+}
+
+test("health response keeps the Rust body and headers", async () => {
+  const response = await handleRequest(
+    new Request("https://ingress.test/health?probe=1"),
+    {},
+  );
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), '{"service":"mergespan","status":"ok"}');
+  assert.equal(response.headers.get("content-type"), "application/json");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+});
+
+test("only GET /health and POST /webhook are public", async () => {
+  for (const [method, path, status] of [
+    ["POST", "/health", 404],
+    ["GET", "/webhook", 404],
+    ["GET", "/", 404],
+    ["GET", "/internal/health", 404],
+    ["POST", "/internal/notify", 404],
+    ["GET", "/api/v1/me", 404],
+  ]) {
+    const response = await handleRequest(
+      new Request(`https://ingress.test${path}`, { method }),
+      {},
+    );
+    assert.equal(response.status, status, `${method} ${path}`);
+    assert.equal(await response.text(), '{"error":"not_found"}');
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  }
+});
+
+test("the SHA-256 header prefix is case-insensitive and raw bytes are signed", async () => {
+  const body = new TextEncoder().encode('{"ref":"refs/heads/main"}');
+  const secret = vectors.secret;
+  const valid = await signature256(secret, body);
+  assert.equal(await verifyWebhookSignature(secret, body, valid), true);
+  assert.equal(
+    await verifyWebhookSignature(secret, body, valid.toUpperCase()),
+    true,
+  );
+  assert.equal(
+    await verifyWebhookSignature(secret, body, valid.replace("sha256=", "SHA256=")),
+    true,
+  );
+
+  const changed = new Uint8Array([...body, 0x0a]);
+  assert.equal(await verifyWebhookSignature(secret, changed, valid), false);
+  const tampered = `${valid.slice(0, -1)}${valid.endsWith("0") ? "1" : "0"}`;
+  assert.equal(await verifyWebhookSignature(secret, body, tampered), false);
+  assert.equal(await verifyWebhookSignature(secret, body, "sha256=zz"), false);
+  assert.equal(await verifyWebhookSignature(secret, body, "sha1=abcd"), false);
+  assert.equal(await verifyWebhookSignature(secret, body, ""), false);
+});
+
+test("signature header trims exactly the Rust Unicode whitespace set", async () => {
+  const body = new TextEncoder().encode('{"ref":"refs/heads/main"}');
+  const secret = vectors.secret;
+  const valid = await signature256(secret, body);
+
+  // Exhaustive `char::is_whitespace` (Unicode White_Space) set used by Rust
+  // `str::trim`; all members are BMP.
+  const whitespace = [
+    0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x0020, 0x0085, 0x00a0,
+    0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006,
+    0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f,
+    0x3000,
+  ].map((codePoint) => String.fromCodePoint(codePoint));
+  assert.equal(whitespace.length, 25);
+
+  for (const edge of whitespace) {
+    const label = `U+${edge.codePointAt(0).toString(16).toUpperCase()}`;
+    assert.equal(
+      await verifyWebhookSignature(secret, body, `${edge}${valid}`),
+      true,
+      `${label} prefix`,
+    );
+    assert.equal(
+      await verifyWebhookSignature(secret, body, `${valid}${edge}`),
+      true,
+      `${label} suffix`,
+    );
+    assert.equal(
+      await verifyWebhookSignature(secret, body, `${edge}${valid}${edge}`),
+      true,
+      `${label} both edges`,
+    );
+  }
+  const all = whitespace.join("");
+  assert.equal(
+    await verifyWebhookSignature(secret, body, `${all}${valid}${all}`),
+    true,
+  );
+  assert.equal(await verifyWebhookSignature(secret, body, all), false);
+
+  // Unicode characters that JS `trim`/`\s` or older Unicode versions may
+  // treat as whitespace but Rust `char::is_whitespace` does not.
+  const excluded = [
+    0x001c, 0x001d, 0x001e, 0x001f, 0x00ad, 0x180e, 0x200b, 0x200c,
+    0x200d, 0x2060, 0xfeff,
+  ].map((codePoint) => String.fromCodePoint(codePoint));
+  for (const edge of excluded) {
+    const label = `U+${edge.codePointAt(0).toString(16).toUpperCase()}`;
+    assert.equal(
+      await verifyWebhookSignature(secret, body, `${edge}${valid}`),
+      false,
+      `${label} prefix is not trimmed`,
+    );
+    assert.equal(
+      await verifyWebhookSignature(secret, body, `${valid}${edge}`),
+      false,
+      `${label} suffix is not trimmed`,
+    );
+  }
+});
+
+test("a long irrelevant signature header is rejected in bounded time", () => {
+  const entry = new URL("../src/index.mjs", import.meta.url).href;
+  const script = `
+    import { verifyWebhookSignature } from ${JSON.stringify(entry)};
+    const header = "x" + " ".repeat(512 * 1024) + "x";
+    const accepted = await verifyWebhookSignature(
+      "secret",
+      new Uint8Array([0x78]),
+      header,
+    );
+    if (accepted !== false) {
+      throw new Error("long irrelevant signature was accepted");
+    }
+  `;
+  // The timeout is a hard liveness bound, not a timing assertion: the linear
+  // scan takes milliseconds while the previous edge regex took minutes on
+  // this input.
+  const child = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    { encoding: "utf8", timeout: 15000 },
+  );
+  assert.ifError(child.error);
+  assert.equal(child.signal, null, `trim timed out: ${child.stderr}`);
+  assert.equal(child.status, 0, child.stderr || "trim subprocess failed");
+});
+
+test("internal signing uses the Rust key domain and canonical bytes", async () => {
+  const body = '{"data":{"kind":"push"},"delivery_id":"d"}';
+  const signature = await signInternalRequest(
+    vectors.secret,
+    vectors.timestamp_ms,
+    body,
+  );
+  assert.match(signature, /^[0-9a-f]{64}$/);
+  assert.notEqual(
+    signature,
+    await signInternalRequest(
+      `${vectors.secret}-other`,
+      vectors.timestamp_ms,
+      body,
+    ),
+  );
+  assert.notEqual(
+    signature,
+    await signInternalRequest(
+      vectors.secret,
+      vectors.timestamp_ms + 1,
+      body,
+    ),
+  );
+  assert.notEqual(
+    signature,
+    await signInternalRequest(vectors.secret, vectors.timestamp_ms, `${body} `),
+  );
+});
+
+test("body read errors become 400 without an unbounded buffer", async () => {
+  const stream = new ReadableStream({
+    pull(controller) {
+      controller.error(new Error("transport failure"));
+    },
+  });
+  const request = new Request("https://ingress.test/webhook", {
+    method: "POST",
+    body: stream,
+    duplex: "half",
+  });
+  await assert.rejects(() => readBounded(request), {
+    name: "Error",
+  });
+});
+
+test("DO unavailability and a read-error stream return fixed 502/400 responses", async () => {
+  const body = bodyFor(
+    vectors.cases.find((item) => item.name === "pull_request_labeled_forward"),
+  );
+  const secret = vectors.secret;
+  const signature = await signature256(secret, body);
+  const headers = {
+    "x-github-event": "pull_request",
+    "x-github-delivery": "delivery-pr-1",
+    "x-hub-signature-256": signature,
+  };
+
+  const withoutBinding = await handleRequest(
+    new Request("https://ingress.test/webhook", {
+      method: "POST",
+      headers,
+      body,
+    }),
+    { GITHUB_WEBHOOK_SECRET: secret },
+  );
+  assert.equal(withoutBinding.status, 502);
+  assert.equal(await withoutBinding.text(), "queue notification failed");
+
+  const erroringStream = new ReadableStream({
+    pull(controller) {
+      controller.error(new Error("transport failure"));
+    },
+  });
+  const errorResponse = await handleRequest(
+    new Request("https://ingress.test/webhook", {
+      method: "POST",
+      headers,
+      body: erroringStream,
+      duplex: "half",
+    }),
+    { GITHUB_WEBHOOK_SECRET: secret },
+  );
+  assert.equal(errorResponse.status, 400);
+  assert.equal(await errorResponse.text(), "invalid request");
+});
+
+test("pathological JSON nesting is rejected like serde_json", () => {
+  const body = `{"extra":${"[".repeat(200)}${"]".repeat(200)}}`;
+  assert.throws(
+    () =>
+      parseWebhook("ping", "delivery-nesting", new TextEncoder().encode(body)),
+  );
+});
+
+test("safe integers are required before any routing value is used", async () => {
+  const template = vectors.templates.minimal_pull_request;
+  const body = new TextEncoder().encode(
+    template.replace('"repository":{"id":1', '"repository":{"id":9007199254740993'),
+  );
+  assert.throws(
+    () => parseWebhook("pull_request", "delivery-unsafe", body),
+  );
+});

@@ -1,26 +1,24 @@
-# MergeSpan ingress-only Worker (A2 reversible trial)
+# MergeSpan ingress-only Worker (optional, reversible)
 #
-# This is an OPTIONAL second Worker, not a reroute of the existing one. It is
-# built from the existing `mergespan-runtime-cloudflare` crate with
-# `--features ingress-only`, so the artifact has no Durable Object class,
-# SQLite store, GitHub orchestration, or RSA signing.
+# This is an OPTIONAL second Worker, not a reroute of the existing one. Its
+# Wrangler entry is the zero-npm JavaScript ES module in `src/index.mjs`; it
+# needs no build step and no npm dependencies. The previous Rust
+# `--features ingress-only` artifact remains available in
+# `runtimes/cloudflare` (see `build.sh`), unchanged.
 #
 # The `REPOSITORY` binding is a cross-script Durable Object binding to the
 # class the existing `mergespan` Worker already owns. Deploy that Worker first.
 # There is deliberately NO `[[migrations]]` here: this script defines no class.
-# It adds no public route, custom domain, or auth bypass; it exposes the same
-# `GET /health` and `POST /webhook` as the existing Worker.
+# It adds no public route, custom domain, or auth bypass; it exposes only
+# `GET /health` and `POST /webhook`.
 #
 # Trial/private Free deployment: do not repoint the GitHub App webhook here.
 # The existing Worker remains the App target until an approved rollout. The
 # optional `workers.dev` URL is unlisted; do not add a route or domain.
 name = "mergespan-ingress"
-main = "build/worker/shim.mjs"
+main = "src/index.mjs"
 compatibility_date = "2026-11-28"
 workers_dev = true
-
-[build]
-command = "sh build.sh"
 
 # No [observability] block here: this trial needs no stored logs. The
 # installation_token marker is emitted by the existing mergespan Durable

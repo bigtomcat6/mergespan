@@ -1,4 +1,4 @@
-# MergeSpan ingress-only Worker (A2 trial)
+# MergeSpan ingress-only Worker
 
 This directory is the host configuration for an **optional** second Worker.
 It is a reversible code trial, not a deployment or a reroute. The existing
@@ -7,18 +7,62 @@ the App's `/webhook`.
 
 ## What it is
 
-- Built from the existing `mergespan-runtime-cloudflare` crate with
-  `--features ingress-only`; there is no new Rust crate and no root workspace
-  change.
-- The artifact contains only `GET /health`, `POST /webhook`, the bounded raw
-  body reader, GitHub HMAC verification/parser, `HintEnvelope::from_webhook`,
-  `Signal::from_hint`, `InternalSigner`, and the signed
-  `POST /internal/notify` call. The Durable Object class, SQLite store,
-  GitHub orchestration, and RSA/WebCrypto signing are compiled out.
-- Status codes, body cap, ping/unsupported/ignore/no-op behavior, and the
-  signed internal contract are the same code as the default Worker.
+- The Wrangler entry is `src/index.mjs`: a zero-npm JavaScript ES module with
+  only `GET /health` and `POST /webhook`.
+- It verifies the raw-body GitHub HMAC with WebCrypto, parses the signed
+  delivery into the same versionless `HintEnvelope` as the Rust ingress, skips
+  deliveries whose `Signal::from_hint` is `None`, and forwards only the hint to
+  the existing repository Durable Object.
+- The artifact contains no Durable Object class, SQLite store, GitHub
+  orchestration, RSA signing, or dashboard route. It uses only the Workers
+  runtime globals (`crypto.subtle`, `TextEncoder`, `Request`, `Response`,
+  `Headers`); there is no npm install, lockfile, or build command.
+- The Rust `--features ingress-only` artifact in `runtimes/cloudflare` is still
+  present and untouched. `build.sh` builds that previous variant into
+  `build/`; point `main` back at `build/worker/shim.mjs` and restore a
+  `[build]` block to use it again.
 - The ingress Worker needs only `GITHUB_WEBHOOK_SECRET` (same value as the
-  existing Worker). It must not receive the App private key.
+  existing Worker). It must not receive the App private key or
+  `SESSION_SECRET`.
+
+## Wire contract
+
+- `GET /health` returns the same JSON and `no-store` / `nosniff` headers as the
+  Rust runtime.
+- `POST /webhook` keeps the Rust order: missing signature (401), missing event
+  (400), missing delivery (400), missing secret (500), bounded body (413/400),
+  signature verification (401), parse (400), ping (200 `pong`), filtered or
+  unsupported event (202), Durable Object 2xx (202), DO failure (502).
+- The body is read incrementally and stopped at 1 MiB; `Content-Length` is
+  checked first but cannot bypass the stream cap.
+- `X-Hub-Signature-256` is `sha256=<64 hex>`; the prefix comparison is
+  case-insensitive and the HMAC is over the exact raw body bytes.
+- Parsing mirrors the Rust webhook models: required repository and installation
+  for non-ping events, GitHub SHA-1/SHA-256 object IDs, ref/action/delivery
+  byte limits, Rust defaults (`false`/empty vectors/absent options) versus
+  `null` rejection for non-optional fields, and unknown check statuses or
+  conclusions mapped to `"unknown"`. Fields that are parsed but not emitted
+  (for example `check_run.details_url` and `workflow_run.path`) are still type
+  checked.
+- The JS entry deliberately rejects invalid UTF-8 (including a BOM), duplicate
+  decoded keys for modeled fields (duplicate unknown keys are ignored), and any
+  modeled `u64` whose lexical form is not a decimal integer.
+- **Safe-integer divergence:** Rust accepts the full `u64` range. JavaScript
+  requires `Number.isSafeInteger` for every modeled `u64` before it reaches
+  routing or the hint wire. A signed payload with a value above
+  `2^53 - 1` is a 400 here even though the Rust ingress would accept it.
+- The hint shape is the old backend-compatible `HintEnvelope::from_webhook`
+  output. `with_verified_label` is not used, so `kind: "pull_request_label"` is
+  never emitted (old backend `1cb8b8ea` rejects it). `sender_login` is preserved
+  for `labeled`/`unlabeled` pull requests, exactly as Rust does.
+- The internal call is byte-for-byte the Rust contract: HMAC key
+  `SHA-256("mergespan/internal/key/v1\0" || secret)`, canonical string
+  `mergespan/internal/v1\n<milliseconds>\nPOST\n/internal/notify\n<hex sha256(body)>`,
+  headers `x-mergespan-internal-timestamp` and
+  `x-mergespan-internal-signature`, and the compact hint JSON in Rust field
+  order. No header, body, key, signature, or delivery ID is logged.
+- The Durable Object name is exactly `String(repository_id)` and the target is
+  `https://internal/internal/notify` through the `REPOSITORY` binding.
 
 ## Cross-script Durable Object binding
 
@@ -31,14 +75,13 @@ script_name = "mergespan"
 
 The target is the existing `mergespan` / `RepositoryObject` class and its
 existing namespace. There is deliberately no `[[migrations]]` here: this
-script defines no class and creates no storage. The numeric repository ID is
-still the exact u64 decimal object name, and the Durable Object re-verifies the
-internal HMAC and owns delivery deduplication.
+script defines no class and creates no storage, and the Durable Object
+re-verifies the internal HMAC and owns delivery deduplication.
 
 ## Build and deploy (private Free trial)
 
 Prerequisites: the existing Worker is deployed on the same account, and
-`worker-build` 0.9.0 is installed.
+Wrangler 4.169.0 (or the installed pinned CLI) is available.
 
 ```sh
 cd runtimes/cloudflare-ingress
@@ -47,18 +90,19 @@ wrangler deploy
 curl -fsS "https://<ingress-host>/health"
 ```
 
-`wrangler deploy` runs `build.sh`, which builds the feature into `build/`.
-There is no custom domain, route, or migration. The generated `workers.dev`
-URL is unlisted; do not add it to the App or a public route.
+There is no build step for the JS entry. No custom domain, route, or migration
+is created. The generated `workers.dev` URL is unlisted; do not add it to the
+App or a public route.
 
-Rollback: delete this Worker and leave the existing Worker and App webhook
-unchanged. No DO data or migration is involved.
+Rollback: delete this Worker, or set `main` back to the previous Rust artifact,
+and leave the existing Worker and App webhook unchanged. No DO data or
+migration is involved.
 
 ## Trial status
 
 - **Not deployed by this change.** The GitHub App webhook still points at the
   existing Worker. Switching it is a separate, approved rollout step.
-- No local wall-clock comparison of this Rust split against an older artifact is
+- No local wall-clock comparison of this JS split against an older artifact is
   evidence of a per-request CPU improvement; there is **no** live Free-plan CPU
   claim yet.
 - The Durable Object alarm transport emits one non-secret structured marker
@@ -69,13 +113,8 @@ unchanged. No DO data or migration is involved.
   {"event":"installation_token","result":"ok"}
   ```
 
-  A failed exchange emits no marker.
-
-  Exact path: `runtimes/cloudflare/src/token_marker.rs` is called from
-  `FetchTransport::send` in
-  `runtimes/cloudflare/src/runtime/orchestration.rs`; it goes through
-  `mergespan_engine::platform::log` to the console sink (`worker::console_log!`).
-  Observe it with the existing Free-plan tail, without enabling traces:
+  A failed exchange emits no marker. It is observable with the existing
+  Free-plan tail, without enabling traces:
 
   ```sh
   npx --yes wrangler@4.169.0 tail mergespan --format json \
@@ -83,26 +122,29 @@ unchanged. No DO data or migration is involved.
     | grep -E '"event":"(installation_token|outbox_result|poll_result)"'
   ```
 
-  `wrangler tail --format json` escapes the console line as a JSON string inside
-  each event, so grepping the outer text never matches; `jq -r` decodes the
-  nested string first. The filter then reads the raw in-memory line and emits
-  only matching lines, with no headers or payloads.
-
   The F1 `outbox_result` / `poll_result` records remain the command-level
   proof; the marker proves the exchange, not that the rest of the connection
-  or alarm succeeded. It also fires on a work-free alarm that exchanged its
-  App JWT successfully. No headers, tokens, or bodies are persisted.
+  or alarm succeeded. No headers, tokens, or bodies are persisted.
 - No generic logging system, quota, backstop, or paid observability was added.
 
 ## Local validation
 
 ```sh
 # From the repository root.
-cargo check --locked -p mergespan-runtime-cloudflare --target wasm32-unknown-unknown
+node --test runtimes/cloudflare-ingress/test/webhook.test.mjs
+cargo test --locked -p mergespan-runtime-cloudflare --test ingress_vectors
+```
+
+Both tests read the same vectors in
+`runtimes/cloudflare-ingress/test/vectors/webhook.json` and the existing
+`crates/github/tests/fixtures`. The Rust test reuses the production
+`verify_and_parse_webhook`, `HintEnvelope`, `Signal`, and `InternalSigner`; the
+Node test exercises the actual JS handler and captured Durable Object call.
+
+The previous Rust artifact remains checked by the existing wasm and workspace
+tests:
+
+```sh
 cargo check --locked -p mergespan-runtime-cloudflare --features ingress-only --target wasm32-unknown-unknown
 cargo test --locked --workspace
 ```
-
-The split artifact is built with `sh build.sh` and can be compared with the
-default Worker built from `runtimes/cloudflare` with
-`worker-build --release`. Both artifacts are local; nothing is published.
