@@ -42,11 +42,13 @@ use mergespan_github::api::{
 use mergespan_github::auth::{Auth, SecretString};
 use mergespan_github::error::{Error as GitHubError, TransportError};
 use mergespan_github::model::{CreateInstallationTokenRequest, InstallationToken};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use url::form_urlencoded;
 
 use crate::crypto::RsaSigner;
-use crate::dashboard::classify::{self, valid_login, valid_segment, CallBudget, GithubFailure};
+use crate::dashboard::classify::{
+    self, valid_login, valid_segment, CallBudget, DiscoveryCursor, GithubFailure,
+};
 use crate::dashboard::config::DashboardSettings;
 use crate::dashboard::local;
 use crate::http::{github_once, FetchClient, FetchPolicy, HttpError, HttpMethod, HttpRequest};
@@ -94,28 +96,6 @@ impl Transport for DashboardTransport {
             body: response.body,
         })
     }
-}
-
-/// Adapter-private continuation state. The dashboard service signs and binds
-/// this to the session user before exposing it in a `Link` header.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct DiscoveryCursor {
-    #[serde(default)]
-    installations: Vec<u64>,
-    #[serde(default)]
-    installations_done: bool,
-    #[serde(default = "first_page")]
-    installations_page: u32,
-    #[serde(default)]
-    installation: usize,
-    #[serde(default = "first_page")]
-    repositories_page: u32,
-    #[serde(default)]
-    repository_offset: usize,
-}
-
-const fn first_page() -> u32 {
-    1
 }
 
 fn page_response(
@@ -378,7 +358,7 @@ impl CloudflareGateway {
             let token = match self.installation_token(&api, installation_id, None).await {
                 Ok(token) => token,
                 Err(GatewayError::NotFound) => {
-                    advance_installation(state);
+                    state.advance_installation();
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -399,7 +379,7 @@ impl CloudflareGateway {
             {
                 Ok(response) => response,
                 Err(error) if classify::discovery_skippable(github_failure(&error)) => {
-                    advance_installation(state);
+                    state.advance_installation();
                     continue;
                 }
                 Err(error) => return Err(failure("installation_repositories")(error)),
@@ -477,10 +457,9 @@ impl CloudflareGateway {
             }
 
             if response.page.next.is_some() {
-                state.repositories_page = state.repositories_page.saturating_add(1);
-                state.repository_offset = 0;
+                state.next_repositories_page();
             } else {
-                advance_installation(state);
+                state.advance_installation();
             }
         }
         Ok(true)
@@ -668,12 +647,6 @@ impl CloudflareGateway {
         }
         Permission::from_github(&response.permission).ok_or(GatewayError::NotFound)
     }
-}
-
-fn advance_installation(state: &mut DiscoveryCursor) {
-    state.installation = state.installation.saturating_add(1);
-    state.repositories_page = first_page();
-    state.repository_offset = 0;
 }
 
 #[derive(Deserialize)]

@@ -12,6 +12,7 @@
 //!   repositories) are skipped, not fatal.
 
 use mergespan_engine::dashboard::{GatewayError, Request};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// Classify an OAuth token-exchange HTTP status.
@@ -166,6 +167,61 @@ impl CallBudget {
     }
 }
 
+/// Adapter-private repository-discovery continuation. The dashboard service
+/// signs and binds this to the session user before exposing it in a `Link`
+/// header.
+///
+/// GitHub pages start at 1 and `set_page(0)` is rejected, so a fresh cursor
+/// must start on page 1. `Default` is written by hand: a derived `Default`
+/// ignores the serde defaults and would start on page 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryCursor {
+    #[serde(default)]
+    pub installations: Vec<u64>,
+    #[serde(default)]
+    pub installations_done: bool,
+    #[serde(default = "first_page")]
+    pub installations_page: u32,
+    #[serde(default)]
+    pub installation: usize,
+    #[serde(default = "first_page")]
+    pub repositories_page: u32,
+    #[serde(default)]
+    pub repository_offset: usize,
+}
+
+const fn first_page() -> u32 {
+    1
+}
+
+impl Default for DiscoveryCursor {
+    fn default() -> Self {
+        Self {
+            installations: Vec::new(),
+            installations_done: false,
+            installations_page: first_page(),
+            installation: 0,
+            repositories_page: first_page(),
+            repository_offset: 0,
+        }
+    }
+}
+
+impl DiscoveryCursor {
+    /// Move to the first repository page of the next installation.
+    pub fn advance_installation(&mut self) {
+        self.installation = self.installation.saturating_add(1);
+        self.repositories_page = first_page();
+        self.repository_offset = 0;
+    }
+
+    /// Move to the next repository page of the current installation.
+    pub fn next_repositories_page(&mut self) {
+        self.repositories_page = self.repositories_page.saturating_add(1);
+        self.repository_offset = 0;
+    }
+}
+
 /// GitHub logins: alphanumeric plus `-`, at most 39 characters. Rejecting
 /// invalid names before building a URL keeps the collaborator lookup fixed to
 /// the API host and path.
@@ -193,6 +249,32 @@ pub fn valid_segment(segment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_discovery_cursor_starts_on_page_one() {
+        // GitHub pages are 1-based and `ApiRequest::set_page(0)` is an error,
+        // so a cursor that started on page 0 failed every first repos page.
+        let fresh = DiscoveryCursor::default();
+        assert_eq!(fresh.installations_page, 1);
+        assert_eq!(fresh.repositories_page, 1);
+        assert_eq!(
+            fresh,
+            serde_json::from_str::<DiscoveryCursor>("{}").unwrap()
+        );
+        let mut request = mergespan_github::api::ApiRequest::get("/app/installations").unwrap();
+        assert!(request.set_page(fresh.installations_page).is_ok());
+    }
+
+    #[test]
+    fn discovery_cursor_pages_stay_one_based() {
+        let mut cursor = DiscoveryCursor::default();
+        cursor.next_repositories_page();
+        assert_eq!((cursor.repositories_page, cursor.repository_offset), (2, 0));
+        cursor.repository_offset = 7;
+        cursor.advance_installation();
+        assert_eq!(cursor.installation, 1);
+        assert_eq!((cursor.repositories_page, cursor.repository_offset), (1, 0));
+    }
 
     #[test]
     fn only_https_request_urls_yield_an_origin() {
