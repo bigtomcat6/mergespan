@@ -1,0 +1,1 @@
+[{"$spdx":"SPDX-License-Identifier: AGPL-3.0-only"},{"owner":"acme","repo":"widgets","base":"main","status":"running","permission":"admin"},{"owner":"acme","repo":"platform","base":"main","status":"idle","permission":"write"},{"owner":"octo","repo":"sandbox","base":"main","status":"paused","permission":"read"}]

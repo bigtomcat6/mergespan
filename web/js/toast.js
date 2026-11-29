@@ -1,0 +1,2 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import{h as i,icon as c}from"./dom.js";let t=null;function r(s,o="info",a=5e3,l=null){t||(t=i("div",{class:"toast-container",role:"status","aria-live":"polite"}),document.body.appendChild(t));const n=o==="error"?"alert":o==="success"?"check":"activity",e=i("div",{class:`toast toast-${o}`},c(n),i("span",{},s));l&&e.appendChild(i("button",{class:"toast-action",type:"button",on:{click:()=>{l(),e.remove()}}},"Retry")),t.appendChild(e),window.setTimeout(()=>{e.remove(),t&&!t.firstChild&&(t.remove(),t=null)},a)}export{r as toast};
