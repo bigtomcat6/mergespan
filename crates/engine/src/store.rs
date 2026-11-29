@@ -66,13 +66,13 @@ impl SqlRow {
         Self(values)
     }
 
-    fn value(&self, index: usize) -> Result<&SqlValue, StoreError> {
+    pub(crate) fn value(&self, index: usize) -> Result<&SqlValue, StoreError> {
         self.0
             .get(index)
             .ok_or_else(|| StoreError::Backend(format!("missing SQL column {index}")))
     }
 
-    fn integer(&self, index: usize) -> Result<i64, StoreError> {
+    pub(crate) fn integer(&self, index: usize) -> Result<i64, StoreError> {
         match self.value(index)? {
             SqlValue::Integer(value) => Ok(*value),
             other => Err(StoreError::Backend(format!(
@@ -81,7 +81,7 @@ impl SqlRow {
         }
     }
 
-    fn optional_integer(&self, index: usize) -> Result<Option<i64>, StoreError> {
+    pub(crate) fn optional_integer(&self, index: usize) -> Result<Option<i64>, StoreError> {
         match self.value(index)? {
             SqlValue::Null => Ok(None),
             SqlValue::Integer(value) => Ok(Some(*value)),
@@ -91,7 +91,7 @@ impl SqlRow {
         }
     }
 
-    fn text(&self, index: usize) -> Result<&str, StoreError> {
+    pub(crate) fn text(&self, index: usize) -> Result<&str, StoreError> {
         match self.value(index)? {
             SqlValue::Text(value) => Ok(value),
             other => Err(StoreError::Backend(format!(
@@ -100,7 +100,7 @@ impl SqlRow {
         }
     }
 
-    fn optional_text(&self, index: usize) -> Result<Option<&str>, StoreError> {
+    pub(crate) fn optional_text(&self, index: usize) -> Result<Option<&str>, StoreError> {
         match self.value(index)? {
             SqlValue::Null => Ok(None),
             SqlValue::Text(value) => Ok(Some(value)),
@@ -148,6 +148,44 @@ impl<T: SqlExecutor + ?Sized> SqlExecutor for &T {
     ) -> Result<U, StoreError> {
         (*self).transaction(body)
     }
+}
+
+/// One append-only queue-event row ready to bind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueEventRow {
+    pub at_ms: i64,
+    pub kind: String,
+    pub pr: Option<i64>,
+    pub generation: Option<i64>,
+    pub source: String,
+    pub actor: Option<String>,
+    pub request_id: Option<String>,
+    pub a: Option<String>,
+    pub b: Option<String>,
+    pub c: Option<String>,
+    pub s: Option<String>,
+    pub detail_json: String,
+}
+
+/// One diagnostic delivery attempt. Kept separate from the unique
+/// `delivery_receipts` row so a duplicate attempt never overwrites the
+/// original acceptance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryAttempt {
+    pub delivery_id: String,
+    pub at_ms: i64,
+    pub event: Option<String>,
+    pub action: Option<String>,
+    pub result: String,
+}
+
+/// Original webhook metadata written with the acceptance receipt. Passing it
+/// through the same transaction means a committed receipt always carries its
+/// event/action; a crash cannot strand a metadata-less receipt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReceiptMeta {
+    pub event: Option<String>,
+    pub action: Option<String>,
 }
 
 /// The persisted repository snapshot.
@@ -257,6 +295,9 @@ impl<B: SqlExecutor> SqlStore<B> {
         for statement in SCHEMA {
             backend.execute(statement, &[])?;
         }
+        for (table, column, declaration) in MIGRATION_COLUMNS {
+            add_column_if_missing(&backend, table, column, declaration)?;
+        }
         Ok(Self { backend })
     }
 
@@ -315,21 +356,58 @@ impl<B: SqlExecutor> SqlStore<B> {
     /// cannot record a delivery without committing its state, or commit state
     /// without recording the delivery.
     pub fn commit_inbound(&self, commit: InboundCommit) -> Result<CommitOutcome, StoreError> {
+        self.commit_inbound_inner(commit, None)
+    }
+
+    /// Accept an inbound delivery and write its event/action plus the
+    /// `processed` diagnostic attempt in the same transaction as the receipt
+    /// and state. A replay never updates the original receipt.
+    pub fn commit_inbound_meta(
+        &self,
+        commit: InboundCommit,
+        meta: &ReceiptMeta,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.commit_inbound_inner(commit, Some(meta))
+    }
+
+    fn commit_inbound_inner(
+        &self,
+        commit: InboundCommit,
+        meta: Option<&ReceiptMeta>,
+    ) -> Result<CommitOutcome, StoreError> {
         validate_commit(&commit)?;
         let new_generation = to_i64(commit.new_generation, "new_generation")?;
         let received_at_ms = commit.received_at_ms;
 
         self.backend.transaction(&mut |tx| {
             let inserted = tx.execute(
-                "INSERT OR IGNORE INTO delivery_receipts (delivery_id, received_at_ms) \
-                 VALUES (?, ?)",
+                "INSERT OR IGNORE INTO delivery_receipts \
+                 (delivery_id, received_at_ms, event, action, result) \
+                 VALUES (?, ?, ?, ?, 'processed')",
                 &[
                     SqlValue::Text(commit.delivery_id.clone()),
                     SqlValue::Integer(received_at_ms),
+                    optional_text(meta.and_then(|meta| meta.event.as_deref())),
+                    optional_text(meta.and_then(|meta| meta.action.as_deref())),
                 ],
             )?;
             if inserted == 0 {
                 return Err(StoreError::DuplicateDelivery);
+            }
+            if let Some(meta) = meta {
+                // Diagnostic only, but written atomically so an accepted
+                // delivery never appears in the log without its metadata.
+                tx.execute(
+                    "INSERT INTO delivery_attempts \
+                     (delivery_id, at_ms, event, action, result) \
+                     VALUES (?, ?, ?, ?, 'processed')",
+                    &[
+                        SqlValue::Text(commit.delivery_id.clone()),
+                        SqlValue::Integer(received_at_ms),
+                        optional_text(meta.event.as_deref()),
+                        optional_text(meta.action.as_deref()),
+                    ],
+                )?;
             }
 
             let actual = current_generation(tx)?;
@@ -503,6 +581,11 @@ impl<B: SqlExecutor> SqlStore<B> {
         row.optional_integer(0)
     }
 
+    /// Read-only access to the SQL backend for the read-model queries.
+    pub(crate) fn backend(&self) -> &B {
+        &self.backend
+    }
+
     /// Number of rows still waiting for successful delivery.
     pub fn pending_count(&self) -> Result<u64, StoreError> {
         let rows = self.backend.query("SELECT COUNT(*) FROM outbox", &[])?;
@@ -510,6 +593,140 @@ impl<B: SqlExecutor> SqlStore<B> {
             return Ok(0);
         };
         to_u64(row.integer(0)?, "pending_count")
+    }
+}
+
+impl<B: SqlExecutor> SqlStore<B> {
+    /// One atomic state checkpoint plus the events produced by the transition
+    /// that produced the state. The caller serializes access with inbound
+    /// commits and must not hold this across an `await`.
+    pub fn checkpoint_with_events(
+        &self,
+        record: StateRecord,
+        events: &[QueueEventRow],
+    ) -> Result<(), StoreError> {
+        if record.state_json.len() > MAX_STATE_JSON_BYTES {
+            return Err(StoreError::TooLarge {
+                field: "state_json",
+                limit: MAX_STATE_JSON_BYTES,
+            });
+        }
+        let generation = to_i64(record.generation, "generation")?;
+        let at_ms = record.updated_at_ms;
+
+        self.backend.transaction(&mut |tx| {
+            let written = tx.execute(
+                "UPDATE repository_state SET generation = ?, state_json = ?, updated_at_ms = ? \
+                 WHERE singleton = 1 AND generation < ?",
+                &[
+                    SqlValue::Integer(generation),
+                    SqlValue::Text(record.state_json.clone()),
+                    SqlValue::Integer(at_ms),
+                    SqlValue::Integer(generation),
+                ],
+            )?;
+            if written != 1 {
+                return Err(StoreError::Backend("checkpoint fence failed".into()));
+            }
+            for event in events {
+                tx.execute(
+                    "INSERT INTO queue_events \
+                     (at_ms, kind, pr, generation, source, actor, request_id, a, b, c, s, \
+                      detail_json) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    &[
+                        SqlValue::Integer(event.at_ms),
+                        SqlValue::Text(event.kind.clone()),
+                        optional_integer(event.pr),
+                        optional_integer(event.generation),
+                        SqlValue::Text(event.source.clone()),
+                        optional_text(event.actor.as_deref()),
+                        optional_text(event.request_id.as_deref()),
+                        optional_text(event.a.as_deref()),
+                        optional_text(event.b.as_deref()),
+                        optional_text(event.c.as_deref()),
+                        optional_text(event.s.as_deref()),
+                        SqlValue::Text(event.detail_json.clone()),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Fill the receipt's event and action columns after an acceptance. Only
+    /// null columns are filled: a replay or a legacy row is never rewritten.
+    pub fn record_receipt_metadata(
+        &self,
+        delivery_id: &str,
+        event: Option<&str>,
+        action: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.backend.execute(
+            "UPDATE delivery_receipts SET event = COALESCE(event, ?), \
+             action = COALESCE(action, ?) WHERE delivery_id = ?",
+            &[
+                optional_text(event),
+                optional_text(action),
+                SqlValue::Text(delivery_id.to_owned()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Append-only diagnostic log for a delivery attempt that was not
+    /// accepted. The acceptance receipt keeps its own unique row; a duplicate
+    /// attempt never overwrites it.
+    pub fn record_delivery_attempt(&self, attempt: DeliveryAttempt) -> Result<(), StoreError> {
+        validate_delivery_attempt(&attempt)?;
+        self.backend.execute(
+            "INSERT INTO delivery_attempts \
+             (delivery_id, at_ms, event, action, result) VALUES (?, ?, ?, ?, ?)",
+            &[
+                SqlValue::Text(attempt.delivery_id),
+                SqlValue::Integer(attempt.at_ms),
+                optional_text(attempt.event.as_deref()),
+                optional_text(attempt.action.as_deref()),
+                SqlValue::Text(attempt.result),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete at most `limit` retained events and delivery attempts older
+    /// than their cutoffs. Idempotent and safe to run in small alarm batches.
+    pub fn prune_history(
+        &self,
+        events_before_ms: i64,
+        attempts_before_ms: i64,
+        limit: usize,
+    ) -> Result<u64, StoreError> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.backend.transaction(&mut |tx| {
+            let events = tx.execute(
+                "DELETE FROM queue_events WHERE id IN \
+                 (SELECT id FROM queue_events WHERE at_ms < ? ORDER BY at_ms ASC, id ASC LIMIT ?)",
+                &[
+                    SqlValue::Integer(events_before_ms),
+                    SqlValue::Integer(limit),
+                ],
+            )?;
+            let attempts = tx.execute(
+                "DELETE FROM delivery_attempts WHERE id IN \
+                 (SELECT id FROM delivery_attempts WHERE at_ms < ? ORDER BY at_ms ASC, id ASC \
+                  LIMIT ?)",
+                &[
+                    SqlValue::Integer(attempts_before_ms),
+                    SqlValue::Integer(limit),
+                ],
+            )?;
+            // Receipts are the dedupe source of truth and are not history: a
+            // receipt is never deleted by this maintenance pass.
+            Ok((events + attempts) as u64)
+        })
     }
 }
 
@@ -524,6 +741,35 @@ const SCHEMA: &[&str] = &[
          delivery_id TEXT PRIMARY KEY,
          received_at_ms INTEGER NOT NULL
      ) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS delivery_attempts (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         delivery_id TEXT NOT NULL,
+         at_ms INTEGER NOT NULL,
+         event TEXT,
+         action TEXT,
+         result TEXT NOT NULL
+     )",
+    "CREATE TABLE IF NOT EXISTS queue_events (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         at_ms INTEGER NOT NULL,
+         kind TEXT NOT NULL,
+         pr INTEGER,
+         generation INTEGER,
+         source TEXT NOT NULL,
+         actor TEXT,
+         request_id TEXT,
+         a TEXT,
+         b TEXT,
+         c TEXT,
+         s TEXT,
+         detail_json TEXT NOT NULL
+     )",
+    "CREATE INDEX IF NOT EXISTS queue_events_at_idx ON queue_events (at_ms)",
+    "CREATE INDEX IF NOT EXISTS queue_events_pr_at_idx ON queue_events (pr, at_ms)",
+    "CREATE INDEX IF NOT EXISTS queue_events_a_idx ON queue_events (a)",
+    "CREATE INDEX IF NOT EXISTS queue_events_b_idx ON queue_events (b)",
+    "CREATE INDEX IF NOT EXISTS queue_events_c_idx ON queue_events (c)",
+    "CREATE INDEX IF NOT EXISTS queue_events_s_idx ON queue_events (s)",
     "CREATE TABLE IF NOT EXISTS outbox (
          seq INTEGER PRIMARY KEY AUTOINCREMENT,
          dedupe_key TEXT NOT NULL UNIQUE,
@@ -539,6 +785,15 @@ const SCHEMA: &[&str] = &[
      ON outbox (available_at_ms, lease_until_ms)",
     "CREATE INDEX IF NOT EXISTS delivery_receipts_received_idx \
      ON delivery_receipts (received_at_ms)",
+    "CREATE INDEX IF NOT EXISTS delivery_attempts_at_idx ON delivery_attempts (at_ms)",
+];
+
+/// Columns added to pre-existing tables. SQLite has no `ADD COLUMN IF NOT
+/// EXISTS`, so each is applied only when `pragma_table_info` lacks it.
+const MIGRATION_COLUMNS: &[(&str, &str, &str)] = &[
+    ("delivery_receipts", "event", "TEXT"),
+    ("delivery_receipts", "action", "TEXT"),
+    ("delivery_receipts", "result", "TEXT"),
 ];
 
 fn validate_commit(commit: &InboundCommit) -> Result<(), StoreError> {
@@ -595,6 +850,47 @@ fn to_u64(value: i64, field: &'static str) -> Result<u64, StoreError> {
 
 fn to_u32(value: i64, field: &'static str) -> Result<u32, StoreError> {
     u32::try_from(value).map_err(|_| StoreError::InvalidValue(field))
+}
+
+fn optional_integer(value: Option<i64>) -> SqlValue {
+    value.map_or(SqlValue::Null, SqlValue::Integer)
+}
+
+fn optional_text(value: Option<&str>) -> SqlValue {
+    value.map_or(SqlValue::Null, |value| SqlValue::Text(value.to_owned()))
+}
+
+fn add_column_if_missing(
+    backend: &impl SqlSession,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> Result<(), StoreError> {
+    let rows = backend.query(&format!("PRAGMA table_info({table})"), &[])?;
+    let exists = rows
+        .iter()
+        .any(|row| row.optional_text(1).is_ok_and(|name| name == Some(column)));
+    if exists {
+        return Ok(());
+    }
+    backend.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"),
+        &[],
+    )?;
+    Ok(())
+}
+
+fn validate_delivery_attempt(attempt: &DeliveryAttempt) -> Result<(), StoreError> {
+    if attempt.delivery_id.is_empty() || attempt.delivery_id.len() > 128 {
+        return Err(StoreError::InvalidValue("delivery_id"));
+    }
+    if !matches!(
+        attempt.result.as_str(),
+        "processed" | "duplicate" | "ignored"
+    ) {
+        return Err(StoreError::InvalidValue("result"));
+    }
+    Ok(())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1095,6 +1391,377 @@ mod tests {
                 StoreError::InvalidValue("delivery_id")
             );
         }
+    }
+
+    fn legacy_db(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        for statement in [
+            "CREATE TABLE IF NOT EXISTS repository_state (
+                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                 generation INTEGER NOT NULL,
+                 state_json TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             )",
+            "CREATE TABLE IF NOT EXISTS delivery_receipts (
+                 delivery_id TEXT PRIMARY KEY,
+                 received_at_ms INTEGER NOT NULL
+             ) WITHOUT ROWID",
+        ] {
+            conn.execute(statement, []).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO delivery_receipts (delivery_id, received_at_ms) VALUES ('legacy', 1)",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn event(
+        at_ms: i64,
+        pr: Option<i64>,
+        generation: Option<i64>,
+        kind: &str,
+    ) -> crate::store::QueueEventRow {
+        crate::store::QueueEventRow {
+            at_ms,
+            kind: kind.to_owned(),
+            pr,
+            generation,
+            source: "system".to_owned(),
+            actor: None,
+            request_id: None,
+            a: Some("a".repeat(40)),
+            b: Some("b".repeat(40)),
+            c: None,
+            s: None,
+            detail_json:
+                "{\"type\":\"enqueued\",\"label\":\"queue\",\"urgent\":false,\"position\":1}"
+                    .to_owned(),
+        }
+    }
+
+    #[test]
+    fn legacy_receipts_migrate_without_losing_rows() {
+        let path = temp_db_path();
+        let conn = legacy_db(&path);
+        drop(conn);
+
+        let db = TestDb {
+            conn: Connection::open(&path).unwrap(),
+            path: Some(path),
+        };
+        let store = SqlStore::open(&db).unwrap();
+        // The legacy row is readable and keeps NULL metadata.
+        let row = store
+            .backend
+            .query(
+                "SELECT event, action, result FROM delivery_receipts WHERE delivery_id = 'legacy'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.len(), 1);
+        assert!(matches!(row[0].value(0).unwrap(), SqlValue::Null));
+        assert!(matches!(row[0].value(1).unwrap(), SqlValue::Null));
+        assert!(matches!(row[0].value(2).unwrap(), SqlValue::Null));
+
+        // A new receipt carries the processed result and stays deduplicated.
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "new".into(),
+                received_at_ms: 2,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: "{}".into(),
+                outbox: vec![],
+            })
+            .unwrap();
+        let row = store
+            .backend
+            .query(
+                "SELECT result FROM delivery_receipts WHERE delivery_id = 'new'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row[0].text(0).unwrap(), "processed");
+    }
+
+    #[test]
+    fn receipt_metadata_fills_nulls_once() {
+        let store = SqlStore::open(TestDb::memory()).unwrap();
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "d1".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: "{}".into(),
+                outbox: vec![],
+            })
+            .unwrap();
+        store
+            .record_receipt_metadata("d1", Some("pull_request"), Some("labeled"))
+            .unwrap();
+        let row = store
+            .backend
+            .query(
+                "SELECT event, action, result FROM delivery_receipts WHERE delivery_id = 'd1'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row[0].text(0).unwrap(), "pull_request");
+        assert_eq!(row[0].text(1).unwrap(), "labeled");
+        assert_eq!(row[0].text(2).unwrap(), "processed");
+
+        // A later call cannot overwrite the recorded metadata.
+        store
+            .record_receipt_metadata("d1", Some("check_run"), Some("completed"))
+            .unwrap();
+        let row = store
+            .backend
+            .query(
+                "SELECT event, action FROM delivery_receipts WHERE delivery_id = 'd1'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row[0].text(0).unwrap(), "pull_request");
+        assert_eq!(row[0].text(1).unwrap(), "labeled");
+    }
+
+    #[test]
+    fn checkpoint_and_events_are_one_transaction() {
+        let store = SqlStore::open(TestDb::memory()).unwrap();
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "d1".into(),
+                received_at_ms: 10,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: "{}".into(),
+                outbox: vec![],
+            })
+            .unwrap();
+
+        // A stale fence rejects the whole checkpoint, events included.
+        let stale = store.checkpoint_with_events(
+            StateRecord {
+                generation: 1,
+                state_json: "{}".into(),
+                updated_at_ms: 10,
+            },
+            &[event(10, Some(7), Some(1), "enqueued")],
+        );
+        assert!(stale.is_err());
+        let count = store
+            .backend
+            .query("SELECT COUNT(*) FROM queue_events", &[])
+            .unwrap();
+        assert_eq!(count[0].integer(0).unwrap(), 0);
+
+        let (rev, snapshot) = (1u64, "{\"n\":1}");
+        store
+            .checkpoint_with_events(
+                StateRecord {
+                    generation: rev + 1,
+                    state_json: snapshot.into(),
+                    updated_at_ms: 20,
+                },
+                &[
+                    event(10, Some(7), Some(1), "enqueued"),
+                    event(10, Some(7), Some(1), "verified"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(store.load_state().unwrap().unwrap().state_json, snapshot);
+        let rows = store
+            .backend
+            .query(
+                "SELECT kind, pr, a, detail_json FROM queue_events ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text(0).unwrap(), "enqueued");
+        assert_eq!(rows[0].integer(1).unwrap(), 7);
+        assert!(rows[0].optional_text(2).unwrap().is_some());
+        assert!(rows[1].text(0).unwrap().contains("verified"));
+    }
+
+    #[test]
+    fn checkpoint_persists_every_event_in_a_large_transition() {
+        let store = SqlStore::open(TestDb::memory()).unwrap();
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: "{}".into(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        let rows: Vec<_> = (1..=300)
+            .map(|pr| event(10, Some(pr), Some(1), "enqueued"))
+            .collect();
+        store
+            .checkpoint_with_events(
+                StateRecord {
+                    generation: 2,
+                    state_json: "{}".into(),
+                    updated_at_ms: 10,
+                },
+                &rows,
+            )
+            .unwrap();
+        assert_eq!(store.load_state().unwrap().unwrap().generation, 2);
+        let count = store
+            .backend
+            .query("SELECT COUNT(*) FROM queue_events", &[])
+            .unwrap();
+        assert_eq!(count[0].integer(0).unwrap(), 300);
+    }
+
+    #[test]
+    fn processed_receipt_metadata_and_attempt_roll_back_with_state() {
+        let store = SqlStore::open(TestDb::memory()).unwrap();
+        let mut commit = InboundCommit {
+            delivery_id: "typed".into(),
+            received_at_ms: 10,
+            expected_generation: Some(42),
+            new_generation: 43,
+            state_json: "{}".into(),
+            outbox: Vec::new(),
+        };
+        let meta = ReceiptMeta {
+            event: Some("pull_request".into()),
+            action: Some("unlabeled".into()),
+        };
+        assert!(store.commit_inbound_meta(commit.clone(), &meta).is_err());
+        for table in ["delivery_receipts", "delivery_attempts"] {
+            let count = store
+                .backend
+                .query(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                .unwrap();
+            assert_eq!(count[0].integer(0).unwrap(), 0);
+        }
+        assert!(store.load_state().unwrap().is_none());
+        commit.expected_generation = Some(0);
+        commit.new_generation = 1;
+        store.commit_inbound_meta(commit, &meta).unwrap();
+        for table in ["delivery_receipts", "delivery_attempts"] {
+            let rows = store
+                .backend
+                .query(&format!("SELECT event, action, result FROM {table}"), &[])
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].text(0).unwrap(), "pull_request");
+            assert_eq!(rows[0].text(1).unwrap(), "unlabeled");
+            assert_eq!(rows[0].text(2).unwrap(), "processed");
+        }
+    }
+
+    #[test]
+    fn duplicate_delivery_attempt_is_logged_without_overwriting() {
+        let store = SqlStore::open(TestDb::memory()).unwrap();
+        for result in ["processed", "duplicate"] {
+            store
+                .record_delivery_attempt(DeliveryAttempt {
+                    delivery_id: "d1".into(),
+                    at_ms: 10,
+                    event: Some("pull_request".into()),
+                    action: Some("labeled".into()),
+                    result: result.into(),
+                })
+                .unwrap();
+        }
+        let rows = store
+            .backend
+            .query(
+                "SELECT event, action, result FROM delivery_attempts ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text(2).unwrap(), "processed");
+        assert_eq!(rows[1].text(2).unwrap(), "duplicate");
+        // A duplicate attempt never changed the receipt row (none exists here).
+        let receipts = store
+            .backend
+            .query("SELECT COUNT(*) FROM delivery_receipts", &[])
+            .unwrap();
+        assert_eq!(receipts[0].integer(0).unwrap(), 0);
+
+        assert!(matches!(
+            store.record_delivery_attempt(DeliveryAttempt {
+                delivery_id: "d2".into(),
+                at_ms: 10,
+                event: None,
+                action: None,
+                result: "bogus".into(),
+            }),
+            Err(StoreError::InvalidValue("result"))
+        ));
+    }
+
+    #[test]
+    fn history_prune_removes_only_rows_past_the_cutoff() {
+        let store = SqlStore::open(TestDb::memory()).unwrap();
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "d1".into(),
+                received_at_ms: 10,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: "{}".into(),
+                outbox: vec![],
+            })
+            .unwrap();
+        store
+            .checkpoint_with_events(
+                StateRecord {
+                    generation: 2,
+                    state_json: "{}".into(),
+                    updated_at_ms: 10,
+                },
+                &[event(10, Some(7), Some(1), "enqueued")],
+            )
+            .unwrap();
+        // A second row with a much newer timestamp.
+        store
+            .checkpoint_with_events(
+                StateRecord {
+                    generation: 3,
+                    state_json: "{}".into(),
+                    updated_at_ms: 9_000,
+                },
+                &[event(9_000, Some(8), Some(2), "verified")],
+            )
+            .unwrap();
+        store
+            .record_delivery_attempt(DeliveryAttempt {
+                delivery_id: "d-old".into(),
+                at_ms: 10,
+                event: None,
+                action: None,
+                result: "processed".into(),
+            })
+            .unwrap();
+
+        let deleted = store.prune_history(1_000, 1_000, 100).unwrap();
+        // One old queue event plus one delivery attempt. Receipts are kept.
+        assert_eq!(deleted, 2);
+        let rows = store
+            .backend
+            .query("SELECT kind FROM queue_events", &[])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text(0).unwrap(), "verified");
+        let attempts = store
+            .backend
+            .query("SELECT COUNT(*) FROM delivery_attempts", &[])
+            .unwrap();
+        assert_eq!(attempts[0].integer(0).unwrap(), 0);
+        assert_eq!(store.prune_history(10_000, 10_000, 0).unwrap(), 0);
     }
 
     #[test]

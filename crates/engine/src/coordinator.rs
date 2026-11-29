@@ -103,15 +103,18 @@
 //! Then [`Coordinator::apply_pending_config`] returns the configuration to
 //! install and the platform rebuilds its session before the next alarm work.
 
+use mergespan_core::EventSource;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use mergespan_core::{
-    reduce, Action, Command, CommandId, CommandOutcome, CommandSettlement, Config, Event,
-    Generation, PrNumber, PrState, PullRequestObservation, Seq, Sha, State,
+    reduce, Action, CheckState, Command, CommandId, CommandOutcome, CommandSettlement, Config,
+    DequeueReason, Event, EventDetail, EventKind, Generation, PrNumber, PrState,
+    PullRequestObservation, QueueEvent, Seq, Sha, State, CHECK_NAME,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::panel::{PanelAcceptance, PanelAction, PanelOutcome, PanelRejection, PanelRequest};
 use crate::queue_api::{refusal_key, CommandExecution, SessionContext, SquashCheckpoint};
 
 /// Current persisted-state schema version.
@@ -133,6 +136,19 @@ pub const MAX_ATTEMPTS: u32 = 8;
 /// Reserved command-id range for coordinator-generated check polls. Core
 /// command IDs start at 1 and cannot reach this range in practice.
 pub const SYNTHETIC_COMMAND_ID_BASE: CommandId = 1 << 62;
+/// Reserved command-id range for dashboard operations. Distinct from the
+/// poll range so a diagnostic row can always tell them apart.
+pub const PANEL_COMMAND_ID_BASE: CommandId = 3 << 62;
+
+/// Queue events, delivery attempts and cached pull-request display data are
+/// retained for 90 days.
+pub const HISTORY_RETENTION_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+/// How often the alarm prunes retained history (one bounded batch each time).
+pub const HISTORY_PRUNE_INTERVAL_MS: u64 = 6 * 60 * 60 * 1000;
+/// Rows deleted per history prune batch.
+pub const HISTORY_PRUNE_BATCH: usize = 500;
+/// How long a dashboard label command waits for its App echo.
+pub const PANEL_ECHO_TTL_MS: u64 = 15 * 60 * 1000;
 
 const BACKOFF_BASE_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 60_000;
@@ -195,11 +211,57 @@ pub struct CoordinatorState {
     pub last_reconcile_ms: Option<u64>,
     #[serde(default)]
     pub reconcile_attempts: u32,
+    /// Result summary of the last completed full reconciliation.
+    #[serde(default)]
+    pub last_reconcile_result: Option<String>,
     #[serde(default)]
     pub next_plan_generation: PlanGeneration,
     /// Fail-closed stop. Set only by a critical command or fatal adapter error.
+    /// Next alarm/work created by the transition that produced this state.
     #[serde(default)]
     pub blocked: Option<BlockedState>,
+    /// Monotonic id allocator for dashboard-created commands.
+    #[serde(default)]
+    pub next_panel_id: CommandId,
+    /// Operator requests already accepted, keyed by `X-MergeSpan-Request-Id`.
+    /// Bounded; a replay returns the original outcome without acting twice.
+    #[serde(default)]
+    pub panel_requests: BTreeMap<String, PanelRecord>,
+    /// Label change the panel asked the App to make, awaiting its webhook
+    /// echo. The echo then carries the operator's attribution and does not
+    /// produce a second label-sourced event.
+    #[serde(default, deserialize_with = "deserialize_panel_labels")]
+    pub pending_panel: BTreeMap<PrNumber, BTreeMap<String, PanelPending>>,
+    /// The active PR's panel DELETE failed definitively; its CommandFailure
+    /// pause must fence squash until the operator resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_panel_dequeue: Option<PrNumber>,
+    /// Pull-request display cache: engine reads fill the title and author.
+    #[serde(default)]
+    pub pr_info: BTreeMap<PrNumber, PrInfo>,
+    /// When each queued pull request entered the queue.
+    #[serde(default)]
+    pub queue_since: BTreeMap<PrNumber, u64>,
+    /// Last checks snapshot for the active candidate (dashboard display only).
+    #[serde(default)]
+    pub active_checks: Option<mergespan_core::ChecksObservation>,
+    /// When history pruning is next due.
+    #[serde(default)]
+    pub next_history_prune_ms: u64,
+    /// An operator asked for an immediate reconciliation.
+    #[serde(default)]
+    pub reconcile_requested_at_ms: Option<u64>,
+}
+
+impl CoordinatorState {
+    /// True when a fail-closed block stops all work. A block that is waiting
+    /// for the exact App gate revocation is not hard-blocked: that one
+    /// command must keep running.
+    pub fn is_hard_blocked(&self) -> bool {
+        self.blocked
+            .as_ref()
+            .is_some_and(|blocked| blocked.gate_revocation.is_none())
+    }
 }
 
 /// Configuration update deferred until the active candidate ends.
@@ -229,6 +291,12 @@ pub struct OutboxEntry {
     pub last_attempt_at_ms: Option<u64>,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Work cursor persisted with the exact attempt that was handed to the
+    /// platform. Ordinary results are fenced by `next_seq`; an issued squash
+    /// is fenced by this value so concurrent dashboard audit/read work cannot
+    /// discard refusal or final-settlement evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_seq: Option<Seq>,
 }
 
 impl OutboxEntry {
@@ -240,6 +308,7 @@ impl OutboxEntry {
             next_attempt_at_ms: 0,
             last_attempt_at_ms: None,
             last_error: None,
+            issued_seq: None,
         }
     }
 }
@@ -274,6 +343,20 @@ pub struct Hint {
     pub attempts: u32,
     pub next_attempt_at_ms: u64,
     pub in_flight: bool,
+    /// A `None` entry records conflicting evidence for that exact label.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub label_activities: BTreeMap<String, Option<LabelActivity>>,
+}
+
+/// Attribution evidence from the signed label delivery; never a queue input.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LabelActivity {
+    pub login: Option<String>,
+    pub added: bool,
+    pub head_sha: Sha,
+    /// Missing in old persisted signals: there is no safe attribution.
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 /// Polling schedule for the active candidate's checks.
@@ -312,6 +395,94 @@ pub struct BlockedState {
     pub command_id: Option<CommandId>,
     pub message: String,
     pub at_ms: u64,
+    /// An operator resume is waiting for the exact App check revocation
+    /// before the block may be released. Until this is `None` the queue
+    /// stays paused and only the revocation command may run.
+    #[serde(default)]
+    pub gate_revocation: Option<GateRevocation>,
+}
+
+/// Pending revocation of the `mergespan` App check before an operator resume
+/// can clear a fail-closed block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateRevocation {
+    /// Outbox command id of the `PublishCheckRun { Failure }` revocation.
+    pub revocation_command_id: CommandId,
+    /// Merge command whose gate may be green.
+    pub merge_command_id: CommandId,
+    pub pr: PrNumber,
+    pub generation: Generation,
+    /// Exact pull-request head the App check was written to.
+    pub head_sha: Sha,
+    /// Operator request waiting for confirmation.
+    #[serde(default)]
+    pub request_id: Option<String>,
+    pub attempts: u32,
+    pub next_attempt_at_ms: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// Pull-request display data cached from an engine read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrInfo {
+    pub pr: PrNumber,
+    pub title: String,
+    pub author: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+/// One accepted dashboard request, kept for idempotent replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelRecord {
+    pub action: String,
+    pub pr: Option<PrNumber>,
+    pub actor: String,
+    pub permission: String,
+    pub accepted_at_ms: u64,
+    pub result: String,
+    pub confirmed: bool,
+}
+
+/// Label change requested by the dashboard and awaiting its App echo.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelPending {
+    pub request_id: String,
+    pub action: String,
+    pub actor: String,
+    pub permission: String,
+    /// Label whose presence or absence confirms the echo.
+    pub label: String,
+    pub expect_present: bool,
+    pub requested_at_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed_by_app: bool,
+    /// Reconciliation can apply a label transition before its actor arrives.
+    /// Keep the audit event until exact evidence confirms/attributes it, or
+    /// publish it unattributed when the intent expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_actor: Option<QueueEvent>,
+}
+
+fn deserialize_panel_labels<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<PrNumber, BTreeMap<String, PanelPending>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Labels {
+        One(Box<PanelPending>),
+        Many(BTreeMap<String, PanelPending>),
+    }
+    Ok(BTreeMap::<PrNumber, Labels>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(pr, labels)| {
+            let labels = match labels {
+                Labels::One(pending) => BTreeMap::from([(pending.label.clone(), *pending)]),
+                Labels::Many(labels) => labels,
+            };
+            (pr, labels)
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +497,10 @@ pub enum WebhookHint {
     PullRequest {
         number: PrNumber,
     },
+    PullRequestLabel {
+        number: PrNumber,
+        activity: LabelActivity,
+    },
     Checks {
         head_sha: Sha,
     },
@@ -335,10 +510,15 @@ pub enum WebhookHint {
 }
 
 /// Coalesced signals in the durable ingress checkpoint. Keep the serialized
-/// shape stable across deployments.
+/// shape stable across deployments: new variants are additive, existing ones
+/// keep their shape.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Signal {
     Pull(PrNumber),
+    PullLabel {
+        number: PrNumber,
+        activity: LabelActivity,
+    },
     Checks(Sha),
     Reconcile,
 }
@@ -399,6 +579,9 @@ pub enum WorkResult {
 /// One pull request read, with disappearance separated from transport errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PullRequestFetch {
+    /// A successful authoritative read and the authenticated App sender, if
+    /// this was verified as its matching webhook echo.
+    FoundFromApp(PullRequestObservation, String),
     Found(PullRequestObservation),
     /// GitHub returned 404. Treated as closed/disappeared.
     Gone,
@@ -495,6 +678,9 @@ impl std::error::Error for ApplyError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Coordinator {
     state: CoordinatorState,
+    /// Events produced since the last successful checkpoint. Not serialized:
+    /// they are written with the state that produced them.
+    pending_events: Vec<QueueEvent>,
 }
 
 impl Coordinator {
@@ -525,9 +711,20 @@ impl Coordinator {
                 next_reconcile_at_ms: 0,
                 last_reconcile_ms: None,
                 reconcile_attempts: 0,
+                last_reconcile_result: None,
                 next_plan_generation: 0,
                 blocked: None,
+                next_panel_id: PANEL_COMMAND_ID_BASE,
+                panel_requests: BTreeMap::new(),
+                pending_panel: BTreeMap::new(),
+                failed_panel_dequeue: None,
+                pr_info: BTreeMap::new(),
+                queue_since: BTreeMap::new(),
+                active_checks: None,
+                next_history_prune_ms: 0,
+                reconcile_requested_at_ms: None,
             },
+            pending_events: Vec::new(),
         }
     }
 
@@ -580,8 +777,27 @@ impl Coordinator {
             .max(max_seq)
             .max(state.core.pruned_observations_through.unwrap_or_default());
         state.next_read_id = state.next_read_id.max(SYNTHETIC_COMMAND_ID_BASE);
+        state.next_panel_id = state.next_panel_id.max(PANEL_COMMAND_ID_BASE);
 
-        Ok(Self { state })
+        // Older checkpoints have no typed DELETE failure marker. Core's
+        // unlabel failure only leaves the same candidate active on panel work.
+        if state.failed_panel_dequeue.is_none() {
+            if let (Some(active), Some(pause)) = (&state.core.active, &state.core.paused) {
+                if pause.pr == Some(active.pr)
+                    && pause.reason == mergespan_core::PauseReason::CommandFailure
+                    && pause.message.starts_with(
+                        "MergeSpan could not remove the queue label from pull request #",
+                    )
+                {
+                    state.failed_panel_dequeue = Some(active.pr);
+                }
+            }
+        }
+
+        Ok(Self {
+            state,
+            pending_events: Vec::new(),
+        })
     }
 
     /// Serialize the complete state for one synchronous SQLite write.
@@ -623,6 +839,41 @@ impl Coordinator {
         &mut self.state.session
     }
 
+    fn issued_squash(&self, id: CommandId, seq: Seq) -> Option<&OutboxEntry> {
+        let entry = self.state.outbox.get(&id)?;
+        (entry.issued_seq == Some(seq)
+            && matches!(
+                entry.phase,
+                OutboxPhase::Reading | OutboxPhase::Sending | OutboxPhase::Recovering
+            )
+            && !self.is_blocked()
+            && matches!(entry.command.action, Action::MergePullRequest { .. })
+            && self.command_is_relevant(&entry.command))
+        .then_some(entry)
+    }
+
+    pub(crate) fn matches_squash_work(&self, work: &Work) -> bool {
+        matches!((&work.key, &work.op), (WorkKey::Command(id), WorkOp::Command(command))
+            if self.issued_squash(*id, work.seq).is_some_and(|entry| &entry.command == command))
+    }
+
+    pub(crate) fn merge_squash_result_context(
+        &mut self,
+        command: &Command,
+        context: &SessionContext,
+    ) {
+        if let Some(intent) = context.merges.get(&command.id) {
+            self.state.session.merges.insert(command.id, intent.clone());
+        }
+        let key = refusal_key(command.pr, command.generation);
+        if let Some(refusal) = context.squash_refusals.get(&key) {
+            self.state
+                .session
+                .squash_refusals
+                .insert(key, refusal.clone());
+        }
+    }
+
     /// Fence the exact issued work. Ingress can veto a write, but must not
     /// prevent recording what has already happened to that write.
     pub fn checkpoint_squash(
@@ -633,23 +884,18 @@ impl Coordinator {
         pending: &BTreeSet<Signal>,
         context: &SessionContext,
     ) -> bool {
-        let Some(entry) = self.state.outbox.get(&id) else {
+        let Some(entry) = self.issued_squash(id, seq) else {
             return false;
         };
-        if self.state.next_seq != seq
-            || self.is_blocked()
-            || !matches!(entry.command.action, Action::MergePullRequest { .. })
-            || !self.command_is_relevant(&entry.command)
-        {
-            return false;
-        }
-        let command = &entry.command;
+        let command = entry.command.clone();
+        let phase = entry.phase;
+        let label_barred = self.squash_label_barred(command.pr);
         let key = refusal_key(command.pr, command.generation);
         let Some(intent) = self.state.session.merges.get_mut(&id) else {
             return false;
         };
         match stage {
-            SquashCheckpoint::Refused if entry.phase == OutboxPhase::Sending => {
+            SquashCheckpoint::Refused if phase == OutboxPhase::Sending => {
                 let Some(refusal) = context
                     .squash_refusals
                     .get(&key)
@@ -663,14 +909,13 @@ impl Coordinator {
                 {
                     return false;
                 }
-                let command = command.clone();
                 self.state
                     .session
                     .record_squash_refusal(&command, refusal.message.clone());
                 return true;
             }
             SquashCheckpoint::DeadlineSkippedPut
-                if matches!(entry.phase, OutboxPhase::Sending | OutboxPhase::Reading) =>
+                if matches!(phase, OutboxPhase::Sending | OutboxPhase::Reading) =>
             {
                 if !intent.gate_may_be_green
                     || intent.accepted_sha.is_some()
@@ -695,11 +940,18 @@ impl Coordinator {
         }
         if !self.state.hints.is_empty()
             || pending.iter().any(|signal| match signal {
-                Signal::Pull(_) => true,
+                Signal::Pull(_) | Signal::PullLabel { .. } => true,
                 Signal::Checks(sha) => sha == &intent.candidate_sha,
                 Signal::Reconcile => false,
             })
         {
+            return false;
+        }
+        // A dashboard dequeue accepted before the PUT wins over the squash.
+        // The label-removal command is already durable; its authoritative
+        // observation then cancels the active candidate. Do not green the gate
+        // or hand off the squash while that removal is pending.
+        if label_barred {
             return false;
         }
         match stage {
@@ -737,6 +989,14 @@ impl Coordinator {
 
     /// Advance the same state that is checkpointed immediately before the PUT.
     pub fn mark_squash_sent(&mut self, id: CommandId) -> bool {
+        if self
+            .state
+            .outbox
+            .get(&id)
+            .is_some_and(|entry| self.squash_label_barred(entry.command.pr))
+        {
+            return false;
+        }
         let Some(entry) = self.state.outbox.get_mut(&id) else {
             return false;
         };
@@ -756,14 +1016,10 @@ impl Coordinator {
     pub fn on_webhook_hint(&mut self, now_ms: u64, hint: WebhookHint) {
         match hint {
             WebhookHint::PullRequest { number } => {
-                let entry = self.state.hints.entry(number).or_insert_with(|| Hint {
-                    attempts: 0,
-                    next_attempt_at_ms: now_ms,
-                    in_flight: false,
-                });
-                if !entry.in_flight {
-                    entry.next_attempt_at_ms = entry.next_attempt_at_ms.min(now_ms);
-                }
+                self.record_pull_hint(now_ms, number, None);
+            }
+            WebhookHint::PullRequestLabel { number, activity } => {
+                self.record_pull_hint(now_ms, number, Some(activity));
             }
             WebhookHint::Checks { head_sha } => {
                 let candidate = self
@@ -806,6 +1062,34 @@ impl Coordinator {
                 self.state.next_reconcile_at_ms = now_ms;
             }
             WebhookHint::Ignored => {}
+        }
+    }
+
+    fn record_pull_hint(&mut self, now_ms: u64, number: PrNumber, activity: Option<LabelActivity>) {
+        let entry = self.state.hints.entry(number).or_insert_with(|| Hint {
+            attempts: 0,
+            next_attempt_at_ms: now_ms,
+            in_flight: false,
+            label_activities: BTreeMap::new(),
+        });
+        if let Some(activity) = activity {
+            if let Some(label) = activity.label.as_ref().filter(|label| {
+                *label == &self.state.config.queue_label
+                    || *label == &self.state.config.urgent_label
+            }) {
+                entry
+                    .label_activities
+                    .entry(label.clone())
+                    .and_modify(|previous| {
+                        if previous.as_ref() != Some(&activity) {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(Some(activity));
+            }
+        }
+        if !entry.in_flight {
+            entry.next_attempt_at_ms = entry.next_attempt_at_ms.min(now_ms);
         }
     }
 
@@ -855,9 +1139,45 @@ impl Coordinator {
     }
 
     /// Operator action after investigating a fail-closed pause.
-    pub fn resume(&mut self, now_ms: u64) {
+    ///
+    /// Returns `false` without changing anything when a blocked squash still
+    /// has a possibly-green App gate. Use the dashboard request path
+    /// ([`Coordinator::apply_panel_request`]) to schedule the exact
+    /// revocation; this direct method is for non-merge blocks and tests.
+    pub fn resume(&mut self, now_ms: u64) -> bool {
+        if self.state.blocked.as_ref().is_some_and(|blocked| {
+            blocked.gate_revocation.is_some() || self.blocked_merge_gate_unresolved()
+        }) {
+            return false;
+        }
+        self.release_pause(now_ms);
+        true
+    }
+
+    /// The blocked command is a merge whose gate may still be green.
+    fn blocked_merge_gate_unresolved(&self) -> bool {
+        let Some(blocked) = self.state.blocked.as_ref() else {
+            return false;
+        };
+        let Some(command_id) = blocked.command_id else {
+            return false;
+        };
+        let Some(entry) = self.state.outbox.get(&command_id) else {
+            return false;
+        };
+        if !matches!(entry.command.action, Action::MergePullRequest { .. }) {
+            return false;
+        }
+        self.state
+            .session
+            .merges
+            .get(&command_id)
+            .map(|intent| intent.gate_may_be_green)
+            .unwrap_or(true)
+    }
+
+    fn release_pause(&mut self, now_ms: u64) {
         self.state.blocked = None;
-        self.state.core.paused = None;
         self.state.reconcile_attempts = 0;
         let merge_pr = self.unresolved_merge_pr();
         for entry in self.state.outbox.values_mut() {
@@ -874,13 +1194,537 @@ impl Coordinator {
                 entry.last_error = None;
             }
         }
+        self.apply_core_event(Event::ResumeQueue);
     }
 
+    /// Apply one idempotent dashboard request.
+    ///
+    /// Callers must hold the repository's single-writer lock, reload the
+    /// coordinator from storage, apply the request, and persist the state and
+    /// [`Coordinator::take_events`] in one checkpoint. The pause checks and
+    /// the resumed state are therefore re-evaluated against the same locked
+    /// snapshot.
+    pub fn apply_panel_request(&mut self, now_ms: u64, request: PanelRequest) -> PanelOutcome {
+        if request.request_id.trim().is_empty()
+            || request.request_id.len() > 128
+            || request.actor.trim().is_empty()
+            || request.actor.len() > 100
+        {
+            return PanelOutcome::rejected(PanelRejection::InvalidRequest);
+        }
+        if let Some(existing) = self.state.panel_requests.get(&request.request_id) {
+            if existing.action == request.action.as_str() && existing.pr == request.pr {
+                return PanelOutcome::Accepted(PanelAcceptance {
+                    request_id: request.request_id,
+                    duplicate: true,
+                    deferred: existing.result == "accepted_deferred",
+                });
+            }
+            return PanelOutcome::rejected(PanelRejection::IdempotencyConflict);
+        }
+        if !request.permission.allows(request.action) {
+            return PanelOutcome::rejected(PanelRejection::PermissionDenied);
+        }
+        match request.action {
+            PanelAction::Urgent => self.panel_urgent(now_ms, &request),
+            PanelAction::Dequeue => self.panel_dequeue(now_ms, &request),
+            PanelAction::Reconcile => self.panel_reconcile(now_ms, &request),
+            PanelAction::Resume => self.panel_resume(now_ms, &request),
+        }
+    }
+
+    fn panel_urgent(&mut self, now_ms: u64, request: &PanelRequest) -> PanelOutcome {
+        let Some(pr) = request.pr else {
+            return PanelOutcome::rejected(PanelRejection::InvalidRequest);
+        };
+        if self.state.core.paused.is_some() || self.state.blocked.is_some() {
+            return PanelOutcome::rejected(PanelRejection::QueueBlocked);
+        }
+        let Some(record) = self.state.core.pull_requests.get(&pr) else {
+            return PanelOutcome::rejected(PanelRejection::NotQueued);
+        };
+        if !self.state.core.queue.contains(&pr) {
+            return PanelOutcome::rejected(PanelRejection::NotQueued);
+        }
+        let generation = record.generation;
+        let label = self.state.config.urgent_label.clone();
+        self.panel_command(
+            pr,
+            generation,
+            Action::AddLabel {
+                label: label.clone(),
+            },
+        );
+        self.panel_command(
+            pr,
+            generation,
+            Action::Comment {
+                body: crate::panel::operator_comment(PanelAction::Urgent, &request.actor),
+            },
+        );
+        self.record_panel_label(
+            pr,
+            PanelPending {
+                request_id: request.request_id.clone(),
+                action: PanelAction::Urgent.as_str().to_owned(),
+                actor: request.actor.clone(),
+                permission: request.permission.as_str().to_owned(),
+                label,
+                expect_present: true,
+                requested_at_ms: now_ms,
+                removed_by_app: false,
+                awaiting_actor: None,
+            },
+        );
+        self.record_panel(request, now_ms, "accepted");
+        self.panel_event(
+            EventKind::Urgent,
+            Some(pr),
+            Some(generation),
+            request,
+            "accepted",
+            None,
+        );
+        self.allocate_seq();
+        PanelOutcome::Accepted(PanelAcceptance {
+            request_id: request.request_id.clone(),
+            duplicate: false,
+            deferred: false,
+        })
+    }
+
+    fn panel_dequeue(&mut self, now_ms: u64, request: &PanelRequest) -> PanelOutcome {
+        let Some(pr) = request.pr else {
+            return PanelOutcome::rejected(PanelRejection::InvalidRequest);
+        };
+        let Some(record) = self.state.core.pull_requests.get(&pr) else {
+            return PanelOutcome::rejected(PanelRejection::NotQueued);
+        };
+        let active = self
+            .state
+            .core
+            .active
+            .as_ref()
+            .filter(|active| active.pr == pr);
+        if active.is_some_and(|active| {
+            matches!(active.phase, mergespan_core::CandidatePhase::Merging { .. })
+        }) {
+            return PanelOutcome::rejected(PanelRejection::MergeInProgress);
+        }
+        let queued = self.state.core.queue.contains(&pr);
+        if !queued && active.is_none() {
+            return PanelOutcome::rejected(PanelRejection::NotQueued);
+        }
+        let generation = record.generation;
+        let label = self.state.config.queue_label.clone();
+        if record.unlabel_pending.is_none() {
+            let command_id = self.panel_command(
+                pr,
+                generation,
+                Action::RemoveLabel {
+                    label: label.clone(),
+                },
+            );
+            self.state
+                .core
+                .pull_requests
+                .get_mut(&pr)
+                .unwrap()
+                .unlabel_pending = Some(command_id);
+        }
+        self.panel_command(
+            pr,
+            generation,
+            Action::Comment {
+                body: crate::panel::operator_comment(PanelAction::Dequeue, &request.actor),
+            },
+        );
+        self.record_panel_label(
+            pr,
+            PanelPending {
+                request_id: request.request_id.clone(),
+                action: PanelAction::Dequeue.as_str().to_owned(),
+                actor: request.actor.clone(),
+                permission: request.permission.as_str().to_owned(),
+                label,
+                expect_present: false,
+                requested_at_ms: now_ms,
+                removed_by_app: false,
+                awaiting_actor: None,
+            },
+        );
+        self.record_panel(request, now_ms, "accepted");
+        self.panel_event(
+            EventKind::Dequeued,
+            Some(pr),
+            Some(generation),
+            request,
+            "accepted",
+            Some(DequeueReason::Panel),
+        );
+        self.allocate_seq();
+        PanelOutcome::Accepted(PanelAcceptance {
+            request_id: request.request_id.clone(),
+            duplicate: false,
+            deferred: false,
+        })
+    }
+
+    fn panel_reconcile(&mut self, now_ms: u64, request: &PanelRequest) -> PanelOutcome {
+        if self.state.blocked.is_some() {
+            return PanelOutcome::rejected(PanelRejection::QueueBlocked);
+        }
+        self.state.reconcile_requested_at_ms = Some(now_ms);
+        self.record_panel(request, now_ms, "accepted");
+        self.panel_event(
+            EventKind::ReconcileRequested,
+            None,
+            None,
+            request,
+            "accepted",
+            None,
+        );
+        self.allocate_seq();
+        PanelOutcome::Accepted(PanelAcceptance {
+            request_id: request.request_id.clone(),
+            duplicate: false,
+            deferred: false,
+        })
+    }
+
+    fn record_panel_label(&mut self, pr: PrNumber, mut pending: PanelPending) {
+        let labels = self.state.pending_panel.entry(pr).or_default();
+        if let Some(previous) = labels.remove(&pending.label) {
+            pending.awaiting_actor = previous.awaiting_actor;
+            pending.removed_by_app = previous.removed_by_app;
+        }
+        labels.insert(pending.label.clone(), pending);
+    }
+
+    fn panel_resume(&mut self, now_ms: u64, request: &PanelRequest) -> PanelOutcome {
+        if !request.acknowledged {
+            return PanelOutcome::rejected(PanelRejection::AcknowledgmentRequired);
+        }
+        let Some(pr) = request.pr else {
+            return PanelOutcome::rejected(PanelRejection::InvalidRequest);
+        };
+        let paused_pr = self
+            .state
+            .core
+            .paused
+            .as_ref()
+            .and_then(|pause| pause.pr)
+            .or_else(|| self.state.blocked.as_ref().and_then(|blocked| blocked.pr));
+        if self.state.core.paused.is_none() && self.state.blocked.is_none() {
+            return PanelOutcome::rejected(PanelRejection::NotPaused);
+        }
+        if paused_pr != Some(pr) {
+            return PanelOutcome::rejected(PanelRejection::PausedPullRequestMismatch);
+        }
+
+        if let Some(blocked) = self.state.blocked.clone() {
+            if blocked.gate_revocation.is_none()
+                && self.blocked_merge_gate_unresolved()
+                && self
+                    .schedule_gate_revocation(now_ms, request, &blocked)
+                    .is_err()
+            {
+                return PanelOutcome::rejected(PanelRejection::GateIdentityUnavailable);
+            }
+            if self
+                .state
+                .blocked
+                .as_ref()
+                .is_some_and(|blocked| blocked.gate_revocation.is_some())
+            {
+                // Accepted but the queue stays paused until the exact App gate
+                // is confirmed revoked. Exactly one panel event records the
+                // operation; its result says the effect is deferred.
+                self.record_panel(request, now_ms, "accepted_deferred");
+                self.panel_event(
+                    EventKind::Resumed,
+                    Some(pr),
+                    Some(blocked.command_id.unwrap_or_default()),
+                    request,
+                    "accepted_deferred",
+                    None,
+                );
+                self.allocate_seq();
+                return PanelOutcome::Accepted(PanelAcceptance {
+                    request_id: request.request_id.clone(),
+                    duplicate: false,
+                    deferred: true,
+                });
+            }
+        }
+
+        // Recheck the pause against the same locked snapshot immediately
+        // before applying the resume.
+        if self.paused_pr() != Some(pr) {
+            return PanelOutcome::rejected(PanelRejection::PausedPullRequestMismatch);
+        }
+        let generation = self
+            .state
+            .core
+            .active
+            .as_ref()
+            .map(|active| active.generation);
+        self.release_pause(now_ms);
+        self.sync_active_environment(now_ms);
+        self.record_panel(request, now_ms, "accepted");
+        self.panel_event(
+            EventKind::Resumed,
+            Some(pr),
+            generation,
+            request,
+            "accepted",
+            None,
+        );
+        self.allocate_seq();
+        PanelOutcome::Accepted(PanelAcceptance {
+            request_id: request.request_id.clone(),
+            duplicate: false,
+            deferred: false,
+        })
+    }
+
+    fn paused_pr(&self) -> Option<PrNumber> {
+        self.state
+            .core
+            .paused
+            .as_ref()
+            .and_then(|pause| pause.pr)
+            .or_else(|| self.state.blocked.as_ref().and_then(|blocked| blocked.pr))
+    }
+
+    fn record_panel(&mut self, request: &PanelRequest, now_ms: u64, result: &str) {
+        self.state.panel_requests.insert(
+            request.request_id.clone(),
+            PanelRecord {
+                action: request.action.as_str().to_owned(),
+                pr: request.pr,
+                actor: request.actor.clone(),
+                permission: request.permission.as_str().to_owned(),
+                accepted_at_ms: now_ms,
+                result: result.to_owned(),
+                confirmed: false,
+            },
+        );
+        if self.state.panel_requests.len() > 256 {
+            let oldest = self
+                .state
+                .panel_requests
+                .iter()
+                .min_by_key(|(_, record)| record.accepted_at_ms)
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                self.state.panel_requests.remove(&oldest);
+            }
+        }
+    }
+
+    fn panel_event(
+        &mut self,
+        kind: EventKind,
+        pr: Option<PrNumber>,
+        generation: Option<Generation>,
+        request: &PanelRequest,
+        result: &str,
+        reason: Option<DequeueReason>,
+    ) {
+        self.pending_events.push(QueueEvent::panel(
+            kind,
+            pr,
+            generation,
+            request.actor.clone(),
+            request.request_id.clone(),
+            EventDetail::Panel {
+                action: request.action.as_str().to_owned(),
+                actor: request.actor.clone(),
+                permission: request.permission.as_str().to_owned(),
+                result: result.to_owned(),
+                reason,
+            },
+        ));
+    }
+
+    /// Allocate a dashboard command id outside the core's id space.
+    fn panel_command(&mut self, pr: PrNumber, generation: Generation, action: Action) -> CommandId {
+        let id = self.state.next_panel_id;
+        self.state.next_panel_id = id.saturating_add(1);
+        self.enqueue(Command {
+            id,
+            pr,
+            generation,
+            action,
+        });
+        id
+    }
+
+    fn schedule_gate_revocation(
+        &mut self,
+        now_ms: u64,
+        request: &PanelRequest,
+        blocked: &BlockedState,
+    ) -> Result<(), ()> {
+        let Some(merge_command_id) = blocked.command_id else {
+            return Err(());
+        };
+        let Some(intent) = self.state.session.merges.get(&merge_command_id).cloned() else {
+            return Err(());
+        };
+        let Some(entry) = self.state.outbox.get(&merge_command_id) else {
+            return Err(());
+        };
+        if !matches!(entry.command.action, Action::MergePullRequest { .. }) {
+            return Err(());
+        }
+        let id = self.state.next_panel_id;
+        self.state.next_panel_id = id.saturating_add(1);
+        self.enqueue(Command {
+            id,
+            pr: intent.pr,
+            generation: intent.generation,
+            action: Action::PublishCheckRun {
+                name: CHECK_NAME.into(),
+                head_sha: intent.head_sha.clone(),
+                state: CheckState::Failure,
+                summary: "MergeSpan revoked the merge authorization before resuming the queue"
+                    .to_owned(),
+                details_url: None,
+            },
+        });
+        if let Some(blocked) = self.state.blocked.as_mut() {
+            blocked.gate_revocation = Some(GateRevocation {
+                revocation_command_id: id,
+                merge_command_id,
+                pr: intent.pr,
+                generation: intent.generation,
+                head_sha: intent.head_sha,
+                request_id: Some(request.request_id.clone()),
+                attempts: 0,
+                next_attempt_at_ms: now_ms,
+                last_error: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn is_gate_revocation(&self, id: CommandId) -> Option<GateRevocation> {
+        self.state
+            .blocked
+            .as_ref()
+            .and_then(|blocked| blocked.gate_revocation.as_ref())
+            .filter(|revocation| revocation.revocation_command_id == id)
+            .cloned()
+    }
+
+    /// The only command allowed to run while a resume waits for gate
+    /// revocation. It never leaves the outbox on failure: the queue stays
+    /// paused and retries until the exact App check is confirmed revoked.
+    fn apply_gate_revocation_work(
+        &mut self,
+        now_ms: u64,
+        id: CommandId,
+        revocation: &GateRevocation,
+        outcome: Result<CommandExecution, String>,
+    ) -> Result<(), ApplyError> {
+        match outcome {
+            Ok(CommandExecution::Settle(CommandOutcome::Completed)) => {
+                self.confirm_gate_revocation(now_ms, revocation);
+                Ok(())
+            }
+            Ok(CommandExecution::Settle(outcome)) => {
+                let message = format!("gate revocation failed closed: {outcome:?}");
+                self.retry_gate_revocation(now_ms, id, message);
+                Ok(())
+            }
+            Ok(CommandExecution::Retry(message)) => {
+                self.retry_gate_revocation(now_ms, id, message);
+                Ok(())
+            }
+            Ok(CommandExecution::Blocked(message)) => {
+                self.retry_gate_revocation(now_ms, id, message);
+                Ok(())
+            }
+            Ok(CommandExecution::Event(_) | CommandExecution::LabelRemoved) => {
+                Err(ApplyError::ResultMismatch)
+            }
+            Err(message) => {
+                self.retry_gate_revocation(now_ms, id, message);
+                Ok(())
+            }
+        }
+    }
+
+    fn retry_gate_revocation(&mut self, now_ms: u64, id: CommandId, message: String) {
+        let attempts = self
+            .state
+            .blocked
+            .as_ref()
+            .and_then(|blocked| blocked.gate_revocation.as_ref())
+            .map(|revocation| revocation.attempts)
+            .unwrap_or_default();
+        let retry_at = now_ms.saturating_add(backoff_ms(attempts.saturating_add(1)));
+        if let Some(entry) = self.state.outbox.get_mut(&id) {
+            entry.phase = OutboxPhase::Ready;
+            entry.next_attempt_at_ms = retry_at;
+            entry.last_error = Some(message.clone());
+        }
+        if let Some(blocked) = self.state.blocked.as_mut() {
+            if let Some(gate) = blocked.gate_revocation.as_mut() {
+                gate.attempts = gate.attempts.saturating_add(1);
+                gate.next_attempt_at_ms = retry_at;
+                gate.last_error = Some(message);
+            }
+        }
+    }
+
+    fn confirm_gate_revocation(&mut self, now_ms: u64, revocation: &GateRevocation) {
+        // Only the exact generation and head may be released. A missing or
+        // drifted intent leaves the queue paused for manual investigation.
+        let confirmed = self
+            .state
+            .session
+            .merges
+            .get_mut(&revocation.merge_command_id)
+            .is_some_and(|intent| {
+                let matches = intent.head_sha == revocation.head_sha
+                    && intent.generation == revocation.generation
+                    && intent.pr == revocation.pr;
+                if matches {
+                    intent.gate_may_be_green = false;
+                }
+                matches
+            });
+        if !confirmed {
+            if let Some(blocked) = self.state.blocked.as_mut() {
+                if let Some(gate) = blocked.gate_revocation.as_mut() {
+                    gate.last_error =
+                        Some("revocation identity changed; queue stays paused".into());
+                    gate.next_attempt_at_ms = now_ms.saturating_add(BACKOFF_MAX_MS);
+                }
+            }
+            return;
+        }
+        self.state.outbox.remove(&revocation.revocation_command_id);
+        self.release_pause(now_ms);
+        self.sync_active_environment(now_ms);
+    }
     /// Produce at most one serial side effect. This is the only entry point
     /// that may lead to a GitHub call.
     pub fn on_alarm(&mut self, now_ms: u64) -> Option<Work> {
         if self.state.blocked.is_some() {
-            return None;
+            // A fail-closed block normally stops the queue. The single
+            // exception is an operator resume whose exact App gate revocation
+            // must still run; nothing else may execute until it is confirmed.
+            let revocation = self
+                .state
+                .blocked
+                .as_ref()
+                .and_then(|blocked| blocked.gate_revocation.as_ref())
+                .map(|revocation| revocation.revocation_command_id)?;
+            return self.advance_outbox(revocation, now_ms);
         }
         // Revoke and reconcile a skipped PUT before a timer or hint can
         // discard its attempt, even if the gate has already been revoked.
@@ -900,7 +1744,9 @@ impl Coordinator {
 
         // Timeout handling lives in the core. Applying the timer on every wake
         // also lets a new configuration pump waiting pull requests.
-        self.apply_core_event(Event::Timer { now_ms });
+        if !self.active_panel_dequeue_paused() {
+            self.apply_core_event(Event::Timer { now_ms });
+        }
         self.prune_outbox();
         self.compact_history();
         self.sync_active_environment(now_ms);
@@ -922,8 +1768,13 @@ impl Coordinator {
     /// `None` while fail-closed blocked: only an operator resume or a new
     /// deployment should wake the queue.
     pub fn next_alarm_at_ms(&self, now_ms: u64) -> Option<u64> {
-        if self.state.blocked.is_some() {
-            return None;
+        if let Some(blocked) = &self.state.blocked {
+            // A pending operator-resume gate revocation is the only thing
+            // allowed to wake a blocked queue.
+            return blocked
+                .gate_revocation
+                .as_ref()
+                .map(|revocation| revocation.next_attempt_at_ms.max(now_ms));
         }
         if let Some(id) = self.unsent_squash_recovery() {
             let entry = self.state.outbox.get(&id)?;
@@ -939,7 +1790,8 @@ impl Coordinator {
         };
 
         for entry in self.state.outbox.values() {
-            if !self.command_is_relevant(&entry.command) || self.hints_before_squash(&entry.command)
+            if !self.command_is_relevant(&entry.command)
+                || self.squash_preflight_barred(&entry.command)
             {
                 continue;
             }
@@ -978,13 +1830,27 @@ impl Coordinator {
             }
         }
 
+        if let Some(requested) = self.state.reconcile_requested_at_ms {
+            if merge_pr.is_none() {
+                next = Some(next.map_or(requested, |current| current.min(requested)));
+            }
+        }
+
+        for pending in self.state.pending_panel.values().flat_map(BTreeMap::values) {
+            if pending.awaiting_actor.is_some() {
+                let at = pending.requested_at_ms.saturating_add(PANEL_ECHO_TTL_MS);
+                next = Some(next.map_or(at, |current| current.min(at)));
+            }
+        }
+
         if let Some(active) = &self.state.core.active {
             if matches!(
                 active.phase,
                 mergespan_core::CandidatePhase::Validating
                     | mergespan_core::CandidatePhase::Verifying { .. }
                     | mergespan_core::CandidatePhase::PreparingMerge { .. }
-            ) {
+            ) && !self.panel_dequeue_paused(active.pr)
+            {
                 if let Some(started_at) = active.validation_started_at_ms {
                     let at = started_at.saturating_add(self.state.config.timeout_ms());
                     next = Some(next.map_or(at, |current| current.min(at)));
@@ -1048,7 +1914,7 @@ impl Coordinator {
             self.state.outbox.remove(&id);
             return None;
         }
-        if self.hints_before_squash(&entry.command) {
+        if self.squash_preflight_barred(&entry.command) {
             return None;
         }
 
@@ -1106,14 +1972,18 @@ impl Coordinator {
         } else {
             OutboxPhase::Sending
         };
-        {
-            let entry = self.state.outbox.get_mut(&id)?;
-            entry.phase = phase;
-            entry.attempts = entry.attempts.saturating_add(1);
-            entry.last_attempt_at_ms = Some(now_ms);
-            entry.next_attempt_at_ms = now_ms;
-        }
         let seq = self.allocate_seq();
+        {
+            let current = self.state.outbox.get_mut(&id)?;
+            current.phase = phase;
+            current.attempts = current.attempts.saturating_add(1);
+            current.last_attempt_at_ms = Some(now_ms);
+            current.next_attempt_at_ms = now_ms;
+            if matches!(entry.command.action, Action::MergePullRequest { .. }) {
+                current.command = entry.command.clone();
+                current.issued_seq = Some(seq);
+            }
+        }
         Some(self.work(
             WorkKey::Command(id),
             seq,
@@ -1278,12 +2148,15 @@ impl Coordinator {
             };
         }
 
-        if merge_unresolved.is_some() || now_ms < self.state.next_reconcile_at_ms {
+        let requested = self.state.reconcile_requested_at_ms;
+        let due = self.state.next_reconcile_at_ms;
+        if merge_unresolved.is_some() || now_ms < due.min(requested.unwrap_or(u64::MAX)) {
             return None;
         }
 
         let generation = self.state.next_plan_generation.saturating_add(1);
         self.state.next_plan_generation = generation;
+        self.state.reconcile_requested_at_ms = None;
         self.state.reconcile = Some(ReconcilePlan::Listing {
             generation,
             started_at_ms: now_ms,
@@ -1326,6 +2199,7 @@ impl Coordinator {
         if pending.is_empty() {
             self.state.reconcile = None;
             self.state.last_reconcile_ms = Some(now_ms);
+            self.state.last_reconcile_result = Some("ok".to_owned());
             self.state.reconcile_attempts = 0;
             self.state.next_reconcile_at_ms = now_ms.saturating_add(FULL_RECONCILE_MS);
             return;
@@ -1351,6 +2225,11 @@ impl Coordinator {
         );
         self.state.reconcile = None;
         self.state.last_reconcile_ms = Some(now_ms);
+        self.state.last_reconcile_result = Some(if failed {
+            "failed".to_owned()
+        } else {
+            "ok".to_owned()
+        });
         self.state.reconcile_attempts = 0;
         let retry_at = if failed {
             now_ms.saturating_add(RECONCILE_RETRY_MS)
@@ -1369,11 +2248,38 @@ impl Coordinator {
         }
     }
 
-    fn hints_before_squash(&self, command: &Command) -> bool {
-        !self.state.hints.is_empty()
-            && matches!(command.action, Action::MergePullRequest { .. })
+    fn label_removal_pending(&self, pr: PrNumber) -> bool {
+        self.state
+            .core
+            .pull_requests
+            .get(&pr)
+            .is_some_and(|record| record.unlabel_pending.is_some())
+    }
+
+    fn panel_dequeue_paused(&self, pr: PrNumber) -> bool {
+        self.state.failed_panel_dequeue == Some(pr)
+            && self.state.core.paused.as_ref().is_some_and(|pause| {
+                pause.pr == Some(pr) && pause.reason == mergespan_core::PauseReason::CommandFailure
+            })
+    }
+
+    fn active_panel_dequeue_paused(&self) -> bool {
+        self.state
+            .core
+            .active
+            .as_ref()
+            .is_some_and(|active| self.panel_dequeue_paused(active.pr))
+    }
+
+    fn squash_label_barred(&self, pr: PrNumber) -> bool {
+        self.label_removal_pending(pr) || self.panel_dequeue_paused(pr)
+    }
+
+    fn squash_preflight_barred(&self, command: &Command) -> bool {
+        matches!(command.action, Action::MergePullRequest { .. })
             && self.unresolved_merge_pr().is_none()
             && self.unsent_squash_recovery() != Some(command.id)
+            && (!self.state.hints.is_empty() || self.squash_label_barred(command.pr))
     }
 
     fn unsent_squash_recovery(&self) -> Option<CommandId> {
@@ -1437,13 +2343,44 @@ impl Coordinator {
         let WorkResult::Command(outcome) = result else {
             return Err(ApplyError::ResultMismatch);
         };
+        if let Some(revocation) = self.is_gate_revocation(id) {
+            return self.apply_gate_revocation_work(now_ms, id, &revocation, outcome);
+        }
 
+        let outcome = match outcome {
+            Ok(CommandExecution::LabelRemoved) => {
+                let Action::RemoveLabel { label } = &entry.command.action else {
+                    return Err(ApplyError::ResultMismatch);
+                };
+                if id >= PANEL_COMMAND_ID_BASE {
+                    if let Some(pending) = self
+                        .state
+                        .pending_panel
+                        .get_mut(&entry.command.pr)
+                        .and_then(|labels| labels.get_mut(label))
+                        .filter(|pending| !pending.expect_present)
+                    {
+                        pending.removed_by_app = true;
+                    }
+                }
+                Ok(CommandExecution::Settle(CommandOutcome::Completed))
+            }
+            other => other,
+        };
         match outcome {
+            Ok(CommandExecution::LabelRemoved) => unreachable!("normalized label result"),
             Ok(CommandExecution::Settle(settlement)) => {
                 self.state.outbox.remove(&id);
+                if id >= PANEL_COMMAND_ID_BASE
+                    && matches!(entry.command.action, Action::RemoveLabel { .. })
+                    && matches!(settlement, CommandOutcome::Failed { .. })
+                {
+                    self.state.failed_panel_dequeue = Some(entry.command.pr);
+                }
                 if matches!(entry.command.action, Action::RemoveLabel { .. })
                     && settlement == CommandOutcome::Completed
                 {
+                    self.record_pull_hint(now_ms, entry.command.pr, None);
                     if let Some(record) = self.state.core.pull_requests.get_mut(&entry.command.pr) {
                         record.last_seq = record.last_seq.max(self.state.next_seq);
                     }
@@ -1510,12 +2447,21 @@ impl Coordinator {
             return Err(ApplyError::ResultMismatch);
         };
         match fetch {
-            PullRequestFetch::Found(observation) => {
+            PullRequestFetch::Found(ref observation)
+            | PullRequestFetch::FoundFromApp(ref observation, _) => {
                 if observation.number != number {
                     return Err(ApplyError::ResultMismatch);
                 }
-                self.state.hints.remove(&number);
-                self.apply_observation(observation);
+                let verified_app = match &fetch {
+                    PullRequestFetch::FoundFromApp(_, sender) => Some(sender.as_str()),
+                    _ => None,
+                };
+                let hint = self.state.hints.remove(&number).expect("known pull hint");
+                self.apply_observation_with_evidence(
+                    observation.clone(),
+                    hint.label_activities,
+                    verified_app,
+                );
                 Ok(())
             }
             PullRequestFetch::Gone => {
@@ -1588,9 +2534,11 @@ impl Coordinator {
                 self.poll_failed(now_ms, generation, message);
                 Ok(())
             }
-            Ok(CommandExecution::Settle(_)) | Ok(CommandExecution::Event(_)) => {
-                Err(ApplyError::ResultMismatch)
-            }
+            Ok(
+                CommandExecution::Settle(_)
+                | CommandExecution::Event(_)
+                | CommandExecution::LabelRemoved,
+            ) => Err(ApplyError::ResultMismatch),
         }
     }
 
@@ -1650,7 +2598,8 @@ impl Coordinator {
             return Err(ApplyError::ResultMismatch);
         };
         let failed = match fetch {
-            PullRequestFetch::Found(observation) => {
+            PullRequestFetch::Found(observation)
+            | PullRequestFetch::FoundFromApp(observation, _) => {
                 if observation.number != number {
                     return Err(ApplyError::ResultMismatch);
                 }
@@ -1787,6 +2736,7 @@ impl Coordinator {
             command_id: Some(id),
             message,
             at_ms: now_ms,
+            gate_revocation: None,
         });
     }
 
@@ -1808,21 +2758,229 @@ impl Coordinator {
     fn apply_event(&mut self, event: Event) {
         match &event {
             Event::PullRequestObserved(observation) => {
+                self.apply_observation(observation.clone());
+                return;
+            }
+            Event::PullRequestObservedFrom(observation, _) => {
                 self.state.next_seq = self.state.next_seq.max(observation.seq);
             }
             Event::ChecksObserved(observation) => {
                 self.state.next_seq = self.state.next_seq.max(observation.seq);
+                self.remember_active_checks(observation);
             }
             Event::MergeReadinessObserved(observation) => {
-                self.state.next_seq = self.state.next_seq.max(observation.pull_request.seq);
+                let pr = observation.pull_request.clone();
+                self.apply_pr_event(event, &pr, &BTreeMap::new(), None);
+                return;
             }
             _ => {}
         }
         self.apply_core_event(event);
     }
 
+    fn remember_active_checks(&mut self, observation: &mergespan_core::ChecksObservation) {
+        let Some(active) = &self.state.core.active else {
+            return;
+        };
+        if active.pr != observation.pr || active.generation != observation.generation {
+            return;
+        }
+        self.state.active_checks = Some(observation.clone());
+    }
+
+    /// Cache the title and author of a pull request the engine just read.
+    /// Display-only: no queue decision reads it.
+    pub fn note_pull_request_info(
+        &mut self,
+        now_ms: u64,
+        pr: PrNumber,
+        title: String,
+        author: Option<String>,
+    ) {
+        self.state.pr_info.insert(
+            pr,
+            PrInfo {
+                pr,
+                title,
+                author,
+                updated_at_ms: now_ms,
+            },
+        );
+    }
+
+    /// Drain events produced since the last checkpoint. The caller must write
+    /// them in the same transaction as [`Self::state`].
+    pub fn take_events(&mut self) -> Vec<QueueEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
     fn apply_observation(&mut self, observation: PullRequestObservation) {
-        self.apply_event(Event::PullRequestObserved(observation));
+        self.apply_observation_with_evidence(observation, BTreeMap::new(), None);
+    }
+
+    fn matching_label_activity<'a>(
+        activities: &'a BTreeMap<String, Option<LabelActivity>>,
+        label: &str,
+        observation: &PullRequestObservation,
+    ) -> Option<&'a LabelActivity> {
+        let activity = activities.get(label)?.as_ref()?;
+        (activity.head_sha == observation.head_sha
+            && activity.added == observation.has_label(label)
+            && observation.state == PrState::Open
+            && !observation.draft)
+            .then_some(activity)
+    }
+
+    pub(crate) fn app_echo_candidate(&self, observation: &PullRequestObservation) -> Option<&str> {
+        let activities = &self.state.hints.get(&observation.number)?.label_activities;
+        self.state
+            .pending_panel
+            .get(&observation.number)?
+            .iter()
+            .find_map(|(label, pending)| {
+                let activity = Self::matching_label_activity(activities, label, observation)?;
+                let login = activity.login.as_deref()?;
+                (login.ends_with("[bot]") && pending.expect_present == activity.added)
+                    .then_some(login)
+            })
+    }
+
+    fn apply_observation_with_evidence(
+        &mut self,
+        observation: PullRequestObservation,
+        activities: BTreeMap<String, Option<LabelActivity>>,
+        verified_app: Option<&str>,
+    ) {
+        self.apply_pr_event(
+            Event::PullRequestObserved(observation.clone()),
+            &observation,
+            &activities,
+            verified_app,
+        );
+    }
+
+    fn apply_pr_event(
+        &mut self,
+        event: Event,
+        observation: &PullRequestObservation,
+        activities: &BTreeMap<String, Option<LabelActivity>>,
+        verified_app: Option<&str>,
+    ) {
+        let pr = observation.number;
+        let previous = self.state.core.pull_requests.get(&pr);
+        let fresh = self.unresolved_merge_pr() != Some(pr)
+            && previous.map_or_else(
+                || {
+                    self.state
+                        .core
+                        .pruned_observations_through
+                        .is_none_or(|seq| seq < observation.seq)
+                },
+                |previous| previous.last_seq < observation.seq,
+            );
+        let matches_pr =
+            fresh && previous.is_none_or(|previous| previous.head_sha == observation.head_sha);
+        self.state.next_seq = self.state.next_seq.max(observation.seq);
+        let first = self.pending_events.len();
+        self.apply_core_event(event);
+        let events = self.pending_events.split_off(first);
+
+        // The observation is authoritative immediately; only its audit row
+        // can wait for an exact echo. A PR read may emit multiple label events.
+        let mut confirmed = BTreeSet::new();
+        if let Some(labels) = self.state.pending_panel.get_mut(&pr).filter(|_| fresh) {
+            labels.retain(|label, pending| {
+                let present = observation.has_label(label);
+                let matching = matches_pr
+                    && present == pending.expect_present
+                    && observation.state == PrState::Open
+                    && !observation.draft;
+                let activity = Self::matching_label_activity(activities, label, observation);
+                let login = activity.and_then(|activity| activity.login.as_deref());
+                let self_echo = matching
+                    && pending
+                        .awaiting_actor
+                        .as_ref()
+                        .is_none_or(|event| event.shas.b.as_deref() == Some(&observation.head_sha))
+                    && (login
+                        .zip(verified_app)
+                        .is_some_and(|(login, app)| login.eq_ignore_ascii_case(app))
+                        || (pending.removed_by_app && !activities.contains_key(label)));
+                if self_echo {
+                    confirmed.insert(label.clone());
+                    if let Some(record) = self.state.panel_requests.get_mut(&pending.request_id) {
+                        record.confirmed = true;
+                    }
+                    return false;
+                }
+                if !matching || activities.contains_key(label) {
+                    // A later authoritative reversal or competing exact
+                    // delivery supersedes the completed DELETE's proof.
+                    pending.removed_by_app = false;
+                }
+                if let Some(previous) = &pending.awaiting_actor {
+                    if matching
+                        && previous.shas.b.as_deref() == Some(&observation.head_sha)
+                        && !activities.contains_key(label)
+                    {
+                        return true;
+                    }
+                }
+                if let Some(mut previous) = pending.awaiting_actor.take() {
+                    if matching && previous.shas.b.as_deref() == Some(&observation.head_sha) {
+                        previous.actor = login.map(str::to_owned);
+                    }
+                    self.pending_events.push(previous);
+                }
+                true
+            });
+            if labels.is_empty() {
+                self.state.pending_panel.remove(&pr);
+            }
+        }
+
+        for mut event in events {
+            let label = if event.pr == Some(pr) && event.source == EventSource::Label {
+                match event.kind {
+                    EventKind::Enqueued | EventKind::Dequeued => {
+                        Some(&self.state.config.queue_label)
+                    }
+                    EventKind::Urgent => Some(&self.state.config.urgent_label),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(label) = label.filter(|_| matches_pr) {
+                let present = event.kind != EventKind::Dequeued;
+                if confirmed.contains(label) {
+                    continue;
+                }
+                if let Some(activity) =
+                    Self::matching_label_activity(activities, label, observation)
+                        .filter(|activity| activity.added == present)
+                {
+                    event.actor.clone_from(&activity.login);
+                } else if !activities.contains_key(label)
+                    && observation.state == PrState::Open
+                    && !observation.draft
+                {
+                    if let Some(pending) = self
+                        .state
+                        .pending_panel
+                        .get_mut(&pr)
+                        .and_then(|labels| labels.get_mut(label))
+                        .filter(|pending| pending.expect_present == present)
+                    {
+                        if let Some(previous) = pending.awaiting_actor.replace(event) {
+                            self.pending_events.push(previous);
+                        }
+                        continue;
+                    }
+                }
+            }
+            self.pending_events.push(event);
+        }
     }
 
     fn observe_gone(&mut self, number: PrNumber) {
@@ -1848,6 +3006,14 @@ impl Coordinator {
     fn apply_core_event(&mut self, event: Event) {
         let transition = reduce(self.state.core.clone(), event);
         self.state.core = transition.state;
+        if self
+            .state
+            .failed_panel_dequeue
+            .is_some_and(|pr| !self.panel_dequeue_paused(pr))
+        {
+            self.state.failed_panel_dequeue = None;
+        }
+        self.pending_events.extend(transition.events);
         for command in transition.commands {
             self.enqueue(command);
         }
@@ -1949,6 +3115,17 @@ impl Coordinator {
     }
 
     fn command_is_relevant(&self, command: &Command) -> bool {
+        // A gate revocation scheduled by an operator resume must survive until
+        // it is confirmed, whatever the core state says.
+        if self
+            .state
+            .blocked
+            .as_ref()
+            .and_then(|blocked| blocked.gate_revocation.as_ref())
+            .is_some_and(|revocation| revocation.revocation_command_id == command.id)
+        {
+            return true;
+        }
         match &command.action {
             Action::CreateCandidate { .. } => {
                 matches!(
@@ -2016,6 +3193,7 @@ impl Coordinator {
             // Comments are append-only and may explain a failure from an older
             // generation, so they are never fenced by generation.
             Action::Comment { .. } => true,
+            Action::AddLabel { .. } => true,
             Action::PublishCheckRun { .. } => {
                 match self.state.core.pull_requests.get(&command.pr) {
                     Some(record) => command.generation >= record.generation,
@@ -2030,9 +3208,11 @@ impl Coordinator {
     // -----------------------------------------------------------------------
 
     fn sync_active_environment(&mut self, now_ms: u64) {
+        self.sync_view_state(now_ms);
         let Some(active) = self.state.core.active.as_ref() else {
             self.state.active_environment = None;
             self.state.active_poll = None;
+            self.state.active_checks = None;
             return;
         };
         let generation = active.generation;
@@ -2067,6 +3247,47 @@ impl Coordinator {
                 });
             }
         }
+    }
+
+    /// Maintain the display-only view caches. Every field here is advisory:
+    /// no queue decision reads it.
+    fn sync_view_state(&mut self, now_ms: u64) {
+        let queued: BTreeSet<PrNumber> = self.state.core.queue.iter().copied().collect();
+        self.state.queue_since.retain(|pr, _| queued.contains(pr));
+        for pr in &self.state.core.queue {
+            self.state.queue_since.entry(*pr).or_insert(now_ms);
+        }
+
+        // An echo that never arrives must not suppress a later real label
+        // event forever.
+        self.state.pending_panel.retain(|_, labels| {
+            labels.retain(|_, pending| {
+                if now_ms.saturating_sub(pending.requested_at_ms) < PANEL_ECHO_TTL_MS {
+                    return true;
+                }
+                self.pending_events.extend(pending.awaiting_actor.take());
+                false
+            });
+            !labels.is_empty()
+        });
+
+        let active_pr = self.state.core.active.as_ref().map(|active| active.pr);
+        let tracked: BTreeSet<PrNumber> = self.state.core.pull_requests.keys().copied().collect();
+        self.state.pr_info.retain(|pr, info| {
+            Some(*pr) == active_pr
+                || tracked.contains(pr)
+                || now_ms.saturating_sub(info.updated_at_ms) <= HISTORY_RETENTION_MS
+        });
+    }
+
+    /// True when the alarm should prune one batch of retained history.
+    pub fn history_prune_due(&self, now_ms: u64) -> bool {
+        self.state.next_history_prune_ms <= now_ms
+    }
+
+    /// Record a completed history prune (even a partial one).
+    pub fn note_history_pruned(&mut self, now_ms: u64) {
+        self.state.next_history_prune_ms = now_ms.saturating_add(HISTORY_PRUNE_INTERVAL_MS);
     }
 
     fn poll_matches_active(&self, generation: Generation) -> bool {
@@ -2129,7 +3350,9 @@ fn action_class(action: &Action) -> ActionClass {
         | Action::MergePullRequest { .. }
         | Action::CleanupCandidate { .. }
         | Action::RemoveLabel { .. } => ActionClass::CriticalMutation,
-        Action::PublishCheckRun { .. } | Action::Comment { .. } => ActionClass::Display,
+        Action::AddLabel { .. } | Action::PublishCheckRun { .. } | Action::Comment { .. } => {
+            ActionClass::Display
+        }
         Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. } => {
             ActionClass::Read
         }
@@ -2143,4 +3366,4 @@ fn backoff_ms(attempts: u32) -> u64 {
 
 #[cfg(test)]
 #[path = "coordinator_tests.rs"]
-mod coordinator_tests;
+pub(crate) mod coordinator_tests;

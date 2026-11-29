@@ -122,14 +122,15 @@ impl Snapshot {
     /// replay them.
     pub fn apply_signals(&mut self, coordinator: &mut Coordinator, now_ms: u64) {
         for signal in std::mem::take(&mut self.pending) {
-            coordinator.on_webhook_hint(
-                now_ms,
-                match signal {
-                    Signal::Pull(number) => WebhookHint::PullRequest { number },
-                    Signal::Checks(head_sha) => WebhookHint::Checks { head_sha },
-                    Signal::Reconcile => WebhookHint::Reconcile,
-                },
-            );
+            let hint = match signal {
+                Signal::Pull(number) => WebhookHint::PullRequest { number },
+                Signal::PullLabel { number, activity } => {
+                    WebhookHint::PullRequestLabel { number, activity }
+                }
+                Signal::Checks(head_sha) => WebhookHint::Checks { head_sha },
+                Signal::Reconcile => WebhookHint::Reconcile,
+            };
+            coordinator.on_webhook_hint(now_ms, hint);
         }
     }
 
@@ -354,10 +355,24 @@ pub async fn execute<T: Transport, S: Signer>(
                     } = &command.action
                     {
                         let read = session
-                            .observe_pull_request(auth, command.pr, work.seq, HeadActor::Unknown)
+                            .observe_pull_request_detailed(
+                                auth,
+                                command.pr,
+                                work.seq,
+                                HeadActor::Unknown,
+                            )
                             .await;
                         match read {
-                            Ok(pr) if pr.number == command.pr => {
+                            Ok(read) if read.observation.number == command.pr => {
+                                let pr = read.observation;
+                                if let Some(time) = platform::now_ms() {
+                                    coordinator.note_pull_request_info(
+                                        time,
+                                        pr.number,
+                                        read.title,
+                                        read.author,
+                                    );
+                                }
                                 let config = session.config();
                                 if pr.base_sha != *base_sha
                                     || pr.head_sha != *head_sha
@@ -453,21 +468,55 @@ pub async fn execute<T: Transport, S: Signer>(
         ),
         WorkOp::ObservePullRequest { number } => WorkResult::PullRequest(
             match session
-                .observe_pull_request(auth, *number, work.seq, HeadActor::Unknown)
+                .observe_pull_request_detailed(auth, *number, work.seq, HeadActor::Unknown)
                 .await
             {
-                Ok(observation) if observation.number == *number => {
+                Ok(read) if read.observation.number == *number => {
+                    if let Some(time) = platform::now_ms() {
+                        coordinator.note_pull_request_info(time, *number, read.title, read.author);
+                    }
+                    let observation = read.observation;
+                    if matches!(work.key, crate::coordinator::WorkKey::Hint(_))
+                        && coordinator.app_echo_candidate(&observation).is_some()
+                    {
+                        if let Some(sender) = session.app_sender_login().await {
+                            return WorkResult::PullRequest(PullRequestFetch::FoundFromApp(
+                                observation,
+                                sender,
+                            ));
+                        }
+                    }
                     PullRequestFetch::Found(observation)
                 }
                 Err(QueueError::GitHub(error)) if error.is_not_found() => PullRequestFetch::Gone,
                 _ => PullRequestFetch::Failed("PR observation unavailable".into()),
             },
         ),
-        WorkOp::ObserveQueue => WorkResult::Queue(
-            session
-                .observe_queue(auth, work.seq, HeadActor::Unknown)
+        WorkOp::ObserveQueue => WorkResult::Queue({
+            match session
+                .observe_pull_requests_detailed(
+                    auth,
+                    Some(&session.config().queue_label),
+                    work.seq,
+                    HeadActor::Unknown,
+                )
                 .await
-                .map_err(|_| "queue observation unavailable".into()),
-        ),
+            {
+                Ok(reads) => {
+                    if let Some(time) = platform::now_ms() {
+                        for read in &reads {
+                            coordinator.note_pull_request_info(
+                                time,
+                                read.observation.number,
+                                read.title.clone(),
+                                read.author.clone(),
+                            );
+                        }
+                    }
+                    Ok(reads.into_iter().map(|read| read.observation).collect())
+                }
+                Err(_) => Err("queue observation unavailable".into()),
+            }
+        }),
     }
 }

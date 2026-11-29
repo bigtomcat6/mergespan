@@ -53,6 +53,11 @@ impl TrackedPullRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedPullRequest {
     pub urgent: bool,
+    /// Set when an urgent pull request preempted this entry's candidate. The
+    /// flag is display-only: ordering, eligibility and merge decisions ignore
+    /// it. A fresh enqueue clears it.
+    #[serde(default)]
+    pub interrupted: bool,
 }
 
 /// A check status already requested from the runtime.
@@ -135,6 +140,11 @@ pub struct QueuePause {
     pub reason: PauseReason,
     pub pr: Option<PrNumber>,
     pub message: String,
+    /// Post-merge reconciliation values, when the pause was a mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<crate::events::MergeExpectation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<crate::events::MergeExpectation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

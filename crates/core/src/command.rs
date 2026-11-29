@@ -72,6 +72,11 @@ pub enum Action {
     RemoveLabel {
         label: String,
     },
+    /// Add a configured label. Used by dashboard operations to drive the
+    /// existing label/webhook state machine; the core itself never emits it.
+    AddLabel {
+        label: String,
+    },
     PublishCheckRun {
         name: String,
         head_sha: Sha,
@@ -94,6 +99,7 @@ impl Action {
             Self::MergePullRequest { .. } => "merge_pull_request",
             Self::CleanupCandidate { .. } => "cleanup_candidate",
             Self::RemoveLabel { .. } => "remove_label",
+            Self::AddLabel { .. } => "add_label",
             Self::PublishCheckRun { .. } => "publish_check_run",
             Self::Comment { .. } => "comment",
         }

@@ -124,6 +124,8 @@ impl From<ConfigError> for QueueError {
 /// Result of one core command execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandExecution {
+    /// GitHub confirmed an actual label deletion (not an already-absent 404).
+    LabelRemoved,
     /// The command is complete; apply this outcome through
     /// [`mergespan_core::CommandSettlement`].
     Settle(CommandOutcome),
@@ -270,6 +272,14 @@ pub struct SessionContext {
     pub squash_refusals: BTreeMap<String, SquashRefusal>,
 }
 
+/// One authoritative pull request read plus its display data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullRequestRead {
+    pub observation: PullRequestObservation,
+    pub title: String,
+    pub author: Option<String>,
+}
+
 /// Repository, configuration and exact base commit loaded for one queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepositoryBootstrap {
@@ -327,6 +337,33 @@ impl<T, S> QueueSession<T, S> {
     /// MergeSpan App ID used for check-run ownership.
     pub fn app_id(&self) -> u64 {
         self.app_id
+    }
+
+    /// Resolve only a possible panel echo, not every webhook. A signed bot
+    /// login identifies a sender, not necessarily this installation's App.
+    pub(crate) async fn app_sender_login(&self) -> Option<String>
+    where
+        T: Transport,
+        S: Signer,
+    {
+        #[derive(serde::Deserialize)]
+        struct App {
+            id: u64,
+            slug: String,
+        }
+        let now = now_ms()?;
+        let jwt = self
+            .api
+            .create_app_jwt(self.app_id, now / 1000)
+            .await
+            .ok()?;
+        let request = ApiRequest::get("/app").expect("static GitHub endpoint");
+        self.api
+            .send::<App>(request, &Auth::app_jwt(jwt))
+            .await
+            .ok()
+            .filter(|response| response.body.id == self.app_id)
+            .map(|response| format!("{}[bot]", response.body.slug))
     }
 }
 
@@ -397,13 +434,28 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         seq: Seq,
         head_actor: HeadActor,
     ) -> Result<PullRequestObservation, QueueError> {
+        Ok(self
+            .observe_pull_request_detailed(auth, number, seq, head_actor)
+            .await?
+            .observation)
+    }
+
+    /// Authoritative pull request snapshot plus the display title and author.
+    /// The title and author are advisory; no queue decision reads them.
+    pub async fn observe_pull_request_detailed(
+        &self,
+        auth: &Auth,
+        number: PrNumber,
+        seq: Seq,
+        head_actor: HeadActor,
+    ) -> Result<PullRequestRead, QueueError> {
         let pull = fetch_pull_request(&self.api, &self.repo, number, auth).await?;
         let base_sha = fetch_branch_head(&self.api, &self.repo, &self.config.base, auth)
             .await?
             .ok_or_else(|| {
                 QueueError::Invalid(format!("base branch `{}` does not exist", self.config.base))
             })?;
-        map_pull_request(pull, base_sha, seq, head_actor)
+        map_pull_request_read(pull, base_sha, seq, head_actor)
     }
 
     /// Authoritative snapshots for open pull requests on the configured base,
@@ -416,6 +468,23 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         first_seq: Seq,
         head_actor: HeadActor,
     ) -> Result<Vec<PullRequestObservation>, QueueError> {
+        Ok(self
+            .observe_pull_requests_detailed(auth, label, first_seq, head_actor)
+            .await?
+            .into_iter()
+            .map(|read| read.observation)
+            .collect())
+    }
+
+    /// Same as [`Self::observe_pull_requests`] but keeps the display title and
+    /// author for the dashboard cache.
+    pub async fn observe_pull_requests_detailed(
+        &self,
+        auth: &Auth,
+        label: Option<&str>,
+        first_seq: Seq,
+        head_actor: HeadActor,
+    ) -> Result<Vec<PullRequestRead>, QueueError> {
         let pulls = self
             .api
             .list_open_pull_requests(&self.repo, &self.config.base, label, auth)
@@ -429,7 +498,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             .into_iter()
             .enumerate()
             .map(|(index, pull)| {
-                map_pull_request(
+                map_pull_request_read(
                     pull,
                     base_sha.clone(),
                     first_seq.saturating_add(index as u64),
@@ -606,6 +675,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 ensure_commit_sha(candidate_sha, "readiness candidate sha")?;
             }
             Action::RemoveLabel { .. }
+            | Action::AddLabel { .. }
             | Action::PublishCheckRun { .. }
             | Action::Comment { .. } => {}
         }
@@ -762,6 +832,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     .await
             }
             Action::RemoveLabel { label } => self.remove_label(auth, command.pr, label).await,
+            Action::AddLabel { label } => self.add_label(auth, command.pr, label).await,
             Action::PublishCheckRun {
                 name,
                 head_sha,
@@ -2128,6 +2199,40 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned))
     }
 
+    async fn add_label(
+        &self,
+        auth: &Auth,
+        pr: PrNumber,
+        label: &str,
+    ) -> Result<CommandExecution, QueueError> {
+        if pr == 0 {
+            return Err(QueueError::Invalid("pull request number is zero".into()));
+        }
+        // Only the two labels MergeSpan owns may be written. This is a
+        // dashboard operation: it must drive the existing label state machine,
+        // never an arbitrary issue label.
+        if label != self.config.queue_label && label != self.config.urgent_label {
+            return Err(QueueError::Invalid(format!(
+                "refusing to add unexpected label `{label}`"
+            )));
+        }
+        let body = serde_json::json!({ "labels": [label] });
+        let request = ApiRequest::post_json(
+            format!(
+                "/repos/{}/{}/issues/{}/labels",
+                self.repo.owner(),
+                self.repo.name(),
+                pr
+            ),
+            &body,
+        )?;
+        match self.api.send_discard(request, auth).await {
+            Ok(_) => Ok(CommandExecution::Settle(CommandOutcome::Completed)),
+            Err(error) if is_transient(&error) => Ok(CommandExecution::Retry(error.to_string())),
+            Err(error) => Ok(settle_failed(FailureKind::Other, error.to_string())),
+        }
+    }
+
     async fn remove_label(
         &self,
         auth: &Auth,
@@ -2147,7 +2252,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             .send_discard(endpoints::remove_label(&self.repo, pr, label)?, auth)
             .await
         {
-            Ok(_) => Ok(CommandExecution::Settle(CommandOutcome::Completed)),
+            Ok(_) => Ok(CommandExecution::LabelRemoved),
             Err(error) if error.is_not_found() => {
                 // Removing an already absent label is idempotent.
                 Ok(CommandExecution::Settle(CommandOutcome::Completed))
@@ -2759,6 +2864,7 @@ fn emit_command_result(
             Some(outcome_kind(outcome)),
             outcome_message(outcome),
         ),
+        Ok(CommandExecution::LabelRemoved) => ("settle", Some("completed"), String::new()),
         Ok(CommandExecution::Event(event)) => ("event", Some(event_kind(event)), String::new()),
         Ok(CommandExecution::Retry(message)) => ("retry", None, message.clone()),
         Ok(CommandExecution::Blocked(message)) => ("blocked", None, message.clone()),
@@ -2865,6 +2971,7 @@ fn outcome_message(outcome: &CommandOutcome) -> String {
 fn event_kind(event: &Event) -> &'static str {
     match event {
         Event::PullRequestObserved(_) => "pull_request_observed",
+        Event::PullRequestObservedFrom(_, _) => "pull_request_observed_from",
         Event::ChecksObserved(_) => "checks_observed",
         Event::MergeReadinessObserved(_) => "merge_readiness_observed",
         Event::CommandSettled(_) => "command_settled",
@@ -3009,9 +3116,20 @@ fn map_pull_request(
     seq: Seq,
     head_actor: HeadActor,
 ) -> Result<PullRequestObservation, QueueError> {
+    Ok(map_pull_request_read(pull, base_sha, seq, head_actor)?.observation)
+}
+
+fn map_pull_request_read(
+    pull: PullRequest,
+    base_sha: Sha,
+    seq: Seq,
+    head_actor: HeadActor,
+) -> Result<PullRequestRead, QueueError> {
     if pull.number == 0 {
         return Err(QueueError::Invalid("pull request number is zero".into()));
     }
+    let title = pull.title.clone();
+    let author = pull.user.as_ref().map(|user| user.login.clone());
     let state = if pull.merged || pull.merged_at.is_some() {
         PrState::Merged
     } else {
@@ -3047,18 +3165,22 @@ fn map_pull_request(
         .into_iter()
         .map(|label| label.name)
         .collect::<BTreeSet<_>>();
-    Ok(PullRequestObservation {
-        number: pull.number,
-        state,
-        draft: pull.draft,
-        base_ref: pull.base.ref_name,
-        base_repo_full_name,
-        head_repo_full_name,
-        head_sha: pull.head.sha,
-        base_sha,
-        labels,
-        head_actor,
-        seq,
+    Ok(PullRequestRead {
+        observation: PullRequestObservation {
+            number: pull.number,
+            state,
+            draft: pull.draft,
+            base_ref: pull.base.ref_name,
+            base_repo_full_name,
+            head_repo_full_name,
+            head_sha: pull.head.sha,
+            base_sha,
+            labels,
+            head_actor,
+            seq,
+        },
+        title,
+        author,
     })
 }
 

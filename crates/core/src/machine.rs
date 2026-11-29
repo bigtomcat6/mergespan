@@ -3,6 +3,10 @@
 
 use crate::command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
 use crate::event::Event;
+use crate::events::{
+    DequeueReason, EventDetail, EventKind, EventShas, MergeExpectation, ObservationActor,
+    QueueEvent, RebuildReason, is_self_echo,
+};
 use crate::model::{
     CHECK_NAME, CheckObservation, CheckSource, CheckStatus, ChecksObservation, CommandId,
     MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Sha, candidate_branch,
@@ -12,6 +16,21 @@ use crate::state::{
     State, TrackedPullRequest,
 };
 
+/// Why an active candidate is being returned to the queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequeueCause {
+    /// An urgent pull request arrived while this candidate was active.
+    Preempted { by_pr: PrNumber },
+    /// The base branch head moved away from the candidate's base.
+    BaseMoved,
+    /// MergeSpan itself pushed a new pull request head.
+    HeadMoved,
+    /// The final freshness read no longer matched the candidate.
+    ReadinessChanged,
+    /// A command reported that its evidence was stale.
+    Stale,
+}
+
 const SQUASH_REFUSAL_PREFIX: &str = "squash refused:";
 
 /// New state plus every durable command the runtime must enqueue. Persist both
@@ -20,6 +39,9 @@ const SQUASH_REFUSAL_PREFIX: &str = "squash refused:";
 pub struct Transition {
     pub state: State,
     pub commands: Vec<Command>,
+    /// Append-only history produced by this transition. Persist it in the
+    /// same transaction as the state.
+    pub events: Vec<QueueEvent>,
 }
 
 /// Apply one event. This function is pure and deterministic.
@@ -30,6 +52,7 @@ pub fn reduce(state: State, event: Event) -> Transition {
 struct Reducer {
     state: State,
     commands: Vec<Command>,
+    events: Vec<QueueEvent>,
 }
 
 impl Reducer {
@@ -37,6 +60,7 @@ impl Reducer {
         Self {
             state,
             commands: Vec::new(),
+            events: Vec::new(),
         }
     }
 
@@ -47,13 +71,17 @@ impl Reducer {
         Transition {
             state: self.state,
             commands: self.commands,
+            events: self.events,
         }
     }
 
     fn apply(&mut self, event: Event) {
         match event {
             Event::PullRequestObserved(observation) => {
-                self.on_pull_request_observed(observation);
+                self.on_pull_request_observed(observation, None);
+            }
+            Event::PullRequestObservedFrom(observation, actor) => {
+                self.on_pull_request_observed(observation, Some(actor));
             }
             Event::ChecksObserved(observation) => self.on_checks_observed(observation),
             Event::MergeReadinessObserved(observation) => {
@@ -63,6 +91,32 @@ impl Reducer {
             Event::Timer { now_ms } => self.on_timer(now_ms),
             Event::ResumeQueue => self.state.paused = None,
         }
+    }
+
+    fn actor_login(actor: &Option<ObservationActor>) -> Option<String> {
+        actor.as_ref().and_then(|actor| actor.login.clone())
+    }
+
+    fn label_event(
+        &mut self,
+        kind: EventKind,
+        pr: PrNumber,
+        generation: Option<u64>,
+        actor: &Option<ObservationActor>,
+        shas: EventShas,
+        detail: EventDetail,
+    ) {
+        if is_self_echo(actor.as_ref()) {
+            return;
+        }
+        self.events.push(QueueEvent::label(
+            kind,
+            pr,
+            generation,
+            Self::actor_login(actor),
+            shas,
+            detail,
+        ));
     }
 
     fn emit(&mut self, pr: PrNumber, generation: u64, action: Action) -> CommandId {
@@ -137,7 +191,11 @@ impl Reducer {
         }
     }
 
-    fn on_pull_request_observed(&mut self, observation: PullRequestObservation) {
+    fn on_pull_request_observed(
+        &mut self,
+        observation: PullRequestObservation,
+        actor: Option<ObservationActor>,
+    ) {
         if self.state.active.as_ref().is_some_and(|active| {
             active.pr == observation.number
                 && matches!(active.phase, CandidatePhase::Merging { .. })
@@ -173,7 +231,7 @@ impl Reducer {
                     last_check: None,
                 },
             );
-            self.consider_enqueue(observation.number);
+            self.consider_enqueue(observation.number, &actor);
             return;
         };
 
@@ -204,7 +262,7 @@ impl Reducer {
             if was_active {
                 // MergeSpan itself moved the head; the candidate is stale but
                 // this is not a user push. Rebuild rather than dequeue.
-                self.requeue_active();
+                self.requeue_active(RequeueCause::HeadMoved);
                 return;
             }
         }
@@ -220,7 +278,7 @@ impl Reducer {
 
         if active_here {
             if !record.is_eligible(&self.state.config) {
-                self.invalidate_active_ineligible();
+                self.invalidate_active_ineligible(actor.as_ref());
             } else if self.state.active.as_ref().is_some_and(|active| {
                 !observation.base_sha.is_empty()
                     && active
@@ -228,28 +286,28 @@ impl Reducer {
                         .as_deref()
                         .is_some_and(|base| base != observation.base_sha)
             }) {
-                self.requeue_active();
+                self.requeue_active(RequeueCause::BaseMoved);
             }
             return;
         }
 
         if record.queue.is_some() {
             if !record.is_eligible(&self.state.config) {
-                self.dequeue_waiting_ineligible(observation.number);
+                self.dequeue_waiting_ineligible(observation.number, actor.as_ref());
                 return;
             }
             let urgent_now = observation.has_label(&self.state.config.urgent_label);
             let was_urgent = record.queue.is_some_and(|entry| entry.urgent);
             if urgent_now && !was_urgent {
                 self.set_queued_urgent(observation.number, true);
-                self.promote_urgent(observation.number);
+                self.promote_urgent(observation.number, &actor);
             } else if !urgent_now && was_urgent {
                 self.set_queued_urgent(observation.number, false);
             }
             return;
         }
 
-        self.consider_enqueue(observation.number);
+        self.consider_enqueue(observation.number, &actor);
     }
 
     fn update_record_from_observation(&mut self, observation: &PullRequestObservation) {
@@ -266,7 +324,7 @@ impl Reducer {
         }
     }
 
-    fn consider_enqueue(&mut self, pr: PrNumber) {
+    fn consider_enqueue(&mut self, pr: PrNumber, actor: &Option<ObservationActor>) {
         let Some(record) = self.state.pull_requests.get(&pr) else {
             return;
         };
@@ -278,16 +336,40 @@ impl Reducer {
         }
 
         let urgent = record.has_label(&self.state.config.urgent_label);
+        let label = self.state.config.queue_label.clone();
+        let head_sha = record.head_sha.clone();
         let generation = self.state.allocate_generation();
         if let Some(record) = self.state.pull_requests.get_mut(&pr) {
             record.generation = generation;
-            record.queue = Some(QueuedPullRequest { urgent });
+            record.queue = Some(QueuedPullRequest {
+                urgent,
+                interrupted: false,
+            });
         }
-        if urgent {
+        let position = if urgent {
             self.state.queue.insert(0, pr);
-            self.maybe_preempt(pr);
+            1
         } else {
             self.state.queue.push(pr);
+            self.state.queue.len()
+        };
+        self.label_event(
+            EventKind::Enqueued,
+            pr,
+            Some(generation),
+            actor,
+            EventShas {
+                b: Some(head_sha),
+                ..EventShas::default()
+            },
+            EventDetail::Enqueued {
+                label,
+                urgent,
+                position,
+            },
+        );
+        if urgent {
+            self.maybe_preempt(pr);
         }
     }
 
@@ -299,11 +381,32 @@ impl Reducer {
         }
     }
 
-    fn promote_urgent(&mut self, pr: PrNumber) {
+    fn promote_urgent(&mut self, pr: PrNumber, actor: &Option<ObservationActor>) {
         if let Some(index) = self.state.queue.iter().position(|queued| *queued == pr) {
             self.state.queue.remove(index);
         }
         self.state.queue.insert(0, pr);
+        let generation = self
+            .state
+            .pull_requests
+            .get(&pr)
+            .map(|record| record.generation);
+        let head_sha = self
+            .state
+            .pull_requests
+            .get(&pr)
+            .map(|record| record.head_sha.clone());
+        self.label_event(
+            EventKind::Urgent,
+            pr,
+            generation,
+            actor,
+            EventShas {
+                b: head_sha,
+                ..EventShas::default()
+            },
+            EventDetail::Urgent { position: 1 },
+        );
         self.maybe_preempt(pr);
     }
 
@@ -325,10 +428,10 @@ impl Reducer {
         if matches!(active.phase, CandidatePhase::Merging { .. }) {
             return;
         }
-        self.requeue_active();
+        self.requeue_active(RequeueCause::Preempted { by_pr: urgent_pr });
     }
 
-    fn requeue_active(&mut self) {
+    fn requeue_active(&mut self, cause: RequeueCause) {
         let Some(active) = self.state.active.take() else {
             return;
         };
@@ -339,9 +442,13 @@ impl Reducer {
             .get(&active.pr)
             .is_some_and(|record| record.has_label(&self.state.config.urgent_label));
         let generation = self.state.allocate_generation();
+        let head_sha = active.pr_head_sha.clone();
         if let Some(record) = self.state.pull_requests.get_mut(&active.pr) {
             record.generation = generation;
-            record.queue = Some(QueuedPullRequest { urgent });
+            record.queue = Some(QueuedPullRequest {
+                urgent,
+                interrupted: matches!(cause, RequeueCause::Preempted { .. }),
+            });
         } else {
             return;
         }
@@ -352,6 +459,97 @@ impl Reducer {
             .position(|queued| !self.is_urgent(*queued))
             .unwrap_or(self.state.queue.len());
         self.state.queue.insert(insert_at, active.pr);
+        let position = insert_at + 1;
+        match cause {
+            RequeueCause::Preempted { by_pr } => {
+                self.events.push(QueueEvent::system(
+                    EventKind::Interrupted,
+                    Some(active.pr),
+                    Some(active.generation),
+                    EventShas {
+                        b: Some(head_sha),
+                        ..EventShas::default()
+                    },
+                    EventDetail::Interrupted { by_pr, position },
+                ));
+            }
+            RequeueCause::BaseMoved => {
+                self.events.push(QueueEvent::system(
+                    EventKind::CandidateRebuilt,
+                    Some(active.pr),
+                    Some(active.generation),
+                    EventShas {
+                        a: active.base_sha.clone(),
+                        b: Some(head_sha.clone()),
+                        c: active.candidate_sha.clone(),
+                        ..EventShas::default()
+                    },
+                    EventDetail::CandidateRebuilt {
+                        reason: RebuildReason::BaseMoved,
+                        retired_generation: active.generation,
+                        base_sha: active.base_sha.clone(),
+                        head_sha,
+                    },
+                ));
+            }
+            RequeueCause::HeadMoved => {
+                self.events.push(QueueEvent::system(
+                    EventKind::CandidateRebuilt,
+                    Some(active.pr),
+                    Some(active.generation),
+                    EventShas {
+                        a: active.base_sha.clone(),
+                        b: Some(active.pr_head_sha.clone()),
+                        c: active.candidate_sha.clone(),
+                        ..EventShas::default()
+                    },
+                    EventDetail::CandidateRebuilt {
+                        reason: RebuildReason::HeadMoved,
+                        retired_generation: active.generation,
+                        base_sha: active.base_sha.clone(),
+                        head_sha,
+                    },
+                ));
+            }
+            RequeueCause::ReadinessChanged => {
+                self.events.push(QueueEvent::system(
+                    EventKind::CandidateRebuilt,
+                    Some(active.pr),
+                    Some(active.generation),
+                    EventShas {
+                        a: active.base_sha.clone(),
+                        b: Some(head_sha.clone()),
+                        c: active.candidate_sha.clone(),
+                        ..EventShas::default()
+                    },
+                    EventDetail::CandidateRebuilt {
+                        reason: RebuildReason::ReadinessChanged,
+                        retired_generation: active.generation,
+                        base_sha: active.base_sha.clone(),
+                        head_sha,
+                    },
+                ));
+            }
+            RequeueCause::Stale => {
+                self.events.push(QueueEvent::system(
+                    EventKind::CandidateRebuilt,
+                    Some(active.pr),
+                    Some(active.generation),
+                    EventShas {
+                        a: active.base_sha.clone(),
+                        b: Some(head_sha.clone()),
+                        c: active.candidate_sha.clone(),
+                        ..EventShas::default()
+                    },
+                    EventDetail::CandidateRebuilt {
+                        reason: RebuildReason::Stale,
+                        retired_generation: active.generation,
+                        base_sha: active.base_sha.clone(),
+                        head_sha,
+                    },
+                ));
+            }
+        }
     }
 
     fn emit_cleanup(&mut self, active: &ActiveCandidate) {
@@ -406,13 +604,35 @@ impl Reducer {
         self.emit(pr, generation, Action::Comment { body });
     }
 
-    fn pause(&mut self, reason: crate::state::PauseReason, pr: Option<PrNumber>, message: String) {
+    fn pause(
+        &mut self,
+        reason: crate::state::PauseReason,
+        pr: Option<PrNumber>,
+        message: String,
+        expected: Option<MergeExpectation>,
+        actual: Option<MergeExpectation>,
+    ) {
         if self.state.paused.is_none() {
             self.state.paused = Some(QueuePause {
                 reason,
                 pr,
-                message,
+                message: message.clone(),
+                expected: expected.clone(),
+                actual: actual.clone(),
             });
+            let generation = self.state.active.as_ref().map(|active| active.generation);
+            self.events.push(QueueEvent::system(
+                EventKind::Paused,
+                pr,
+                generation,
+                EventShas::default(),
+                EventDetail::Paused {
+                    reason,
+                    message,
+                    expected,
+                    actual,
+                },
+            ));
         }
     }
 
@@ -438,7 +658,7 @@ impl Reducer {
             generation,
             &check_head,
             CheckState::Failure,
-            summary,
+            summary.clone(),
             None,
         );
         self.remove_queue_label(pr);
@@ -449,12 +669,48 @@ impl Reducer {
              `{label}` label again."
         );
         self.emit_comment(pr, generation, body);
+        self.events.push(QueueEvent::system(
+            EventKind::Dequeued,
+            Some(pr),
+            Some(generation),
+            EventShas {
+                b: Some(new_head.to_owned()),
+                ..EventShas::default()
+            },
+            EventDetail::Dequeued {
+                reason: DequeueReason::ExternalPush,
+                message: Some(summary),
+                failing_check: None,
+                details_url: None,
+                old_head: Some(old_head.to_owned()),
+                new_head: Some(new_head.to_owned()),
+            },
+        ));
     }
 
-    fn invalidate_active_ineligible(&mut self) {
+    fn ineligible_reason(&self, record: &TrackedPullRequest) -> DequeueReason {
+        if record.state != PrState::Open {
+            DequeueReason::Closed
+        } else if record.draft {
+            DequeueReason::Draft
+        } else {
+            // A removed queue label, a base-branch change or a fork head all
+            // make the pull request ineligible; the contract has no distinct
+            // reason for the last two.
+            DequeueReason::LabelRemoved
+        }
+    }
+
+    fn invalidate_active_ineligible(&mut self, actor: Option<&ObservationActor>) {
         let Some(active) = self.state.active.clone() else {
             return;
         };
+        let reason = self
+            .state
+            .pull_requests
+            .get(&active.pr)
+            .map(|record| self.ineligible_reason(record))
+            .unwrap_or(DequeueReason::LabelRemoved);
         self.end_active_with_cleanup();
         self.remove_from_queue(active.pr);
         let summary = "Pull request is no longer eligible for the queue".to_owned();
@@ -463,15 +719,29 @@ impl Reducer {
             active.generation,
             &active.pr_head_sha,
             CheckState::Failure,
-            summary,
+            summary.clone(),
             None,
+        );
+        self.ineligible_event(
+            active.pr,
+            active.generation,
+            actor,
+            EventShas {
+                a: active.base_sha.clone(),
+                b: Some(active.pr_head_sha.clone()),
+                c: active.candidate_sha.clone(),
+                ..EventShas::default()
+            },
+            reason,
+            summary,
         );
     }
 
-    fn dequeue_waiting_ineligible(&mut self, pr: PrNumber) {
+    fn dequeue_waiting_ineligible(&mut self, pr: PrNumber, actor: Option<&ObservationActor>) {
         let Some(record) = self.state.pull_requests.get(&pr).cloned() else {
             return;
         };
+        let reason = self.ineligible_reason(&record);
         self.remove_from_queue(pr);
         let summary = "Pull request is no longer eligible for the queue".to_owned();
         self.publish_check(
@@ -479,9 +749,63 @@ impl Reducer {
             record.generation,
             &record.head_sha,
             CheckState::Failure,
-            summary,
+            summary.clone(),
             None,
         );
+        self.ineligible_event(
+            pr,
+            record.generation,
+            actor,
+            EventShas {
+                b: Some(record.head_sha.clone()),
+                ..EventShas::default()
+            },
+            reason,
+            summary,
+        );
+    }
+
+    fn ineligible_event(
+        &mut self,
+        pr: PrNumber,
+        generation: u64,
+        actor: Option<&ObservationActor>,
+        shas: EventShas,
+        reason: DequeueReason,
+        summary: String,
+    ) {
+        let removed_label = reason == DequeueReason::LabelRemoved
+            && self
+                .state
+                .pull_requests
+                .get(&pr)
+                .is_some_and(|record| !record.has_label(&self.state.config.queue_label));
+        let detail = EventDetail::Dequeued {
+            reason,
+            message: Some(summary),
+            failing_check: None,
+            details_url: None,
+            old_head: None,
+            new_head: None,
+        };
+        if removed_label {
+            self.label_event(
+                EventKind::Dequeued,
+                pr,
+                Some(generation),
+                &actor.cloned(),
+                shas,
+                detail,
+            );
+        } else {
+            self.events.push(QueueEvent::system(
+                EventKind::Dequeued,
+                Some(pr),
+                Some(generation),
+                shas,
+                detail,
+            ));
+        }
     }
 
     fn fail_active(
@@ -490,6 +814,8 @@ impl Reducer {
         details_url: Option<String>,
         comment: String,
         remove_label: bool,
+        reason: DequeueReason,
+        failing_check: Option<String>,
     ) {
         let Some(active) = self.state.active.clone() else {
             return;
@@ -501,13 +827,32 @@ impl Reducer {
             active.generation,
             &active.pr_head_sha,
             CheckState::Failure,
-            summary,
-            details_url,
+            summary.clone(),
+            details_url.clone(),
         );
         if remove_label {
             self.remove_queue_label(active.pr);
         }
         self.emit_comment(active.pr, active.generation, comment);
+        self.events.push(QueueEvent::system(
+            EventKind::Dequeued,
+            Some(active.pr),
+            Some(active.generation),
+            EventShas {
+                a: active.base_sha.clone(),
+                b: Some(active.pr_head_sha.clone()),
+                c: active.candidate_sha.clone(),
+                ..EventShas::default()
+            },
+            EventDetail::Dequeued {
+                reason,
+                message: Some(summary),
+                failing_check,
+                details_url,
+                old_head: None,
+                new_head: None,
+            },
+        ));
     }
 
     fn on_checks_observed(&mut self, observation: ChecksObservation) {
@@ -530,10 +875,11 @@ impl Reducer {
         let required = self.state.config.required_checks.clone();
         match evaluate_checks(&required, &observation.candidate_sha, &observation.checks) {
             CheckEvaluation::Pending => {}
-            CheckEvaluation::Ready => self.begin_verify(active),
+            CheckEvaluation::Ready => self.begin_verify(active, required),
             CheckEvaluation::Failed {
                 summary,
                 details_url,
+                name,
             } => {
                 let body = match &details_url {
                     Some(url) => format!(
@@ -549,17 +895,36 @@ impl Reducer {
                         self.state.config.queue_label
                     ),
                 };
-                self.fail_active(summary, details_url, body, true);
+                self.fail_active(
+                    summary,
+                    details_url,
+                    body,
+                    true,
+                    DequeueReason::CheckFailed,
+                    Some(name),
+                );
             }
         }
     }
 
-    fn begin_verify(&mut self, active: ActiveCandidate) {
+    fn begin_verify(&mut self, active: ActiveCandidate, checks: Vec<String>) {
         let (Some(base_sha), Some(candidate_sha)) =
             (active.base_sha.clone(), active.candidate_sha.clone())
         else {
             return;
         };
+        self.events.push(QueueEvent::system(
+            EventKind::ChecksPassed,
+            Some(active.pr),
+            Some(active.generation),
+            EventShas {
+                a: active.base_sha.clone(),
+                b: Some(active.pr_head_sha.clone()),
+                c: Some(candidate_sha.clone()),
+                ..EventShas::default()
+            },
+            EventDetail::ChecksPassed { checks },
+        ));
         let request_id = self.emit(
             active.pr,
             active.generation,
@@ -615,7 +980,7 @@ impl Reducer {
             return;
         };
         if !record.is_eligible(&self.state.config) {
-            self.invalidate_active_ineligible();
+            self.invalidate_active_ineligible(None);
             return;
         }
 
@@ -627,7 +992,7 @@ impl Reducer {
                     &observation.pull_request.head_sha,
                 );
             } else {
-                self.requeue_active();
+                self.requeue_active(RequeueCause::HeadMoved);
             }
             return;
         }
@@ -642,10 +1007,25 @@ impl Reducer {
             || observation.candidate_tree_sha != expected_tree
             || observation.base_sha != expected_base
         {
-            self.requeue_active();
+            self.requeue_active(RequeueCause::ReadinessChanged);
             return;
         }
 
+        self.events.push(QueueEvent::system(
+            EventKind::Verified,
+            Some(active.pr),
+            Some(active.generation),
+            EventShas {
+                a: Some(expected_base.clone()),
+                b: Some(active.pr_head_sha.clone()),
+                c: Some(expected_candidate.clone()),
+                ..EventShas::default()
+            },
+            EventDetail::Verified {
+                candidate_sha: expected_candidate.clone(),
+                candidate_tree_sha: expected_tree.clone(),
+            },
+        ));
         let command_id = self.emit(
             active.pr,
             active.generation,
@@ -735,17 +1115,36 @@ impl Reducer {
                          candidate did not match the exact base commit it requested."
                             .to_owned(),
                         true,
+                        DequeueReason::CheckFailed,
+                        None,
                     );
                     return;
                 }
                 if let Some(current) = &mut self.state.active {
-                    current.base_sha = Some(base_sha);
+                    current.base_sha = Some(base_sha.clone());
                     current.candidate_sha = Some(candidate_sha.clone());
-                    current.candidate_tree_sha = Some(candidate_tree_sha);
+                    current.candidate_tree_sha = Some(candidate_tree_sha.clone());
                     current.phase = CandidatePhase::Validating;
                     current.validation_started_at_ms = Some(settlement.at_ms);
                     current.checks_seq = 0;
                 }
+                self.events.push(QueueEvent::system(
+                    EventKind::CandidateCreated,
+                    Some(active.pr),
+                    Some(active.generation),
+                    EventShas {
+                        a: Some(base_sha.clone()),
+                        b: Some(active.pr_head_sha.clone()),
+                        c: Some(candidate_sha.clone()),
+                        ..EventShas::default()
+                    },
+                    EventDetail::CandidateCreated {
+                        base_sha,
+                        head_sha: active.pr_head_sha.clone(),
+                        candidate_sha: candidate_sha.clone(),
+                        candidate_tree_sha,
+                    },
+                ));
                 self.publish_check(
                     active.pr,
                     active.generation,
@@ -763,7 +1162,7 @@ impl Reducer {
             CommandOutcome::Failed {
                 kind: FailureKind::Stale,
                 ..
-            } => self.requeue_active(),
+            } => self.requeue_active(RequeueCause::Stale),
             CommandOutcome::Failed {
                 kind: FailureKind::MergeConflict,
                 message,
@@ -778,6 +1177,8 @@ impl Reducer {
                     None,
                     body,
                     true,
+                    DequeueReason::MergeConflict,
+                    None,
                 );
             }
             CommandOutcome::Failed { message, .. } => {
@@ -786,7 +1187,7 @@ impl Reducer {
                     "MergeSpan removed this pull request from the queue because it could not \
                      build a merge candidate: {message}"
                 );
-                self.fail_active(summary, None, body, true);
+                self.fail_active(summary, None, body, true, DequeueReason::CheckFailed, None);
             }
             _ => {}
         }
@@ -801,7 +1202,7 @@ impl Reducer {
             } => self.reconcile_merge(active, merge_sha, parent_sha, tree_sha),
             CommandOutcome::PostMergeMismatch { message } => {
                 self.finish_merged(&active);
-                self.pause_post_merge(&active, message);
+                self.pause_post_merge(&active, message, None, None);
             }
             CommandOutcome::SquashRefused {
                 message,
@@ -856,7 +1257,7 @@ impl Reducer {
             CommandOutcome::Failed {
                 kind: FailureKind::Stale,
                 ..
-            } => self.requeue_active(),
+            } => self.requeue_active(RequeueCause::Stale),
             CommandOutcome::Failed {
                 kind: FailureKind::MergeConflict,
                 message,
@@ -870,6 +1271,8 @@ impl Reducer {
                     None,
                     body,
                     true,
+                    DequeueReason::MergeConflict,
+                    None,
                 );
             }
             CommandOutcome::Failed { message, .. } => {
@@ -882,7 +1285,7 @@ impl Reducer {
                     "MergeSpan removed this pull request from the queue because the squash merge \
                      failed: {message}"
                 );
-                self.fail_active(summary, None, body, true);
+                self.fail_active(summary, None, body, true, DequeueReason::CheckFailed, None);
             }
             _ => {}
         }
@@ -911,7 +1314,7 @@ impl Reducer {
             "MergeSpan removed this pull request from the queue because the squash was \
              refused.\n\n{summary}"
         );
-        self.fail_active(summary, None, body, true);
+        self.fail_active(summary, None, body, true, DequeueReason::CheckFailed, None);
     }
 
     fn reconcile_merge(
@@ -929,6 +1332,23 @@ impl Reducer {
             && !expected_tree.is_empty()
             && parent_sha == expected_base
             && tree_sha == expected_tree;
+        self.events.push(QueueEvent::system(
+            EventKind::Merged,
+            Some(active.pr),
+            Some(active.generation),
+            EventShas {
+                a: Some(expected_base.clone()),
+                b: Some(active.pr_head_sha.clone()),
+                c: active.candidate_sha.clone(),
+                s: Some(merge_sha.clone()),
+            },
+            EventDetail::Merged {
+                merge_sha: merge_sha.clone(),
+                parent_sha: parent_sha.clone(),
+                tree_sha: tree_sha.clone(),
+                matched: is_match,
+            },
+        ));
         if is_match {
             self.publish_check(
                 active.pr,
@@ -947,6 +1367,14 @@ impl Reducer {
                 "Expected parent `{expected_base}` and tree `{expected_tree}`, got parent \
              `{parent_sha}` and tree `{tree_sha}`."
             ),
+            Some(MergeExpectation {
+                parent: expected_base,
+                tree: expected_tree,
+            }),
+            Some(MergeExpectation {
+                parent: parent_sha,
+                tree: tree_sha,
+            }),
         );
     }
 
@@ -958,7 +1386,13 @@ impl Reducer {
         }
     }
 
-    fn pause_post_merge(&mut self, active: &ActiveCandidate, reason: String) {
+    fn pause_post_merge(
+        &mut self,
+        active: &ActiveCandidate,
+        reason: String,
+        expected: Option<MergeExpectation>,
+        actual: Option<MergeExpectation>,
+    ) {
         self.publish_check(
             active.pr,
             active.generation,
@@ -974,6 +1408,8 @@ impl Reducer {
             crate::state::PauseReason::PostMergeMismatch,
             Some(active.pr),
             message.clone(),
+            expected,
+            actual,
         );
         self.emit_comment(active.pr, active.generation, message);
     }
@@ -988,6 +1424,8 @@ impl Reducer {
                 crate::state::PauseReason::CommandFailure,
                 Some(cleanup.pr),
                 body.clone(),
+                None,
+                None,
             );
             self.emit_comment(cleanup.pr, cleanup.generation, body);
         }
@@ -1014,6 +1452,8 @@ impl Reducer {
                 crate::state::PauseReason::CommandFailure,
                 Some(pr),
                 body.clone(),
+                None,
+                None,
             );
             self.emit_comment(pr, generation, body);
         }
@@ -1048,7 +1488,7 @@ impl Reducer {
             "MergeSpan removed this pull request from the queue because validation timed out \
              after {minutes} minutes."
         );
-        self.fail_active(summary, None, body, true);
+        self.fail_active(summary, None, body, true, DequeueReason::TimedOut, None);
     }
 
     fn pump(&mut self) {
@@ -1128,6 +1568,7 @@ enum CheckEvaluation {
     Failed {
         summary: String,
         details_url: Option<String>,
+        name: String,
     },
 }
 
@@ -1166,6 +1607,7 @@ fn evaluate_checks(
                 return CheckEvaluation::Failed {
                     summary: format!("required check `{name}` failed"),
                     details_url: check.details_url.clone(),
+                    name: name.clone(),
                 };
             }
             CheckStatus::Completed { conclusion } if conclusion.is_success() => {}

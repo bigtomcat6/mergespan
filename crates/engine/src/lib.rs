@@ -20,14 +20,26 @@
 
 pub mod coordinator;
 pub mod durable;
+pub mod events;
 pub mod hint;
 pub mod internal;
 pub mod orchestration;
+pub mod panel;
 pub mod platform;
 pub mod queue_api;
+pub mod read_model;
 pub mod store;
 
 pub use platform::{Clock, LogSink};
+
+// Dashboard surface shared with task C.
+pub use events::{EventPage, EventQuery, EventView};
+pub use panel::{
+    PanelAcceptance, PanelAction, PanelOutcome, PanelRejection, PanelRequest, Permission,
+};
+pub use read_model::{
+    ActiveView, CheckView, DiagnosticsView, QueueEntryView, RepoStateView as StateView,
+};
 
 /// Re-export core types used in the public engine API so downstream crates
 /// do not need a direct `mergespan-core` dependency for basic integration.

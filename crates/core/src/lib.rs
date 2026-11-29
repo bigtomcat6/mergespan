@@ -13,6 +13,7 @@
 pub mod command;
 pub mod config;
 pub mod event;
+pub mod events;
 pub mod machine;
 pub mod model;
 pub mod state;
@@ -20,6 +21,10 @@ pub mod state;
 pub use command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
 pub use config::{Config, ConfigError};
 pub use event::Event;
+pub use events::{
+    DequeueReason, EventDetail, EventKind, EventShas, EventSource, MergeExpectation,
+    ObservationActor, QueueEvent, RebuildReason,
+};
 pub use machine::{Transition, reduce};
 pub use model::{
     CHECK_NAME, CheckConclusion, CheckObservation, CheckSource, CheckStatus, ChecksObservation,

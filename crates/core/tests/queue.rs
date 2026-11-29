@@ -2,9 +2,10 @@ use std::collections::BTreeSet;
 
 use mergespan_core::{
     Action, CheckConclusion, CheckObservation, CheckSource, CheckState, CheckStatus,
-    ChecksObservation, Command, CommandId, CommandOutcome, CommandSettlement, Config, Event,
-    FailureKind, Generation, HeadActor, MergeReadinessObservation, PrNumber, PrState,
-    PullRequestObservation, Sha, State, reduce,
+    ChecksObservation, Command, CommandId, CommandOutcome, CommandSettlement, Config,
+    DequeueReason, Event, EventDetail, EventKind, EventSource, FailureKind, Generation, HeadActor,
+    MergeReadinessObservation, ObservationActor, PrNumber, PrState, PullRequestObservation,
+    QueueEvent, Sha, State, reduce,
 };
 
 const BASE: &str = "a1";
@@ -48,6 +49,7 @@ fn with_labels(mut observation: PullRequestObservation, items: &[&str]) -> PullR
 struct Harness {
     state: State,
     commands: Vec<Command>,
+    events: Vec<QueueEvent>,
 }
 
 impl Harness {
@@ -59,6 +61,7 @@ impl Harness {
         Self {
             state: State::new(config),
             commands: Vec::new(),
+            events: Vec::new(),
         }
     }
 
@@ -66,7 +69,18 @@ impl Harness {
         let transition = reduce(self.state.clone(), event);
         self.state = transition.state;
         self.commands.extend(transition.commands.iter().cloned());
+        self.events.extend(transition.events);
         transition.commands
+    }
+
+    /// Apply one event and return only the events it produced.
+    fn apply_events(&mut self, event: Event) -> Vec<QueueEvent> {
+        let transition = reduce(self.state.clone(), event);
+        self.state = transition.state;
+        self.commands.extend(transition.commands.iter().cloned());
+        let events = transition.events;
+        self.events.extend(events.iter().cloned());
+        events
     }
 
     fn observe(&mut self, observation: PullRequestObservation) -> Vec<Command> {
@@ -1427,4 +1441,285 @@ fn create_command_or_none(commands: &[Command]) -> Option<&Command> {
     find_action(commands, |action| {
         matches!(action, Action::CreateCandidate { .. })
     })
+}
+
+// ---------------------------------------------------------------------------
+// Queue events
+// ---------------------------------------------------------------------------
+
+fn kinds(events: &[QueueEvent]) -> Vec<EventKind> {
+    events.iter().map(|event| event.kind).collect()
+}
+
+#[test]
+fn duplicate_and_out_of_order_observations_emit_no_events() {
+    let mut harness = Harness::new();
+    // Keep PR 1 waiting behind an active candidate so label changes stay on
+    // the queued path.
+    start_candidate(&mut harness, 9, "b9", "c9", "t9");
+    let events = harness.apply_events(Event::PullRequestObserved(pr_obs(1, "b1", 1)));
+    assert_eq!(kinds(&events), vec![EventKind::Enqueued]);
+    assert_eq!(events[0].source, EventSource::Label);
+
+    // Exact replay.
+    let events = harness.apply_events(Event::PullRequestObserved(pr_obs(1, "b1", 1)));
+    assert!(events.is_empty());
+
+    // Older snapshot.
+    let events = harness.apply_events(Event::PullRequestObserved(pr_obs(1, "b1", 0)));
+    assert!(events.is_empty());
+
+    // A label flip delivered twice produces one urgent event.
+    let mut urgent = pr_obs(1, "b1", 2);
+    urgent.labels = labels(&["queue", "urgent"]);
+    let events = harness.apply_events(Event::PullRequestObserved(urgent.clone()));
+    assert_eq!(
+        kinds(&events),
+        vec![EventKind::Urgent, EventKind::Interrupted]
+    );
+    let events = harness.apply_events(Event::PullRequestObserved(urgent));
+    assert!(events.is_empty());
+}
+
+#[test]
+fn stale_checks_and_readiness_emit_no_events() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 2, "b2", "c2", "t2");
+    let events = harness.apply_events(Event::ChecksObserved(ChecksObservation {
+        pr: started.pr,
+        generation: started.generation,
+        candidate_sha: started.candidate_sha.clone(),
+        checks: vec![check(
+            "ci",
+            &started.candidate_sha,
+            CheckConclusion::Success,
+            10,
+            None,
+        )],
+        seq: 1,
+    }));
+    assert_eq!(kinds(&events), vec![EventKind::ChecksPassed]);
+
+    // Stale generation and stale sequence.
+    let mut stale = ChecksObservation {
+        pr: started.pr,
+        generation: started.generation.saturating_sub(1),
+        candidate_sha: started.candidate_sha.clone(),
+        checks: vec![check(
+            "ci",
+            &started.candidate_sha,
+            CheckConclusion::Success,
+            10,
+            None,
+        )],
+        seq: 2,
+    };
+    assert!(
+        harness
+            .apply_events(Event::ChecksObserved(stale.clone()))
+            .is_empty()
+    );
+    stale.seq = 1;
+    stale.generation = started.generation;
+    assert!(
+        harness
+            .apply_events(Event::ChecksObserved(stale))
+            .is_empty()
+    );
+
+    let request_id = harness
+        .commands
+        .iter()
+        .find_map(|command| match &command.action {
+            Action::VerifyMergeReadiness { .. } => Some(command.id),
+            _ => None,
+        })
+        .expect("verify command");
+    let events = harness.apply_events(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    assert_eq!(kinds(&events), vec![EventKind::Verified]);
+    assert_eq!(
+        events[0].shas.c.as_deref(),
+        Some(started.candidate_sha.as_str())
+    );
+}
+
+#[test]
+fn self_echoed_label_changes_emit_no_label_event() {
+    let mut harness = Harness::new();
+    start_candidate(&mut harness, 8, "b8", "c8", "t8");
+    let events = harness.apply_events(Event::PullRequestObservedFrom(
+        pr_obs(3, "b3", 1),
+        ObservationActor {
+            login: Some("mergespan[bot]".into()),
+            is_self: true,
+        },
+    ));
+    assert!(events.is_empty());
+    assert_eq!(harness.state.queue, vec![3]);
+
+    // A human label change keeps its actor.
+    let events = harness.apply_events(Event::PullRequestObservedFrom(
+        pr_obs(4, "b4", 1),
+        ObservationActor {
+            login: Some("alice".into()),
+            is_self: false,
+        },
+    ));
+    assert_eq!(kinds(&events), vec![EventKind::Enqueued]);
+    assert_eq!(events[0].actor.as_deref(), Some("alice"));
+}
+
+#[test]
+fn urgent_preempts_and_reports_interrupted_and_rebuilt_candidates() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 30, "b30", "c30", "t30");
+    harness.observe(pr_obs(31, "b31", 1));
+
+    let mut urgent = pr_obs(31, "b31", 2);
+    urgent.labels = labels(&["queue", "urgent"]);
+    let events = harness.apply_events(Event::PullRequestObserved(urgent));
+    assert_eq!(
+        kinds(&events),
+        vec![EventKind::Urgent, EventKind::Interrupted]
+    );
+    assert_eq!(events[1].pr, Some(30));
+    assert!(matches!(
+        events[1].detail,
+        EventDetail::Interrupted { by_pr: 31, .. }
+    ));
+    assert!(harness.state.pull_requests[&30].queue.unwrap().interrupted);
+
+    // MergeSpan moving its own head rebuilds without a label event.
+    let mut moved = pr_obs(31, "b31-new", 3);
+    moved.head_actor = HeadActor::MergeSpan;
+    moved.labels = labels(&["queue", "urgent"]);
+    harness.state.queue = vec![31];
+    harness.state.pull_requests.get_mut(&31).unwrap().queue =
+        Some(mergespan_core::QueuedPullRequest {
+            urgent: true,
+            interrupted: false,
+        });
+    let events = harness.apply_events(Event::PullRequestObserved(moved));
+    assert!(kinds(&events).is_empty());
+    let _ = started;
+}
+
+#[test]
+fn dequeue_events_carry_the_contract_reason() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 40, "b40", "c40", "t40");
+
+    // External push while validating.
+    let mut pushed = pr_obs(40, "b40-new", 2);
+    pushed.head_actor = HeadActor::External;
+    let events = harness.apply_events(Event::PullRequestObserved(pushed));
+    let dequeued = events
+        .iter()
+        .find(|event| event.kind == EventKind::Dequeued)
+        .expect("dequeued");
+    assert!(matches!(
+        dequeued.detail,
+        EventDetail::Dequeued {
+            reason: DequeueReason::ExternalPush,
+            old_head: Some(_),
+            new_head: Some(_),
+            ..
+        }
+    ));
+    let _ = started;
+
+    // Check failure while validating.
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 41, "b41", "c41", "t41");
+    let events = harness.apply_events(Event::ChecksObserved(ChecksObservation {
+        pr: started.pr,
+        generation: started.generation,
+        candidate_sha: started.candidate_sha.clone(),
+        checks: vec![check(
+            "ci",
+            &started.candidate_sha,
+            CheckConclusion::Failure,
+            10,
+            Some("https://example.test/run"),
+        )],
+        seq: 1,
+    }));
+    let dequeued = events
+        .iter()
+        .find(|event| event.kind == EventKind::Dequeued)
+        .expect("dequeued");
+    assert!(matches!(
+        dequeued.detail,
+        EventDetail::Dequeued {
+            ref failing_check,
+            ref details_url,
+            ..
+        } if failing_check.as_deref() == Some("ci")
+            && details_url.as_deref() == Some("https://example.test/run")
+    ));
+}
+
+#[test]
+fn post_merge_mismatch_pauses_with_expected_and_actual() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 50, "b50", "c50", "t50");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+
+    let events = harness.apply_events(Event::CommandSettled(CommandSettlement {
+        command_id: merge.id,
+        at_ms: 2_000,
+        outcome: CommandOutcome::PullRequestMerged {
+            merge_sha: "m50".into(),
+            parent_sha: "wrong-parent".into(),
+            tree_sha: "wrong-tree".into(),
+        },
+    }));
+    assert_eq!(kinds(&events), vec![EventKind::Merged, EventKind::Paused]);
+    let EventDetail::Merged { matched, .. } = &events[0].detail else {
+        panic!("merged detail");
+    };
+    assert!(!*matched);
+    assert_eq!(events[0].shas.s.as_deref(), Some("m50"));
+    let EventDetail::Paused {
+        expected, actual, ..
+    } = &events[1].detail
+    else {
+        panic!("pause detail");
+    };
+    let (Some(expected), Some(actual)) = (expected, actual) else {
+        panic!("expected and actual");
+    };
+    assert_eq!(expected.parent, started.base_sha);
+    assert_eq!(actual.parent, "wrong-parent");
+}
+
+#[test]
+fn successful_merge_reports_one_merged_event() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 51, "b51", "c51", "t51");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+    let events = harness.apply_events(Event::CommandSettled(CommandSettlement {
+        command_id: merge.id,
+        at_ms: 2_000,
+        outcome: CommandOutcome::PullRequestMerged {
+            merge_sha: "m51".into(),
+            parent_sha: started.base_sha.clone(),
+            tree_sha: started.candidate_tree_sha.clone(),
+        },
+    }));
+    assert_eq!(kinds(&events), vec![EventKind::Merged]);
+    let EventDetail::Merged { matched, .. } = &events[0].detail else {
+        panic!("merged detail");
+    };
+    assert!(*matched);
 }

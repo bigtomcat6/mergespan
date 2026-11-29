@@ -7,8 +7,8 @@
 //!
 //! The envelope is a fixed, versionless v0.1 contract. It intentionally
 //! contains only identifiers and routing metadata: no raw webhook body,
-//! signature, secret, token, sender identity, arbitrary header, or URL chosen
-//! by the sender.
+//! signature, secret, token, arbitrary header, or URL chosen by the sender.
+//! Label activity carries the signed sender login for event attribution only.
 
 use mergespan_core::config::DEFAULT_BASE;
 use mergespan_github::model::GITHUB_ACTIONS_APP_ID;
@@ -72,6 +72,17 @@ pub enum HintData {
         /// Label names carried by the delivery.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         labels: Vec<String>,
+        /// Verified sender login, retained only for `labeled`/`unlabeled`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_login: Option<String>,
+    },
+    /// Label activity with the exact top-level label from the verified body.
+    PullRequestLabel {
+        number: u64,
+        head_sha: String,
+        changed_label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_login: Option<String>,
     },
     /// Push to a branch or tag.
     Push {
@@ -169,6 +180,43 @@ pub enum HintData {
 }
 
 impl HintEnvelope {
+    /// Enrich a hint with the top-level `label.name` from the same bytes that
+    /// passed webhook verification. Never call this on unverified bytes.
+    /// Old or incomplete payloads keep their original, unattributed shape.
+    pub fn with_verified_label(mut self, verified_body: &[u8]) -> Self {
+        #[derive(Deserialize)]
+        struct Payload {
+            label: Label,
+        }
+        #[derive(Deserialize)]
+        struct Label {
+            name: String,
+        }
+        if self.event == "pull_request"
+            && matches!(self.action.as_deref(), Some("labeled" | "unlabeled"))
+        {
+            if let HintData::PullRequest {
+                number,
+                head_sha,
+                sender_login,
+                ..
+            } = &self.data
+            {
+                if let Ok(payload) = serde_json::from_slice::<Payload>(verified_body) {
+                    if !payload.label.name.trim().is_empty() {
+                        self.data = HintData::PullRequestLabel {
+                            number: *number,
+                            head_sha: head_sha.clone(),
+                            changed_label: payload.label.name,
+                            sender_login: sender_login.clone(),
+                        };
+                    }
+                }
+            }
+        }
+        self
+    }
+
     /// Convert a verified delivery into the small internal hint.
     ///
     /// Consumes the parsed webhook so its strings move into the envelope instead
@@ -178,6 +226,14 @@ impl HintEnvelope {
     pub fn from_webhook(webhook: Webhook) -> Option<Self> {
         let repository = webhook.repository?;
         let installation_id = webhook.installation_id?;
+        // The sender is useful only for label activity. It is still a hint:
+        // the actor is attributed to the next authoritative pull-request read,
+        // never used for a decision.
+        let sender_login = if matches!(webhook.action.as_deref(), Some("labeled" | "unlabeled")) {
+            webhook.sender_login
+        } else {
+            None
+        };
 
         let data = match webhook.payload {
             WebhookPayload::Ping(_) => return None,
@@ -193,6 +249,7 @@ impl HintEnvelope {
                 head_repo_id: hint.head_repo_id,
                 base_repo_id: hint.base_repo_id,
                 labels: hint.labels,
+                sender_login,
             },
             WebhookPayload::Push(hint) => HintData::Push {
                 ref_name: hint.ref_name,
@@ -259,7 +316,11 @@ impl Signal {
     /// the coordinator must read current state.
     pub fn from_hint(hint: &HintEnvelope) -> Option<Self> {
         match &hint.data {
-            HintData::PullRequest { number, .. } if *number != 0 => Some(Self::Pull(*number)),
+            HintData::PullRequest { number, .. } | HintData::PullRequestLabel { number, .. }
+                if *number != 0 =>
+            {
+                Some(Self::Pull(*number))
+            }
             HintData::Push { ref_name, .. }
                 if ref_name.strip_prefix("refs/heads/") == Some(DEFAULT_BASE) =>
             {
@@ -429,6 +490,68 @@ mod tests {
         let hint = parse_hint("pull_request", PR);
         assert_eq!(hint.action.as_deref(), Some("labeled"));
         assert_eq!(Signal::from_hint(&hint), Some(Signal::Pull(42)));
+        let HintData::PullRequest { sender_login, .. } = &hint.data else {
+            panic!("wrong hint");
+        };
+        assert_eq!(sender_login.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn verified_label_uses_only_the_top_level_exact_label() {
+        let mut payload: serde_json::Value = serde_json::from_str(PR).unwrap();
+        payload.as_object_mut().unwrap().remove("label");
+        let old = serde_json::to_string(&payload).unwrap();
+        assert_eq!(
+            parse_hint("pull_request", &old).with_verified_label(old.as_bytes()),
+            parse_hint("pull_request", &old)
+        );
+        payload["label"] = serde_json::json!({"name": "docs"});
+        let typed = serde_json::to_string(&payload).unwrap();
+        let hint = parse_hint("pull_request", &typed).with_verified_label(typed.as_bytes());
+        let wire = serde_json::to_string(&hint).unwrap();
+        assert_eq!(serde_json::from_str::<HintEnvelope>(&wire).unwrap(), hint);
+        assert_eq!(Signal::from_hint(&hint), Some(Signal::Pull(42)));
+        assert!(
+            matches!(hint.data, HintData::PullRequestLabel { changed_label, sender_login: Some(login), .. } if changed_label == "docs" && login == "alice")
+        );
+    }
+
+    #[test]
+    fn sender_login_is_kept_only_for_label_actions() {
+        let mut value: serde_json::Value = serde_json::from_str(PR).unwrap();
+        value["action"] = serde_json::json!("synchronize");
+        let synchronized = parse_hint("pull_request", &serde_json::to_string(&value).unwrap());
+        let HintData::PullRequest { sender_login, .. } = &synchronized.data else {
+            panic!("wrong hint");
+        };
+        assert_eq!(sender_login, &None);
+
+        value["action"] = serde_json::json!("unlabeled");
+        let unlabeled = parse_hint("pull_request", &serde_json::to_string(&value).unwrap());
+        let HintData::PullRequest { sender_login, .. } = &unlabeled.data else {
+            panic!("wrong hint");
+        };
+        assert_eq!(sender_login.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn pull_request_hint_without_sender_defaults_to_none() {
+        let mut value: serde_json::Value = serde_json::from_str(PR).unwrap();
+        value.as_object_mut().unwrap().remove("sender");
+        let hint = parse_hint("pull_request", &serde_json::to_string(&value).unwrap());
+        let HintData::PullRequest { sender_login, .. } = &hint.data else {
+            panic!("wrong hint");
+        };
+        assert_eq!(sender_login, &None);
+
+        // An old envelope written before sender_login existed still loads.
+        let mut wire = serde_json::to_value(parse_hint("pull_request", PR)).unwrap();
+        wire["data"].as_object_mut().unwrap().remove("sender_login");
+        let old: HintEnvelope = serde_json::from_value(wire).unwrap();
+        let HintData::PullRequest { sender_login, .. } = &old.data else {
+            panic!("wrong hint");
+        };
+        assert_eq!(sender_login, &None);
     }
 
     #[test]

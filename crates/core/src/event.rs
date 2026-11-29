@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::command::CommandSettlement;
+use crate::events::ObservationActor;
 use crate::model::{ChecksObservation, MergeReadinessObservation, PullRequestObservation};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +18,10 @@ use crate::model::{ChecksObservation, MergeReadinessObservation, PullRequestObse
 pub enum Event {
     /// Authoritative PR snapshot.
     PullRequestObserved(PullRequestObservation),
+    /// Authoritative PR snapshot plus who caused the delivery. Used when the
+    /// runtime can attribute a label change to a verified webhook sender; the
+    /// reducer otherwise treats it exactly like [`Event::PullRequestObserved`].
+    PullRequestObservedFrom(PullRequestObservation, ObservationActor),
     /// Authoritative check snapshot for a candidate generation.
     ChecksObserved(ChecksObservation),
     /// Response to a `VerifyMergeReadiness` read.

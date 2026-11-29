@@ -15,11 +15,14 @@
 
 use std::future::Future;
 
-use crate::coordinator::{Coordinator, Signal, Work, WorkKey, WorkOp};
+use mergespan_core::Action;
+
+use crate::coordinator::{Coordinator, LabelActivity, Signal, Work, WorkKey, WorkOp, WorkResult};
+use crate::hint::{HintData, HintEnvelope};
 use crate::orchestration::{connect, execute, Connector, Identity, Snapshot};
 use crate::platform;
 use crate::queue_api::{SessionContext, SquashCheckpoint};
-use crate::store::{InboundCommit, SqlExecutor, SqlStore, StateRecord, StoreError};
+use crate::store::{InboundCommit, ReceiptMeta, SqlExecutor, SqlStore, StateRecord, StoreError};
 
 /// Alarm backstop armed before every network call.
 pub const BACKSTOP_MS: u64 = 120_000;
@@ -70,6 +73,14 @@ pub enum AcceptOutcome {
     Ignored,
 }
 
+/// Non-secret delivery metadata for the diagnostics page. Runtimes that only
+/// forward a [`Signal`] leave both fields unset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeliveryMeta {
+    pub event: Option<String>,
+    pub action: Option<String>,
+}
+
 /// The portable durable driver for one repository.
 pub struct Durable<'a, B, G, A> {
     pub store: &'a SqlStore<B>,
@@ -103,13 +114,32 @@ where
         snapshot: &Snapshot,
         time_ms: u64,
     ) -> Result<(), G::Error> {
+        self.checkpoint_events(revision, snapshot, &[], time_ms)
+    }
+
+    /// Writes the snapshot and the events it produced in one transaction.
+    ///
+    /// Events are written only when the state write succeeds, so a reader can
+    /// never see a transition without its history.
+    pub fn checkpoint_events(
+        &self,
+        revision: u64,
+        snapshot: &Snapshot,
+        events: &[mergespan_core::QueueEvent],
+        time_ms: u64,
+    ) -> Result<(), G::Error> {
+        let rows = crate::events::rows_for(events, time_ms as i64)
+            .map_err(|_| G::Error::from_static("invalid queue event"))?;
         self.store
-            .save_checkpoint(StateRecord {
-                generation: revision + 1,
-                state_json: serde_json::to_string(snapshot)
-                    .map_err(|_| G::Error::from_static("invalid stored queue"))?,
-                updated_at_ms: time_ms as i64,
-            })
+            .checkpoint_with_events(
+                StateRecord {
+                    generation: revision + 1,
+                    state_json: serde_json::to_string(snapshot)
+                        .map_err(|_| G::Error::from_static("invalid stored queue"))?,
+                    updated_at_ms: time_ms as i64,
+                },
+                &rows,
+            )
             .map_err(|_| G::Error::from_static("SQLite checkpoint write failed"))
     }
 
@@ -126,10 +156,83 @@ where
         signal: Option<Signal>,
         time_ms: u64,
     ) -> Result<AcceptOutcome, G::Error> {
-        let Some(signal) = signal else {
-            return Ok(AcceptOutcome::Ignored);
+        self.accept_meta(
+            identity,
+            delivery_id,
+            &DeliveryMeta::default(),
+            signal,
+            time_ms,
+        )
+        .await
+    }
+
+    /// Typed entry point for a verified hint: derives the signal, retains the
+    /// label sender for the matching observation, and records the original
+    /// webhook event/action with the receipt in the same transaction.
+    ///
+    /// Ingress can still drop unroutable hints before forwarding. If one is
+    /// already delivered here, record it without scheduling queue work.
+    pub async fn accept_hint(
+        &self,
+        identity: Identity,
+        hint: &HintEnvelope,
+        time_ms: u64,
+    ) -> Result<AcceptOutcome, G::Error> {
+        let signal = match (Signal::from_hint(hint), &hint.data, hint.action.as_deref()) {
+            (
+                Some(Signal::Pull(number)),
+                HintData::PullRequestLabel {
+                    sender_login,
+                    head_sha,
+                    changed_label,
+                    ..
+                },
+                Some(action @ ("labeled" | "unlabeled")),
+            ) => Some(Signal::PullLabel {
+                number,
+                activity: LabelActivity {
+                    login: sender_login.clone(),
+                    added: action == "labeled",
+                    head_sha: head_sha.clone(),
+                    label: Some(changed_label.clone()),
+                },
+            }),
+            (signal, _, _) => signal,
         };
+        let meta = DeliveryMeta {
+            event: Some(hint.event.clone()),
+            action: hint.action.clone(),
+        };
+        self.accept_signal(identity, &hint.delivery_id, &meta, signal, time_ms)
+            .await
+    }
+
+    /// Accepts one deduplicated internal hint and records the attempt for the
+    /// diagnostics page. `meta` carries the original webhook event and action
+    /// when the caller has them; a caller without them leaves both unset
+    /// (legacy rows stay null).
+    pub async fn accept_meta(
+        &self,
+        identity: Identity,
+        delivery_id: &str,
+        meta: &DeliveryMeta,
+        signal: Option<Signal>,
+        time_ms: u64,
+    ) -> Result<AcceptOutcome, G::Error> {
+        self.accept_signal(identity, delivery_id, meta, signal, time_ms)
+            .await
+    }
+
+    async fn accept_signal(
+        &self,
+        identity: Identity,
+        delivery_id: &str,
+        meta: &DeliveryMeta,
+        signal: Option<Signal>,
+        time_ms: u64,
+    ) -> Result<AcceptOutcome, G::Error> {
         let delivery_id = delivery_id.to_owned();
+        let meta = meta.clone();
         self.gate
             .exclusive(async || {
                 let (revision, mut snapshot) = match self.load()? {
@@ -138,6 +241,19 @@ where
                     }
                     Some(_) => return Ok(AcceptOutcome::IdentityMismatch),
                     None => (0, Snapshot::new(identity)),
+                };
+                let attempt = |result: &str| crate::store::DeliveryAttempt {
+                    delivery_id: delivery_id.clone(),
+                    at_ms: time_ms as i64,
+                    event: meta.event.clone(),
+                    action: meta.action.clone(),
+                    result: result.to_owned(),
+                };
+                let Some(signal) = signal else {
+                    self.store
+                        .record_delivery_attempt(attempt("ignored"))
+                        .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
+                    return Ok(AcceptOutcome::Ignored);
                 };
                 snapshot.pending.insert(signal);
                 // Acknowledged receipts always have a durable wakeup, even
@@ -150,15 +266,31 @@ where
                     .await?;
                 let state_json = serde_json::to_string(&snapshot)
                     .map_err(|_| G::Error::from_static("invalid stored queue"))?;
-                match self.store.commit_inbound(InboundCommit {
-                    delivery_id,
-                    received_at_ms: time_ms as i64,
-                    expected_generation: Some(revision),
-                    new_generation: revision + 1,
-                    state_json,
-                    outbox: Vec::new(), // Commands live only in the coordinator document.
-                }) {
-                    Ok(_) | Err(StoreError::DuplicateDelivery) => Ok(AcceptOutcome::Accepted),
+                let receipt = ReceiptMeta {
+                    event: meta.event.clone(),
+                    action: meta.action.clone(),
+                };
+                match self.store.commit_inbound_meta(
+                    InboundCommit {
+                        delivery_id: delivery_id.clone(),
+                        received_at_ms: time_ms as i64,
+                        expected_generation: Some(revision),
+                        new_generation: revision + 1,
+                        state_json,
+                        outbox: Vec::new(), // Commands live only in the coordinator document.
+                    },
+                    &receipt,
+                ) {
+                    Ok(_) => Ok(AcceptOutcome::Accepted),
+                    Err(StoreError::DuplicateDelivery) => {
+                        // A replay never overwrites the original acceptance
+                        // or re-applies its actor. Only the diagnostic attempt
+                        // log records the replay.
+                        self.store
+                            .record_delivery_attempt(attempt("duplicate"))
+                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
+                        Ok(AcceptOutcome::Accepted)
+                    }
                     Err(_) => Err(G::Error::from_static("SQLite delivery commit failed")),
                 }
             })
@@ -171,8 +303,15 @@ where
         work: &Work,
         stage: SquashCheckpoint,
         context: &SessionContext,
+        app_id: u64,
     ) -> Result<bool, G::Error> {
         let WorkKey::Command(id) = work.key else {
+            return Ok(false);
+        };
+        let WorkOp::Command(command) = &work.op else {
+            return Ok(false);
+        };
+        let Action::MergePullRequest { head_sha, .. } = &command.action else {
             return Ok(false);
         };
         let seq = work.seq;
@@ -187,13 +326,17 @@ where
                     .ok_or_else(|| G::Error::from_static("coordinator missing"))?;
                 let mut coordinator = Coordinator::from_state(state)
                     .map_err(|_| G::Error::from_static("invalid coordinator state"))?;
-                if !coordinator.checkpoint_squash(id, seq, stage, &latest.pending, context) {
+                if !coordinator.matches_squash_work(work)
+                    || !coordinator.checkpoint_squash(id, seq, stage, &latest.pending, context)
+                {
                     return Ok(false);
                 }
-                coordinator
-                    .session_mut()
-                    .check_runs
-                    .clone_from(&context.check_runs);
+                if stage == SquashCheckpoint::Gate {
+                    let key = crate::queue_api::check_external_id(app_id, command.pr, head_sha);
+                    if let Some(id) = context.check_runs.get(&key) {
+                        coordinator.session_mut().check_runs.insert(key, *id);
+                    }
+                }
                 latest.coordinator = Some(coordinator.state().clone());
                 let time_ms =
                     platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
@@ -220,8 +363,11 @@ where
                 if snapshot
                     .coordinator
                     .as_ref()
-                    .is_some_and(|state| state.blocked.is_some())
+                    .is_some_and(crate::coordinator::CoordinatorState::is_hard_blocked)
                 {
+                    // A plain fail-closed block sleeps until an operator
+                    // resume. A block that is waiting for the exact App gate
+                    // revocation must keep running that one command.
                     return Ok(None::<Snapshot>);
                 }
                 self.alarm
@@ -283,64 +429,56 @@ where
                     false
                 };
                 latest.coordinator = Some(coordinator.state().clone());
-                self.checkpoint(revision, &latest, time_ms)?;
+                let events = coordinator.take_events();
+                self.checkpoint_events(revision, &latest, &events, time_ms)?;
                 Ok((coordinator, work, intent_error))
             })
             .await?;
 
-        if let Some(work) = &work {
-            let handed_off = std::cell::Cell::new(false);
-            let result = execute(
-                &session,
-                &auth,
-                &mut coordinator,
-                work,
-                intent_error,
-                async |stage, context| {
-                    let saved = self
-                        .checkpoint_squash(work, stage, context)
-                        .await
-                        .unwrap_or(false);
-                    if stage == SquashCheckpoint::Handoff {
-                        handed_off.set(saved);
-                    }
-                    saved
-                },
+        let result = if let Some(work) = &work {
+            Some(
+                execute(
+                    &session,
+                    &auth,
+                    &mut coordinator,
+                    work,
+                    intent_error,
+                    async |stage, context| {
+                        self.checkpoint_squash(work, stage, context, session.app_id())
+                            .await
+                            .unwrap_or(false)
+                    },
+                )
+                .await,
             )
-            .await;
-            if handed_off.get() {
-                let WorkKey::Command(id) = work.key else {
-                    unreachable!()
-                };
-                if !coordinator.mark_squash_sent(id) {
-                    return Err(G::Error::from_static(
-                        "could not apply persisted squash handoff",
-                    ));
-                }
-            }
-            let time_ms =
-                platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
-            coordinator
-                .apply_work(time_ms, work.key, result)
-                .map_err(|_| G::Error::from_static("invalid command settlement"))?;
-        }
+        } else {
+            None
+        };
 
         self.gate
             .exclusive(async || {
                 let (revision, mut latest) = self
                     .load()?
                     .ok_or_else(|| G::Error::from_static("queue missing"))?;
-                if let Some(work) = &work {
-                    if latest
-                        .coordinator
-                        .as_ref()
-                        .is_none_or(|state| state.next_seq != work.seq)
-                    {
-                        return Err(G::Error::from_static("stale work checkpoint"));
-                    }
-                }
                 let time_ms =
                     platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+                let state = latest
+                    .coordinator
+                    .take()
+                    .ok_or_else(|| G::Error::from_static("coordinator missing"))?;
+                let mut coordinator = match (work, result) {
+                    (Some(work), Some(result)) => Self::settle_work(
+                        state,
+                        coordinator,
+                        &work,
+                        result,
+                        time_ms,
+                        session.app_id(),
+                    )?,
+                    (None, None) => Coordinator::from_state(state)
+                        .map_err(|_| G::Error::from_static("invalid coordinator state"))?,
+                    _ => unreachable!("work and result are paired"),
+                };
                 // Merge webhooks accepted during network awaits into the new snapshot.
                 coordinator.apply_pending_config(time_ms);
                 latest.apply_signals(&mut coordinator, time_ms);
@@ -355,10 +493,559 @@ where
                         )
                         .await?;
                 }
+                if coordinator.history_prune_due(time_ms) {
+                    let cutoff = time_ms.saturating_sub(crate::coordinator::HISTORY_RETENTION_MS);
+                    let _ = self.store.prune_history(
+                        cutoff as i64,
+                        cutoff as i64,
+                        crate::coordinator::HISTORY_PRUNE_BATCH,
+                    );
+                    coordinator.note_history_pruned(time_ms);
+                }
                 latest.coordinator = Some(coordinator.state().clone());
-                self.checkpoint(revision, &latest, time_ms)?;
+                let events = coordinator.take_events();
+                self.checkpoint_events(revision, &latest, &events, time_ms)?;
                 Ok(())
             })
             .await
+    }
+
+    fn settle_work(
+        latest: crate::coordinator::CoordinatorState,
+        mut executed: Coordinator,
+        work: &Work,
+        result: WorkResult,
+        time_ms: u64,
+        app_id: u64,
+    ) -> Result<Coordinator, G::Error> {
+        if let WorkOp::Command(command) = &work.op {
+            if let Action::MergePullRequest { head_sha, .. } = &command.action {
+                let mut latest = Coordinator::from_state(latest)
+                    .map_err(|_| G::Error::from_static("invalid coordinator state"))?;
+                if !latest.matches_squash_work(work) {
+                    return Err(G::Error::from_static("stale squash checkpoint"));
+                }
+                let context = executed.session();
+                let key = crate::queue_api::check_external_id(app_id, command.pr, head_sha);
+                if let Some(id) = context.check_runs.get(&key) {
+                    latest.session_mut().check_runs.insert(key, *id);
+                } else {
+                    latest.session_mut().check_runs.remove(&key);
+                }
+                latest.merge_squash_result_context(command, context);
+                executed = latest;
+            } else if latest.next_seq != work.seq {
+                return Err(G::Error::from_static("stale work checkpoint"));
+            }
+        } else if latest.next_seq != work.seq {
+            return Err(G::Error::from_static("stale work checkpoint"));
+        }
+        executed
+            .apply_work(time_ms, work.key, result)
+            .map_err(|_| G::Error::from_static("invalid command settlement"))?;
+        Ok(executed)
+    }
+
+    // -----------------------------------------------------------------------
+    // Dashboard surface (task C calls these; no SQL escapes this module).
+    // -----------------------------------------------------------------------
+
+    /// Apply one idempotent dashboard request under the single-writer gate and
+    /// persist its state and event in one checkpoint.
+    pub async fn panel(
+        &self,
+        now_ms: u64,
+        request: crate::panel::PanelRequest,
+    ) -> Result<crate::panel::PanelOutcome, G::Error> {
+        self.gate
+            .exclusive(async || {
+                let Some((revision, mut latest)) = self.load()? else {
+                    return Ok(crate::panel::PanelOutcome::rejected(
+                        crate::panel::PanelRejection::NotInitialized,
+                    ));
+                };
+                let Some(state) = latest.coordinator.take() else {
+                    return Ok(crate::panel::PanelOutcome::rejected(
+                        crate::panel::PanelRejection::NotInitialized,
+                    ));
+                };
+                let mut coordinator = Coordinator::from_state(state)
+                    .map_err(|_| G::Error::from_static("invalid coordinator state"))?;
+                let outcome = coordinator.apply_panel_request(now_ms, request);
+                if matches!(&outcome, crate::panel::PanelOutcome::Accepted(accepted) if !accepted.duplicate) {
+                    // The label command and the audit event are durable before
+                    // the 202 response; arm the alarm so they run promptly.
+                    self.alarm
+                        .arm(now_ms.saturating_add(SLICE_MS), true)
+                        .await?;
+                    let events = coordinator.take_events();
+                    latest.coordinator = Some(coordinator.state().clone());
+                    let time_ms = platform::now_ms()
+                        .ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+                    self.checkpoint_events(revision, &latest, &events, time_ms)?;
+                }
+                Ok(outcome)
+            })
+            .await
+    }
+
+    /// Current dashboard state. `None` before the repository's first webhook.
+    pub fn state_view(
+        &self,
+        permission: crate::panel::Permission,
+        now_ms: u64,
+    ) -> Result<Option<crate::read_model::RepoStateView>, G::Error> {
+        let Some((_, snapshot)) = self.load()? else {
+            return Ok(None);
+        };
+        Ok(snapshot
+            .coordinator
+            .as_ref()
+            .map(|state| crate::read_model::state_view(state, permission, now_ms)))
+    }
+
+    /// One cursor-paginated event page.
+    pub fn events(
+        &self,
+        query: &crate::events::EventQuery,
+    ) -> Result<crate::events::EventPage, G::Error> {
+        let pr_info = self.load()?.and_then(|(_, snapshot)| {
+            snapshot
+                .coordinator
+                .as_ref()
+                .map(|state| state.pr_info.clone())
+        });
+        crate::events::load_events(self.store, query, &pr_info.unwrap_or_default())
+            .map_err(|_| G::Error::from_static("event history unavailable"))
+    }
+
+    /// Every retained event for one pull request, oldest first.
+    pub fn pr_timeline(&self, pr: u64) -> Result<Vec<crate::events::EventView>, G::Error> {
+        let pr_info = self.load()?.and_then(|(_, snapshot)| {
+            snapshot
+                .coordinator
+                .as_ref()
+                .map(|state| state.pr_info.clone())
+        });
+        crate::events::load_pr_events(self.store, pr, &pr_info.unwrap_or_default())
+            .map_err(|_| G::Error::from_static("event history unavailable"))
+    }
+
+    /// Diagnostics page payload.
+    pub fn diagnostics(
+        &self,
+        permission: crate::panel::Permission,
+        now_ms: u64,
+    ) -> Result<Option<crate::read_model::DiagnosticsView>, G::Error> {
+        let Some((_, snapshot)) = self.load()? else {
+            return Ok(None);
+        };
+        let Some(state) = snapshot.coordinator.as_ref() else {
+            return Ok(None);
+        };
+        let deliveries = crate::events::load_deliveries(self.store, crate::events::MAX_DELIVERIES)
+            .map_err(|_| G::Error::from_static("delivery history unavailable"))?;
+        let _ = permission;
+        Ok(Some(crate::read_model::diagnostics_view(
+            state, deliveries, now_ms,
+        )))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::coordinator::WebhookHint;
+    use crate::hint::{HintData, HintEnvelope};
+    use crate::panel::{PanelAction, PanelOutcome, PanelRequest, Permission};
+    use crate::store::{DeliveryAttempt, SqlSession, SqlStore};
+    use rusqlite::Connection;
+    use std::future::Future;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TestError;
+
+    impl RuntimeError for TestError {
+        fn from_static(_: &'static str) -> Self {
+            TestError
+        }
+    }
+
+    struct Gate;
+
+    impl Exclusive for Gate {
+        type Error = TestError;
+
+        async fn exclusive<R, F>(&self, body: F) -> Result<R, TestError>
+        where
+            F: AsyncFnOnce() -> Result<R, TestError>,
+        {
+            body().await
+        }
+    }
+
+    struct AlarmTarget;
+
+    impl Alarm for AlarmTarget {
+        type Error = TestError;
+
+        async fn arm(&self, _: u64, _: bool) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    fn hint() -> HintEnvelope {
+        HintEnvelope {
+            delivery_id: "seed".into(),
+            event: "check_run".into(),
+            action: None,
+            repository_id: 123,
+            repository_owner: "acme".into(),
+            repository_name: "demo".into(),
+            installation_id: 456,
+            data: HintData::CheckRun {
+                id: 1,
+                name: "ci".into(),
+                head_sha: "c".repeat(40),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                external_id: None,
+                app_id: Some(1538698),
+                check_suite_id: None,
+                pull_request_numbers: Vec::new(),
+            },
+        }
+    }
+
+    fn config() -> mergespan_core::Config {
+        mergespan_core::Config::from_toml(
+            "required_checks=['ci']\nsame_repo_only=true\nbase='main'",
+        )
+        .unwrap()
+    }
+
+    fn seeded_store() -> SqlStore<Connection> {
+        let store = SqlStore::open(Connection::open_in_memory().unwrap()).unwrap();
+        let mut coordinator = Coordinator::new("acme/demo", config(), Some("cfg1".into()));
+        coordinator.on_webhook_hint(1, WebhookHint::Reconcile);
+        let snapshot = Snapshot {
+            identity: Identity::from_hint(&hint()).unwrap(),
+            coordinator: Some(coordinator.state().clone()),
+            pending: Default::default(),
+            retry_at: 0,
+            failures: 0,
+        };
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        store
+    }
+
+    fn panel(request_id: &str) -> PanelRequest {
+        PanelRequest {
+            request_id: request_id.into(),
+            action: PanelAction::Reconcile,
+            pr: None,
+            actor: "alice".into(),
+            permission: Permission::Write,
+            acknowledged: false,
+        }
+    }
+
+    #[test]
+    fn panel_writes_the_command_and_event_in_one_checkpoint() {
+        let store = seeded_store();
+        let gate = Gate;
+        let alarm = AlarmTarget;
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let outcome = futures_lite_block_on(durable.panel(500, panel("req-1")));
+        assert!(matches!(outcome, Ok(PanelOutcome::Accepted(_))));
+
+        // The event is durable and the alarm was armed for the label command.
+        let page = durable
+            .events(&crate::events::EventQuery::default())
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].kind, "reconcile_requested");
+        assert_eq!(page.events[0].source, "panel");
+        assert_eq!(page.events[0].request_id.as_deref(), Some("req-1"));
+
+        // Replaying the same request id is idempotent at the HTTP surface.
+        let replay = futures_lite_block_on(durable.panel(501, panel("req-1")));
+        assert!(matches!(
+            replay,
+            Ok(PanelOutcome::Accepted(ref accepted)) if accepted.duplicate
+        ));
+        assert_eq!(
+            durable
+                .events(&crate::events::EventQuery::default())
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+
+        let view = durable.state_view(Permission::Read, 502).unwrap().unwrap();
+        assert_eq!(view.status, crate::read_model::Status::Idle);
+        let diagnostics = durable.diagnostics(Permission::Read, 502).unwrap().unwrap();
+        assert!(diagnostics.deliveries.is_empty());
+    }
+
+    #[test]
+    fn panel_before_the_first_webhook_is_not_initialized() {
+        let store = SqlStore::open(Connection::open_in_memory().unwrap()).unwrap();
+        let gate = Gate;
+        let alarm = AlarmTarget;
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        assert!(matches!(
+            futures_lite_block_on(durable.panel(1, panel("req-x"))),
+            Ok(PanelOutcome::Rejected(
+                crate::panel::PanelRejection::NotInitialized
+            ))
+        ));
+        assert!(durable.state_view(Permission::Read, 1).unwrap().is_none());
+        assert!(durable.pr_timeline(7).unwrap().is_empty());
+    }
+
+    #[test]
+    fn squash_refusal_and_final_readback_survive_concurrent_panel_reconcile() {
+        use crate::coordinator::coordinator_tests::{
+            coordinator, create_and_reach_merge, record_merge_intent,
+        };
+        use crate::queue_api::CommandExecution;
+        use mergespan_core::CommandOutcome;
+
+        for refused in [true, false] {
+            let store = seeded_store();
+            let durable = Durable {
+                store: &store,
+                gate: &Gate,
+                alarm: &AlarmTarget,
+            };
+            let mut executed = coordinator();
+            let (work, command) = create_and_reach_merge(&mut executed, 200);
+            record_merge_intent(&mut executed, &command);
+            let (revision, mut snapshot) = durable.load().unwrap().unwrap();
+            snapshot.coordinator = Some(executed.state().clone());
+            durable.checkpoint(revision, &snapshot, 200).unwrap();
+            let app_id = 123;
+            for stage in [SquashCheckpoint::Gate, SquashCheckpoint::Handoff] {
+                assert!(futures_lite_block_on(durable.checkpoint_squash(
+                    &work,
+                    stage,
+                    executed.session(),
+                    app_id
+                ))
+                .unwrap());
+            }
+            assert!(matches!(
+                futures_lite_block_on(durable.panel(201, panel("race-reconcile"))),
+                Ok(PanelOutcome::Accepted(_))
+            ));
+            let mut dequeue = panel("too-late");
+            dequeue.action = PanelAction::Dequeue;
+            dequeue.pr = Some(command.pr);
+            assert_eq!(
+                futures_lite_block_on(durable.panel(201, dequeue)),
+                Ok(PanelOutcome::Rejected(
+                    crate::panel::PanelRejection::MergeInProgress
+                ))
+            );
+
+            let outcome = if refused {
+                executed
+                    .session_mut()
+                    .record_squash_refusal(&command, "guard refused".into());
+                let mut wrong_work = work.clone();
+                wrong_work.seq -= 1;
+                assert!(!futures_lite_block_on(durable.checkpoint_squash(
+                    &wrong_work,
+                    SquashCheckpoint::Refused,
+                    executed.session(),
+                    app_id
+                ))
+                .unwrap());
+                assert!(futures_lite_block_on(durable.checkpoint_squash(
+                    &work,
+                    SquashCheckpoint::Refused,
+                    executed.session(),
+                    app_id
+                ))
+                .unwrap());
+                CommandOutcome::SquashRefused {
+                    message: "guard refused".into(),
+                    unmerged_confirmed: true,
+                }
+            } else {
+                let Action::MergePullRequest {
+                    base_sha,
+                    candidate_tree_sha,
+                    ..
+                } = &command.action
+                else {
+                    unreachable!()
+                };
+                CommandOutcome::PullRequestMerged {
+                    merge_sha: "squash".into(),
+                    parent_sha: base_sha.clone(),
+                    tree_sha: candidate_tree_sha.clone(),
+                }
+            };
+            let (_, latest) = durable.load().unwrap().unwrap();
+            let state = latest.coordinator.unwrap();
+            assert!(state.next_seq > work.seq);
+            assert_eq!(!state.session.squash_refusals.is_empty(), refused);
+            let result = WorkResult::Command(Ok(CommandExecution::Settle(outcome)));
+            let mut settled = Durable::<Connection, Gate, AlarmTarget>::settle_work(
+                state, executed, &work, result, 202, app_id,
+            )
+            .unwrap();
+            assert!(!settled.is_blocked());
+            assert!(settled.state().core.paused.is_none());
+            assert!(settled.state().reconcile_requested_at_ms.is_some());
+            assert!(!settled.state().outbox.contains_key(&command.id));
+            if refused {
+                assert!(matches!(
+                    settled.state().core.active.as_ref().unwrap().phase,
+                    mergespan_core::CandidatePhase::Validating
+                ));
+            } else {
+                assert!(settled.state().core.active.is_none());
+                assert!(settled
+                    .take_events()
+                    .iter()
+                    .any(|e| e.kind == mergespan_core::EventKind::Merged));
+            }
+        }
+    }
+
+    #[test]
+    fn delivered_repository_ignore_is_logged_without_a_wakeup() {
+        struct NeverArm;
+        impl Alarm for NeverArm {
+            type Error = TestError;
+            async fn arm(&self, _: u64, _: bool) -> Result<(), Self::Error> {
+                panic!("ignored delivery woke the queue")
+            }
+        }
+        let store = seeded_store();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &NeverArm,
+        };
+        let mut ignored = hint();
+        ignored.delivery_id = "ignored".into();
+        ignored.action = Some("completed".into());
+        let identity = Identity::from_hint(&ignored).unwrap();
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(identity, &ignored, 2)),
+            Ok(AcceptOutcome::Ignored)
+        );
+        let deliveries = crate::events::load_deliveries(&store, 50).unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].action.as_deref(), Some("completed"));
+        assert_eq!(deliveries[0].result, "ignored");
+        assert_eq!(store.load_state().unwrap().unwrap().generation, 1);
+    }
+
+    #[test]
+    fn accepted_deliveries_record_event_metadata_and_duplicates_separately() {
+        let store = seeded_store();
+        let gate = Gate;
+        let alarm = AlarmTarget;
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let identity = Identity::from_hint(&hint()).unwrap();
+        let meta = DeliveryMeta {
+            event: Some("pull_request".into()),
+            action: Some("labeled".into()),
+        };
+        let signal = Some(crate::coordinator::Signal::Pull(7));
+        futures_lite_block_on(durable.accept_meta(
+            identity.clone(),
+            "d-1",
+            &meta,
+            signal.clone(),
+            10,
+        ))
+        .unwrap();
+        futures_lite_block_on(durable.accept_meta(identity, "d-1", &meta, signal, 11)).unwrap();
+
+        let deliveries = crate::events::load_deliveries(&store, 50).unwrap();
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries[0].result, "duplicate");
+        assert_eq!(deliveries[1].result, "processed");
+        assert_eq!(deliveries[1].event.as_deref(), Some("pull_request"));
+        assert_eq!(deliveries[1].action.as_deref(), Some("labeled"));
+        // The unique receipt was not overwritten.
+        let record = store.load_state().unwrap().unwrap();
+        assert_eq!(record.generation, 2);
+
+        // Legacy callers that pass no metadata leave both columns null.
+        let store = seeded_store();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let identity = Identity::from_hint(&hint()).unwrap();
+        futures_lite_block_on(durable.accept(
+            identity,
+            "d-legacy",
+            Some(crate::coordinator::Signal::Pull(7)),
+            20,
+        ))
+        .unwrap();
+        let attempts = store
+            .backend()
+            .query("SELECT event, action, result FROM delivery_attempts", &[])
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert!(attempts[0].optional_text(0).unwrap().is_none());
+        assert!(attempts[0].optional_text(1).unwrap().is_none());
+        assert_eq!(attempts[0].text(2).unwrap(), "processed");
+
+        // Sanity: the explicit attempt log helper accepts the same rows.
+        store
+            .record_delivery_attempt(DeliveryAttempt {
+                delivery_id: "d-x".into(),
+                at_ms: 30,
+                event: None,
+                action: None,
+                result: "ignored".into(),
+            })
+            .unwrap();
+    }
+
+    /// Minimal block-on for futures that never await a real reactor.
+    fn futures_lite_block_on<F: Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("test future yielded"),
+        }
     }
 }
