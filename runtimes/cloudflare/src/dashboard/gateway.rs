@@ -352,7 +352,7 @@ impl CloudflareGateway {
             let response = api
                 .send::<Vec<Installation>>(request, &app_auth)
                 .await
-                .map_err(failure)?;
+                .map_err(failure("app_installations"))?;
             for installation in response.body {
                 if installation.id != 0 && !state.installations.contains(&installation.id) {
                     state.installations.push(installation.id);
@@ -402,7 +402,7 @@ impl CloudflareGateway {
                     advance_installation(state);
                     continue;
                 }
-                Err(error) => return Err(failure(error)),
+                Err(error) => return Err(failure("installation_repositories")(error)),
             };
 
             while state.repository_offset < response.body.repositories.len() {
@@ -544,7 +544,7 @@ impl CloudflareGateway {
         let installation = api
             .send::<Installation>(request, auth)
             .await
-            .map_err(failure)?
+            .map_err(failure("repo_installation"))?
             .body
             .id;
         if installation == 0 {
@@ -556,7 +556,10 @@ impl CloudflareGateway {
     async fn api(&self) -> Result<Api, GatewayError> {
         let signer = RsaSigner::from_github_pem(&self.private_key_pem)
             .await
-            .map_err(|_| GatewayError::Upstream)?;
+            .map_err(|_| {
+                log_failure("app_signer", None);
+                GatewayError::Upstream
+            })?;
         Ok(GitHubApi::new(DashboardTransport, signer))
     }
 
@@ -564,7 +567,10 @@ impl CloudflareGateway {
         let jwt = api
             .create_app_jwt(self.app_id, now_unix()?)
             .await
-            .map_err(|_| GatewayError::Upstream)?;
+            .map_err(|_| {
+                log_failure("app_jwt", None);
+                GatewayError::Upstream
+            })?;
         Ok(Auth::app_jwt(jwt))
     }
 
@@ -583,7 +589,7 @@ impl CloudflareGateway {
         };
         api.create_installation_token(self.app_id, installation_id, &request, now_unix()?)
             .await
-            .map_err(failure)
+            .map_err(failure("installation_token"))
     }
 
     /// Mint a per-repository token from an exact numeric id returned by the
@@ -604,7 +610,7 @@ impl CloudflareGateway {
         };
         api.create_installation_token(self.app_id, installation_id, &request, now_unix()?)
             .await
-            .map_err(failure)
+            .map_err(failure("repository_token"))
     }
 
     /// Read the canonical owner/repo with a repository-scoped token.
@@ -619,7 +625,7 @@ impl CloudflareGateway {
         let response = api
             .send::<Repository>(request, &Auth::installation_token(token.token.expose()))
             .await
-            .map_err(failure)?;
+            .map_err(failure("canonical_repository"))?;
         if response.body.id == 0 {
             return Err(GatewayError::Upstream);
         }
@@ -651,7 +657,7 @@ impl CloudflareGateway {
         let response = api
             .send::<PermissionBody>(request, &Auth::installation_token(token.token.expose()))
             .await
-            .map_err(failure)?
+            .map_err(failure("collaborator_permission"))?
             .body;
         // The response's `user` is nullable. A missing, zero or mismatched
         // numeric id means the login no longer resolves to the signed-in
@@ -726,8 +732,23 @@ fn github_failure(error: &GitHubError) -> GithubFailure {
     GithubFailure::new(error.status())
 }
 
-fn failure(error: GitHubError) -> GatewayError {
-    classify::direct_failure(github_failure(&error))
+/// Classify a GitHub REST failure and log which dashboard step failed.
+///
+/// Only the fixed step name and the HTTP status are logged: never a token,
+/// URL, header, login or body.
+fn failure(step: &'static str) -> impl Fn(GitHubError) -> GatewayError {
+    move |error| {
+        let failure = github_failure(&error);
+        log_failure(step, failure.status);
+        classify::direct_failure(failure)
+    }
+}
+
+fn log_failure(step: &'static str, status: Option<u16>) {
+    let status = status.map_or_else(|| "null".to_owned(), |status| status.to_string());
+    worker::console_log!(
+        r#"{{"event":"dashboard_github_failure","step":"{step}","status":{status}}}"#
+    );
 }
 
 fn oauth_transport(error: HttpError) -> GatewayError {
