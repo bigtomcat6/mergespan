@@ -7,6 +7,15 @@ license = "AGPL-3.0-only"
 description = "Cloudflare Workers runtime for MergeSpan v0.1 (SQLite-backed Durable Objects, WebCrypto RS256, HTTPS fetch helper)."
 publish = false
 
+[features]
+# Default build is the complete single-Worker runtime. `ingress-only` builds
+# only the public webhook ingress (`health` + `webhook` + signed notify) for
+# the optional split Worker in `runtimes/cloudflare-ingress`. It removes the
+# Durable Object class, SQLite store, GitHub orchestration, and RSA signing
+# from that artifact.
+default = []
+ingress-only = []
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"

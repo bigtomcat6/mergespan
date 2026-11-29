@@ -8,41 +8,24 @@
 use std::rc::Rc;
 
 use mergespan_engine::orchestration::{Budget, Budgeted, Connector};
-use mergespan_engine::platform::{self, Clock, LogSink};
+use mergespan_engine::platform::{self, LogSink};
 use mergespan_github::api::{GitHubApi, Method, Transport, TransportRequest, TransportResponse};
 use mergespan_github::auth::Signer;
 use mergespan_github::error::{SignerError, TransportError};
-use worker::{Env, Error, Result};
+use worker::{Env, Error};
 
 use crate::config::{GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY};
 use crate::crypto::RsaSigner;
 use crate::http::{github_once, HttpMethod, HttpRequest};
+use crate::token_marker;
 
+pub use crate::runtime::clock::now;
 pub use mergespan_engine::orchestration::Identity;
-
-/// Current millisecond clock. Fails closed when the clock is unavailable.
-pub fn now() -> Result<u64> {
-    platform::now_ms().ok_or_else(|| unavailable("clock unavailable"))
-}
 
 /// Builds a runtime error with a stable, non-sensitive message.
 pub fn unavailable(message: &str) -> Error {
     Error::RustError(message.into())
 }
-
-/// `js_sys::Date::now()` clock, including the original range check.
-pub struct JsClock;
-
-impl Clock for JsClock {
-    fn now_ms(&self) -> Option<u64> {
-        let value = js_sys::Date::now();
-        (0.0..=8_640_000_000_000_000.0)
-            .contains(&value)
-            .then_some(value as u64)
-    }
-}
-
-static JS_CLOCK: JsClock = JsClock;
 
 /// Emits engine log records through the Workers console.
 pub struct ConsoleSink;
@@ -55,10 +38,11 @@ impl LogSink for ConsoleSink {
 
 static CONSOLE_SINK: ConsoleSink = ConsoleSink;
 
-/// Installs the wasm clock and console sink. Idempotent, so it is safe to call
-/// from both the Worker `start` event and each Durable Object constructor.
-pub fn install_adapters() {
-    platform::install_clock(&JS_CLOCK);
+/// Installs the console sink used by the engine's structured records.
+/// Idempotent, so it is safe to call from both the Worker `start` event and
+/// each Durable Object constructor. The clock is installed by
+/// [`crate::runtime::install_adapters`].
+pub fn install_log_sink() {
     platform::install_log_sink(&CONSOLE_SINK);
 }
 
@@ -71,6 +55,7 @@ impl Transport for FetchTransport {
         &self,
         request: TransportRequest,
     ) -> std::result::Result<TransportResponse, TransportError> {
+        let token_exchange = token_marker::is_token_exchange(request.method, &request.url);
         let response = github_once(&HttpRequest {
             method: match request.method {
                 Method::Get => HttpMethod::Get,
@@ -85,11 +70,18 @@ impl Transport for FetchTransport {
         })
         .await
         .map_err(|_| TransportError::new("GitHub transport failed"))?;
-        Ok(TransportResponse {
+        let response = TransportResponse {
             status: response.status,
             headers: response.headers,
             body: response.body,
-        })
+        };
+        if let Some(marker) = token_exchange
+            .then_some(&response)
+            .and_then(token_marker::marker)
+        {
+            platform::log(marker.into());
+        }
+        Ok(response)
     }
 }
 

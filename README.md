@@ -130,6 +130,44 @@ wrangler deploy         # [build] runs worker-build --release
 curl -fsS "https://<worker-host>/health"
 ```
 
+### Ingress-only Worker (optional, private Free trial)
+
+The same Worker can also be split into an optional ingress-only Worker. It is
+built from the existing runtime crate with `--features ingress-only` and has
+no Durable Object class, SQLite store, GitHub orchestration, or RSA signing
+in its artifact. The `REPOSITORY` binding is a cross-script binding to the
+existing `mergespan` / `RepositoryObject` namespace, so it adds no migration,
+route, or authentication bypass. The Durable Object still owns deduplication,
+and `/internal/notify`, status/body-cap behavior are unchanged.
+
+The existing Worker stays the default and keeps serving `/webhook`; nothing is
+rerouted unless the App webhook URL is changed (do not change it in this
+trial).
+
+```sh
+cd runtimes/cloudflare-ingress
+wrangler secret put GITHUB_WEBHOOK_SECRET   # same value as the existing Worker
+wrangler deploy
+curl -fsS "https://<ingress-host>/health"
+```
+
+Only `GITHUB_WEBHOOK_SECRET` is needed; no App ID or private key. Deploy the
+existing `mergespan` Worker first, because the binding targets it. Rollback is
+to delete the ingress Worker and point the App webhook back at the existing
+Worker; no data migration is involved.
+
+Status: trial scaffold. The split artifact is smaller and links no Durable
+Object, SQL, storage, or RSA/WebCrypto surface, but no local wall-clock
+comparison of this Rust split against an older artifact is evidence of a
+per-request CPU improvement; there is no per-request CPU claim until a live
+Free-plan trial. The DO alarm transport emits one non-secret marker
+`{"event":"installation_token","result":"ok"}` only when an App-JWT
+installation-token response passes the GitHub client's acceptance checks
+(see `runtimes/cloudflare/src/token_marker.rs` and `FetchTransport::send` in
+`runtimes/cloudflare/src/runtime/orchestration.rs`). Failures emit no marker.
+It is observable with `wrangler tail`, contains no token/header/body data, and
+does not enable paid features or change quotas/backstop.
+
 Toolchain:
 
 - `worker-build` **0.9.0**, pinned: `cargo install worker-build --version 0.9.0 --locked`.

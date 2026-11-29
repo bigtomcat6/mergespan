@@ -112,7 +112,7 @@ async fn notify_queue(env: &Env, hint: &HintEnvelope, secret: &str) -> Result<bo
     headers.set("content-type", "application/json")?;
     let signer = InternalSigner::for_webhook_secret(secret)
         .ok_or_else(|| worker::Error::RustError("unavailable internal auth".into()))?;
-    let now = super::runtime::orchestration::now()?;
+    let now = crate::runtime::now()?;
     headers.set(HEADER_TIMESTAMP, &now.to_string())?;
     headers.set(
         HEADER_SIGNATURE,

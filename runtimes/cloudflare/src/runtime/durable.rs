@@ -4,7 +4,7 @@ use crate::coordinator::Signal;
 use crate::hint::HintEnvelope;
 use crate::internal::InternalSigner;
 use crate::runtime::body::{read_bounded, BodyError, MAX_INTERNAL_BODY_BYTES};
-use crate::runtime::orchestration::{self, now, unavailable, CloudflareConnector, Identity};
+use crate::runtime::orchestration::{now, unavailable, CloudflareConnector, Identity};
 use crate::runtime::sql::WorkerSql;
 use crate::store::SqlStore;
 use futures_util::lock::Mutex;
@@ -70,7 +70,7 @@ impl Alarm for RepositoryObject {
 
 impl DurableObject for RepositoryObject {
     fn new(state: State, env: Env) -> Self {
-        orchestration::install_adapters();
+        super::install_adapters();
         let storage = state.storage();
         let raw = AsRef::<JsValue>::as_ref(storage.as_raw()).clone();
         let store =
