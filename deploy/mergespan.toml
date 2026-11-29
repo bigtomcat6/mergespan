@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: 0BSD
+#
+# Native runtime configuration. Install as /etc/mergespan/mergespan.toml.
+#
+# app_id is a public numeric identifier, not a secret. Credential *values*
+# belong in the files named by LoadCredential= (or explicit --*-file flags);
+# never put them here.
+
+# GitHub App numeric ID.
+app_id = 123456
+
+# Writable state directory. The SQLite database, WAL files and the advisory
+# lock live here. The systemd unit sets StateDirectory=mergespan.
+data_dir = "/var/lib/mergespan"
+
+# HTTP only. Bind loopback and terminate TLS in a reverse proxy or Cloudflare
+# Tunnel. Do not expose this listener directly to the internet.
+listen = "127.0.0.1:8080"

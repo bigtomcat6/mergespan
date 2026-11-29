@@ -1,0 +1,65 @@
+[package]
+name = "mergespan-runtime-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "AGPL-3.0-only"
+description = "Native Linux runtime for MergeSpan: systemd-first static binary with a SQLite-backed durable queue"
+publish = false
+
+[[bin]]
+name = "mergespan"
+path = "src/main.rs"
+
+[dependencies]
+mergespan-core = { path = "../../crates/core" }
+mergespan-engine = { path = "../../crates/engine" }
+mergespan-github = { path = "../../crates/github" }
+
+# Async runtime. The service runs on one current-thread runtime driving a
+# LocalSet; tokio::net is the only OS I/O integration used directly.
+tokio = { version = "1", features = ["rt", "net", "signal", "sync", "time", "macros"] }
+
+# HTTP server for GET /health and POST /webhook. HTTP only; TLS is terminated
+# by a reverse proxy or Tunnel in front of the loopback listener.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+
+# HTTPS client. rustls with webpki roots, no system TLS libraries or OpenSSL.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+
+# Streaming body frames for the bounded webhook reader (header-first parity).
+http-body-util = "0.1"
+
+# SQLite compiled from source, so the static musl binary needs no system libs.
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+# Pure-Rust RS256 for GitHub App JWTs. No OpenSSL or cryptography service.
+rsa = { version = "0.9", features = ["sha2"] }
+
+# Serialization and CLI.
+serde = { workspace = true }
+serde_json = "1"
+toml = { workspace = true }
+sha2 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+url = "2"
+
+[features]
+# Compiles the in-process fake transport used by this crate's tests. It is
+# enabled only through the self dev-dependency below, so no released binary
+# can select it and there is no runtime switch.
+test-transport = []
+
+[dev-dependencies]
+tempfile = "3"
+# Enable `test-transport` for this crate's own test targets only.
+mergespan-runtime-native = { path = ".", features = ["test-transport"] }
+# Synthetic test keys are generated at test time; no key material is committed.
+rand = "0.8"
+tower = { version = "0.5", features = ["util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"

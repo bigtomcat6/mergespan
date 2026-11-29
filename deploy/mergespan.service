@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: 0BSD
+#
+# MergeSpan native service unit.
+#
+# Install:
+#   install -m 0644 deploy/mergespan.service /etc/systemd/system/mergespan.service
+#   install -m 0644 deploy/mergespan.toml /etc/mergespan/mergespan.toml
+#   install -m 0755 target/x86_64-unknown-linux-musl/release/mergespan /usr/local/bin/mergespan
+#
+# Credentials are loaded by systemd into $CREDENTIALS_DIRECTORY; the binary
+# reads only the two files below and never expects credential values in the
+# environment or command line.
+
+[Unit]
+Description=MergeSpan native GitHub merge queue
+Documentation=https://github.com/bigtomcat6/mergespan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=mergespan
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+UMask=0077
+# Only the queue database (and its WAL) under StateDirectory is writable.
+ReadWritePaths=/var/lib/mergespan
+LoadCredential=github-app-private-key:/etc/mergespan/github-app-private-key.pem
+LoadCredential=github-webhook-secret:/etc/mergespan/github-webhook-secret
+ExecStart=/usr/local/bin/mergespan --config /etc/mergespan/mergespan.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

@@ -57,7 +57,7 @@ jobs:
     # runner, which matters once self-hosted hosts are in use.
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
     steps:
@@ -121,11 +121,86 @@ jobs:
         shell: bash
         run: cargo test --locked --workspace
 
-      - name: Check workspace for wasm32-unknown-unknown
+      - name: Check portable workspace packages for wasm32-unknown-unknown
         shell: bash
         run: |
           set -euo pipefail
-          cargo check --locked --workspace --target wasm32-unknown-unknown
+          # The native runtime is Linux-only (tokio + rusqlite + rustls) and
+          # cannot target wasm. Check every package that the Worker and shared
+          # engine are allowed to depend on, explicitly excluding the native
+          # runtime instead of weakening workspace validation.
+          cargo check --locked \
+            -p mergespan-core \
+            -p mergespan-engine \
+            -p mergespan-github \
+            -p mergespan-runtime-cloudflare \
+            --target wasm32-unknown-unknown
+
+      - name: Install zigbuild for static linux-musl targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The PyPI wheels pin a compatible Zig, so the runner needs no
+          # distro musl cross toolchain and both architectures link with the
+          # same compiler. `ziglang` ships the `zig` executable inside the
+          # Python package directory, not in ~/.local/bin, so add that
+          # directory to PATH or cargo-zigbuild reports "Failed to find zig".
+          python3 -m pip install --user --disable-pip-version-check \
+            "cargo-zigbuild==0.24.1" "ziglang==0.15.2"
+          ZIG_DIR="$(python3 -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')"
+          test -x "$ZIG_DIR/zig"
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
+          cargo-zigbuild --version
+
+      - name: Build static linux-musl binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          cargo zigbuild --locked --release -p mergespan-runtime-native \
+            --target x86_64-unknown-linux-musl
+          cargo zigbuild --locked --release -p mergespan-runtime-native \
+            --target aarch64-unknown-linux-musl
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/mergespan dist/mergespan-linux-amd64
+          cp target/aarch64-unknown-linux-musl/release/mergespan dist/mergespan-linux-arm64
+          for binary in dist/mergespan-linux-amd64 dist/mergespan-linux-arm64; do
+            file "$binary"
+            if file "$binary" | grep -q 'dynamically linked'; then
+              echo "::error title=Native runtime is not static::$binary is dynamically linked."
+              exit 1
+            fi
+            if readelf -l "$binary" | grep -q 'Requesting program interpreter'; then
+              echo "::error title=Native runtime has an interpreter::$binary contains PT_INTERP."
+              exit 1
+            fi
+            if readelf -d "$binary" | grep -q 'NEEDED'; then
+              echo "::error title=Native runtime has shared dependencies::$binary contains DT_NEEDED."
+              exit 1
+            fi
+          done
+
+      - name: Build distroless native image from the prebuilt binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The Dockerfile compiles nothing: it copies the exact musl binary
+          # produced above. No image is pushed.
+          docker build -f deploy/Dockerfile \
+            --build-arg BINARY=mergespan-linux-amd64 \
+            -t mergespan-native:ci dist
+          docker run --rm mergespan-native:ci --version
+          user="$(docker image inspect mergespan-native:ci --format '{{.Config.User}}')"
+          case "$user" in
+            nonroot | nonroot:nonroot) ;;
+            *)
+              echo "::error title=Native image is not nonroot::Config.User is '$user'."
+              exit 1
+              ;;
+          esac
 
       - name: Install worker-build 0.9.0 (--locked)
         shell: bash

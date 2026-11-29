@@ -137,6 +137,64 @@ Toolchain:
 - `wasm-bindgen` / `wasm-opt`: follow the versions required by worker-build 0.9.0; pending T2's build-chain result.
 - `GITHUB_APP_ID` is a non-secret identifier: set it as a plain `[vars]` entry in `runtimes/cloudflare/wrangler.toml`.
 
+## 4b. Native deployment (systemd / Docker)
+
+The same engine also runs as one native Linux process outside Cloudflare:
+one locked data directory may hold any number of repositories, each with its
+own SQLite WAL database under `repos/repo-<numeric id>.sqlite3`, and a static
+musl binary for `x86_64` or `aarch64`. Deliveries are routed by the signed
+numeric repository ID; each queue re-arms independently and an outbound await
+in one repository does not block ingress or work for another. It exposes only
+`GET /health` and `POST /webhook`; it is HTTP-only, so put a TLS proxy or
+Cloudflare Tunnel in front of `127.0.0.1:8080` and never expose the listener
+directly.
+
+Build the static binary (CI builds and verifies both targets):
+
+```sh
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+cargo zigbuild --locked --release -p mergespan-runtime-native \
+  --target x86_64-unknown-linux-musl
+```
+
+Run it on a host:
+
+```sh
+install -m 0755 target/x86_64-unknown-linux-musl/release/mergespan /usr/local/bin/mergespan
+install -D -m 0644 deploy/mergespan.toml /etc/mergespan/mergespan.toml
+install -m 0644 deploy/mergespan.service /etc/systemd/system/mergespan.service
+# Put the PEM and webhook secret in the two LoadCredential= files, then:
+systemctl daemon-reload && systemctl enable --now mergespan
+curl -fsS http://127.0.0.1:8080/health
+```
+
+Credential values are read only from files: either the `--app-private-key-file`
+/ `--webhook-secret-file` flags or, by default, `github-app-private-key` and
+`github-webhook-secret` inside `$CREDENTIALS_DIRECTORY` (systemd
+`LoadCredential=`). They are never accepted in the environment, config file,
+command line, or stdout. Diagnostics are one-line redacted JSON.
+
+`deploy/` contains the copyable (`0BSD`) systemd unit, config example, a
+distroless/static `nonroot` Dockerfile that copies the **same prebuilt**
+binary, and `perf-smoke.sh` for a separate Linux performance host
+(idle RSS, `health`/webhook latency and SIGTERM drain; no publishing). See
+[deploy/README.md](deploy/README.md) for the full procedure.
+
+One deliberate difference from the Worker: when `repository_owner`/`name` are
+configured and a correctly signed delivery arrives for a different repository,
+the response is `403` instead of the Worker's `502`-for-a-DO-rejection, so
+GitHub does not retry a routing mismatch this process is configured to refuse.
+Without that optional binding, any repository the App delivers is served by its
+own queue.
+
+Operational behavior matches the Worker where it matters: raw
+`X-Hub-Signature-256` verification with a 1 MiB body cap, `202` only after the
+delivery and signal are committed in one SQLite transaction, deduplication by
+`X-GitHub-Delivery`, read-first recovery for an interrupted squash, and an
+advisory data-directory lock that makes a second live instance fail fast.
+`SIGTERM` stops accepting, drains bounded, and leaves a recoverable checkpoint;
+`Restart=on-failure` re-arms persisted outbox work.
+
 ## 5. Secrets
 
 Two values are secrets: `GITHUB_APP_PRIVATE_KEY` and `GITHUB_WEBHOOK_SECRET`. `GITHUB_APP_ID` is not a secret.
@@ -186,10 +244,24 @@ rustup target add wasm32-unknown-unknown
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-cargo check --locked --workspace --target wasm32-unknown-unknown
+cargo check --locked \
+  -p mergespan-core \
+  -p mergespan-engine \
+  -p mergespan-github \
+  -p mergespan-runtime-cloudflare \
+  --target wasm32-unknown-unknown
 cargo install worker-build --version 0.9.0 --locked
 cd runtimes/cloudflare && worker-build --release
 ```
+
+The native runtime deliberately has no wasm target; the wasm check selects the
+portable packages explicitly so the Worker validation is not weakened.
+
+Native static validation additionally runs in CI:
+`cargo zigbuild --release -p mergespan-runtime-native` for
+`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, then rejects any
+binary with `PT_INTERP` or `DT_NEEDED`, and finally builds the distroless
+image from the prebuilt amd64 binary.
 
 CI runs one job named `ci` on `pull_request` to `main` (same-repository branches only), with `contents: read`; `runs-on` comes from `vars.CI_RUNS_ON` (default `ubuntu-24.04`). It runs the same steps, records the compressed Worker size in the job summary, and fails above the 1 MB budget — a target, not a measurement. Self-hosted hosts must preinstall the pinned toolchain (U5).
 

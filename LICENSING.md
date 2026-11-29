@@ -21,9 +21,10 @@ configuration examples and agent skills, are released under a permissive
 license so that copying them carries no copyleft obligation. Each such path is
 added to this table in the same change that adds the files.
 
-| Path | License |
-| --- | --- |
-| `examples/mergespan.toml` | `0BSD` |
+| Path | License | Reason |
+| --- | --- | --- |
+| `examples/mergespan.toml` | `0BSD` | Target-repository configuration example meant to be copied into another repository. |
+| `deploy/**` | `0BSD` | systemd unit, native config example, distroless Dockerfile and deployment README meant to be copied onto an operator's host. |
 
 ## Contributions
 
