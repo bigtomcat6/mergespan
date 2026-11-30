@@ -5,8 +5,8 @@
 // Contract: `GET /health` and `POST /webhook` only. A verified GitHub webhook
 // becomes the same versionless `HintEnvelope` the Rust ingress builds, and is
 // forwarded to the existing repository Durable Object through the cross-script
-// `REPOSITORY` binding. The Rust ingress in `runtimes/cloudflare` and its
-// `ingress-only` feature remain unchanged.
+// `REPOSITORY` binding. The default Worker in `runtimes/cloudflare` keeps its
+// own Rust `/webhook` handler as the rollback target.
 //
 // This module never logs headers, bodies, keys, signatures, or delivery IDs.
 // It never forwards the raw payload or an arbitrary request header.

@@ -1,10 +1,7 @@
-# MergeSpan ingress-only Worker (optional, reversible)
+# MergeSpan ingress-only Worker (optional split in front of `mergespan`)
 #
-# This is an OPTIONAL second Worker, not a reroute of the existing one. Its
-# Wrangler entry is the zero-npm JavaScript ES module in `src/index.mjs`; it
-# needs no build step and no npm dependencies. The previous Rust
-# `--features ingress-only` artifact remains available in
-# `runtimes/cloudflare` (see `build.sh`), unchanged.
+# Its Wrangler entry is the zero-npm JavaScript ES module in `src/index.mjs`;
+# it needs no build step and no npm dependencies.
 #
 # The `REPOSITORY` binding is a cross-script Durable Object binding to the
 # class the existing `mergespan` Worker already owns. Deploy that Worker first.
@@ -12,15 +9,15 @@
 # It adds no public route, custom domain, or auth bypass; it exposes only
 # `GET /health` and `POST /webhook`.
 #
-# Trial/private Free deployment: do not repoint the GitHub App webhook here.
-# The existing Worker remains the App target until an approved rollout. The
-# optional `workers.dev` URL is unlisted; do not add a route or domain.
+# The App's webhook URL is this Worker's `workers.dev` `/webhook`; the existing
+# Worker's `/webhook` stays as the rollback target. Do not add a route or
+# custom domain.
 name = "mergespan-ingress"
 main = "src/index.mjs"
 compatibility_date = "2026-11-28"
 workers_dev = true
 
-# No [observability] block here: this trial needs no stored logs. The
+# No [observability] block here: the ingress needs no stored logs. The
 # installation_token marker is emitted by the existing mergespan Durable
 # Object and is readable with the existing Free-plan `wrangler tail`.
 

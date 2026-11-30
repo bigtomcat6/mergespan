@@ -5,9 +5,6 @@
 //! and routes `/auth/*` and `/api/v1/*` to the engine dashboard. Only an
 //! authenticated, permission-checked API request is relayed to a repository
 //! Durable Object through a signed internal request. Every body is bounded.
-//!
-//! The ingress-only build uses `worker_ingress.rs` instead; there the public
-//! surface remains health + webhook only.
 
 use crate::config::{HEALTH_PATH, WEBHOOK_PATH};
 use crate::dashboard::{handle_request, handle_static};

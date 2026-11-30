@@ -1,8 +1,9 @@
-//! JSON responses shared by the default Worker and the ingress-only Worker.
+//! JSON responses for the default Worker's public routes.
 //!
-//! Both entrypoints must keep identical route semantics, including the
-//! `cache-control` and `x-content-type-options` headers and the exact bodies
-//! for `/health` and an unknown path.
+//! The JS split ingress (`runtimes/cloudflare-ingress`) must keep the same
+//! route semantics, including the `cache-control` and
+//! `x-content-type-options` headers and the exact bodies for `/health` and an
+//! unknown path.
 
 use serde_json::json;
 use worker::{Response, Result};

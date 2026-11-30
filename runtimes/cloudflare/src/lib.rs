@@ -22,22 +22,16 @@
 //! API requests reach a repository DO, through a signed internal request. The
 //! ordinary webhook and `/health` routes are unchanged.
 //!
-//! With the `ingress-only` feature the artifact is the optional split ingress
-//! Worker: the Durable Object class, SQLite store, GitHub orchestration, and
-//! RSA signing are compiled out. The public routes, body cap, status mapping,
-//! and signed `/internal/notify` contract are unchanged.
+//! The optional split ingress Worker is the zero-npm JavaScript module in
+//! `runtimes/cloudflare-ingress`; it is not built from this crate.
 pub mod config;
-#[cfg(not(feature = "ingress-only"))]
 pub mod crypto;
-#[cfg(not(feature = "ingress-only"))]
 pub mod dashboard;
-#[cfg(not(feature = "ingress-only"))]
 pub mod http;
 pub mod routes;
-#[cfg(all(not(feature = "ingress-only"), any(test, target_arch = "wasm32")))]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod token_marker;
 pub use mergespan_engine::{coordinator, hint, internal};
-#[cfg(not(feature = "ingress-only"))]
 pub use mergespan_engine::{queue_api, store};
 pub mod ingress;
 #[cfg(target_arch = "wasm32")]

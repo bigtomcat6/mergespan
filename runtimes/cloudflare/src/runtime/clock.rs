@@ -1,10 +1,9 @@
-//! Millisecond clock shared by both Worker entrypoints and the Durable Object.
+//! Millisecond clock shared by the Worker entrypoint and the Durable Object.
 //!
 //! The Workers runtime has no platform clock, so `Date.now()` is the only
 //! source. It is range-checked exactly as the alarm scheduler requires, and
 //! installed into the engine's thread-local platform clock for the durable
-//! queue. `now` reads that same source directly, so it also works in the
-//! ingress-only artifact, which does not install the log sink.
+//! queue. `now` reads that same source directly.
 
 use mergespan_engine::platform::{self, Clock};
 use worker::{Error, Result};

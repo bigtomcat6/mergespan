@@ -1,9 +1,9 @@
 # MergeSpan ingress-only Worker
 
-This directory is the host configuration for an **optional** second Worker.
-It is a reversible code trial, not a deployment or a reroute. The existing
-`runtimes/cloudflare` Worker remains the default, unchanged, and keeps serving
-the App's `/webhook`.
+This directory is the host configuration for an **optional** second Worker
+that receives GitHub webhooks in front of the default `runtimes/cloudflare`
+Worker. The sandbox App's webhook URL points here. The default Worker keeps
+its own `/webhook` as the fallback.
 
 ## What it is
 
@@ -17,10 +17,9 @@ the App's `/webhook`.
   orchestration, RSA signing, or dashboard route. It uses only the Workers
   runtime globals (`crypto.subtle`, `TextEncoder`, `Request`, `Response`,
   `Headers`); there is no npm install, lockfile, or build command.
-- The Rust `--features ingress-only` artifact in `runtimes/cloudflare` is still
-  present and untouched. `build.sh` builds that previous variant into
-  `build/`; point `main` back at `build/worker/shim.mjs` and restore a
-  `[build]` block to use it again.
+- It replaced an earlier Rust/Wasm ingress build, which exceeded 10 ms CPU on
+  fresh isolates. That build has been removed; the Rust webhook handler now
+  exists only inside the default Worker.
 - The ingress Worker needs only `GITHUB_WEBHOOK_SECRET` (same value as the
   existing Worker). It must not receive the App private key or
   `SESSION_SECRET`.
@@ -105,7 +104,7 @@ existing namespace. There is deliberately no `[[migrations]]` here: this
 script defines no class and creates no storage, and the Durable Object
 re-verifies the internal HMAC and owns delivery deduplication.
 
-## Build and deploy (private Free trial)
+## Build and deploy
 
 Prerequisites: the existing Worker is deployed on the same account, and
 Wrangler 4.169.0 (or the installed pinned CLI) is available.
@@ -118,20 +117,17 @@ curl -fsS "https://<ingress-host>/health"
 ```
 
 There is no build step for the JS entry. No custom domain, route, or migration
-is created. The generated `workers.dev` URL is unlisted; do not add it to the
-App or a public route.
+is created. The App's webhook URL is `https://<ingress-host>/webhook` on the
+generated `workers.dev` host; do not add a route or custom domain.
 
-Rollback: delete this Worker, or set `main` back to the previous Rust artifact,
-and leave the existing Worker and App webhook unchanged. No DO data or
-migration is involved.
+Rollback: point the App's webhook URL back at the default Worker's `/webhook`,
+then this Worker can be deleted. No DO data or migration is involved.
 
-## Trial status
+## Status
 
-- **Not deployed by this change.** The GitHub App webhook still points at the
-  existing Worker. Switching it is a separate, approved rollout step.
-- No local wall-clock comparison of this JS split against an older artifact is
-  evidence of a per-request CPU improvement; there is **no** live Free-plan CPU
-  claim yet.
+- Deployed for the sandbox App. Live Free-plan CPU (J2, 225 deliveries, all
+  202, no 1102): per-event p95 3–4 ms, max 6 ms, including the first request
+  after deployment.
 - The Durable Object alarm transport emits one non-secret structured marker
   only when the App-JWT installation-token response passes the GitHub client's
   acceptance checks:
@@ -169,11 +165,3 @@ Both tests read the same vectors in
 same decode, `with_verified_label`, and `Signal::from_hint` filter that
 `handle_webhook` calls — plus `InternalSigner`; the Node test exercises the
 actual JS handler and captured Durable Object call.
-
-The previous Rust artifact remains checked by the existing wasm and workspace
-tests:
-
-```sh
-cargo check --locked -p mergespan-runtime-cloudflare --features ingress-only --target wasm32-unknown-unknown
-cargo test --locked --workspace
-```

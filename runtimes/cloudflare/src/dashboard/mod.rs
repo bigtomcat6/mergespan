@@ -18,15 +18,8 @@
 //! * [`classify`] and [`protocol`] — pure, host-testable validation and the
 //!   versioned Worker -> DO wire contract.
 //!
-//! This module is registered only in the default single-Worker build:
-//!
-//! ```ignore
-//! #[cfg(not(feature = "ingress-only"))]
-//! pub mod dashboard;
-//! ```
-//!
-//! The ingress-only artifact keeps its existing `/health` + `/webhook` surface
-//! and does not compile dashboard, crypto or GitHub orchestration code.
+//! The optional split ingress Worker (`runtimes/cloudflare-ingress`, JS) has
+//! no dashboard route and never receives `SESSION_SECRET`.
 
 pub mod classify;
 #[cfg(test)]
