@@ -346,8 +346,8 @@ export async function verifyWebhookSignature(secret, body, signatureHeader) {
 
 /**
  * Parse a verified delivery and build the same versionless hint the Rust
- * `HintEnvelope::from_webhook` builds. `with_verified_label` is intentionally
- * not used: the existing backend rejects that newer `kind`.
+ * `HintEnvelope::from_webhook` builds, then apply the same best-effort
+ * top-level `label.name` enrichment as `HintEnvelope::with_verified_label`.
  */
 export function parseWebhook(event, delivery, bodyBytes) {
   validateDeliveryId(delivery);
@@ -1108,7 +1108,7 @@ function parsePullRequest(delivery, root) {
   const attributedSender =
     action === "labeled" || action === "unlabeled" ? senderLogin : null;
 
-  return {
+  const hint = {
     delivery_id: delivery,
     event: "pull_request",
     action,
@@ -1132,6 +1132,56 @@ function parsePullRequest(delivery, root) {
       ...(attributedSender !== null ? { sender_login: attributedSender } : {}),
     },
   };
+
+  if (action === "labeled" || action === "unlabeled") {
+    const changedLabel = verifiedLabelName(root);
+    // `with_verified_label` is best effort: a missing, null, duplicated, or
+    // wrong-shaped top-level label keeps the ordinary PullRequest hint. It
+    // tests emptiness with Rust `str::trim` but stores the exact field.
+    if (changedLabel !== undefined && rustTrim(changedLabel).length !== 0) {
+      hint.data = {
+        kind: "pull_request_label",
+        number,
+        head_sha: head.sha,
+        changed_label: changedLabel,
+        ...(attributedSender !== null
+          ? { sender_login: attributedSender }
+          : {}),
+      };
+    }
+  }
+  return hint;
+}
+
+/**
+ * Best-effort top-level `label.name` extraction matching the private
+ * `{ label: { name: String } }` struct in `with_verified_label`: duplicate
+ * fields or a wrong type make serde fail and leave the hint unchanged.
+ * Serde's derived struct also accepts the one-field sequence form
+ * (`"label": ["queue"]`), but only with exactly one string element; an empty,
+ * extra, or non-string element fails. Unknown fields and duplicate unknown
+ * keys are ignored.
+ */
+function verifiedLabelName(root) {
+  const labelEntries = root.entries.filter(([key]) => key === "label");
+  if (labelEntries.length !== 1) {
+    return undefined;
+  }
+  const label = labelEntries[0][1];
+  if (label.type === "array") {
+    if (label.items.length !== 1 || label.items[0].type !== "string") {
+      return undefined;
+    }
+    return label.items[0].value;
+  }
+  if (label.type !== "object") {
+    return undefined;
+  }
+  const nameEntries = label.entries.filter(([key]) => key === "name");
+  if (nameEntries.length !== 1 || nameEntries[0][1].type !== "string") {
+    return undefined;
+  }
+  return nameEntries[0][1].value;
 }
 
 function parsePrRef(node) {

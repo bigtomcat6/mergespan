@@ -14,12 +14,18 @@
       "delivery": "delivery-pr-1",
       "signature": "valid",
       "fixture": "pull_request_labeled.json",
+      "replace": [
+        [
+          "\"action\": \"labeled\",",
+          "\"action\": \"labeled\",\n  \"label\": { \"name\": \"urgent\" },"
+        ]
+      ],
       "expected": {
         "status": 202,
         "body": "",
-        "hint_json": "{\"delivery_id\":\"delivery-pr-1\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request\",\"number\":42,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"head_ref\":\"feature/agent-work\",\"base_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_ref\":\"main\",\"head_repo_id\":123,\"base_repo_id\":123,\"labels\":[\"queue\"],\"sender_login\":\"alice\"}}",
+        "hint_json": "{\"delivery_id\":\"delivery-pr-1\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request_label\",\"number\":42,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"changed_label\":\"urgent\",\"sender_login\":\"alice\"}}",
         "forward": true,
-        "internal_signature": "c04e7952c2fd898444e312a203f4b515ac78aec6a99f6604cf54ee902a331a26",
+        "internal_signature": "dc579d6107b208bd6944b1fba8fe02457d40b1fe0c5c508af9b537387aaea100",
         "object_name": "123"
       }
     },
@@ -31,16 +37,184 @@
       "fixture": "pull_request_labeled.json",
       "replace": [
         [
-          "\"action\": \"labeled\"",
-          "\"action\": \"unlabeled\""
+          "\"action\": \"labeled\",",
+          "\"action\": \"unlabeled\",\n  \"label\": { \"name\": \"urgent\" },"
         ]
       ],
       "expected": {
         "status": 202,
         "body": "",
-        "hint_json": "{\"delivery_id\":\"delivery-pr-unlabeled\",\"event\":\"pull_request\",\"action\":\"unlabeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request\",\"number\":42,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"head_ref\":\"feature/agent-work\",\"base_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_ref\":\"main\",\"head_repo_id\":123,\"base_repo_id\":123,\"labels\":[\"queue\"],\"sender_login\":\"alice\"}}",
+        "hint_json": "{\"delivery_id\":\"delivery-pr-unlabeled\",\"event\":\"pull_request\",\"action\":\"unlabeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request_label\",\"number\":42,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"changed_label\":\"urgent\",\"sender_login\":\"alice\"}}",
         "forward": true,
-        "internal_signature": "e600cf3483f1d32dba7074e6ef111f5869b56e751a0f5d40f409200c45f1b7e7",
+        "internal_signature": "392b9f90349c17bdfe0af3b3f0e36ecc6bd1ce9aca9a1afc7da2fbf21bdd07f8",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "pull_request_labeled_whitespace_only_falls_back",
+      "event": "pull_request",
+      "delivery": "delivery-pr-blank-label",
+      "signature": "valid",
+      "fixture": "pull_request_labeled.json",
+      "replace": [
+        [
+          "\"action\": \"labeled\",",
+          "\"action\": \"labeled\",\n  \"label\": { \"name\": \"\\u0085\\u3000\\t\" },"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-pr-blank-label\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request\",\"number\":42,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"head_ref\":\"feature/agent-work\",\"base_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_ref\":\"main\",\"head_repo_id\":123,\"base_repo_id\":123,\"labels\":[\"queue\"],\"sender_login\":\"alice\"}}",
+        "forward": true,
+        "internal_signature": "ab87f809c4d26f722367bcacc9c5cdbcd9d516b29eaa0a156fabe9cb38c68e52",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "pull_request_labeled_preserves_exact_label_field",
+      "event": "pull_request",
+      "delivery": "delivery-pr-exact-label",
+      "signature": "valid",
+      "fixture": "pull_request_labeled.json",
+      "replace": [
+        [
+          "\"action\": \"labeled\",",
+          "\"action\": \"labeled\",\n  \"label\": { \"name\": \"  queue label  \" },"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-pr-exact-label\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request_label\",\"number\":42,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"changed_label\":\"  queue label  \",\"sender_login\":\"alice\"}}",
+        "forward": true,
+        "internal_signature": "52582ead4d90b220bd3c8bbc62b53691c7d20a2c1f93107761a090b24518f58b",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "pull_request_labeled_sequence_label",
+      "event": "pull_request",
+      "delivery": "delivery-pr-seq-label",
+      "signature": "valid",
+      "fixture": "pull_request_labeled.json",
+      "replace": [
+        [
+          "\"action\": \"labeled\",",
+          "\"action\": \"labeled\",\n  \"label\": [\"queue\"],"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-pr-seq-label\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request_label\",\"number\":42,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"changed_label\":\"queue\",\"sender_login\":\"alice\"}}",
+        "forward": true,
+        "internal_signature": "decbe9194711c2676ef34d226b91781eddb3fbcee6310698988b243908926ff6",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "pull_request_labeled_sequence_empty_falls_back",
+      "event": "pull_request",
+      "delivery": "delivery-pr-seq-empty",
+      "signature": "valid",
+      "fixture": "pull_request_labeled.json",
+      "replace": [
+        [
+          "\"action\": \"labeled\",",
+          "\"action\": \"labeled\",\n  \"label\": [],"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-pr-seq-empty\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request\",\"number\":42,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"head_ref\":\"feature/agent-work\",\"base_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_ref\":\"main\",\"head_repo_id\":123,\"base_repo_id\":123,\"labels\":[\"queue\"],\"sender_login\":\"alice\"}}",
+        "forward": true,
+        "internal_signature": "6e9f1188df6bc3ec55e4b809d86ab33d17f2eed786900d1d0b7a15c9f03a0a8d",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "pull_request_labeled_sequence_extra_falls_back",
+      "event": "pull_request",
+      "delivery": "delivery-pr-seq-extra",
+      "signature": "valid",
+      "fixture": "pull_request_labeled.json",
+      "replace": [
+        [
+          "\"action\": \"labeled\",",
+          "\"action\": \"labeled\",\n  \"label\": [\"queue\", \"extra\"],"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-pr-seq-extra\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request\",\"number\":42,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"head_ref\":\"feature/agent-work\",\"base_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_ref\":\"main\",\"head_repo_id\":123,\"base_repo_id\":123,\"labels\":[\"queue\"],\"sender_login\":\"alice\"}}",
+        "forward": true,
+        "internal_signature": "59b94b3af57cdd46daf6b9ad8e297847b24ed3aea93cbfd42a864e0e42629c83",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "pull_request_labeled_sequence_nonstring_falls_back",
+      "event": "pull_request",
+      "delivery": "delivery-pr-seq-nonstring",
+      "signature": "valid",
+      "fixture": "pull_request_labeled.json",
+      "replace": [
+        [
+          "\"action\": \"labeled\",",
+          "\"action\": \"labeled\",\n  \"label\": [7],"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-pr-seq-nonstring\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request\",\"number\":42,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"head_ref\":\"feature/agent-work\",\"base_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_ref\":\"main\",\"head_repo_id\":123,\"base_repo_id\":123,\"labels\":[\"queue\"],\"sender_login\":\"alice\"}}",
+        "forward": true,
+        "internal_signature": "74b3c2be95aaad87eeb7c8077565d9eca83b601484e5f81ce7e98e19044ce6a9",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "pull_request_labeled_bad_name_type_falls_back",
+      "event": "pull_request",
+      "delivery": "delivery-pr-bad-label-type",
+      "signature": "valid",
+      "fixture": "pull_request_labeled.json",
+      "replace": [
+        [
+          "\"action\": \"labeled\",",
+          "\"action\": \"labeled\",\n  \"label\": { \"name\": 7 },"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-pr-bad-label-type\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request\",\"number\":42,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"head_ref\":\"feature/agent-work\",\"base_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_ref\":\"main\",\"head_repo_id\":123,\"base_repo_id\":123,\"labels\":[\"queue\"],\"sender_login\":\"alice\"}}",
+        "forward": true,
+        "internal_signature": "285cd83e94ab86871e11c80544a3cb496a21e2895a3153abf81791819d1da289",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "pull_request_labeled_duplicate_label_falls_back",
+      "event": "pull_request",
+      "delivery": "delivery-pr-duplicate-label",
+      "signature": "valid",
+      "fixture": "pull_request_labeled.json",
+      "replace": [
+        [
+          "\"action\": \"labeled\",",
+          "\"action\": \"labeled\",\n  \"label\": { \"name\": \"urgent\" },\n  \"label\": { \"name\": \"docs\" },"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-pr-duplicate-label\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request\",\"number\":42,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"head_ref\":\"feature/agent-work\",\"base_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_ref\":\"main\",\"head_repo_id\":123,\"base_repo_id\":123,\"labels\":[\"queue\"],\"sender_login\":\"alice\"}}",
+        "forward": true,
+        "internal_signature": "929539c68864fb7f637583d7beb64dd3740b3316f9d85782152f143c23fae5bc",
         "object_name": "123"
       }
     },

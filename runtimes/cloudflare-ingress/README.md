@@ -51,10 +51,16 @@ the App's `/webhook`.
   requires `Number.isSafeInteger` for every modeled `u64` before it reaches
   routing or the hint wire. A signed payload with a value above
   `2^53 - 1` is a 400 here even though the Rust ingress would accept it.
-- The hint shape is the old backend-compatible `HintEnvelope::from_webhook`
-  output. `with_verified_label` is not used, so `kind: "pull_request_label"` is
-  never emitted (old backend `1cb8b8ea` rejects it). `sender_login` is preserved
-  for `labeled`/`unlabeled` pull requests, exactly as Rust does.
+- The hint shape matches the production Rust ingress exactly:
+  `HintEnvelope::from_webhook` output followed by `with_verified_label` over
+  the same verified bytes. A signed `pull_request` delivery with action
+  `labeled` or `unlabeled` and a top-level `label.name` (or Serde's one-field
+  sequence form `"label": ["queue"]`) that is nonempty after Rust `str::trim`
+  becomes `kind: "pull_request_label"` carrying `number`,
+  `head_sha`, the exact untrimmed `changed_label`, and the verified
+  `sender_login` when present. Missing, null, wrong-typed, duplicated, or
+  whitespace-only labels keep the ordinary `kind: "pull_request"` hint; the
+  trim check uses Rust's Unicode whitespace set, not JavaScript `trim`.
 - The internal call is byte-for-byte the Rust contract: HMAC key
   `SHA-256("mergespan/internal/key/v1\0" || secret)`, canonical string
   `mergespan/internal/v1\n<milliseconds>\nPOST\n/internal/notify\n<hex sha256(body)>`,
@@ -137,9 +143,11 @@ cargo test --locked -p mergespan-runtime-cloudflare --test ingress_vectors
 
 Both tests read the same vectors in
 `runtimes/cloudflare-ingress/test/vectors/webhook.json` and the existing
-`crates/github/tests/fixtures`. The Rust test reuses the production
-`verify_and_parse_webhook`, `HintEnvelope`, `Signal`, and `InternalSigner`; the
-Node test exercises the actual JS handler and captured Durable Object call.
+`crates/github/tests/fixtures`. The Rust test calls the production
+`ingress::verified_hint` helper in `runtimes/cloudflare/src/ingress.rs` — the
+same decode, `with_verified_label`, and `Signal::from_hint` filter that
+`handle_webhook` calls — plus `InternalSigner`; the Node test exercises the
+actual JS handler and captured Durable Object call.
 
 The previous Rust artifact remains checked by the existing wasm and workspace
 tests:

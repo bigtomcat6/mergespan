@@ -2,20 +2,19 @@
 //
 // Portable Rust side of the shared ingress webhook vectors. The Node entry
 // reads the same file and the same existing `crates/github/tests/fixtures`.
-// This test reuses the production parser, hint builder, signal classifier, and
-// internal signer. Only the HTTP status/body mapping is mirrored from
-// `runtimes/cloudflare/src/ingress.rs`, because the wasm entrypoint cannot be
-// linked natively.
+// This test calls the production `verified_hint` helper from
+// `runtimes/cloudflare/src/ingress.rs`: the same HMAC decode, typed parse,
+// `with_verified_label` enrichment, and `Signal::from_hint` filter that
+// `handle_webhook` calls. Only HTTP header/status/body mapping and the DO
+// failure simulation stay local, because the wasm entrypoint cannot be linked
+// natively.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use mergespan_engine::hint::HintEnvelope;
 use mergespan_engine::internal::InternalSigner;
-use mergespan_github::error::WebhookError;
-use mergespan_github::webhook::{
-    verify_and_parse_webhook, verify_webhook_signature, webhook_signature_256, WebhookEvent,
-};
+use mergespan_github::webhook::webhook_signature_256;
+use mergespan_runtime_cloudflare::ingress::{verified_hint, Unrouted};
 use serde::Deserialize;
 
 const MAX_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
@@ -189,48 +188,43 @@ fn outcome(case: &Case, vectors: &Vectors) -> Outcome {
     if body.len() > MAX_WEBHOOK_BODY_BYTES {
         return failure(413, "payload too large");
     }
-    if verify_webhook_signature(secret.as_bytes(), &body, &signature).is_err() {
-        return failure(401, "invalid signature");
-    }
 
-    let webhook =
-        match verify_and_parse_webhook(secret.as_bytes(), event, delivery, &signature, &body) {
-            Ok(webhook) => webhook,
-            Err(WebhookError::UnsupportedEvent(_)) => return empty(202),
-            Err(WebhookError::InvalidDeliveryId)
-            | Err(WebhookError::InvalidPayload(_))
-            | Err(WebhookError::MissingField(_))
-            | Err(WebhookError::InvalidField(_)) => return failure(400, "invalid webhook"),
-            Err(WebhookError::EmptySecret)
-            | Err(WebhookError::MissingSignature)
-            | Err(WebhookError::MalformedSignature)
-            | Err(WebhookError::InvalidSignature) => return failure(401, "invalid signature"),
-        };
-    if webhook.event == WebhookEvent::Ping {
-        return Outcome {
-            status: 200,
-            body: "pong".to_owned(),
-            hint_json: None,
-            forward: false,
-            internal_signature: None,
-            object_name: None,
-        };
-    }
-    let Some(hint) = HintEnvelope::from_webhook(webhook) else {
-        return failure(400, "invalid webhook");
+    let hint = match verified_hint(secret.as_bytes(), event, delivery, &signature, &body) {
+        Ok(hint) => hint,
+        Err(Unrouted::Ignore(hint)) => {
+            return Outcome {
+                status: 202,
+                body: String::new(),
+                hint_json: Some(serde_json::to_string(&hint).expect("serialize hint")),
+                forward: false,
+                internal_signature: None,
+                object_name: None,
+            };
+        }
+        Err(Unrouted::Unsupported) => {
+            return Outcome {
+                status: 202,
+                body: String::new(),
+                hint_json: None,
+                forward: false,
+                internal_signature: None,
+                object_name: None,
+            };
+        }
+        Err(Unrouted::Ping) => {
+            return Outcome {
+                status: 200,
+                body: "pong".to_owned(),
+                hint_json: None,
+                forward: false,
+                internal_signature: None,
+                object_name: None,
+            };
+        }
+        Err(Unrouted::InvalidSignature) => return failure(401, "invalid signature"),
+        Err(Unrouted::InvalidWebhook) => return failure(400, "invalid webhook"),
     };
     let hint_json = serde_json::to_string(&hint).expect("serialize hint");
-    let forward = mergespan_engine::coordinator::Signal::from_hint(&hint).is_some();
-    if !forward {
-        return Outcome {
-            status: 202,
-            body: String::new(),
-            hint_json: Some(hint_json),
-            forward: false,
-            internal_signature: None,
-            object_name: None,
-        };
-    }
 
     let object_name = hint.repository_id.to_string();
     let signer = InternalSigner::for_webhook_secret(secret).expect("valid webhook secret");
@@ -265,17 +259,6 @@ fn outcome(case: &Case, vectors: &Vectors) -> Outcome {
     }
 }
 
-fn empty(status: u16) -> Outcome {
-    Outcome {
-        status,
-        body: String::new(),
-        hint_json: None,
-        forward: false,
-        internal_signature: None,
-        object_name: None,
-    }
-}
-
 fn failure(status: u16, body: &str) -> Outcome {
     Outcome {
         status,
@@ -293,13 +276,6 @@ fn shared_webhook_vectors_match_rust_contract() {
     assert_eq!(vectors.contract, "mergespan-cloudflare-ingress-webhook-v1");
     for case in &vectors.cases {
         let actual = outcome(case, &vectors);
-        if let Some(hint_json) = &actual.hint_json {
-            assert!(
-                !hint_json.contains("\"kind\":\"pull_request_label\""),
-                "{}: old backend rejects PullRequestLabel",
-                case.name
-            );
-        }
         assert_eq!(actual.status, case.expected.status, "{} status", case.name);
         assert_eq!(actual.body, case.expected.body, "{} body", case.name);
         assert_eq!(

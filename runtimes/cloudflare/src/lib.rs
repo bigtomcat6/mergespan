@@ -39,7 +39,6 @@ mod token_marker;
 pub use mergespan_engine::{coordinator, hint, internal};
 #[cfg(not(feature = "ingress-only"))]
 pub use mergespan_engine::{queue_api, store};
-#[cfg(any(test, target_arch = "wasm32"))]
-mod ingress;
+pub mod ingress;
 #[cfg(target_arch = "wasm32")]
 pub mod runtime;

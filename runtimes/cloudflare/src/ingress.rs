@@ -26,14 +26,29 @@ use mergespan_github::webhook::{HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_
 use worker::{wasm_bindgen::JsValue, Env, Headers, Method, Request, RequestInit, Response, Result};
 
 #[derive(Debug, PartialEq, Eq)]
-enum Unrouted {
+pub enum Unrouted {
     Ping,
-    Ignore,
+    /// A signed event the ingress models but does not handle; no hint exists.
+    Unsupported,
+    /// A valid delivery with no routable signal. The fully enriched hint is
+    /// boxed so the error stays small, and portable tests can assert the
+    /// production wire shape even though the HTTP handler discards it with a
+    /// 202.
+    Ignore(Box<HintEnvelope>),
     InvalidSignature,
     InvalidWebhook,
 }
 
-fn verified_hint(
+/// Decode, enrich, and filter a verified webhook delivery using the exact
+/// production pipeline shared by the wasm ingress handler and portable tests.
+///
+/// This is the single source of truth for turning raw signed bytes into a
+/// routable `HintEnvelope`. It runs HMAC verification, parses the payload,
+/// applies `with_verified_label` over the same verified body, and rejects
+/// deliveries whose `Signal::from_hint` is `None`. Tests and the HTTP handler
+/// must call this helper rather than reassembling the steps manually, so any
+/// future change to the contract is reflected in both paths at once.
+pub fn verified_hint(
     secret: &[u8],
     event: &str,
     delivery_id: &str,
@@ -47,7 +62,7 @@ fn verified_hint(
                 | WebhookError::MissingSignature
                 | WebhookError::MalformedSignature
                 | WebhookError::InvalidSignature => Unrouted::InvalidSignature,
-                WebhookError::UnsupportedEvent(_) => Unrouted::Ignore,
+                WebhookError::UnsupportedEvent(_) => Unrouted::Unsupported,
                 _ => Unrouted::InvalidWebhook,
             }
         })?;
@@ -57,9 +72,10 @@ fn verified_hint(
     let hint = HintEnvelope::from_webhook(webhook)
         .ok_or(Unrouted::InvalidWebhook)?
         .with_verified_label(body);
-    // An unroutable delivery must not spend an extra DO subrequest.
+    // An unroutable delivery must not spend an extra DO subrequest. The
+    // enriched hint is retained in the error for portable vector assertions.
     if Signal::from_hint(&hint).is_none() {
-        return Err(Unrouted::Ignore);
+        return Err(Unrouted::Ignore(Box::new(hint)));
     }
     Ok(hint)
 }
@@ -98,7 +114,9 @@ pub async fn handle_webhook(req: &mut Request, env: &Env) -> Result<Response> {
         Err(Unrouted::InvalidSignature) => return Response::error("invalid signature", 401),
         Err(Unrouted::InvalidWebhook) => return Response::error("invalid webhook", 400),
         Err(Unrouted::Ping) => return Response::ok("pong"),
-        Err(Unrouted::Ignore) => return Ok(Response::empty()?.with_status(202)),
+        Err(Unrouted::Unsupported) | Err(Unrouted::Ignore(_)) => {
+            return Ok(Response::empty()?.with_status(202));
+        }
     };
 
     match notify_queue(env, &hint, &secret).await {
@@ -188,7 +206,7 @@ mod tests {
         let signature = webhook_signature_256(SECRET, ignored).unwrap();
         assert!(matches!(
             verified_hint(SECRET, "check_run", "d-2", &signature, ignored),
-            Err(Unrouted::Ignore)
+            Err(Unrouted::Ignore(_))
         ));
     }
 }

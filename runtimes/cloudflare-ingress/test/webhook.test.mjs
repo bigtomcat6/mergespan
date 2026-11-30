@@ -164,11 +164,6 @@ async function runCase(testCase) {
   if (expected.hint_json !== null) {
     const parsed = parseWebhook(testCase.event, testCase.delivery, body);
     assert.equal(parsed.kind, "hint", `${testCase.name}: hint kind`);
-    assert.notEqual(
-      parsed.hint.data.kind,
-      "pull_request_label",
-      `${testCase.name}: old backend rejects PullRequestLabel`,
-    );
     const hintJson = JSON.stringify(parsed.hint);
     assert.equal(hintJson, expected.hint_json, `${testCase.name}: hint wire`);
     assert.equal(
