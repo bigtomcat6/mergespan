@@ -81,6 +81,14 @@ pub struct PausedView {
     pub actual: Option<ExpectedActual>,
 }
 
+/// Independent manual hold shown alongside the safety pause.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualHoldView {
+    pub reason: String,
+    pub actor: String,
+    pub at_ms: u64,
+}
+
 /// Expected/actual parent and tree pair.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedActual {
@@ -138,8 +146,26 @@ pub struct StateView {
     pub last_reconcile_at_ms: Option<u64>,
     pub next_reconcile_at_ms: Option<u64>,
     pub paused: Option<PausedView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_pause: Option<ManualHoldView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<ManualHoldView>,
     pub active: Option<ActiveView>,
     pub queue: Vec<QueueEntry>,
+    /// Open labelled pull requests observed as ineligible. Read-model only;
+    /// never a membership source and never an inventory of the base branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<BlockedEntry>,
+}
+
+/// One observed but ineligible open pull request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedEntry {
+    pub pr: u64,
+    pub title: String,
+    pub author: String,
+    pub reasons: Vec<String>,
+    pub observed_at_ms: Option<u64>,
 }
 
 impl StateView {
@@ -151,8 +177,11 @@ impl StateView {
             last_reconcile_at_ms: None,
             next_reconcile_at_ms: None,
             paused: None,
+            manual_pause: None,
+            freeze: None,
             active: None,
             queue: Vec::new(),
+            blocked: Vec::new(),
         }
     }
 }
@@ -173,6 +202,11 @@ pub enum EventKind {
     Paused,
     Resumed,
     ReconcileRequested,
+    ManualPaused,
+    ManualResumed,
+    Frozen,
+    Unfrozen,
+    CommandRequested,
 }
 
 impl EventKind {
@@ -191,6 +225,11 @@ impl EventKind {
             Self::Paused => "paused",
             Self::Resumed => "resumed",
             Self::ReconcileRequested => "reconcile_requested",
+            Self::ManualPaused => "manual_paused",
+            Self::ManualResumed => "manual_resumed",
+            Self::Frozen => "frozen",
+            Self::Unfrozen => "unfrozen",
+            Self::CommandRequested => "command_requested",
         }
     }
 
@@ -209,6 +248,11 @@ impl EventKind {
             "paused" => Self::Paused,
             "resumed" => Self::Resumed,
             "reconcile_requested" => Self::ReconcileRequested,
+            "manual_paused" => Self::ManualPaused,
+            "manual_resumed" => Self::ManualResumed,
+            "frozen" => Self::Frozen,
+            "unfrozen" => Self::Unfrozen,
+            "command_requested" => Self::CommandRequested,
             _ => return None,
         })
     }
@@ -221,6 +265,7 @@ pub enum EventSource {
     System,
     Label,
     Panel,
+    Comment,
 }
 
 /// The four SHAs associated with an event. Absent values are omitted.

@@ -674,6 +674,18 @@ impl<B: SqlExecutor> SqlStore<B> {
         Ok(())
     }
 
+    /// True when an acceptance receipt already records `delivery_id`.
+    ///
+    /// Used by comment acceptance to preserve idempotent replay even when the
+    /// pending-comment capacity is currently full.
+    pub fn delivery_receipt_exists(&self, delivery_id: &str) -> Result<bool, StoreError> {
+        let rows = self.backend.query(
+            "SELECT 1 FROM delivery_receipts WHERE delivery_id = ? LIMIT 1",
+            &[SqlValue::Text(delivery_id.to_owned())],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
     /// Append-only diagnostic log for a delivery attempt that was not
     /// accepted. The acceptance receipt keeps its own unique row; a duplicate
     /// attempt never overwrites it.
@@ -886,7 +898,7 @@ fn validate_delivery_attempt(attempt: &DeliveryAttempt) -> Result<(), StoreError
     }
     if !matches!(
         attempt.result.as_str(),
-        "processed" | "duplicate" | "ignored"
+        "processed" | "duplicate" | "ignored" | "busy"
     ) {
         return Err(StoreError::InvalidValue("result"));
     }

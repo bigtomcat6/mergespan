@@ -66,8 +66,12 @@ pub struct PublishedCheck {
     pub generation: Generation,
     pub head_sha: Sha,
     pub state: CheckState,
+    /// Base summary without the durable hold suffix.
     pub summary: String,
     pub details_url: Option<String>,
+    /// Hold text that was appended when this view was published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
 }
 
 /// The single candidate currently being built, validated or merged.
@@ -135,6 +139,39 @@ pub enum CandidatePhase {
     },
 }
 
+/// A durable operator hold that is independent of the fail-closed safety
+/// pause. Manual pause stops new candidates and merges but leaves checks
+/// running; freeze still builds candidates and runs checks but stops merges.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualHold {
+    /// Trimmed, single-line reason shown in the console and check summary.
+    pub reason: String,
+    /// Verified GitHub login that set the hold.
+    pub actor: String,
+    pub at_ms: u64,
+}
+
+/// Maximum accepted manual-hold reason length, in characters.
+pub const MAX_MANUAL_REASON_CHARS: usize = 200;
+
+impl ManualHold {
+    pub fn new(reason: &str, actor: &str, at_ms: u64) -> Option<Self> {
+        let reason = reason.trim();
+        if reason.is_empty()
+            || reason.chars().count() > MAX_MANUAL_REASON_CHARS
+            || reason.chars().any(char::is_control)
+            || actor.trim().is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            reason: reason.to_owned(),
+            actor: actor.to_owned(),
+            at_ms,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuePause {
     pub reason: PauseReason,
@@ -167,6 +204,12 @@ pub struct CleanupRef {
 pub struct State {
     pub config: Config,
     pub paused: Option<QueuePause>,
+    /// Independent Write-level manual pause. Absent in old snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_pause: Option<ManualHold>,
+    /// Independent Write-level freeze. Absent in old snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<ManualHold>,
     pub pull_requests: BTreeMap<PrNumber, TrackedPullRequest>,
     /// Reject snapshots issued before settled records were forgotten, without
     /// keeping a per-PR tombstone. The serial runtime advances this watermark.
@@ -183,6 +226,23 @@ pub struct State {
 }
 
 impl State {
+    /// Human-readable durable hold attached to check summaries.
+    pub fn hold_summary(&self) -> Option<String> {
+        if let Some(hold) = &self.manual_pause {
+            Some(format!("Queue manually paused: {}", hold.reason))
+        } else {
+            self.freeze
+                .as_ref()
+                .map(|hold| format!("Queue frozen: {}", hold.reason))
+        }
+    }
+
+    /// Both manual holds stop a new squash handoff. An already-issued squash
+    /// is settled by the coordinator without resending.
+    pub fn merge_hold(&self) -> bool {
+        self.manual_pause.is_some() || self.freeze.is_some()
+    }
+
     /// The runtime must checkpoint this transition before sending the squash.
     pub fn mark_squash_sent(&mut self, id: CommandId) -> bool {
         let Some(active) = &mut self.active else {
@@ -199,6 +259,8 @@ impl State {
         Self {
             config,
             paused: None,
+            manual_pause: None,
+            freeze: None,
             pull_requests: BTreeMap::new(),
             pruned_observations_through: None,
             queue: Vec::new(),

@@ -17,7 +17,9 @@ use std::future::Future;
 
 use mergespan_core::Action;
 
-use crate::coordinator::{Coordinator, LabelActivity, Signal, Work, WorkKey, WorkOp, WorkResult};
+use crate::coordinator::{
+    Coordinator, LabelActivity, Signal, Work, WorkKey, WorkOp, WorkResult, MAX_PENDING_COMMENTS,
+};
 use crate::hint::{HintData, HintEnvelope};
 use crate::orchestration::{connect, execute, Connector, Identity, Snapshot};
 use crate::platform;
@@ -71,6 +73,9 @@ pub enum AcceptOutcome {
     IdentityMismatch,
     /// The hint carried no routable signal; nothing was persisted.
     Ignored,
+    /// The bounded pending-comment capacity is full. Nothing was persisted as
+    /// accepted, so the ingress may ask GitHub to redeliver later.
+    Busy,
 }
 
 /// Non-secret delivery metadata for the diagnostics page. Runtimes that only
@@ -203,7 +208,14 @@ where
             event: Some(hint.event.clone()),
             action: hint.action.clone(),
         };
-        self.accept_signal(identity, &hint.delivery_id, &meta, signal, time_ms)
+        // The comment ID, not the webhook delivery UUID, is the execution key.
+        // Redelivery with a fresh delivery ID still hits the same durable
+        // receipt and cannot apply the command twice.
+        let dedupe_id = match &hint.data {
+            HintData::IssueComment { comment_id, .. } => format!("comment:{comment_id}"),
+            _ => hint.delivery_id.clone(),
+        };
+        self.accept_signal(identity, &dedupe_id, &meta, signal, time_ms)
             .await
     }
 
@@ -255,6 +267,39 @@ where
                         .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
                     return Ok(AcceptOutcome::Ignored);
                 };
+                if matches!(&signal, Signal::Comment(_)) {
+                    // A replay of an already-committed comment stays
+                    // idempotent even when the bounded queue is full.
+                    if self
+                        .store
+                        .delivery_receipt_exists(&delivery_id)
+                        .map_err(|_| G::Error::from_static("SQLite receipt read failed"))?
+                    {
+                        self.store
+                            .record_delivery_attempt(attempt("duplicate"))
+                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
+                        return Ok(AcceptOutcome::Accepted);
+                    }
+                    // Count both stages: signals still folded in this
+                    // snapshot and commands already handed to the
+                    // coordinator. Reject before inserting a signal or
+                    // receipt so the ingress can leave it for redelivery.
+                    let pending_comments = snapshot
+                        .pending
+                        .iter()
+                        .filter(|signal| matches!(signal, Signal::Comment(_)))
+                        .count()
+                        + snapshot
+                            .coordinator
+                            .as_ref()
+                            .map_or(0, |coordinator| coordinator.pending_comments.len());
+                    if pending_comments >= MAX_PENDING_COMMENTS {
+                        self.store
+                            .record_delivery_attempt(attempt("busy"))
+                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
+                        return Ok(AcceptOutcome::Busy);
+                    }
+                }
                 snapshot.pending.insert(signal);
                 // Acknowledged receipts always have a durable wakeup, even
                 // if this isolate dies before returning the HTTP response.
@@ -717,6 +762,38 @@ mod tests {
         }
     }
 
+    fn comment_hint(delivery_id: &str) -> HintEnvelope {
+        HintEnvelope {
+            delivery_id: delivery_id.into(),
+            event: "issue_comment".into(),
+            action: Some("created".into()),
+            repository_id: 123,
+            repository_owner: "acme".into(),
+            repository_name: "demo".into(),
+            installation_id: 456,
+            data: HintData::IssueComment {
+                number: 42,
+                comment_id: 99123,
+                user_login: "alice".into(),
+                user_id: 9001,
+                mention: Some("mergespan".into()),
+                command: "queue".into(),
+            },
+        }
+    }
+
+    fn comment_hint_id(delivery_id: &str, comment_id: u64) -> HintEnvelope {
+        let mut hint = comment_hint(delivery_id);
+        if let HintData::IssueComment {
+            comment_id: current,
+            ..
+        } = &mut hint.data
+        {
+            *current = comment_id;
+        }
+        hint
+    }
+
     fn config() -> mergespan_core::Config {
         mergespan_core::Config::from_toml(
             "required_checks=['ci']\nsame_repo_only=true\nbase='main'",
@@ -820,6 +897,151 @@ mod tests {
         ));
         assert!(durable.state_view(Permission::Read, 1).unwrap().is_none());
         assert!(durable.pr_timeline(7).unwrap().is_empty());
+    }
+
+    #[test]
+    fn comment_delivery_is_claimed_once_by_comment_id() {
+        let store = seeded_store();
+        let identity = Identity::from_hint(&hint()).unwrap();
+        let gate = Gate;
+        let alarm = AlarmTarget;
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let first = futures_lite_block_on(durable.accept_hint(
+            identity.clone(),
+            &comment_hint("delivery-a"),
+            10,
+        ))
+        .unwrap();
+        assert_eq!(first, AcceptOutcome::Accepted);
+        // A different webhook delivery ID for the same comment must not
+        // enqueue a second execution.
+        let replay =
+            futures_lite_block_on(durable.accept_hint(identity, &comment_hint("delivery-b"), 11))
+                .unwrap();
+        assert_eq!(replay, AcceptOutcome::Accepted);
+        let (_, snapshot) = durable.load().unwrap().unwrap();
+        let comments: Vec<_> = snapshot
+            .pending
+            .iter()
+            .filter(|signal| matches!(signal, Signal::Comment(_)))
+            .collect();
+        assert_eq!(comments.len(), 1);
+        assert!(matches!(
+            comments[0],
+            Signal::Comment(command) if command.comment_id == 99123
+        ));
+    }
+
+    #[test]
+    fn comment_capacity_rejects_before_the_durable_receipt() {
+        use crate::coordinator::CommentCommand;
+        let store = seeded_store();
+        let gate = Gate;
+        let alarm = AlarmTarget;
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let (revision, mut snapshot) = durable.load().unwrap().unwrap();
+        let half = (MAX_PENDING_COMMENTS / 2) as u64;
+        for id in 1..=half {
+            snapshot.pending.insert(Signal::Comment(CommentCommand {
+                comment_id: id,
+                number: 42,
+                login: "alice".into(),
+                user_id: 9001,
+                mention: "mergespan".into(),
+                command: "help".into(),
+            }));
+        }
+        let coordinator = snapshot.coordinator.as_mut().unwrap();
+        for id in 1000..(1000 + half) {
+            coordinator.pending_comments.insert(
+                id,
+                crate::coordinator::PendingComment {
+                    command: CommentCommand {
+                        comment_id: id,
+                        number: 42,
+                        login: "alice".into(),
+                        user_id: 9001,
+                        mention: "mergespan".into(),
+                        command: "help".into(),
+                    },
+                    received_at_ms: 1,
+                    attempts: 0,
+                    next_attempt_at_ms: 1,
+                    in_flight: false,
+                    last_error: None,
+                },
+            );
+        }
+        durable.checkpoint(revision, &snapshot, 5).unwrap();
+        let identity = Identity::from_hint(&hint()).unwrap();
+        let outcome = futures_lite_block_on(durable.accept_hint(
+            identity.clone(),
+            &comment_hint_id("delivery-overflow", 999),
+            10,
+        ))
+        .unwrap();
+        assert_eq!(outcome, AcceptOutcome::Busy);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(
+            after
+                .pending
+                .iter()
+                .filter(|signal| matches!(signal, Signal::Comment(_)))
+                .count(),
+            half as usize,
+            "accepted items are not evicted by an overflow"
+        );
+        assert_eq!(
+            after
+                .coordinator
+                .as_ref()
+                .map_or(0, |coordinator| coordinator.pending_comments.len()),
+            half as usize
+        );
+        assert!(!store.delivery_receipt_exists("comment:999").unwrap());
+        assert!(!after
+            .pending
+            .iter()
+            .any(|signal| matches!(signal, Signal::Comment(command) if command.comment_id == 999)));
+
+        // A replay of an already accepted comment remains idempotent even at
+        // the capacity boundary; it is recognized from the receipt first.
+        let (revision, snapshot) = durable.load().unwrap().unwrap();
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "comment:500".into(),
+                received_at_ms: 11,
+                expected_generation: Some(revision),
+                new_generation: revision + 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        let outcome = futures_lite_block_on(durable.accept_hint(
+            identity,
+            &comment_hint_id("delivery-overflow-replay", 500),
+            12,
+        ))
+        .unwrap();
+        assert_eq!(outcome, AcceptOutcome::Accepted);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(
+            after
+                .pending
+                .iter()
+                .filter(|signal| matches!(signal, Signal::Comment(_)))
+                .count(),
+            half as usize,
+            "the replay does not insert a second signal"
+        );
     }
 
     #[test]

@@ -1,0 +1,19 @@
+{
+  "action": "created",
+  "issue": { "number": 42, "pull_request": {} },
+  "comment": {
+    "id": 99005,
+    "body": "@mergespan queue 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890",
+    "user": { "login": "alice", "id": 9001, "type": "User" }
+  },
+  "repository": {
+    "id": 123,
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" },
+    "default_branch": "main",
+    "private": true
+  },
+  "installation": { "id": 456 },
+  "sender": { "login": "alice" }
+}

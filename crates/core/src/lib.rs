@@ -20,7 +20,7 @@ pub mod state;
 
 pub use command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
 pub use config::{Config, ConfigError};
-pub use event::Event;
+pub use event::{Event, ManualControl};
 pub use events::{
     DequeueReason, EventDetail, EventKind, EventShas, EventSource, MergeExpectation,
     ObservationActor, QueueEvent, RebuildReason,
@@ -32,6 +32,6 @@ pub use model::{
     PullRequestObservation, Seq, Sha, candidate_branch,
 };
 pub use state::{
-    ActiveCandidate, CandidatePhase, CleanupRef, PauseReason, PublishedCheck, QueuePause,
-    QueuedPullRequest, State, TrackedPullRequest,
+    ActiveCandidate, CandidatePhase, CleanupRef, MAX_MANUAL_REASON_CHARS, ManualHold, PauseReason,
+    PublishedCheck, QueuePause, QueuedPullRequest, State, TrackedPullRequest,
 };

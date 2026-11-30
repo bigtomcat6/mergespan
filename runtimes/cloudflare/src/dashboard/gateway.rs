@@ -611,6 +611,77 @@ impl CloudflareGateway {
         Ok(response.body)
     }
 
+    async fn open_pulls(
+        &self,
+        grant: &RepoGrant,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<mergespan_engine::dashboard::gateway::OpenPull>, GatewayError> {
+        #[derive(Deserialize)]
+        struct Pull {
+            number: u64,
+            title: String,
+            #[serde(default)]
+            draft: bool,
+            base: Base,
+            #[serde(default)]
+            user: Option<User>,
+        }
+        #[derive(Deserialize)]
+        struct Base {
+            #[serde(rename = "ref")]
+            base_ref: String,
+        }
+        #[derive(Deserialize)]
+        struct User {
+            login: String,
+        }
+        let api = self.api().await?;
+        let token = self
+            .repository_token(&api, grant.installation_id, grant.repository_id)
+            .await?;
+        let mut request = ApiRequest::get(format!(
+            "/repos/{}/{}/pulls",
+            grant.repo.owner, grant.repo.repo
+        ))
+        .map_err(|_| GatewayError::Upstream)?;
+        for (name, value) in [
+            ("state", "open"),
+            ("per_page", "100"),
+            ("sort", "created"),
+            ("direction", "desc"),
+        ] {
+            request
+                .set_query_param(name, value.to_owned())
+                .map_err(|_| GatewayError::Upstream)?;
+        }
+        let response = api
+            .send::<Vec<Pull>>(request, &Auth::installation_token(token.token.expose()))
+            .await
+            .map_err(failure("open_pull_requests"))?;
+        let needle = query.to_ascii_lowercase();
+        let mut pulls: Vec<_> = response
+            .body
+            .into_iter()
+            .filter(|pull| pull.number != 0)
+            .filter(|pull| {
+                needle.is_empty()
+                    || pull.number.to_string().contains(&needle)
+                    || pull.title.to_ascii_lowercase().contains(&needle)
+            })
+            .take(limit.clamp(1, 50))
+            .map(|pull| mergespan_engine::dashboard::gateway::OpenPull {
+                number: pull.number,
+                title: pull.title,
+                author: pull.user.map(|user| user.login).unwrap_or_default(),
+                draft: pull.draft,
+                base_ref: pull.base.base_ref,
+            })
+            .collect();
+        pulls.sort_by_key(|pull| pull.number);
+        Ok(pulls)
+    }
+
     async fn collaborator_permission(
         &self,
         api: &Api,
@@ -697,6 +768,30 @@ impl GitHubGateway for CloudflareGateway {
         let repo = repo.clone();
         Box::pin(local::spawn(async move {
             gateway.resolve_grant(&identity, &repo).await
+        }))
+    }
+
+    fn open_pull_requests<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        query: &'a str,
+        limit: usize,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        Vec<mergespan_engine::dashboard::gateway::OpenPull>,
+                        GatewayError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let gateway = self.clone();
+        let grant = grant.clone();
+        let query = query.to_owned();
+        Box::pin(local::spawn(async move {
+            gateway.open_pulls(&grant, &query, limit).await
         }))
     }
 }

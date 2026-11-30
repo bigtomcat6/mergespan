@@ -73,6 +73,14 @@ const TOP_WORKFLOW_RUN_KEYS = new Set([
   "sender",
   "workflow_run",
 ]);
+const TOP_ISSUE_COMMENT_KEYS = new Set([
+  "action",
+  "repository",
+  "installation",
+  "sender",
+  "issue",
+  "comment",
+]);
 const TOP_PING_KEYS = new Set([
   "zen",
   "hook_id",
@@ -147,6 +155,12 @@ const WORKFLOW_RUN_KEYS = new Set([
   "run_number",
   "path",
 ]);
+
+const COMMENT_USER_KEYS = new Set(["login", "id", "type"]);
+const ISSUE_KEYS = new Set(["number", "pull_request"]);
+const COMMENT_KEYS = new Set(["id", "body", "user"]);
+const MAX_COMMENT_COMMAND_LINE_CHARS = 200;
+const MAX_COMMENT_COMMAND_CHARS = 32;
 
 const CHECK_STATUSES = new Set([
   "queued",
@@ -380,6 +394,8 @@ export function parseWebhook(event, delivery, bodyBytes) {
       return { kind: "hint", hint: parseCheckSuite(delivery, root) };
     case "workflow_run":
       return { kind: "hint", hint: parseWorkflowRun(delivery, root) };
+    case "issue_comment":
+      return { kind: "hint", hint: parseIssueComment(delivery, root) };
     default:
       return { kind: "ignore" };
   }
@@ -406,9 +422,136 @@ export function signalFromHint(hint) {
         : null;
     case "workflow_run":
       return { type: "checks", headSha: data.head_sha };
+    case "issue_comment":
+      return commentSignal(hint, data);
     default:
       return null;
   }
+}
+
+function commentSignal(hint, data) {
+  if (
+    hint.action !== "created" ||
+    data.number === 0 ||
+    data.comment_id === 0 ||
+    data.user_id === 0 ||
+    typeof data.user_login !== "string" ||
+    data.user_login.length === 0 ||
+    typeof data.mention !== "string" ||
+    data.mention.length === 0 ||
+    data.command === "invalid"
+  ) {
+    return null;
+  }
+  return {
+    type: "comment",
+    comment_id: data.comment_id,
+    number: data.number,
+    login: data.user_login,
+    user_id: data.user_id,
+    mention: data.mention,
+    command: data.command,
+  };
+}
+
+function parseCommentCommand(body) {
+  const lines = body.split("\n");
+  let line;
+  for (const candidate of lines) {
+    const trimmed = rustTrim(candidate);
+    if (trimmed.length !== 0) {
+      line = trimmed;
+      break;
+    }
+  }
+  if (line === undefined || charCount(line) > MAX_COMMENT_COMMAND_LINE_CHARS) {
+    return { mention: undefined, command: "invalid" };
+  }
+  const tokens = line.split(/\s+/u).filter((token) => token.length !== 0);
+  const first = tokens[0] ?? "";
+  if (!first.startsWith("@")) {
+    return { mention: undefined, command: "invalid" };
+  }
+  const mention = first.slice(1);
+  const command = tokens[1];
+  if (
+    mention.length === 0 ||
+    command === undefined ||
+    tokens.length !== 2 ||
+    command.length === 0 ||
+    command.length > MAX_COMMENT_COMMAND_CHARS ||
+    !/^[A-Za-z0-9_-]+$/.test(command)
+  ) {
+    return {
+      mention: mention.length === 0 ? undefined : mention,
+      command: "invalid",
+    };
+  }
+  return { mention, command: command.toLowerCase() };
+}
+
+function charCount(value) {
+  let count = 0;
+  for (const _ of value) {
+    count += 1;
+  }
+  return count;
+}
+
+function parseCommentUser(node) {
+  const fields = objectFields(node, COMMENT_USER_KEYS, true);
+  const login = requireString(fields, "login");
+  if (rustTrim(login).length === 0 || utf8Length(login) > 100) {
+    throw new InvalidWebhook();
+  }
+  const id = positiveU64(fields, "id");
+  const userType = optionalString(fields, "type");
+  return { login, id, userType };
+}
+
+function parseIssueComment(delivery, root) {
+  const top = objectFields(root, TOP_ISSUE_COMMENT_KEYS, true);
+  const action = requireAction(top);
+  const repository = parseRequiredRepository(optionalNode(top, "repository"));
+  const installationId = parseRequiredInstallation(
+    optionalNode(top, "installation"),
+  );
+  parseSender(optionalNode(top, "sender"));
+
+  const issue = objectFields(requiredNode(top, "issue"), ISSUE_KEYS, true);
+  const number = positiveU64(issue, "number");
+  const isPullRequest = optionalNode(issue, "pull_request") !== undefined;
+
+  const comment = objectFields(requiredNode(top, "comment"), COMMENT_KEYS, true);
+  const commentId = positiveU64(comment, "id");
+  const body = optionalString(comment, "body") ?? "";
+  const user = parseCommentUser(requiredNode(comment, "user"));
+  const parsed = parseCommentCommand(body);
+
+  return {
+    delivery_id: delivery,
+    event: "issue_comment",
+    action,
+    repository_id: repository.id,
+    repository_owner: repository.owner,
+    repository_name: repository.name,
+    installation_id: installationId,
+    data: {
+      kind: "issue_comment",
+      number,
+      comment_id: commentId,
+      user_login: user.login,
+      user_id: user.id,
+      ...(isPullRequest &&
+      !(typeof user.userType === "string" &&
+        asciiEqualIgnoreCase(user.userType, "bot")) &&
+      !user.login.toLowerCase().endsWith("[bot]") &&
+      parsed.mention !== undefined
+        ? { mention: parsed.mention }
+        : {}),
+      command: parsed.command,
+    },
+  };
 }
 
 export async function notifyQueue(env, hint, secret, timestampMs) {
@@ -550,7 +693,8 @@ function isKnownEvent(value) {
     value === "push" ||
     value === "check_run" ||
     value === "check_suite" ||
-    value === "workflow_run"
+    value === "workflow_run" ||
+    value === "issue_comment"
   );
 }
 

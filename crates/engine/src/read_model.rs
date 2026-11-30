@@ -108,8 +108,27 @@ pub struct RepoStateView {
     pub last_reconcile_at_ms: Option<u64>,
     pub next_reconcile_at_ms: Option<u64>,
     pub paused: Option<PausedView>,
+    pub manual_pause: Option<ManualHoldView>,
+    pub freeze: Option<ManualHoldView>,
     pub active: Option<ActiveView>,
     pub queue: Vec<QueueEntryView>,
+    pub blocked: Vec<BlockedView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualHoldView {
+    pub reason: String,
+    pub actor: String,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedView {
+    pub pr: u64,
+    pub title: String,
+    pub author: String,
+    pub reasons: Vec<String>,
+    pub observed_at_ms: Option<u64>,
 }
 
 pub fn state_view(state: &CoordinatorState, permission: Permission, now_ms: u64) -> RepoStateView {
@@ -127,9 +146,76 @@ pub fn state_view(state: &CoordinatorState, permission: Permission, now_ms: u64)
         last_reconcile_at_ms: state.last_reconcile_ms,
         next_reconcile_at_ms: next_reconcile(state, now_ms),
         paused,
+        manual_pause: state.core.manual_pause.as_ref().map(manual_hold_view),
+        freeze: state.core.freeze.as_ref().map(manual_hold_view),
         active: active_view(state),
         queue: queue_views(state, now_ms),
+        blocked: blocked_views(state),
     }
+}
+
+fn manual_hold_view(hold: &mergespan_core::ManualHold) -> ManualHoldView {
+    ManualHoldView {
+        reason: hold.reason.clone(),
+        actor: hold.actor.clone(),
+        at_ms: hold.at_ms,
+    }
+}
+
+/// Derive the display-only observed-ineligible list from already persisted
+/// authoritative single-PR reads. It performs no GitHub call.
+fn blocked_views(state: &CoordinatorState) -> Vec<BlockedView> {
+    let mut blocked: Vec<BlockedView> = state
+        .core
+        .pull_requests
+        .iter()
+        .filter(|(_, record)| {
+            record.state == mergespan_core::PrState::Open
+                && record.has_label(&state.config.queue_label)
+                && !record.is_eligible(&state.config)
+        })
+        .map(|(pr, record)| {
+            let mut reasons = Vec::new();
+            if record.draft {
+                reasons.push("draft".to_owned());
+            }
+            if record.base_ref != state.config.base {
+                reasons.push(format!(
+                    "off base: {} (expected {})",
+                    record.base_ref, state.config.base
+                ));
+            }
+            if state.config.same_repo_only
+                && (record.head_repo_full_name.is_empty()
+                    || !record
+                        .head_repo_full_name
+                        .eq_ignore_ascii_case(&record.base_repo_full_name))
+            {
+                reasons.push("fork head (same_repo_only)".to_owned());
+            }
+            if record.state != mergespan_core::PrState::Open {
+                reasons.push("closed".to_owned());
+            }
+            let info = state.pr_info.get(pr);
+            BlockedView {
+                pr: *pr,
+                title: info.map(|info| info.title.clone()).unwrap_or_default(),
+                author: info
+                    .and_then(|info| info.author.clone())
+                    .unwrap_or_default(),
+                reasons,
+                observed_at_ms: info.map(|info| info.updated_at_ms),
+            }
+        })
+        .collect();
+    blocked.sort_by(|left, right| {
+        right
+            .observed_at_ms
+            .cmp(&left.observed_at_ms)
+            .then_with(|| left.pr.cmp(&right.pr))
+    });
+    blocked.truncate(50);
+    blocked
 }
 
 fn pause_view(state: &CoordinatorState) -> Option<PausedView> {
@@ -315,6 +401,11 @@ pub struct DiagnosticsView {
     pub outbox: Vec<OutboxView>,
     pub reconcile: ReconcileView,
     pub snapshot: SnapshotView,
+    /// Independent manual holds. Omitted when absent for old readers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_pause: Option<ManualHoldView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<ManualHoldView>,
 }
 
 pub fn diagnostics_view(
@@ -346,6 +437,8 @@ pub fn diagnostics_view(
             generation: state.core.next_generation,
             pending_cleanup: state.core.pending_cleanup.len(),
         },
+        manual_pause: state.core.manual_pause.as_ref().map(manual_hold_view),
+        freeze: state.core.freeze.as_ref().map(manual_hold_view),
     }
 }
 

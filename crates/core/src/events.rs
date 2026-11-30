@@ -38,6 +38,11 @@ pub enum EventKind {
     Paused,
     Resumed,
     ReconcileRequested,
+    ManualPaused,
+    ManualResumed,
+    Frozen,
+    Unfrozen,
+    CommandRequested,
 }
 
 /// Who caused the event.
@@ -50,6 +55,8 @@ pub enum EventSource {
     Label,
     /// An operator action from the dashboard.
     Panel,
+    /// A command parsed from an issue comment.
+    Comment,
 }
 
 /// Why a pull request left the queue. This is the exact set in the dashboard
@@ -187,6 +194,18 @@ pub enum EventDetail {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actual: Option<MergeExpectation>,
     },
+    /// Manual pause/freeze state changed. `reason` is trimmed and bounded by
+    /// the reducer.
+    ManualControl { reason: String, at_ms: u64 },
+    /// A parsed command was accepted or rejected. This is the intent event;
+    /// lifecycle `enqueued`/`dequeued` still appears only after an applied
+    /// queue transition.
+    CommandRequested {
+        command: String,
+        result: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// An operator action accepted by the engine. `reason` is set for a panel
     /// dequeue so the row still explains the dequeue.
     Panel {
@@ -273,6 +292,27 @@ impl QueueEvent {
             pr,
             generation,
             source: EventSource::Panel,
+            actor: Some(actor),
+            request_id: Some(request_id),
+            shas: EventShas::default(),
+            detail,
+        }
+    }
+
+    /// Build a comment-command event. `request_id` is `comment:<id>`.
+    pub fn comment(
+        kind: EventKind,
+        pr: PrNumber,
+        generation: Option<Generation>,
+        actor: String,
+        request_id: String,
+        detail: EventDetail,
+    ) -> Self {
+        Self {
+            kind,
+            pr: Some(pr),
+            generation,
+            source: EventSource::Comment,
             actor: Some(actor),
             request_id: Some(request_id),
             shas: EventShas::default(),

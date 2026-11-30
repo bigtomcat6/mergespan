@@ -44,6 +44,11 @@ pub enum PanelAction {
     Dequeue { pr: u64 },
     Reconcile,
     Resume { pr: u64 },
+    Enqueue { pr: u64, urgent: bool },
+    Pause { reason: String },
+    Unpause,
+    Freeze { reason: String },
+    Unfreeze,
 }
 
 /// Successful mutation result. The `request_id` is the value supplied by the

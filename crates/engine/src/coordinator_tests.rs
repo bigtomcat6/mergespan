@@ -1553,7 +1553,7 @@ fn panel_echo_suppresses_the_label_event_and_confirms_the_request() {
 }
 
 #[test]
-fn panel_dequeue_removes_the_label_and_suppresses_the_echo() {
+fn panel_dequeue_is_an_intent_until_a_verified_echo_proves_removal() {
     let mut coordinator = coordinator();
     boot_queued_pr(&mut coordinator, 100);
     observe_pr(&mut coordinator, 100, 2, "head2", 2);
@@ -1572,14 +1572,12 @@ fn panel_dequeue_removes_the_label_and_suppresses_the_echo() {
     assert!(matches!(outcome, PanelOutcome::Accepted(_)));
     let events = coordinator.take_events();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, EventKind::Dequeued);
+    assert_eq!(events[0].kind, EventKind::CommandRequested);
     assert_eq!(events[0].source, EventSource::Panel);
     assert!(matches!(
         events[0].detail,
-        EventDetail::Panel {
-            reason: Some(DequeueReason::Panel),
-            ..
-        }
+        EventDetail::CommandRequested { ref command, ref result, .. }
+            if command == "dequeue" && result == "requested"
     ));
     assert!(coordinator.state.core.pull_requests[&2]
         .unlabel_pending
@@ -1591,7 +1589,7 @@ fn panel_dequeue_removes_the_label_and_suppresses_the_echo() {
         .values()
         .any(|entry| matches!(entry.command.action, Action::RemoveLabel { .. })));
 
-    // The echo without the queue label dequeues the PR; no second event.
+    // The verified echo proves the label removal even without a DELETE response.
     let mut echo = pr_obs(2, "head2", "base1", 3);
     echo.labels = labels(&[]);
     label_hint(&mut coordinator, &echo, "queue", false, "mergespan[bot]");
@@ -1605,7 +1603,11 @@ fn panel_dequeue_removes_the_label_and_suppresses_the_echo() {
             )),
         )
         .unwrap();
-    assert!(coordinator.take_events().is_empty());
+    let events = coordinator.take_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, EventKind::Dequeued);
+    assert_eq!(events[0].source, EventSource::Panel);
+    assert_eq!(events[0].actor.as_deref(), Some("alice"));
     assert!(!coordinator.state.core.queue.contains(&2));
     assert!(coordinator
         .state
@@ -1861,6 +1863,16 @@ fn dequeue_before_gate_fences_squash_and_successful_removal_schedules_authoritat
             WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
         )
         .unwrap();
+    let confirmed = queue.take_events();
+    assert_eq!(
+        confirmed
+            .iter()
+            .filter(|event| event.kind == EventKind::Dequeued
+                && matches!(event.detail, EventDetail::Dequeued { .. }))
+            .count(),
+        1,
+        "the DELETE response emits the canonical exit once"
+    );
     let (work, command) = next_command(&mut queue, 204);
     assert!(matches!(command.action, Action::Comment { .. }));
     queue
@@ -1891,6 +1903,7 @@ fn failed_panel_delete_fences_fresh_squash_after_restart() {
     let mut queue = coordinator();
     let (issued, merge) = create_and_reach_merge(&mut queue, 200);
     record_merge_intent(&mut queue, &merge);
+    queue.take_events();
     queue.apply_panel_request(
         201,
         panel(
@@ -1916,6 +1929,10 @@ fn failed_panel_delete_fences_fresh_squash_after_restart() {
         )
         .unwrap();
     assert!(queue.state.core.paused.is_some());
+    assert!(queue
+        .take_events()
+        .iter()
+        .all(|e| e.kind != EventKind::Dequeued));
     let pr = &queue.state.core.pull_requests[&merge.pr];
     assert!(pr.unlabel_pending.is_none() && pr.has_label(&queue.state.config.queue_label));
     let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
@@ -2304,4 +2321,1006 @@ fn panel_reconcile_schedules_an_immediate_reconcile() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, EventKind::ReconcileRequested);
     assert_eq!(events[0].source, EventSource::Panel);
+}
+
+#[test]
+fn manual_pause_and_freeze_hold_scheduling_without_touching_safety_pause() {
+    let mut queue = coordinator();
+    let paused = queue.apply_panel_request(
+        10,
+        panel(
+            PanelAction::Pause {
+                reason: "maintenance".into(),
+            },
+            None,
+            Permission::Write,
+            false,
+            "manual-pause",
+        ),
+    );
+    assert!(matches!(paused, PanelOutcome::Accepted(_)));
+    assert!(queue.state.core.manual_pause.is_some());
+    assert!(queue.state.core.paused.is_none());
+
+    queue.on_webhook_hint(11, WebhookHint::PullRequest { number: 1 });
+    let work = queue.on_alarm(11).expect("hint work");
+    queue
+        .apply_work(
+            11,
+            work.key,
+            WorkResult::PullRequest(PullRequestFetch::Found(pr_obs(
+                1, "head1", "base1", work.seq,
+            ))),
+        )
+        .unwrap();
+    assert!(queue.state.core.active.is_none());
+    assert!(queue
+        .state
+        .outbox
+        .values()
+        .all(|entry| !matches!(entry.command.action, Action::CreateCandidate { .. })));
+
+    let unpaused = queue.apply_panel_request(
+        12,
+        panel(
+            PanelAction::Unpause,
+            None,
+            Permission::Write,
+            false,
+            "manual-unpause",
+        ),
+    );
+    assert!(matches!(unpaused, PanelOutcome::Accepted(_)));
+    let work = queue.on_alarm(12).expect("create work after unpause");
+    assert!(matches!(work.op, WorkOp::Command(ref command)
+        if matches!(command.action, Action::CreateCandidate { .. })));
+
+    let mut frozen = coordinator();
+    let (_, merge) = create_and_reach_merge(&mut frozen, 100);
+    record_merge_intent(&mut frozen, &merge);
+    let outcome = frozen.apply_panel_request(
+        13,
+        panel(
+            PanelAction::Freeze {
+                reason: "no merges".into(),
+            },
+            None,
+            Permission::Write,
+            false,
+            "manual-freeze",
+        ),
+    );
+    assert!(matches!(outcome, PanelOutcome::Accepted(_)));
+    assert!(frozen.state.core.freeze.is_some());
+    assert!(frozen.state.core.manual_pause.is_none());
+    let entry = frozen.state.outbox.get(&merge.id).unwrap();
+    assert!(frozen.merge_hold_barred(merge.id, entry));
+    let unfrozen = frozen.apply_panel_request(
+        101,
+        panel(
+            PanelAction::Unfreeze,
+            None,
+            Permission::Write,
+            false,
+            "manual-unfreeze",
+        ),
+    );
+    assert!(matches!(unfrozen, PanelOutcome::Accepted(_)));
+    let entry = frozen.state.outbox.get(&merge.id).unwrap();
+    assert!(!frozen.merge_hold_barred(merge.id, entry));
+}
+
+#[test]
+fn comment_queue_command_adds_label_reacts_and_audits_the_commenter() {
+    let mut coordinator = coordinator();
+    let command = CommentCommand {
+        comment_id: 77,
+        number: 5,
+        login: "alice".into(),
+        user_id: 9001,
+        mention: "mergespan".into(),
+        command: "queue".into(),
+    };
+    coordinator.state.pending_comments.insert(
+        77,
+        PendingComment {
+            command,
+            received_at_ms: 1,
+            attempts: 0,
+            next_attempt_at_ms: 1,
+            in_flight: false,
+            last_error: None,
+        },
+    );
+    let observation = PullRequestObservation {
+        labels: BTreeSet::new(),
+        ..pr_obs(5, "head5", "base1", 3)
+    };
+    coordinator
+        .apply_work(
+            4,
+            WorkKey::Comment(77),
+            WorkResult::Comment(Ok(CommentWork::Read {
+                app: AppIdentity {
+                    id: 12345,
+                    slug: "mergespan".into(),
+                    login: "mergespan[bot]".into(),
+                },
+                permission: true,
+                pull: Box::new(PullRequestFetch::Found(observation)),
+            })),
+        )
+        .unwrap();
+
+    assert!(coordinator.state.pending_comments.is_empty());
+    assert_eq!(
+        coordinator
+            .state
+            .app_identity
+            .as_ref()
+            .unwrap()
+            .identity
+            .slug,
+        "mergespan"
+    );
+    assert_eq!(add_label_commands(&coordinator), 1);
+    assert!(coordinator.state.outbox.values().any(|entry| matches!(
+        entry.command.action,
+        Action::React { comment_id: 77, ref content } if content == "+1"
+    )));
+    let events = coordinator.take_events();
+    let requested = events
+        .iter()
+        .find(|event| event.kind == EventKind::CommandRequested)
+        .expect("command requested event");
+    assert_eq!(requested.source, EventSource::Comment);
+    assert_eq!(requested.actor.as_deref(), Some("alice"));
+    assert_eq!(requested.request_id.as_deref(), Some("comment:77"));
+    assert!(matches!(
+        requested.detail,
+        EventDetail::CommandRequested { ref command, ref result, .. }
+            if command == "queue" && result == "accepted"
+    ));
+}
+
+#[test]
+fn comment_permission_denial_replies_once_without_a_reaction() {
+    let mut coordinator = coordinator();
+    coordinator.state.pending_comments.insert(
+        78,
+        PendingComment {
+            command: CommentCommand {
+                comment_id: 78,
+                number: 5,
+                login: "mallory".into(),
+                user_id: 9002,
+                mention: "mergespan".into(),
+                command: "help".into(),
+            },
+            received_at_ms: 1,
+            attempts: 0,
+            next_attempt_at_ms: 1,
+            in_flight: false,
+            last_error: None,
+        },
+    );
+    coordinator
+        .apply_work(
+            4,
+            WorkKey::Comment(78),
+            WorkResult::Comment(Ok(CommentWork::Read {
+                app: AppIdentity {
+                    id: 12345,
+                    slug: "mergespan".into(),
+                    login: "mergespan[bot]".into(),
+                },
+                permission: false,
+                pull: Box::new(PullRequestFetch::Gone),
+            })),
+        )
+        .unwrap();
+    assert!(coordinator.state.pending_comments.is_empty());
+    assert!(!coordinator
+        .state
+        .outbox
+        .values()
+        .any(|entry| matches!(entry.command.action, Action::React { .. })));
+    let comments: Vec<_> = coordinator
+        .state
+        .outbox
+        .values()
+        .filter_map(|entry| match &entry.command.action {
+            Action::Comment { body } => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(comments.len(), 1);
+    assert!(comments[0].contains("write permission"), "{comments:?}");
+    assert!(!comments[0].contains('\n'));
+}
+
+#[test]
+fn comment_enqueue_of_a_draft_rejects_with_one_line_reason() {
+    let mut coordinator = coordinator();
+    coordinator.state.pending_comments.insert(
+        79,
+        PendingComment {
+            command: CommentCommand {
+                comment_id: 79,
+                number: 5,
+                login: "alice".into(),
+                user_id: 9001,
+                mention: "mergespan".into(),
+                command: "urgent".into(),
+            },
+            received_at_ms: 1,
+            attempts: 0,
+            next_attempt_at_ms: 1,
+            in_flight: false,
+            last_error: None,
+        },
+    );
+    let mut observation = PullRequestObservation {
+        labels: BTreeSet::new(),
+        ..pr_obs(5, "head5", "base1", 3)
+    };
+    observation.draft = true;
+    coordinator
+        .apply_work(
+            4,
+            WorkKey::Comment(79),
+            WorkResult::Comment(Ok(CommentWork::Read {
+                app: AppIdentity {
+                    id: 12345,
+                    slug: "mergespan".into(),
+                    login: "mergespan[bot]".into(),
+                },
+                permission: true,
+                pull: Box::new(PullRequestFetch::Found(observation)),
+            })),
+        )
+        .unwrap();
+    assert_eq!(add_label_commands(&coordinator), 0);
+    assert!(!coordinator
+        .state
+        .outbox
+        .values()
+        .any(|entry| matches!(entry.command.action, Action::React { .. })));
+    let comments: Vec<_> = coordinator
+        .state
+        .outbox
+        .values()
+        .filter_map(|entry| match &entry.command.action {
+            Action::Comment { body } => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(comments.len(), 1);
+    assert!(comments[0].contains("draft"), "{comments:?}");
+    assert!(!comments[0].contains('\n'));
+    let rejected = coordinator
+        .take_events()
+        .into_iter()
+        .find(|event| event.kind == EventKind::CommandRequested)
+        .expect("rejected intent event");
+    assert!(matches!(
+        rejected.detail,
+        EventDetail::CommandRequested { ref result, ref reason, .. }
+            if result == "rejected" && reason.as_deref().is_some_and(|reason| reason.contains("draft"))
+    ));
+}
+
+#[test]
+fn freeze_bars_gate_and_handoff_until_unfrozen() {
+    let mut queue = coordinator();
+    let (work, merge) = create_and_reach_merge(&mut queue, 300);
+    record_merge_intent(&mut queue, &merge);
+    let context = queue.session().clone();
+    let freeze = |queue: &mut Coordinator, at: u64, request: &str| {
+        queue.apply_panel_request(
+            at,
+            panel(
+                PanelAction::Freeze {
+                    reason: "hold".into(),
+                },
+                None,
+                Permission::Write,
+                false,
+                request,
+            ),
+        )
+    };
+    let unfreeze = |queue: &mut Coordinator, at: u64, request: &str| {
+        queue.apply_panel_request(
+            at,
+            panel(
+                PanelAction::Unfreeze,
+                None,
+                Permission::Write,
+                false,
+                request,
+            ),
+        )
+    };
+    assert!(matches!(
+        freeze(&mut queue, 301, "f-1"),
+        PanelOutcome::Accepted(_)
+    ));
+    assert!(!queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Gate,
+        &BTreeSet::new(),
+        &context,
+    ));
+    assert!(matches!(
+        unfreeze(&mut queue, 302, "f-2"),
+        PanelOutcome::Accepted(_)
+    ));
+    assert!(queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Gate,
+        &BTreeSet::new(),
+        &context,
+    ));
+    assert!(matches!(
+        freeze(&mut queue, 303, "f-3"),
+        PanelOutcome::Accepted(_)
+    ));
+    assert!(!queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Handoff,
+        &BTreeSet::new(),
+        &context,
+    ));
+    assert!(matches!(
+        unfreeze(&mut queue, 304, "f-4"),
+        PanelOutcome::Accepted(_)
+    ));
+    assert!(queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Handoff,
+        &BTreeSet::new(),
+        &context,
+    ));
+}
+
+#[test]
+fn app_identity_cache_is_bounded_to_five_minutes() {
+    let mut coordinator = coordinator();
+    assert!(coordinator.cached_app_identity(0).is_none());
+    coordinator.remember_app_identity(
+        1_000,
+        AppIdentity {
+            id: 12345,
+            slug: "mergespan".into(),
+            login: "mergespan[bot]".into(),
+        },
+    );
+    assert_eq!(
+        coordinator
+            .cached_app_identity(1_000 + APP_IDENTITY_CACHE_MS - 1)
+            .unwrap()
+            .slug,
+        "mergespan"
+    );
+    assert!(coordinator
+        .cached_app_identity(1_000 + APP_IDENTITY_CACHE_MS)
+        .is_none());
+}
+
+#[test]
+fn folding_does_not_evict_acknowledged_comment_commands() {
+    let mut coordinator = coordinator();
+    for id in 1..=(MAX_PENDING_COMMENTS as u64 + 2) {
+        coordinator.on_webhook_hint(
+            id,
+            WebhookHint::Comment(CommentCommand {
+                comment_id: id,
+                number: 5,
+                login: "alice".into(),
+                user_id: 9001,
+                mention: "mergespan".into(),
+                command: "help".into(),
+            }),
+        );
+    }
+    assert_eq!(
+        coordinator.state.pending_comments.len(),
+        MAX_PENDING_COMMENTS + 2,
+        "the fold stage keeps every acknowledged item; admission is capped earlier"
+    );
+    assert!(coordinator.state.pending_comments.contains_key(&1));
+}
+
+#[test]
+fn manual_hold_still_recovers_an_unsent_green_gate_but_vetoes_new_checkpoints() {
+    let mut queue = coordinator();
+    let (work, merge) = create_and_reach_merge(&mut queue, 400);
+    record_merge_intent(&mut queue, &merge);
+    queue
+        .session_mut()
+        .merges
+        .get_mut(&merge.id)
+        .unwrap()
+        .gate_may_be_green = true;
+    let context = queue.session().clone();
+    assert!(matches!(
+        queue.apply_panel_request(
+            401,
+            panel(
+                PanelAction::Freeze {
+                    reason: "hold after gate".into(),
+                },
+                None,
+                Permission::Write,
+                false,
+                "freeze-green",
+            ),
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    let entry = queue.state.outbox.get(&merge.id).unwrap();
+    assert!(!queue.merge_hold_barred(merge.id, entry));
+    // Restart with the hold and possibly-green gate persisted.
+    let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    assert!(queue.next_alarm_at_ms(402).is_some());
+    let recovery = queue.on_alarm(402).expect("gate recovery must run");
+    assert!(matches!(recovery.key, WorkKey::Command(id) if id == merge.id));
+    assert!(!recovery.recovery, "gate recovery is not the issued squash");
+    assert!(!queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Gate,
+        &BTreeSet::new(),
+        &context,
+    ));
+    assert!(!queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Handoff,
+        &BTreeSet::new(),
+        &context,
+    ));
+
+    let old_deadline = queue.squash_validation_deadline(&merge).unwrap();
+    queue
+        .session_mut()
+        .merges
+        .get_mut(&merge.id)
+        .unwrap()
+        .gate_may_be_green = false;
+    queue
+        .apply_work(
+            403,
+            recovery.key,
+            WorkResult::Command(Ok(CommandExecution::SquashPreflightVetoed)),
+        )
+        .unwrap();
+    let _ = queue.on_alarm(old_deadline + 1);
+    assert!(
+        matches!(queue.state.core.active.as_ref().map(|active| &active.phase),
+        Some(mergespan_core::CandidatePhase::PreparingMerge { command_id }) if *command_id == merge.id)
+    );
+    assert!(queue.state.core.pull_requests[&merge.pr].has_label("queue"));
+
+    let release = old_deadline + 2;
+    assert!(matches!(
+        queue.apply_panel_request(
+            release,
+            panel(
+                PanelAction::Unfreeze,
+                None,
+                Permission::Write,
+                false,
+                "release-green"
+            )
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    let deadline = release + queue.state.config.timeout_ms();
+    let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    let durable = &queue.state.outbox[&merge.id].command;
+    assert!(
+        matches!(durable.action, Action::MergePullRequest { validation_deadline_at_ms: Some(at), .. } if at == deadline)
+    );
+    let (work, renewed) = next_command(&mut queue, release);
+    assert!(!work.recovery);
+    assert_eq!(renewed.id, merge.id);
+    assert!(
+        matches!(renewed.action, Action::MergePullRequest { validation_deadline_at_ms: Some(deadline), .. }
+        if deadline == release + queue.state.config.timeout_ms())
+    );
+}
+
+#[test]
+fn final_hold_release_during_revocation_keeps_the_old_work_fence_until_it_settles() {
+    let mut queue = coordinator();
+    let (work, merge) = create_and_reach_merge(&mut queue, 400);
+    record_merge_intent(&mut queue, &merge);
+    assert!(queue.checkpoint_squash(
+        merge.id,
+        work.seq,
+        SquashCheckpoint::Gate,
+        &BTreeSet::new(),
+        &queue.session().clone()
+    ));
+    let control = |queue: &mut Coordinator, time, action, id| {
+        assert!(matches!(
+            queue.apply_panel_request(time, panel(action, None, Permission::Write, false, id)),
+            PanelOutcome::Accepted(_)
+        ));
+    };
+    control(
+        &mut queue,
+        401,
+        PanelAction::Pause {
+            reason: "pause".into(),
+        },
+        "pause",
+    );
+    control(
+        &mut queue,
+        402,
+        PanelAction::Freeze {
+            reason: "freeze".into(),
+        },
+        "freeze",
+    );
+    let old = queue.squash_validation_deadline(&merge).unwrap();
+    let (recovery, _) = next_command(&mut queue, old + 1);
+    control(&mut queue, old + 2, PanelAction::Unpause, "unpause");
+    assert!(queue.state.core.merge_hold());
+    assert_eq!(queue.squash_validation_deadline(&merge), Some(old));
+    control(&mut queue, old + 3, PanelAction::Unfreeze, "last-release");
+    assert!(queue.matches_squash_work(&recovery));
+    assert_eq!(queue.state.outbox[&merge.id].command, merge);
+    queue
+        .session_mut()
+        .merges
+        .get_mut(&merge.id)
+        .unwrap()
+        .gate_may_be_green = false;
+    queue
+        .apply_work(
+            old + 4,
+            recovery.key,
+            WorkResult::Command(Ok(CommandExecution::SquashPreflightVetoed)),
+        )
+        .unwrap();
+    let (fresh, renewed) = next_command(&mut queue, old + 4);
+    assert_eq!(renewed.id, merge.id);
+    assert_eq!(
+        queue.squash_validation_deadline(&renewed),
+        Some(old + 3 + queue.state.config.timeout_ms())
+    );
+    assert!(!queue.matches_squash_work(&recovery));
+    assert!(queue.matches_squash_work(&fresh));
+}
+
+#[test]
+fn manual_hold_release_does_not_renew_an_issued_squash() {
+    let mut queue = coordinator();
+    let (_, merge) = create_and_reach_merge(&mut queue, 400);
+    record_merge_intent(&mut queue, &merge);
+    assert!(queue.mark_squash_sent(merge.id));
+    let old = queue.squash_validation_deadline(&merge).unwrap();
+    for (at, action, id) in [
+        (
+            401,
+            PanelAction::Freeze {
+                reason: "freeze".into(),
+            },
+            "freeze",
+        ),
+        (old + 1, PanelAction::Unfreeze, "unfreeze"),
+    ] {
+        assert!(matches!(
+            queue.apply_panel_request(at, panel(action, None, Permission::Write, false, id)),
+            PanelOutcome::Accepted(_)
+        ));
+    }
+    let (replay, unchanged) = next_command(&mut queue, old + 2);
+    assert!(replay.recovery);
+    assert_eq!(unchanged, merge);
+}
+
+#[test]
+fn unverified_app_identity_failure_ends_with_only_internal_audit() {
+    let mut queue = coordinator();
+    queue.state.pending_comments.insert(
+        81,
+        PendingComment {
+            command: CommentCommand {
+                comment_id: 81,
+                number: 5,
+                login: "alice".into(),
+                user_id: 9001,
+                mention: "other-app".into(),
+                command: "help".into(),
+            },
+            received_at_ms: 1,
+            attempts: MAX_ATTEMPTS,
+            next_attempt_at_ms: 1,
+            in_flight: true,
+            last_error: Some("read failed".into()),
+        },
+    );
+    queue
+        .apply_work(
+            4,
+            WorkKey::Comment(81),
+            WorkResult::Comment(Err("GitHub App identity unavailable".into())),
+        )
+        .unwrap();
+    assert!(queue.state.pending_comments.is_empty());
+    let events = queue.take_events();
+    let failed = events
+        .iter()
+        .find(|event| event.kind == EventKind::CommandRequested)
+        .expect("terminal failure event");
+    assert_eq!(failed.source, EventSource::Comment);
+    assert_eq!(failed.actor.as_deref(), Some("alice"));
+    assert_eq!(failed.request_id.as_deref(), Some("comment:81"));
+    assert!(matches!(
+        failed.detail,
+        EventDetail::CommandRequested { ref result, ref reason, .. }
+            if result == "failed" && reason.as_deref().is_some_and(|reason| !reason.contains('\n'))
+    ));
+    let comments: Vec<_> = queue
+        .state
+        .outbox
+        .values()
+        .filter_map(|entry| match &entry.command.action {
+            Action::Comment { body } => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(comments.is_empty());
+    assert!(!queue
+        .state
+        .outbox
+        .values()
+        .any(|entry| matches!(entry.command.action, Action::React { .. })));
+}
+
+#[test]
+fn verified_echo_publishes_a_parked_non_suppressed_lifecycle_once() {
+    let mut queue = coordinator();
+    let head = "head9".to_owned();
+    let parked = QueueEvent::label(
+        EventKind::Enqueued,
+        9,
+        Some(1),
+        None,
+        mergespan_core::EventShas {
+            b: Some(head.clone()),
+            ..mergespan_core::EventShas::default()
+        },
+        EventDetail::Enqueued {
+            label: "queue".into(),
+            urgent: false,
+            position: 1,
+        },
+    );
+    queue.state.pending_panel.insert(
+        9,
+        BTreeMap::from([(
+            "queue".to_owned(),
+            PanelPending {
+                request_id: "comment:9".into(),
+                action: "queue".into(),
+                actor: "alice".into(),
+                permission: "comment".into(),
+                label: "queue".into(),
+                expect_present: true,
+                requested_at_ms: 1,
+                removed_by_app: false,
+                awaiting_actor: Some(parked),
+                suppress: false,
+                lifecycle_emitted: false,
+            },
+        )]),
+    );
+    let mut echo = pr_obs(9, &head, "base1", 1);
+    echo.labels = labels(&["queue"]);
+    label_hint(&mut queue, &echo, "queue", true, "mergespan[bot]");
+    queue
+        .apply_work(
+            2,
+            WorkKey::Hint(9),
+            WorkResult::PullRequest(PullRequestFetch::FoundFromApp(
+                echo,
+                "mergespan[bot]".into(),
+            )),
+        )
+        .unwrap();
+    let events = queue.take_events();
+    let enqueued: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == EventKind::Enqueued)
+        .collect();
+    assert_eq!(enqueued.len(), 1);
+    assert_eq!(enqueued[0].actor.as_deref(), Some("alice"));
+    assert_eq!(enqueued[0].request_id.as_deref(), Some("comment:9"));
+    assert!(!queue.state.pending_panel.contains_key(&9));
+}
+
+#[test]
+fn dequeue_write_confirmation_emits_one_canonical_lifecycle_for_panel_and_comment() {
+    for comment in [false, true] {
+        let mut queue = coordinator();
+        queue.state.core.pull_requests.insert(
+            2,
+            mergespan_core::TrackedPullRequest {
+                number: 2,
+                state: PrState::Open,
+                draft: false,
+                base_ref: "main".into(),
+                base_repo_full_name: "o/r".into(),
+                head_repo_full_name: "o/r".into(),
+                head_sha: "head2".into(),
+                base_sha: "base1".into(),
+                labels: labels(&["queue"]),
+                last_seq: 2,
+                generation: 1,
+                queue: Some(mergespan_core::QueuedPullRequest {
+                    urgent: false,
+                    interrupted: false,
+                }),
+                unlabel_pending: None,
+                last_check: None,
+            },
+        );
+        queue.state.core.queue.push(2);
+        queue.state.core.manual_pause = Some(mergespan_core::ManualHold {
+            reason: "test hold".into(),
+            actor: "test".into(),
+            at_ms: 1,
+        });
+
+        if comment {
+            queue.state.pending_comments.insert(
+                90,
+                PendingComment {
+                    command: CommentCommand {
+                        comment_id: 90,
+                        number: 2,
+                        login: "alice".into(),
+                        user_id: 9001,
+                        mention: "mergespan".into(),
+                        command: "dequeue".into(),
+                    },
+                    received_at_ms: 1,
+                    attempts: 0,
+                    next_attempt_at_ms: 1,
+                    in_flight: false,
+                    last_error: None,
+                },
+            );
+            let mut observation = pr_obs(2, "head2", "base1", 3);
+            observation.labels = labels(&["queue"]);
+            queue
+                .apply_work(
+                    101,
+                    WorkKey::Comment(90),
+                    WorkResult::Comment(Ok(CommentWork::Read {
+                        app: AppIdentity {
+                            id: 12345,
+                            slug: "mergespan".into(),
+                            login: "mergespan[bot]".into(),
+                        },
+                        permission: true,
+                        pull: Box::new(PullRequestFetch::Found(observation)),
+                    })),
+                )
+                .unwrap();
+        } else {
+            queue.apply_panel_request(
+                101,
+                panel(
+                    PanelAction::Dequeue,
+                    Some(2),
+                    Permission::Write,
+                    false,
+                    "req-panel-dequeue",
+                ),
+            );
+        }
+
+        let remove_id = queue
+            .state
+            .outbox
+            .iter()
+            .find_map(|(id, entry)| {
+                matches!(entry.command.action, Action::RemoveLabel { ref label } if label == "queue")
+                    .then_some(*id)
+            })
+            .expect("queue remove command");
+        let work = queue
+            .advance_outbox(remove_id, 102)
+            .expect("issue queue remove");
+        queue
+            .apply_work(
+                102,
+                work.key,
+                WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+            )
+            .unwrap();
+        let events = queue.take_events();
+        let dequeued: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == EventKind::Dequeued)
+            .collect();
+        assert_eq!(dequeued.len(), 1);
+        assert_eq!(
+            dequeued[0].source,
+            if comment {
+                EventSource::Comment
+            } else {
+                EventSource::Panel
+            }
+        );
+        assert_eq!(dequeued[0].actor.as_deref(), Some("alice"));
+        assert!(matches!(
+            dequeued[0].detail,
+            EventDetail::Dequeued {
+                reason: DequeueReason::Panel,
+                ..
+            }
+        ));
+
+        // A later verified echo must not add a second canonical exit.
+        let mut echo = pr_obs(2, "head2", "base1", 4);
+        echo.labels = labels(&[]);
+        label_hint(&mut queue, &echo, "queue", false, "mergespan[bot]");
+        queue
+            .apply_work(
+                103,
+                WorkKey::Hint(2),
+                WorkResult::PullRequest(PullRequestFetch::FoundFromApp(
+                    echo,
+                    "mergespan[bot]".into(),
+                )),
+            )
+            .unwrap();
+        assert!(queue
+            .take_events()
+            .iter()
+            .all(|event| event.kind != EventKind::Dequeued));
+    }
+}
+
+#[test]
+fn lost_comment_delete_response_reconciles_then_attributes_the_parked_exit_once() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 100);
+    observe_pr(&mut queue, 100, 2, "head2", 2);
+    queue.on_webhook_hint(
+        101,
+        WebhookHint::Comment(CommentCommand {
+            comment_id: 90,
+            number: 2,
+            login: "alice".into(),
+            user_id: 9001,
+            mention: "mergespan".into(),
+            command: "dequeue".into(),
+        }),
+    );
+    let comment = queue.next_comment_work(101).unwrap();
+    queue
+        .apply_work(
+            101,
+            comment.key,
+            WorkResult::Comment(Ok(CommentWork::Read {
+                app: AppIdentity {
+                    id: 12345,
+                    slug: "mergespan".into(),
+                    login: "mergespan[bot]".into(),
+                },
+                permission: true,
+                pull: Box::new(PullRequestFetch::Found(pr_obs(
+                    2,
+                    "head2",
+                    "base1",
+                    comment.seq,
+                ))),
+            })),
+        )
+        .unwrap();
+    assert!(queue
+        .take_events()
+        .iter()
+        .all(|e| e.kind != EventKind::Dequeued));
+    let remove = queue.state.core.pull_requests[&2].unlabel_pending.unwrap();
+    let work = queue.advance_outbox(remove, 102).unwrap();
+    queue
+        .apply_work(
+            102,
+            work.key,
+            WorkResult::Command(Ok(CommandExecution::Retry("response lost".into()))),
+        )
+        .unwrap();
+
+    queue.state.reconcile = Some(ReconcilePlan::Fetching {
+        generation: 1,
+        pending: vec![2],
+        cursor: 0,
+        failed: false,
+        started_at_ms: 103,
+    });
+    let read = queue.next_reconcile_work(103).unwrap();
+    let mut echo = pr_obs(2, "head2", "base1", read.seq);
+    echo.labels.clear();
+    queue
+        .apply_work(
+            103,
+            read.key,
+            WorkResult::PullRequest(PullRequestFetch::Found(echo.clone())),
+        )
+        .unwrap();
+    assert!(queue
+        .take_events()
+        .iter()
+        .all(|e| e.kind != EventKind::Dequeued));
+    assert!(queue.state.pending_panel[&2]["queue"]
+        .awaiting_actor
+        .is_some());
+    let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+
+    for expected in [1, 0] {
+        echo.seq = queue.state.next_seq + 1;
+        label_hint(&mut queue, &echo, "queue", false, "mergespan[bot]");
+        queue
+            .apply_work(
+                104,
+                WorkKey::Hint(2),
+                WorkResult::PullRequest(PullRequestFetch::FoundFromApp(
+                    echo.clone(),
+                    "mergespan[bot]".into(),
+                )),
+            )
+            .unwrap();
+        let events = queue.take_events();
+        let exits: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::Dequeued)
+            .collect();
+        assert_eq!(exits.len(), expected);
+        if let Some(exit) = exits.first() {
+            assert_eq!(exit.source, EventSource::Comment);
+            assert_eq!(exit.actor.as_deref(), Some("alice"));
+            assert_eq!(exit.request_id.as_deref(), Some("comment:90"));
+            assert_eq!(exit.shas.b.as_deref(), Some("head2"));
+        }
+    }
+}
+
+#[test]
+fn dashboard_add_urgent_schedules_one_durable_label_write() {
+    let mut queue = coordinator();
+    assert!(matches!(
+        queue.apply_panel_request(
+            100,
+            panel(
+                PanelAction::Enqueue { urgent: true },
+                Some(7),
+                Permission::Write,
+                false,
+                "add-urgent"
+            )
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    assert_eq!(queue.state.outbox.len(), 1);
+    assert_eq!(queue.state.pending_panel[&7].len(), 2);
+    let events = queue.take_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, EventKind::CommandRequested);
+    assert_eq!(events[0].source, EventSource::Panel);
+    assert_eq!(events[0].actor.as_deref(), Some("alice"));
+    assert_eq!(events[0].request_id.as_deref(), Some("add-urgent"));
 }

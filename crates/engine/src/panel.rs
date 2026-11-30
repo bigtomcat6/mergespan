@@ -45,33 +45,59 @@ impl Permission {
     }
 
     /// Minimum permission for each operator action.
-    pub fn allows(self, action: PanelAction) -> bool {
+    pub fn allows(self, action: &PanelAction) -> bool {
         match action {
-            PanelAction::Urgent | PanelAction::Dequeue | PanelAction::Reconcile => {
-                matches!(self, Self::Write | Self::Admin)
-            }
+            PanelAction::Urgent
+            | PanelAction::Dequeue
+            | PanelAction::Reconcile
+            | PanelAction::Enqueue { .. }
+            | PanelAction::Pause { .. }
+            | PanelAction::Unpause
+            | PanelAction::Freeze { .. }
+            | PanelAction::Unfreeze => matches!(self, Self::Write | Self::Admin),
             PanelAction::Resume => matches!(self, Self::Admin),
         }
     }
 }
 
 /// One dashboard operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelAction {
     Urgent,
     Dequeue,
     Reconcile,
     Resume,
+    /// Add the queue label and optionally the urgent label.
+    Enqueue {
+        urgent: bool,
+    },
+    /// Independent Write-level manual pause.
+    Pause {
+        reason: String,
+    },
+    /// Clear the manual pause. The safety pause stays untouched.
+    Unpause,
+    /// Stop new squash handoffs but keep enrolling and validating.
+    Freeze {
+        reason: String,
+    },
+    /// Clear the freeze.
+    Unfreeze,
 }
 
 impl PanelAction {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Urgent => "urgent",
             Self::Dequeue => "dequeue",
             Self::Reconcile => "reconcile",
             Self::Resume => "resume",
+            Self::Enqueue { .. } => "enqueue",
+            Self::Pause { .. } => "pause",
+            Self::Unpause => "unpause",
+            Self::Freeze { .. } => "freeze",
+            Self::Unfreeze => "unfreeze",
         }
     }
 }
@@ -152,9 +178,15 @@ pub(crate) fn operator_comment(action: PanelAction, actor: &str) -> String {
              request from the dashboard."
         ),
         PanelAction::Dequeue => format!(
-            "MergeSpan removed this pull request from the queue at @{actor}'s request from \
-             the dashboard. Add the queue label again if it should be reconsidered."
+            "@{actor} requested that MergeSpan remove this pull request from the queue via \
+             the dashboard."
         ),
-        PanelAction::Reconcile | PanelAction::Resume => String::new(),
+        PanelAction::Enqueue { .. }
+        | PanelAction::Pause { .. }
+        | PanelAction::Unpause
+        | PanelAction::Freeze { .. }
+        | PanelAction::Unfreeze
+        | PanelAction::Reconcile
+        | PanelAction::Resume => String::new(),
     }
 }

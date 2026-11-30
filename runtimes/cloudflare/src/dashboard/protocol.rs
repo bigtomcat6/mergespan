@@ -189,13 +189,18 @@ fn parse_search(value: &str) -> Option<EventQueryNeedle> {
 }
 
 /// Serializable form of [`PanelAction`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum WireAction {
     Urgent { pr: u64 },
     Dequeue { pr: u64 },
     Reconcile,
     Resume { pr: u64 },
+    Enqueue { pr: u64, urgent: bool },
+    Pause { reason: String },
+    Unpause,
+    Freeze { reason: String },
+    Unfreeze,
 }
 
 impl WireAction {
@@ -205,6 +210,18 @@ impl WireAction {
             PanelAction::Dequeue { pr } => Self::Dequeue { pr: *pr },
             PanelAction::Reconcile => Self::Reconcile,
             PanelAction::Resume { pr } => Self::Resume { pr: *pr },
+            PanelAction::Enqueue { pr, urgent } => Self::Enqueue {
+                pr: *pr,
+                urgent: *urgent,
+            },
+            PanelAction::Pause { reason } => Self::Pause {
+                reason: reason.clone(),
+            },
+            PanelAction::Unpause => Self::Unpause,
+            PanelAction::Freeze { reason } => Self::Freeze {
+                reason: reason.clone(),
+            },
+            PanelAction::Unfreeze => Self::Unfreeze,
         }
     }
 
@@ -214,12 +231,24 @@ impl WireAction {
             Self::Dequeue { pr } => PanelAction::Dequeue { pr },
             Self::Reconcile => PanelAction::Reconcile,
             Self::Resume { pr } => PanelAction::Resume { pr },
+            Self::Enqueue { pr, urgent } => PanelAction::Enqueue { pr, urgent },
+            Self::Pause { reason } => PanelAction::Pause { reason },
+            Self::Unpause => PanelAction::Unpause,
+            Self::Freeze { reason } => PanelAction::Freeze { reason },
+            Self::Unfreeze => PanelAction::Unfreeze,
         }
     }
 
-    pub fn required_permission(self) -> Permission {
+    pub fn required_permission(&self) -> Permission {
         match self {
-            Self::Urgent { .. } | Self::Dequeue { .. } | Self::Reconcile => Permission::Write,
+            Self::Urgent { .. }
+            | Self::Dequeue { .. }
+            | Self::Reconcile
+            | Self::Enqueue { .. }
+            | Self::Pause { .. }
+            | Self::Unpause
+            | Self::Freeze { .. }
+            | Self::Unfreeze => Permission::Write,
             Self::Resume { .. } => Permission::Admin,
         }
     }

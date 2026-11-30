@@ -12,8 +12,8 @@ use crate::model::{
     MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Sha, candidate_branch,
 };
 use crate::state::{
-    ActiveCandidate, CandidatePhase, CleanupRef, PublishedCheck, QueuePause, QueuedPullRequest,
-    State, TrackedPullRequest,
+    ActiveCandidate, CandidatePhase, CleanupRef, ManualHold, PublishedCheck, QueuePause,
+    QueuedPullRequest, State, TrackedPullRequest,
 };
 
 /// Why an active candidate is being returned to the queue.
@@ -90,6 +90,70 @@ impl Reducer {
             Event::CommandSettled(settlement) => self.on_command_settled(settlement),
             Event::Timer { now_ms } => self.on_timer(now_ms),
             Event::ResumeQueue => self.state.paused = None,
+            Event::ManualPause(control) => {
+                if let Some(hold) = ManualHold::new(&control.reason, &control.actor, control.at_ms)
+                {
+                    self.state.manual_pause = Some(hold);
+                    self.manual_event(EventKind::ManualPaused, &control);
+                }
+            }
+            Event::ManualResume(control) => {
+                if self.state.manual_pause.take().is_some() {
+                    self.manual_event(EventKind::ManualResumed, &control);
+                    self.renew_held_verified_deadline(control.at_ms);
+                }
+            }
+            Event::Freeze(control) => {
+                if let Some(hold) = ManualHold::new(&control.reason, &control.actor, control.at_ms)
+                {
+                    self.state.freeze = Some(hold);
+                    self.manual_event(EventKind::Frozen, &control);
+                }
+            }
+            Event::Unfreeze(control) => {
+                if self.state.freeze.take().is_some() {
+                    self.manual_event(EventKind::Unfrozen, &control);
+                    self.renew_held_verified_deadline(control.at_ms);
+                }
+            }
+        }
+    }
+
+    fn manual_event(&mut self, kind: EventKind, control: &crate::event::ManualControl) {
+        self.events.push(QueueEvent::panel(
+            kind,
+            None,
+            None,
+            control.actor.clone(),
+            control.request_id.clone().unwrap_or_default(),
+            EventDetail::ManualControl {
+                reason: control
+                    .reason
+                    .trim()
+                    .chars()
+                    .take(crate::state::MAX_MANUAL_REASON_CHARS)
+                    .collect(),
+                at_ms: control.at_ms,
+            },
+        ));
+        self.refresh_hold_statuses();
+    }
+
+    fn refresh_hold_statuses(&mut self) {
+        let active = self.state.active.as_ref().and_then(|active| {
+            let record = self.state.pull_requests.get(&active.pr)?;
+            let check = record.last_check.clone()?;
+            Some((active.pr, active.generation, record.head_sha.clone(), check))
+        });
+        if let Some((pr, generation, head_sha, check)) = active {
+            self.publish_check(
+                pr,
+                generation,
+                &head_sha,
+                check.state,
+                check.summary,
+                check.details_url,
+            );
         }
     }
 
@@ -138,16 +202,22 @@ impl Reducer {
         let Some(record) = self.state.pull_requests.get(&pr) else {
             return;
         };
+        let hold = self.state.hold_summary();
         let view = PublishedCheck {
             generation,
             head_sha: head_sha.to_owned(),
             state: state.clone(),
             summary: summary.clone(),
             details_url: details_url.clone(),
+            hold: hold.clone(),
         };
         if record.last_check.as_ref() == Some(&view) {
             return;
         }
+        let published = match hold {
+            Some(hold) => format!("{summary} · {hold}"),
+            None => summary,
+        };
         if let Some(record) = self.state.pull_requests.get_mut(&pr) {
             record.last_check = Some(view);
         }
@@ -158,7 +228,7 @@ impl Reducer {
                 name: CHECK_NAME.into(),
                 head_sha: head_sha.to_owned(),
                 state,
-                summary,
+                summary: published,
                 details_url,
             },
         );
@@ -1459,6 +1529,35 @@ impl Reducer {
         }
     }
 
+    /// A verified candidate parked by a manual hold may outlive its original
+    /// validation window. On the last release, start a fresh window only when
+    /// that window already elapsed; the merge preflight re-reads PR, base,
+    /// candidate and checks before any handoff.
+    fn renew_held_verified_deadline(&mut self, now_ms: u64) {
+        if self.state.manual_pause.is_some() || self.state.freeze.is_some() {
+            return;
+        }
+        if self.state.active.as_ref().is_some_and(|active| {
+            matches!(active.phase, CandidatePhase::PreparingMerge { .. })
+                && self.saved_squash_refusal(active).is_some()
+        }) {
+            return;
+        }
+        let timeout = self.state.config.timeout_ms();
+        let Some(active) = self.state.active.as_mut() else {
+            return;
+        };
+        if !matches!(active.phase, CandidatePhase::PreparingMerge { .. }) {
+            return;
+        }
+        if active
+            .validation_started_at_ms
+            .is_some_and(|started| now_ms >= started.saturating_add(timeout))
+        {
+            active.validation_started_at_ms = Some(now_ms);
+        }
+    }
+
     fn on_timer(&mut self, now_ms: u64) {
         let Some(active) = self.state.active.clone() else {
             return;
@@ -1482,6 +1581,13 @@ impl Reducer {
             self.fail_squash_refusal(summary.to_owned());
             return;
         }
+        if matches!(active.phase, CandidatePhase::PreparingMerge { .. }) && self.state.merge_hold()
+        {
+            // The candidate passed checks and was verified while a manual hold
+            // parked the handoff. The release path starts a fresh bounded
+            // window; keep the verified candidate until then.
+            return;
+        }
         let minutes = self.state.config.timeout_minutes;
         let summary = format!("Validation timed out after {minutes} minutes");
         let body = format!(
@@ -1493,6 +1599,7 @@ impl Reducer {
 
     fn pump(&mut self) {
         if self.state.paused.is_some()
+            || self.state.manual_pause.is_some()
             || self.state.active.is_some()
             || !self.state.pending_cleanup.is_empty()
         {

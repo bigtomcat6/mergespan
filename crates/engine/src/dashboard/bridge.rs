@@ -78,6 +78,11 @@ impl DashboardOperation {
             WireAction::Dequeue { pr } => (PanelAction::Dequeue, Some(pr)),
             WireAction::Reconcile => (PanelAction::Reconcile, None),
             WireAction::Resume { pr } => (PanelAction::Resume, Some(pr)),
+            WireAction::Enqueue { pr, urgent } => (PanelAction::Enqueue { urgent }, Some(pr)),
+            WireAction::Pause { reason } => (PanelAction::Pause { reason }, None),
+            WireAction::Unpause => (PanelAction::Unpause, None),
+            WireAction::Freeze { reason } => (PanelAction::Freeze { reason }, None),
+            WireAction::Unfreeze => (PanelAction::Unfreeze, None),
         };
         Self::Action {
             action,

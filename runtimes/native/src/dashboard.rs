@@ -753,6 +753,91 @@ impl GitHubGateway for NativeGateway {
             }
         })
     }
+
+    fn open_pull_requests<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        query: &'a str,
+        limit: usize,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        Vec<mergespan_engine::dashboard::gateway::OpenPull>,
+                        GatewayError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            #[derive(Deserialize)]
+            struct Pull {
+                number: u64,
+                title: String,
+                #[serde(default)]
+                draft: bool,
+                base: Base,
+                #[serde(default)]
+                user: Option<User>,
+            }
+            #[derive(Deserialize)]
+            struct Base {
+                #[serde(rename = "ref")]
+                base_ref: String,
+            }
+            #[derive(Deserialize)]
+            struct User {
+                login: String,
+            }
+            let api = self.api();
+            let token = repository_token(
+                &api,
+                self.app_id,
+                grant.installation_id,
+                grant.repository_id,
+            )
+            .await?;
+            let request = ApiRequest::get(format!(
+                "/repos/{}/{}/pulls",
+                grant.repo.owner, grant.repo.repo
+            ))
+            .map_err(|_| GatewayError::Upstream)?
+            .with_query("state", "open")
+            .map_err(|_| GatewayError::Upstream)?
+            .with_query("per_page", "100")
+            .map_err(|_| GatewayError::Upstream)?
+            .with_query("sort", "created")
+            .map_err(|_| GatewayError::Upstream)?
+            .with_query("direction", "desc")
+            .map_err(|_| GatewayError::Upstream)?;
+            let response = api
+                .send::<Vec<Pull>>(request, &Auth::installation_token(token.token.expose()))
+                .await
+                .map_err(gateway_error)?;
+            let needle = query.to_ascii_lowercase();
+            let mut pulls: Vec<_> = response
+                .body
+                .into_iter()
+                .filter(|pull| pull.number != 0)
+                .filter(|pull| {
+                    needle.is_empty()
+                        || pull.number.to_string().contains(&needle)
+                        || pull.title.to_ascii_lowercase().contains(&needle)
+                })
+                .take(limit.clamp(1, 50))
+                .map(|pull| mergespan_engine::dashboard::gateway::OpenPull {
+                    number: pull.number,
+                    title: pull.title,
+                    author: pull.user.map(|user| user.login).unwrap_or_default(),
+                    draft: pull.draft,
+                    base_ref: pull.base.base_ref,
+                })
+                .collect();
+            pulls.sort_by_key(|pull| pull.number);
+            Ok(pulls)
+        })
+    }
 }
 
 #[derive(Deserialize)]

@@ -281,3 +281,70 @@ fn tracked(pr: u64, urgent: bool) -> mergespan_core::TrackedPullRequest {
         last_check: None,
     }
 }
+
+#[test]
+fn manual_holds_and_observed_blocked_prs_are_exposed_without_github_calls() {
+    let mut state = coordinator().state().clone();
+    state.core.manual_pause = Some(mergespan_core::ManualHold {
+        reason: "operator window".into(),
+        actor: "alice".into(),
+        at_ms: 10,
+    });
+    state.core.freeze = Some(mergespan_core::ManualHold {
+        reason: "no merges".into(),
+        actor: "bob".into(),
+        at_ms: 11,
+    });
+    state.core.pull_requests.insert(
+        7,
+        mergespan_core::TrackedPullRequest {
+            number: 7,
+            state: mergespan_core::PrState::Open,
+            draft: true,
+            base_ref: "release".into(),
+            base_repo_full_name: "o/r".into(),
+            head_repo_full_name: "fork/r".into(),
+            head_sha: "head7".into(),
+            base_sha: "base1".into(),
+            labels: std::collections::BTreeSet::from(["queue".to_string()]),
+            last_seq: 1,
+            generation: 0,
+            queue: None,
+            unlabel_pending: None,
+            last_check: None,
+        },
+    );
+    state.pr_info.insert(
+        7,
+        crate::coordinator::PrInfo {
+            pr: 7,
+            title: "Blocked work".into(),
+            author: Some("eve".into()),
+            updated_at_ms: 99,
+        },
+    );
+    let view = state_view(&state, Permission::Read, 100);
+    assert_eq!(
+        view.manual_pause.as_ref().unwrap().reason,
+        "operator window"
+    );
+    assert_eq!(view.freeze.as_ref().unwrap().actor, "bob");
+    assert_eq!(view.blocked.len(), 1);
+    assert_eq!(view.blocked[0].pr, 7);
+    assert!(view.blocked[0]
+        .reasons
+        .iter()
+        .any(|reason| reason == "draft"));
+    assert!(view.blocked[0]
+        .reasons
+        .iter()
+        .any(|reason| reason.starts_with("off base")));
+    assert!(view.blocked[0]
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("fork")));
+    assert_eq!(view.blocked[0].observed_at_ms, Some(99));
+    let diagnostics = diagnostics_view(&state, Vec::new(), 100);
+    assert_eq!(diagnostics.manual_pause.unwrap().reason, "operator window");
+    assert_eq!(diagnostics.freeze.unwrap().reason, "no merges");
+}

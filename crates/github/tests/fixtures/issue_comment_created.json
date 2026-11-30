@@ -1,0 +1,28 @@
+{
+  "action": "created",
+  "issue": {
+    "number": 42,
+    "pull_request": {
+      "url": "https://api.github.com/repos/acme/demo/pulls/42"
+    }
+  },
+  "comment": {
+    "id": 99001,
+    "body": "\n  @MergeSpan queue  \nsecond line is ignored\n",
+    "user": {
+      "login": "alice",
+      "id": 9001,
+      "type": "User"
+    }
+  },
+  "repository": {
+    "id": 123,
+    "full_name": "acme/demo",
+    "name": "demo",
+    "owner": { "login": "acme" },
+    "default_branch": "main",
+    "private": true
+  },
+  "installation": { "id": 456 },
+  "sender": { "login": "alice" }
+}

@@ -1247,6 +1247,21 @@ impl GitHubGateway for LongCursorGateway {
     ) -> Pin<Box<dyn Future<Output = Result<RepoGrant, GatewayError>> + Send + 'a>> {
         Box::pin(async { Err(GatewayError::NotFound) })
     }
+
+    fn open_pull_requests<'a>(
+        &'a self,
+        _: &'a RepoGrant,
+        _: &'a str,
+        _: usize,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<crate::dashboard::gateway::OpenPull>, GatewayError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 #[test]
@@ -1295,4 +1310,78 @@ fn missing_backend_snapshot_is_idle_for_reads_but_404_for_raw_state() {
     ));
     assert_eq!(response.status, 404);
     assert_eq!(json(&response)["error"]["code"], "snapshot_not_found");
+}
+
+#[test]
+fn write_only_add_manual_hold_and_picker_endpoints() {
+    let read = dashboard(Permission::Read, false);
+    let write = dashboard(Permission::Write, false);
+    let entropy = CounterEntropy::new();
+
+    for path in [
+        "/api/v1/repos/acme/demo/prs/9/add",
+        "/api/v1/repos/acme/demo/pause",
+        "/api/v1/repos/acme/demo/unpause",
+        "/api/v1/repos/acme/demo/freeze",
+        "/api/v1/repos/acme/demo/unfreeze",
+    ] {
+        let mut request = post(path, ("alice", "csrf"), "csrf", ORIGIN);
+        request.body = br#"{"reason":"maintenance"}"#.to_vec();
+        let response = block_on(read.handle(request, NOW, &entropy));
+        assert_eq!(response.status, 403, "{path}");
+    }
+    let response = block_on(read.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/open-prs",
+            Some(("alice", "csrf")),
+        ),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(response.status, 403);
+
+    let mut add = post(
+        "/api/v1/repos/acme/demo/prs/9/add",
+        ("alice", "csrf"),
+        "csrf",
+        ORIGIN,
+    );
+    add.body = br#"{"urgent":true}"#.to_vec();
+    let response = block_on(write.handle(add, NOW, &entropy));
+    assert_eq!(response.status, 202);
+    assert_eq!(
+        write.backend.actions().last().unwrap().action,
+        PanelAction::Enqueue {
+            pr: 9,
+            urgent: true
+        }
+    );
+
+    let mut pause = post(
+        "/api/v1/repos/acme/demo/pause",
+        ("alice", "csrf"),
+        "csrf",
+        ORIGIN,
+    );
+    pause.body = br#"{"reason":"maintenance"}"#.to_vec();
+    let response = block_on(write.handle(pause, NOW, &entropy));
+    assert_eq!(response.status, 202);
+    assert_eq!(
+        write.backend.actions().last().unwrap().action,
+        PanelAction::Pause {
+            reason: "maintenance".into()
+        }
+    );
+
+    let response = block_on(write.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/open-prs",
+            Some(("alice", "csrf")),
+        ),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(response.status, 200);
 }

@@ -474,6 +474,7 @@ where
             ApiRoute::Repos => self.list_repositories(&session, request, now_ms).await,
             ApiRoute::State { repo } => self.state(&session, &repo, now_ms).await,
             ApiRoute::Events { repo } => self.events(&session, &repo, request, now_ms).await,
+            ApiRoute::OpenPulls { repo } => self.open_pulls(&session, &repo, request, now_ms).await,
             ApiRoute::PrEvents { repo, pr } => self.pr_events(&session, &repo, pr, now_ms).await,
             ApiRoute::Diagnostics { repo } => self.diagnostics(&session, &repo, now_ms).await,
             ApiRoute::StateJson { repo } => self.state_json(&session, &repo, now_ms).await,
@@ -511,6 +512,25 @@ where
                 .await
             }
             ApiRoute::Resume { repo } => self.resume(request, &session, &repo, now_ms).await,
+            ApiRoute::Enqueue { repo, pr } => {
+                self.enqueue(request, &session, &repo, pr, now_ms).await
+            }
+            ApiRoute::Pause { repo } => {
+                self.manual_hold(request, &session, &repo, now_ms, true, false)
+                    .await
+            }
+            ApiRoute::Unpause { repo } => {
+                self.manual_hold(request, &session, &repo, now_ms, false, false)
+                    .await
+            }
+            ApiRoute::Freeze { repo } => {
+                self.manual_hold(request, &session, &repo, now_ms, true, true)
+                    .await
+            }
+            ApiRoute::Unfreeze { repo } => {
+                self.manual_hold(request, &session, &repo, now_ms, false, true)
+                    .await
+            }
             ApiRoute::Unknown => unreachable!("handled above"),
         }
     }
@@ -788,6 +808,45 @@ where
         }
     }
 
+    async fn open_pulls(
+        &self,
+        session: &Session,
+        repo: &RepoRef,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        let grant = match self
+            .permission(
+                session,
+                repo,
+                PermissionRequest::Fresh,
+                now_ms,
+                Required::Write,
+            )
+            .await
+        {
+            Ok(grant) => grant,
+            Err(response) => return response,
+        };
+        let query = match request.query_param("q") {
+            Ok(Some(value)) if value.chars().count() <= 100 => value.to_owned(),
+            Ok(None) | Ok(Some(_)) => String::new(),
+            Err(_) => return json_error(400, "invalid_request", "the query is invalid"),
+        };
+        match self.gateway.open_pull_requests(&grant, &query, 50).await {
+            Ok(pulls) => json_no_store(200, pulls),
+            Err(GatewayError::NotFound) => {
+                json_no_store(200, Vec::<crate::dashboard::gateway::OpenPull>::new())
+            }
+            Err(GatewayError::Unauthorized) => {
+                json_error(401, "unauthorized", "GitHub authorization failed")
+            }
+            Err(GatewayError::Upstream) => {
+                json_error(502, "upstream_error", "GitHub could not be reached")
+            }
+        }
+    }
+
     async fn pr_events(&self, session: &Session, repo: &RepoRef, pr: u64, now_ms: u64) -> Response {
         let grant = match self
             .permission(
@@ -858,6 +917,123 @@ where
     }
 
     async fn action(
+        &self,
+        request: &Request,
+        session: &Session,
+        repo: &RepoRef,
+        action: PanelAction,
+        now_ms: u64,
+        required: Required,
+    ) -> Response {
+        let grant = match self
+            .permission(session, repo, PermissionRequest::Fresh, now_ms, required)
+            .await
+        {
+            Ok(grant) => grant,
+            Err(response) => return response,
+        };
+        let Some(request_id) = csrf::request_id(request) else {
+            return json_error(400, "invalid_request", "X-MergeSpan-Request-Id is required");
+        };
+        match self
+            .backend
+            .action(
+                &grant,
+                action,
+                ActionContext {
+                    actor: &session.login,
+                    request_id: &request_id,
+                    permission: grant.permission,
+                    acknowledged: true,
+                },
+            )
+            .await
+        {
+            Ok(ActionOutcome { request_id }) => {
+                json_no_store(202, serde_json::json!({"request_id": request_id}))
+            }
+            Err(backend_error) => backend_error_response(backend_error),
+        }
+    }
+
+    async fn enqueue(
+        &self,
+        request: &Request,
+        session: &Session,
+        repo: &RepoRef,
+        pr: u64,
+        now_ms: u64,
+    ) -> Response {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            #[serde(default)]
+            urgent: bool,
+        }
+        if request.body.len() > MAX_ACTION_BODY_BYTES {
+            return json_error(413, "payload_too_large", "the request body is too large");
+        }
+        let body: Body = if request.body.is_empty() {
+            Body { urgent: false }
+        } else {
+            match serde_json::from_slice(&request.body) {
+                Ok(body) => body,
+                Err(_) => return json_error(400, "invalid_request", "the add body is invalid"),
+            }
+        };
+        self.submit_panel_action(
+            request,
+            session,
+            repo,
+            PanelAction::Enqueue {
+                pr,
+                urgent: body.urgent,
+            },
+            now_ms,
+            Required::Write,
+        )
+        .await
+    }
+
+    async fn manual_hold(
+        &self,
+        request: &Request,
+        session: &Session,
+        repo: &RepoRef,
+        now_ms: u64,
+        set: bool,
+        freeze: bool,
+    ) -> Response {
+        let action = if set {
+            #[derive(serde::Deserialize)]
+            struct Body {
+                reason: String,
+            }
+            if request.body.len() > MAX_ACTION_BODY_BYTES {
+                return json_error(413, "payload_too_large", "the request body is too large");
+            }
+            let body: Body = match serde_json::from_slice(&request.body) {
+                Ok(body) => body,
+                Err(_) => return json_error(400, "invalid_request", "the hold body is invalid"),
+            };
+            if freeze {
+                PanelAction::Freeze {
+                    reason: body.reason,
+                }
+            } else {
+                PanelAction::Pause {
+                    reason: body.reason,
+                }
+            }
+        } else if freeze {
+            PanelAction::Unfreeze
+        } else {
+            PanelAction::Unpause
+        };
+        self.submit_panel_action(request, session, repo, action, now_ms, Required::Write)
+            .await
+    }
+
+    async fn submit_panel_action(
         &self,
         request: &Request,
         session: &Session,
@@ -1049,9 +1225,9 @@ fn clear_oauth_state_cookie() -> String {
 pub use super::backend::{EventPage, EventQuery, EventQueryNeedle};
 pub use super::gateway::UserIdentity;
 pub use super::model::{
-    ActiveView, CheckView, DeliveryView, DiagnosticsView, EventKind, EventShas, EventSource,
-    EventView, ExpectedActual, OutboxView, PausedView, QueueEntry, ReconcileView, RepoSummary,
-    SnapshotView, StateView, Status,
+    ActiveView, BlockedEntry, CheckView, DeliveryView, DiagnosticsView, EventKind, EventShas,
+    EventSource, EventView, ExpectedActual, ManualHoldView, OutboxView, PausedView, QueueEntry,
+    ReconcileView, RepoSummary, SnapshotView, StateView, Status,
 };
 pub use super::policy::Permission;
 pub use super::route::{classify_public, ApiRoute, PublicRoute};

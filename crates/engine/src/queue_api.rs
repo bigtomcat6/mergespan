@@ -126,6 +126,9 @@ impl From<ConfigError> for QueueError {
 pub enum CommandExecution {
     /// GitHub confirmed an actual label deletion (not an already-absent 404).
     LabelRemoved,
+    /// A checkpoint vetoed the PUT (or recovery revoked a possibly green
+    /// gate before handoff). Unlike a check change, this is not invalidation.
+    SquashPreflightVetoed,
     /// The command is complete; apply this outcome through
     /// [`mergespan_core::CommandSettlement`].
     Settle(CommandOutcome),
@@ -339,9 +342,11 @@ impl<T, S> QueueSession<T, S> {
         self.app_id
     }
 
-    /// Resolve only a possible panel echo, not every webhook. A signed bot
-    /// login identifies a sender, not necessarily this installation's App.
-    pub(crate) async fn app_sender_login(&self) -> Option<String>
+    /// Resolve the configured App's verified identity from `GET /app`.
+    ///
+    /// Only the configured numeric App ID is accepted. The dynamic slug is
+    /// never hard-coded and never fetched by the ingress.
+    pub async fn app_identity(&self) -> Result<crate::coordinator::AppIdentity, QueueError>
     where
         T: Transport,
         S: Signer,
@@ -351,19 +356,95 @@ impl<T, S> QueueSession<T, S> {
             id: u64,
             slug: String,
         }
-        let now = now_ms()?;
-        let jwt = self
-            .api
-            .create_app_jwt(self.app_id, now / 1000)
-            .await
-            .ok()?;
+        let now = now_ms().ok_or_else(|| QueueError::Invalid("clock unavailable".into()))?;
+        let jwt = self.api.create_app_jwt(self.app_id, now / 1000).await?;
         let request = ApiRequest::get("/app").expect("static GitHub endpoint");
-        self.api
-            .send::<App>(request, &Auth::app_jwt(jwt))
-            .await
-            .ok()
-            .filter(|response| response.body.id == self.app_id)
-            .map(|response| format!("{}[bot]", response.body.slug))
+        let response = self.api.send::<App>(request, &Auth::app_jwt(jwt)).await?;
+        if response.body.id != self.app_id {
+            return Err(QueueError::Invalid(
+                "GitHub returned another App identity".into(),
+            ));
+        }
+        let slug = response.body.slug;
+        if slug.is_empty()
+            || slug.len() > 100
+            || !slug
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(QueueError::Invalid("GitHub App slug is invalid".into()));
+        }
+        Ok(crate::coordinator::AppIdentity {
+            id: self.app_id,
+            login: format!("{slug}[bot]"),
+            slug,
+        })
+    }
+
+    /// Resolve only a possible panel echo, not every webhook. A signed bot
+    /// login identifies a sender, not necessarily this installation's App.
+    pub(crate) async fn app_sender_login(&self) -> Option<String>
+    where
+        T: Transport,
+        S: Signer,
+    {
+        self.app_identity().await.ok().map(|app| app.login)
+    }
+
+    /// Fresh collaborator permission for one comment author.
+    ///
+    /// Uses the actual REST permission value and the returned numeric user ID;
+    /// `author_association` is never consulted. Only write, maintain and admin
+    /// are accepted. A missing/mismatched user or an unknown permission is a
+    /// denial, not an error.
+    pub async fn comment_permission(
+        &self,
+        auth: &Auth,
+        login: &str,
+        user_id: u64,
+    ) -> Result<bool, QueueError>
+    where
+        T: Transport,
+        S: Signer,
+    {
+        #[derive(serde::Deserialize)]
+        struct User {
+            id: u64,
+        }
+        #[derive(serde::Deserialize)]
+        struct Body {
+            #[serde(default)]
+            permission: String,
+            #[serde(default)]
+            user: Option<User>,
+        }
+        if user_id == 0
+            || login.is_empty()
+            || login.len() > 100
+            || !login
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Ok(false);
+        }
+        let request = ApiRequest::get(format!(
+            "/repos/{}/{}/collaborators/{login}/permission",
+            self.repo.owner(),
+            self.repo.name()
+        ))?;
+        match self.api.send::<Body>(request, auth).await {
+            Ok(response) => Ok(response
+                .body
+                .user
+                .as_ref()
+                .is_some_and(|user| user.id == user_id)
+                && matches!(
+                    response.body.permission.as_str(),
+                    "write" | "maintain" | "admin"
+                )),
+            Err(error) if error.is_not_found() => Ok(false),
+            Err(error) => Err(QueueError::GitHub(error)),
+        }
     }
 }
 
@@ -676,8 +757,10 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             }
             Action::RemoveLabel { .. }
             | Action::AddLabel { .. }
+            | Action::AddLabels { .. }
             | Action::PublishCheckRun { .. }
-            | Action::Comment { .. } => {}
+            | Action::Comment { .. }
+            | Action::React { .. } => {}
         }
         Ok(())
     }
@@ -832,7 +915,11 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     .await
             }
             Action::RemoveLabel { label } => self.remove_label(auth, command.pr, label).await,
-            Action::AddLabel { label } => self.add_label(auth, command.pr, label).await,
+            Action::AddLabel { label } => self.add_labels(auth, command.pr, &[label]).await,
+            Action::AddLabels { labels } => {
+                let labels: Vec<_> = labels.iter().map(String::as_str).collect();
+                self.add_labels(auth, command.pr, &labels).await
+            }
             Action::PublishCheckRun {
                 name,
                 head_sha,
@@ -853,6 +940,48 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 .await
             }
             Action::Comment { body } => self.comment(auth, command, body, context).await,
+            Action::React {
+                comment_id,
+                content,
+            } => self.react(auth, *comment_id, content, recovery).await,
+        }
+    }
+
+    async fn react(
+        &self,
+        auth: &Auth,
+        comment_id: u64,
+        content: &str,
+        recovery: bool,
+    ) -> Result<CommandExecution, QueueError> {
+        if comment_id == 0 {
+            return Err(QueueError::Invalid("comment id is zero".into()));
+        }
+        if content != "+1" {
+            return Err(QueueError::Invalid(
+                "refusing unexpected reaction content".into(),
+            ));
+        }
+        // The outbox marks `Sending` before the POST. Recovery cannot prove
+        // whether that POST landed, so preserve at-most-once instead of
+        // blindly posting a second reaction.
+        if recovery {
+            return Ok(CommandExecution::Settle(CommandOutcome::Completed));
+        }
+        let body = serde_json::json!({ "content": content });
+        let request = ApiRequest::post_json(
+            format!(
+                "/repos/{}/{}/issues/comments/{}/reactions",
+                self.repo.owner(),
+                self.repo.name(),
+                comment_id
+            ),
+            &body,
+        )?;
+        match self.api.send_discard(request, auth).await {
+            Ok(_) => Ok(CommandExecution::Settle(CommandOutcome::Completed)),
+            Err(error) if is_transient(&error) => Ok(CommandExecution::Retry(error.to_string())),
+            Err(error) => Ok(settle_failed(FailureKind::Other, error.to_string())),
         }
     }
 
@@ -1413,7 +1542,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     command,
                     head_sha,
                     context,
-                    CommandExecution::Settle(CommandOutcome::RevalidateChecks),
+                    CommandExecution::SquashPreflightVetoed,
                 )
                 .await;
         }
@@ -1572,7 +1701,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         };
         let request = endpoints::update_check_run(&self.repo, check_run_id, &update)?;
         if !checkpoint(SquashCheckpoint::Gate, context).await {
-            return Ok(CommandExecution::Settle(CommandOutcome::RevalidateChecks));
+            return Ok(CommandExecution::SquashPreflightVetoed);
         }
         context
             .merges
@@ -1645,7 +1774,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                         command,
                         head_sha,
                         context,
-                        CommandExecution::Settle(CommandOutcome::RevalidateChecks),
+                        CommandExecution::SquashPreflightVetoed,
                     )
                     .await;
             }
@@ -2199,11 +2328,11 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned))
     }
 
-    async fn add_label(
+    async fn add_labels(
         &self,
         auth: &Auth,
         pr: PrNumber,
-        label: &str,
+        labels: &[&str],
     ) -> Result<CommandExecution, QueueError> {
         if pr == 0 {
             return Err(QueueError::Invalid("pull request number is zero".into()));
@@ -2211,12 +2340,84 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         // Only the two labels MergeSpan owns may be written. This is a
         // dashboard operation: it must drive the existing label state machine,
         // never an arbitrary issue label.
-        if label != self.config.queue_label && label != self.config.urgent_label {
+        if let Some(label) = labels
+            .iter()
+            .find(|&&label| label != self.config.queue_label && label != self.config.urgent_label)
+        {
             return Err(QueueError::Invalid(format!(
                 "refusing to add unexpected label `{label}`"
             )));
         }
-        let body = serde_json::json!({ "labels": [label] });
+        // A dashboard request may post an arbitrary number. Resolve it as a
+        // pull request and enforce the same constraints before any label
+        // write, so an issue or a closed PR can never receive a queue label.
+        let pull = match fetch_pull_request(&self.api, &self.repo, pr, auth).await {
+            Ok(pull) => pull,
+            Err(QueueError::GitHub(error)) if error.is_not_found() => {
+                return Ok(settle_failed(
+                    FailureKind::Stale,
+                    "pull request not found".into(),
+                ));
+            }
+            Err(QueueError::GitHub(error)) if is_transient(&error) => {
+                return Ok(CommandExecution::Retry(error.to_string()));
+            }
+            Err(QueueError::GitHub(error)) => {
+                return Ok(settle_failed(FailureKind::Other, error.to_string()));
+            }
+            Err(error) => return Ok(settle_failed(FailureKind::Other, error.to_string())),
+        };
+        if pull.number != pr {
+            return Ok(settle_failed(
+                FailureKind::Stale,
+                "GitHub returned a different pull request than requested".into(),
+            ));
+        }
+        if pull.state != "open" || pull.merged || pull.merged_at.is_some() {
+            return Ok(settle_failed(
+                FailureKind::Stale,
+                "pull request is not open".into(),
+            ));
+        }
+        if !pull.is_open_and_ready() {
+            return Ok(settle_failed(
+                FailureKind::Stale,
+                "pull request is a draft".into(),
+            ));
+        }
+        if pull.base.ref_name != self.config.base {
+            return Ok(settle_failed(
+                FailureKind::Stale,
+                format!(
+                    "pull request base `{}` is not `{}`",
+                    pull.base.ref_name, self.config.base
+                ),
+            ));
+        }
+        if self.config.same_repo_only {
+            let base = pull
+                .base
+                .repo
+                .as_ref()
+                .map(|repo| repo.full_name.as_str())
+                .unwrap_or_default();
+            let head = pull
+                .head
+                .repo
+                .as_ref()
+                .map(|repo| repo.full_name.as_str())
+                .unwrap_or_default();
+            if base.is_empty() || head.is_empty() || !head.eq_ignore_ascii_case(base) {
+                return Ok(settle_failed(
+                    FailureKind::Stale,
+                    "fork pull requests are not accepted by this queue".into(),
+                ));
+            }
+        }
+        if labels.iter().all(|label| pull.has_label(label)) {
+            return Ok(CommandExecution::Settle(CommandOutcome::Completed));
+        }
+        let body = serde_json::json!({ "labels": labels });
         let request = ApiRequest::post_json(
             format!(
                 "/repos/{}/{}/issues/{}/labels",
@@ -2242,7 +2443,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         if pr == 0 {
             return Err(QueueError::Invalid("pull request number is zero".into()));
         }
-        if label != self.config.queue_label {
+        if label != self.config.queue_label && label != self.config.urgent_label {
             return Err(QueueError::Invalid(format!(
                 "refusing to remove unexpected label `{label}`"
             )));
@@ -2865,6 +3066,7 @@ fn emit_command_result(
             outcome_message(outcome),
         ),
         Ok(CommandExecution::LabelRemoved) => ("settle", Some("completed"), String::new()),
+        Ok(CommandExecution::SquashPreflightVetoed) => ("vetoed", None, String::new()),
         Ok(CommandExecution::Event(event)) => ("event", Some(event_kind(event)), String::new()),
         Ok(CommandExecution::Retry(message)) => ("retry", None, message.clone()),
         Ok(CommandExecution::Blocked(message)) => ("blocked", None, message.clone()),
@@ -2977,6 +3179,10 @@ fn event_kind(event: &Event) -> &'static str {
         Event::CommandSettled(_) => "command_settled",
         Event::Timer { .. } => "timer",
         Event::ResumeQueue => "resume_queue",
+        Event::ManualPause(_) => "manual_pause",
+        Event::ManualResume(_) => "manual_resume",
+        Event::Freeze(_) => "freeze",
+        Event::Unfreeze(_) => "unfreeze",
     }
 }
 
@@ -3375,6 +3581,228 @@ mod tests {
         }
     }
 
+    struct LabelTransport {
+        responses: std::cell::RefCell<std::collections::VecDeque<TransportResponse>>,
+        requests: std::cell::RefCell<Vec<TransportRequest>>,
+    }
+
+    impl LabelTransport {
+        fn new(responses: Vec<TransportResponse>) -> Self {
+            Self {
+                responses: std::cell::RefCell::new(responses.into()),
+                requests: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Transport for LabelTransport {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            self.requests.borrow_mut().push(request);
+            Ok(self
+                .responses
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected add-label request"))
+        }
+    }
+
+    fn label_session(transport: LabelTransport) -> QueueSession<LabelTransport, NeverSign> {
+        QueueSession::new(
+            GitHubApi::new(transport, NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            Config::from_toml("required_checks=['ci']\nsame_repo_only=true").unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn pull_response(state: &str, draft: bool, base: &str, labels: Vec<&str>) -> TransportResponse {
+        let body = serde_json::json!({
+            "number": 7,
+            "state": state,
+            "draft": draft,
+            "merged": false,
+            "labels": labels.into_iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+            "head": {"sha": "b".repeat(40), "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
+            "base": {"sha": "a".repeat(40), "ref": base, "repo": {"id": 1, "full_name": "acme/demo"}}
+        });
+        TransportResponse {
+            status: 200,
+            body: serde_json::to_vec(&body).unwrap(),
+            headers: vec![],
+        }
+    }
+
+    fn empty_response(status: u16) -> TransportResponse {
+        TransportResponse {
+            status,
+            body: vec![],
+            headers: vec![],
+        }
+    }
+
+    #[test]
+    fn add_label_requires_an_open_ready_pull_request_and_honors_existing_labels() {
+        let auth = Auth::installation_token("test-only");
+
+        let closed = label_session(LabelTransport::new(vec![pull_response(
+            "closed",
+            false,
+            "main",
+            vec![],
+        )]));
+        assert!(matches!(
+            run_ready(closed.add_labels(&auth, 7, &["queue"])).unwrap(),
+            CommandExecution::Settle(CommandOutcome::Failed {
+                kind: FailureKind::Stale,
+                ..
+            })
+        ));
+        assert_eq!(closed.api.transport().requests.borrow().len(), 1);
+
+        let missing = label_session(LabelTransport::new(vec![TransportResponse {
+            status: 404,
+            body: serde_json::to_vec(&serde_json::json!({"message": "Not Found"})).unwrap(),
+            headers: vec![],
+        }]));
+        assert!(matches!(
+            run_ready(missing.add_labels(&auth, 7, &["queue"])).unwrap(),
+            CommandExecution::Settle(CommandOutcome::Failed {
+                kind: FailureKind::Stale,
+                ..
+            })
+        ));
+        assert_eq!(missing.api.transport().requests.borrow().len(), 1);
+
+        let draft = label_session(LabelTransport::new(vec![pull_response(
+            "open",
+            true,
+            "main",
+            vec![],
+        )]));
+        assert!(matches!(
+            run_ready(draft.add_labels(&auth, 7, &["queue"])).unwrap(),
+            CommandExecution::Settle(CommandOutcome::Failed {
+                kind: FailureKind::Stale,
+                ..
+            })
+        ));
+        assert_eq!(draft.api.transport().requests.borrow().len(), 1);
+
+        let off_base = label_session(LabelTransport::new(vec![pull_response(
+            "open",
+            false,
+            "release",
+            vec![],
+        )]));
+        assert!(matches!(
+            run_ready(off_base.add_labels(&auth, 7, &["queue"])).unwrap(),
+            CommandExecution::Settle(CommandOutcome::Failed {
+                kind: FailureKind::Stale,
+                ..
+            })
+        ));
+        assert_eq!(off_base.api.transport().requests.borrow().len(), 1);
+
+        let existing = label_session(LabelTransport::new(vec![pull_response(
+            "open",
+            false,
+            "main",
+            vec!["queue"],
+        )]));
+        assert_eq!(
+            run_ready(existing.add_labels(&auth, 7, &["queue"])).unwrap(),
+            CommandExecution::Settle(CommandOutcome::Completed)
+        );
+        assert_eq!(
+            existing.api.transport().requests.borrow()[0].method,
+            Method::Get
+        );
+        assert_eq!(existing.api.transport().requests.borrow().len(), 1);
+
+        let valid = label_session(LabelTransport::new(vec![
+            pull_response("open", false, "main", vec![]),
+            empty_response(201),
+        ]));
+        assert_eq!(
+            run_ready(valid.add_labels(&auth, 7, &["queue"])).unwrap(),
+            CommandExecution::Settle(CommandOutcome::Completed)
+        );
+        let requests = valid.api.transport().requests.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, Method::Get);
+        assert_eq!(requests[1].method, Method::Post);
+    }
+
+    #[test]
+    fn dashboard_add_urgent_posts_both_labels_once_only_for_an_eligible_pr() {
+        let auth = Auth::installation_token("test-only");
+        let command = Command {
+            id: 1,
+            pr: 7,
+            generation: 0,
+            action: Action::AddLabels {
+                labels: vec!["queue".into(), "urgent".into()],
+            },
+        };
+        let execute = |responses: Vec<TransportResponse>| {
+            let session = label_session(LabelTransport::new(responses));
+            let mut context = SessionContext::default();
+            session.record_intent(&command, &mut context).unwrap();
+            let result = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+            (session, result)
+        };
+        let mut fork = pull_response("open", false, "main", vec!["queue"]);
+        let mut fork_body: serde_json::Value = serde_json::from_slice(&fork.body).unwrap();
+        fork_body["head"]["repo"]["full_name"] = "someone/demo".into();
+        fork.body = serde_json::to_vec(&fork_body).unwrap();
+        for pull in [
+            empty_response(404), // picker no longer points at a PR
+            pull_response("open", true, "main", vec!["queue"]),
+            pull_response("open", false, "release", vec!["queue"]),
+            fork,
+        ] {
+            let (session, outcome) = execute(vec![pull]);
+            assert!(matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::Failed {
+                    kind: FailureKind::Stale,
+                    ..
+                })
+            ));
+            let requests = session.api.transport().requests.borrow();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, Method::Get);
+            assert!(requests[0].url.ends_with("/pulls/7"));
+        }
+        let (session, outcome) = execute(vec![pull_response(
+            "open",
+            false,
+            "main",
+            vec!["queue", "urgent"],
+        )]);
+        assert_eq!(outcome, CommandExecution::Settle(CommandOutcome::Completed));
+        assert_eq!(session.api.transport().requests.borrow().len(), 1);
+        for labels in [vec![], vec!["queue"]] {
+            let (session, outcome) = execute(vec![
+                pull_response("open", false, "main", labels),
+                empty_response(201),
+            ]);
+            assert_eq!(outcome, CommandExecution::Settle(CommandOutcome::Completed));
+            let requests = session.api.transport().requests.borrow();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].method, Method::Get);
+            assert_eq!(requests[1].method, Method::Post);
+            assert!(requests[1].url.ends_with("/issues/7/labels"));
+            let body: serde_json::Value =
+                serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+            assert_eq!(body, serde_json::json!({"labels": ["queue", "urgent"]}));
+        }
+    }
+
     #[derive(Default)]
     struct MergeFixture {
         attempt: u64,
@@ -3664,10 +4092,7 @@ mod tests {
             async |stage, _| stage == SquashCheckpoint::Gate,
         ))
         .unwrap();
-        assert!(matches!(
-            denied,
-            CommandExecution::Settle(CommandOutcome::RevalidateChecks)
-        ));
+        assert!(matches!(denied, CommandExecution::SquashPreflightVetoed));
         assert_eq!(transport.sent.get(), 0);
         let _ = take_test_logs();
         let result = run_ready(session.execute_guarded(
@@ -3765,10 +4190,7 @@ mod tests {
         let revoked =
             run_ready(session.execute_with_recovery(&auth, &command, 3, &mut restored, false))
                 .unwrap();
-        assert!(matches!(
-            revoked,
-            CommandExecution::Settle(CommandOutcome::RevalidateChecks)
-        ));
+        assert!(matches!(revoked, CommandExecution::SquashPreflightVetoed));
         assert!(!restored.merges[&command.id].gate_may_be_green);
         let pending = run_ready(session.execute_guarded(
             &auth,
@@ -3810,10 +4232,7 @@ mod tests {
                 async |stage, _| stage != interrupted_at,
             ))
             .unwrap();
-            assert!(matches!(
-                outcome,
-                CommandExecution::Settle(CommandOutcome::RevalidateChecks)
-            ));
+            assert!(matches!(outcome, CommandExecution::SquashPreflightVetoed));
             assert!(!context.merges[&command.id].gate_may_be_green);
             let expected: &[&str] = if interrupted_at == SquashCheckpoint::Gate {
                 &[]

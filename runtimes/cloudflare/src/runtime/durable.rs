@@ -334,6 +334,7 @@ impl RepositoryObject {
             .map_err(CfRuntimeError::into_inner)?;
         match outcome {
             AcceptOutcome::IdentityMismatch => Response::error("identity mismatch", 403),
+            AcceptOutcome::Busy => Response::error("queue busy", 503),
             AcceptOutcome::Accepted | AcceptOutcome::Duplicate | AcceptOutcome::Ignored => {
                 Response::empty()
             }

@@ -149,6 +149,10 @@ pub const HISTORY_PRUNE_INTERVAL_MS: u64 = 6 * 60 * 60 * 1000;
 pub const HISTORY_PRUNE_BATCH: usize = 500;
 /// How long a dashboard label command waits for its App echo.
 pub const PANEL_ECHO_TTL_MS: u64 = 15 * 60 * 1000;
+/// Success lifetime of the verified `/app` identity cache.
+pub const APP_IDENTITY_CACHE_MS: u64 = 5 * 60 * 1000;
+/// Maximum accepted comment commands awaiting execution.
+pub const MAX_PENDING_COMMENTS: usize = 64;
 
 const BACKOFF_BASE_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 60_000;
@@ -251,6 +255,40 @@ pub struct CoordinatorState {
     /// An operator asked for an immediate reconciliation.
     #[serde(default)]
     pub reconcile_requested_at_ms: Option<u64>,
+    /// Parsed comment commands accepted by the ingress but not yet executed.
+    #[serde(default)]
+    pub pending_comments: BTreeMap<u64, PendingComment>,
+    /// Cached verified `/app` identity used only to check comment mentions and
+    /// self echoes. Five-minute success cache; absent until first resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_identity: Option<CachedAppIdentity>,
+}
+
+/// Verified GitHub App identity returned by `GET /app`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppIdentity {
+    pub id: u64,
+    pub slug: String,
+    pub login: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedAppIdentity {
+    pub identity: AppIdentity,
+    pub verified_at_ms: u64,
+}
+
+/// One parsed comment command awaiting the DO's permission/state reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingComment {
+    pub command: CommentCommand,
+    pub received_at_ms: u64,
+    pub attempts: u32,
+    pub next_attempt_at_ms: u64,
+    #[serde(default)]
+    pub in_flight: bool,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 impl CoordinatorState {
@@ -462,6 +500,20 @@ pub struct PanelPending {
     /// publish it unattributed when the intent expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting_actor: Option<QueueEvent>,
+    /// True preserves the old panel behavior: the App echo confirms the
+    /// request without emitting a second label-sourced lifecycle event. False
+    /// lets that lifecycle event through with the operator as its actor.
+    #[serde(default = "default_true")]
+    pub suppress: bool,
+    /// A canonical `dequeued` lifecycle was already emitted for this DELETE.
+    /// Keeps the removal confirmation and a later authoritative reread from
+    /// producing duplicates.
+    #[serde(default)]
+    pub lifecycle_emitted: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn deserialize_panel_labels<'de, D: serde::Deserializer<'de>>(
@@ -506,6 +558,8 @@ pub enum WebhookHint {
     },
     /// Base branch or queue branch moved; rediscover promptly.
     Reconcile,
+    /// A verified, parsed issue-comment command.
+    Comment(CommentCommand),
     Ignored,
 }
 
@@ -521,6 +575,19 @@ pub enum Signal {
     },
     Checks(Sha),
     Reconcile,
+    Comment(CommentCommand),
+}
+
+/// One verified, parsed issue-comment command. Only bounded fields and the
+/// signed author identity cross the ingress boundary.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CommentCommand {
+    pub comment_id: u64,
+    pub number: PrNumber,
+    pub login: String,
+    pub user_id: u64,
+    pub mention: String,
+    pub command: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +621,7 @@ pub enum WorkKey {
         plan: PlanGeneration,
         number: PrNumber,
     },
+    Comment(u64),
 }
 
 /// The platform executes exactly one of these per alarm step.
@@ -565,6 +633,24 @@ pub enum WorkOp {
     ObservePullRequest { number: PrNumber },
     /// `queue_api::QueueSession::observe_queue`.
     ObserveQueue,
+    /// Fresh `/app`, collaborator permission and PR read for one comment.
+    Comment { comment_id: u64 },
+}
+
+/// Outcome of the read phase of one comment command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommentWork {
+    /// Mention did not match this App or the author is this App itself.
+    Ignored,
+    /// App identity and mention matched, but the permission read failed.
+    PermissionUnavailable,
+    /// Fresh reads completed. `permission` is the exact REST collaborator
+    /// allowlist result, never `author_association`.
+    Read {
+        app: AppIdentity,
+        permission: bool,
+        pull: Box<PullRequestFetch>,
+    },
 }
 
 /// Result of one [`Work`]. The platform maps adapter errors to `String`; no
@@ -574,6 +660,7 @@ pub enum WorkResult {
     Command(Result<CommandExecution, String>),
     PullRequest(PullRequestFetch),
     Queue(Result<Vec<PullRequestObservation>, String>),
+    Comment(Result<CommentWork, String>),
 }
 
 /// One pull request read, with disappearance separated from transport errors.
@@ -723,6 +810,8 @@ impl Coordinator {
                 active_checks: None,
                 next_history_prune_ms: 0,
                 reconcile_requested_at_ms: None,
+                pending_comments: BTreeMap::new(),
+                app_identity: None,
             },
             pending_events: Vec::new(),
         }
@@ -839,6 +928,23 @@ impl Coordinator {
         &mut self.state.session
     }
 
+    /// Cached verified App identity, if it is younger than the success TTL.
+    pub fn cached_app_identity(&self, now_ms: u64) -> Option<AppIdentity> {
+        self.state
+            .app_identity
+            .as_ref()
+            .filter(|cached| now_ms.saturating_sub(cached.verified_at_ms) < APP_IDENTITY_CACHE_MS)
+            .map(|cached| cached.identity.clone())
+    }
+
+    /// Cache one verified `/app` result for five minutes.
+    pub fn remember_app_identity(&mut self, now_ms: u64, identity: AppIdentity) {
+        self.state.app_identity = Some(CachedAppIdentity {
+            identity,
+            verified_at_ms: now_ms,
+        });
+    }
+
     fn issued_squash(&self, id: CommandId, seq: Seq) -> Option<&OutboxEntry> {
         let entry = self.state.outbox.get(&id)?;
         (entry.issued_seq == Some(seq)
@@ -891,6 +997,11 @@ impl Coordinator {
         let phase = entry.phase;
         let label_barred = self.squash_label_barred(command.pr);
         let key = refusal_key(command.pr, command.generation);
+        if (self.state.core.merge_hold() || self.state.core.paused.is_some())
+            && matches!(stage, SquashCheckpoint::Gate | SquashCheckpoint::Handoff)
+        {
+            return false;
+        }
         let Some(intent) = self.state.session.merges.get_mut(&id) else {
             return false;
         };
@@ -942,7 +1053,7 @@ impl Coordinator {
             || pending.iter().any(|signal| match signal {
                 Signal::Pull(_) | Signal::PullLabel { .. } => true,
                 Signal::Checks(sha) => sha == &intent.candidate_sha,
-                Signal::Reconcile => false,
+                Signal::Reconcile | Signal::Comment(_) => false,
             })
         {
             return false;
@@ -989,11 +1100,13 @@ impl Coordinator {
 
     /// Advance the same state that is checkpointed immediately before the PUT.
     pub fn mark_squash_sent(&mut self, id: CommandId) -> bool {
-        if self
-            .state
-            .outbox
-            .get(&id)
-            .is_some_and(|entry| self.squash_label_barred(entry.command.pr))
+        if self.state.core.merge_hold()
+            || self.state.core.paused.is_some()
+            || self
+                .state
+                .outbox
+                .get(&id)
+                .is_some_and(|entry| self.squash_label_barred(entry.command.pr))
         {
             return false;
         }
@@ -1061,6 +1174,9 @@ impl Coordinator {
             WebhookHint::Reconcile => {
                 self.state.next_reconcile_at_ms = now_ms;
             }
+            WebhookHint::Comment(command) => {
+                self.record_comment(now_ms, command);
+            }
             WebhookHint::Ignored => {}
         }
     }
@@ -1091,6 +1207,30 @@ impl Coordinator {
         if !entry.in_flight {
             entry.next_attempt_at_ms = entry.next_attempt_at_ms.min(now_ms);
         }
+    }
+
+    fn record_comment(&mut self, now_ms: u64, command: CommentCommand) {
+        if self
+            .state
+            .pending_comments
+            .contains_key(&command.comment_id)
+        {
+            return;
+        }
+        // Capacity is enforced before the durable delivery claim across both
+        // the snapshot's pending signals and this map. Folding must never
+        // evict an acknowledged command.
+        self.state.pending_comments.insert(
+            command.comment_id,
+            PendingComment {
+                command,
+                received_at_ms: now_ms,
+                attempts: 0,
+                next_attempt_at_ms: now_ms,
+                in_flight: false,
+                last_error: None,
+            },
+        );
     }
 
     /// Offer a freshly read configuration.
@@ -1222,15 +1362,148 @@ impl Coordinator {
             }
             return PanelOutcome::rejected(PanelRejection::IdempotencyConflict);
         }
-        if !request.permission.allows(request.action) {
+        if !request.permission.allows(&request.action) {
             return PanelOutcome::rejected(PanelRejection::PermissionDenied);
         }
-        match request.action {
+        match request.action.clone() {
             PanelAction::Urgent => self.panel_urgent(now_ms, &request),
             PanelAction::Dequeue => self.panel_dequeue(now_ms, &request),
             PanelAction::Reconcile => self.panel_reconcile(now_ms, &request),
             PanelAction::Resume => self.panel_resume(now_ms, &request),
+            PanelAction::Enqueue { urgent } => self.panel_enqueue(now_ms, &request, urgent),
+            PanelAction::Pause { reason } => {
+                self.panel_manual_hold(now_ms, &request, &reason, true, false)
+            }
+            PanelAction::Unpause => self.panel_manual_hold(now_ms, &request, "", false, false),
+            PanelAction::Freeze { reason } => {
+                self.panel_manual_hold(now_ms, &request, &reason, true, true)
+            }
+            PanelAction::Unfreeze => self.panel_manual_hold(now_ms, &request, "", false, true),
         }
+    }
+
+    fn panel_enqueue(&mut self, now_ms: u64, request: &PanelRequest, urgent: bool) -> PanelOutcome {
+        let Some(pr) = request.pr else {
+            return PanelOutcome::rejected(PanelRejection::InvalidRequest);
+        };
+        if self.state.blocked.is_some() {
+            return PanelOutcome::rejected(PanelRejection::QueueBlocked);
+        }
+        if self.state.core.active.as_ref().is_some_and(|active| {
+            active.pr == pr
+                && matches!(active.phase, mergespan_core::CandidatePhase::Merging { .. })
+        }) {
+            return PanelOutcome::rejected(PanelRejection::MergeInProgress);
+        }
+        let generation = self
+            .state
+            .core
+            .pull_requests
+            .get(&pr)
+            .map(|record| record.generation);
+        let labels = std::iter::once(self.state.config.queue_label.clone())
+            .chain(urgent.then(|| self.state.config.urgent_label.clone()))
+            .collect::<Vec<_>>();
+        self.panel_command(
+            pr,
+            generation.unwrap_or_default(),
+            Action::AddLabels {
+                labels: labels.clone(),
+            },
+        );
+        for label in labels {
+            self.record_panel_label(
+                pr,
+                PanelPending {
+                    request_id: request.request_id.clone(),
+                    action: "enqueue".to_owned(),
+                    actor: request.actor.clone(),
+                    permission: request.permission.as_str().to_owned(),
+                    label,
+                    expect_present: true,
+                    requested_at_ms: now_ms,
+                    removed_by_app: false,
+                    awaiting_actor: None,
+                    suppress: false,
+                    lifecycle_emitted: false,
+                },
+            );
+        }
+        self.record_panel(request, now_ms, "requested");
+        self.pending_events.push(QueueEvent::panel(
+            EventKind::CommandRequested,
+            Some(pr),
+            generation,
+            request.actor.clone(),
+            request.request_id.clone(),
+            EventDetail::CommandRequested {
+                command: if urgent { "add_urgent" } else { "add" }.to_owned(),
+                result: "requested".to_owned(),
+                reason: None,
+            },
+        ));
+        self.allocate_seq();
+        PanelOutcome::Accepted(PanelAcceptance {
+            request_id: request.request_id.clone(),
+            duplicate: false,
+            deferred: false,
+        })
+    }
+
+    fn panel_manual_hold(
+        &mut self,
+        now_ms: u64,
+        request: &PanelRequest,
+        reason: &str,
+        set: bool,
+        freeze: bool,
+    ) -> PanelOutcome {
+        if self.state.blocked.is_some() {
+            return PanelOutcome::rejected(PanelRejection::QueueBlocked);
+        }
+        let current = if freeze {
+            self.state.core.freeze.as_ref()
+        } else {
+            self.state.core.manual_pause.as_ref()
+        };
+        if set == current.is_some() {
+            return PanelOutcome::rejected(PanelRejection::NotPaused);
+        }
+        let control = mergespan_core::ManualControl {
+            reason: reason.to_owned(),
+            actor: request.actor.clone(),
+            request_id: Some(request.request_id.clone()),
+            at_ms: now_ms,
+        };
+        match (set, freeze) {
+            (true, false) => self.apply_core_event(Event::ManualPause(control)),
+            (false, false) => self.apply_core_event(Event::ManualResume(control)),
+            (true, true) => self.apply_core_event(Event::Freeze(control)),
+            (false, true) => self.apply_core_event(Event::Unfreeze(control)),
+        }
+        let applied = if freeze {
+            self.state.core.freeze.is_some()
+        } else {
+            self.state.core.manual_pause.is_some()
+        };
+        if set && !applied {
+            return PanelOutcome::rejected(PanelRejection::InvalidRequest);
+        }
+        if !set && !self.state.core.merge_hold() {
+            if let Some(active) = &self.state.core.active {
+                if let mergespan_core::CandidatePhase::PreparingMerge { command_id } = active.phase
+                {
+                    self.renew_ready_squash_deadline(command_id);
+                }
+            }
+        }
+        self.record_panel(request, now_ms, "accepted");
+        self.allocate_seq();
+        PanelOutcome::Accepted(PanelAcceptance {
+            request_id: request.request_id.clone(),
+            duplicate: false,
+            deferred: false,
+        })
     }
 
     fn panel_urgent(&mut self, now_ms: u64, request: &PanelRequest) -> PanelOutcome {
@@ -1274,6 +1547,8 @@ impl Coordinator {
                 requested_at_ms: now_ms,
                 removed_by_app: false,
                 awaiting_actor: None,
+                suppress: true,
+                lifecycle_emitted: false,
             },
         );
         self.record_panel(request, now_ms, "accepted");
@@ -1331,6 +1606,22 @@ impl Coordinator {
                 .get_mut(&pr)
                 .unwrap()
                 .unlabel_pending = Some(command_id);
+            self.record_panel_label(
+                pr,
+                PanelPending {
+                    request_id: request.request_id.clone(),
+                    action: PanelAction::Dequeue.as_str().to_owned(),
+                    actor: request.actor.clone(),
+                    permission: request.permission.as_str().to_owned(),
+                    label,
+                    expect_present: false,
+                    requested_at_ms: now_ms,
+                    removed_by_app: false,
+                    awaiting_actor: None,
+                    suppress: false,
+                    lifecycle_emitted: false,
+                },
+            );
         }
         self.panel_command(
             pr,
@@ -1339,29 +1630,19 @@ impl Coordinator {
                 body: crate::panel::operator_comment(PanelAction::Dequeue, &request.actor),
             },
         );
-        self.record_panel_label(
-            pr,
-            PanelPending {
-                request_id: request.request_id.clone(),
-                action: PanelAction::Dequeue.as_str().to_owned(),
-                actor: request.actor.clone(),
-                permission: request.permission.as_str().to_owned(),
-                label,
-                expect_present: false,
-                requested_at_ms: now_ms,
-                removed_by_app: false,
-                awaiting_actor: None,
-            },
-        );
         self.record_panel(request, now_ms, "accepted");
-        self.panel_event(
-            EventKind::Dequeued,
+        self.pending_events.push(QueueEvent::panel(
+            EventKind::CommandRequested,
             Some(pr),
             Some(generation),
-            request,
-            "accepted",
-            Some(DequeueReason::Panel),
-        );
+            request.actor.clone(),
+            request.request_id.clone(),
+            EventDetail::CommandRequested {
+                command: "dequeue".to_owned(),
+                result: "requested".to_owned(),
+                reason: None,
+            },
+        ));
         self.allocate_seq();
         PanelOutcome::Accepted(PanelAcceptance {
             request_id: request.request_id.clone(),
@@ -1392,13 +1673,82 @@ impl Coordinator {
         })
     }
 
-    fn record_panel_label(&mut self, pr: PrNumber, mut pending: PanelPending) {
+    fn record_panel_label(&mut self, pr: PrNumber, pending: PanelPending) {
         let labels = self.state.pending_panel.entry(pr).or_default();
-        if let Some(previous) = labels.remove(&pending.label) {
-            pending.awaiting_actor = previous.awaiting_actor;
-            pending.removed_by_app = previous.removed_by_app;
+        if let Some(previous) = labels.insert(pending.label.clone(), pending) {
+            // A different request cannot inherit proof or a parked transition.
+            self.pending_events.extend(previous.awaiting_actor);
         }
-        labels.insert(pending.label.clone(), pending);
+    }
+
+    fn confirm_label_removal(&mut self, pr: PrNumber, label: &str) {
+        let generation = self
+            .state
+            .core
+            .pull_requests
+            .get(&pr)
+            .map(|record| record.generation)
+            .unwrap_or_default();
+        let Some(pending) = self
+            .state
+            .pending_panel
+            .get_mut(&pr)
+            .and_then(|labels| labels.get_mut(label))
+            .filter(|pending| !pending.expect_present)
+        else {
+            return;
+        };
+        pending.removed_by_app = true;
+        if label == self.state.config.queue_label && !pending.lifecycle_emitted {
+            let observed = pending.awaiting_actor.take();
+            self.pending_events.push(Self::dequeue_event(
+                pr,
+                generation,
+                pending,
+                observed.as_ref(),
+            ));
+            pending.lifecycle_emitted = true;
+        }
+    }
+
+    fn dequeue_event(
+        pr: PrNumber,
+        generation: Generation,
+        pending: &PanelPending,
+        observed: Option<&QueueEvent>,
+    ) -> QueueEvent {
+        let detail = EventDetail::Dequeued {
+            reason: DequeueReason::Panel,
+            message: None,
+            failing_check: None,
+            details_url: None,
+            old_head: None,
+            new_head: None,
+        };
+        let mut event = if pending.permission == "comment" {
+            QueueEvent::comment(
+                EventKind::Dequeued,
+                pr,
+                Some(generation),
+                pending.actor.clone(),
+                pending.request_id.clone(),
+                detail,
+            )
+        } else {
+            QueueEvent::panel(
+                EventKind::Dequeued,
+                Some(pr),
+                Some(generation),
+                pending.actor.clone(),
+                pending.request_id.clone(),
+                detail,
+            )
+        };
+        if let Some(observed) = observed {
+            event.shas.clone_from(&observed.shas);
+            event.generation = observed.generation;
+        }
+        event
     }
 
     fn panel_resume(&mut self, now_ms: u64, request: &PanelRequest) -> PanelOutcome {
@@ -1647,9 +1997,11 @@ impl Coordinator {
                 self.retry_gate_revocation(now_ms, id, message);
                 Ok(())
             }
-            Ok(CommandExecution::Event(_) | CommandExecution::LabelRemoved) => {
-                Err(ApplyError::ResultMismatch)
-            }
+            Ok(
+                CommandExecution::Event(_)
+                | CommandExecution::LabelRemoved
+                | CommandExecution::SquashPreflightVetoed,
+            ) => Err(ApplyError::ResultMismatch),
             Err(message) => {
                 self.retry_gate_revocation(now_ms, id, message);
                 Ok(())
@@ -1754,6 +2106,9 @@ impl Coordinator {
         if let Some(work) = self.next_outbox_work(now_ms) {
             return Some(work);
         }
+        if let Some(work) = self.next_comment_work(now_ms) {
+            return Some(work);
+        }
         if let Some(work) = self.next_hint_work(now_ms) {
             return Some(work);
         }
@@ -1789,9 +2144,11 @@ impl Coordinator {
             Some(self.state.next_reconcile_at_ms)
         };
 
-        for entry in self.state.outbox.values() {
+        for (id, entry) in &self.state.outbox {
             if !self.command_is_relevant(&entry.command)
                 || self.squash_preflight_barred(&entry.command)
+                || self.merge_hold_barred(*id, entry)
+                || self.candidate_pause_barred(entry)
             {
                 continue;
             }
@@ -1802,6 +2159,15 @@ impl Coordinator {
                 OutboxPhase::Ambiguous => entry.next_attempt_at_ms,
                 OutboxPhase::Sending | OutboxPhase::Recovering | OutboxPhase::Reading => now_ms,
                 OutboxPhase::Blocked => continue,
+            };
+            next = Some(next.map_or(at, |current| current.min(at)));
+        }
+
+        for pending in self.state.pending_comments.values() {
+            let at = if pending.in_flight {
+                now_ms
+            } else {
+                pending.next_attempt_at_ms
             };
             next = Some(next.map_or(at, |current| current.min(at)));
         }
@@ -1884,6 +2250,7 @@ impl Coordinator {
             WorkKey::ReconcilePull { plan, number } => {
                 self.apply_reconcile_pull_work(now_ms, plan, number, result)?
             }
+            WorkKey::Comment(comment_id) => self.apply_comment_work(now_ms, comment_id, result)?,
         }
         self.prune_outbox();
         self.compact_history();
@@ -1914,7 +2281,10 @@ impl Coordinator {
             self.state.outbox.remove(&id);
             return None;
         }
-        if self.squash_preflight_barred(&entry.command) {
+        if self.squash_preflight_barred(&entry.command)
+            || self.merge_hold_barred(id, &entry)
+            || self.candidate_pause_barred(&entry)
+        {
             return None;
         }
 
@@ -1955,13 +2325,15 @@ impl Coordinator {
     fn issue_command(&mut self, id: CommandId, now_ms: u64, recovery: bool) -> Option<Work> {
         let mut entry = self.state.outbox.get(&id)?.clone();
         let class = action_class(&entry.command.action);
-        let deadline = self.squash_validation_deadline(&entry.command);
-        if let Action::MergePullRequest {
-            validation_deadline_at_ms,
-            ..
-        } = &mut entry.command.action
-        {
-            *validation_deadline_at_ms = deadline;
+        if self.unsent_squash_recovery() != Some(id) {
+            let deadline = self.squash_validation_deadline(&entry.command);
+            if let Action::MergePullRequest {
+                validation_deadline_at_ms,
+                ..
+            } = &mut entry.command.action
+            {
+                *validation_deadline_at_ms = deadline;
+            }
         }
         let phase = if recovery {
             OutboxPhase::Recovering
@@ -1989,6 +2361,32 @@ impl Coordinator {
             seq,
             WorkOp::Command(entry.command),
             recovery,
+            now_ms,
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Comment commands
+    // -----------------------------------------------------------------------
+
+    fn next_comment_work(&mut self, now_ms: u64) -> Option<Work> {
+        let id = self
+            .state
+            .pending_comments
+            .iter()
+            .find(|(_, pending)| pending.in_flight || now_ms >= pending.next_attempt_at_ms)
+            .map(|(id, _)| *id)?;
+        let seq = self.allocate_seq();
+        if let Some(pending) = self.state.pending_comments.get_mut(&id) {
+            pending.in_flight = true;
+            pending.attempts = pending.attempts.saturating_add(1);
+            pending.next_attempt_at_ms = now_ms;
+        }
+        Some(self.work(
+            WorkKey::Comment(id),
+            seq,
+            WorkOp::Comment { comment_id: id },
+            false,
             now_ms,
         ))
     }
@@ -2279,7 +2677,31 @@ impl Coordinator {
         matches!(command.action, Action::MergePullRequest { .. })
             && self.unresolved_merge_pr().is_none()
             && self.unsent_squash_recovery() != Some(command.id)
-            && (!self.state.hints.is_empty() || self.squash_label_barred(command.pr))
+            && (self.state.core.merge_hold()
+                || self.state.core.paused.is_some()
+                || !self.state.hints.is_empty()
+                || self.squash_label_barred(command.pr))
+    }
+
+    /// A durable manual hold bars scheduling a not-yet-issued squash. An
+    /// already-issued squash still settles through its read-first recovery.
+    fn candidate_pause_barred(&self, entry: &OutboxEntry) -> bool {
+        self.state.core.manual_pause.is_some()
+            && matches!(entry.command.action, Action::CreateCandidate { .. })
+    }
+
+    fn merge_hold_barred(&self, id: CommandId, entry: &OutboxEntry) -> bool {
+        self.state.core.merge_hold()
+            && matches!(entry.command.action, Action::MergePullRequest { .. })
+            // A gate that may already be green must still be recovered while
+            // held: recovery revokes the gate and settles without a PUT. Only
+            // the new Gate/Handoff checkpoints stay vetoed.
+            && self.unsent_squash_recovery() != Some(id)
+            && !matches!(
+                self.state.core.active.as_ref().map(|active| &active.phase),
+                Some(mergespan_core::CandidatePhase::Merging { command_id }) if *command_id == id
+            )
+            && !matches!(entry.phase, OutboxPhase::Sending | OutboxPhase::Recovering)
     }
 
     fn unsent_squash_recovery(&self) -> Option<CommandId> {
@@ -2304,12 +2726,9 @@ impl Coordinator {
         else {
             return None;
         };
-        if validation_deadline_at_ms.is_some() {
+        let Some(active) = self.state.core.active.as_ref() else {
             return *validation_deadline_at_ms;
-        }
-        // Legacy actions omitted the deadline. Use the original validation
-        // start only if this action still belongs to that exact candidate.
-        let active = self.state.core.active.as_ref()?;
+        };
         if !self.command_is_relevant(command)
             || active.branch != *branch
             || active.pr_head_sha != *head_sha
@@ -2317,11 +2736,43 @@ impl Coordinator {
             || active.candidate_sha.as_ref() != Some(candidate_sha)
             || active.candidate_tree_sha.as_ref() != Some(candidate_tree_sha)
         {
-            return None;
+            return *validation_deadline_at_ms;
         }
+        // Legacy actions omitted the deadline. A modern deadline can only
+        // change for the exact unissued action after a final hold release
+        // renewed the core's validation start past that action's deadline.
         active
             .validation_started_at_ms
+            .filter(|start| {
+                validation_deadline_at_ms.is_none_or(|deadline| {
+                    *start >= deadline && self.unresolved_merge_pr().is_none()
+                })
+            })
             .map(|start| start.saturating_add(self.state.config.timeout_ms()))
+            .or(*validation_deadline_at_ms)
+    }
+
+    fn renew_ready_squash_deadline(&mut self, id: CommandId) {
+        let Some(entry) = self
+            .state
+            .outbox
+            .get(&id)
+            .filter(|entry| entry.phase == OutboxPhase::Ready)
+        else {
+            // Do not change the identity of a slice that still has to settle.
+            return;
+        };
+        if self.unsent_squash_recovery() == Some(id) {
+            return;
+        }
+        let deadline = self.squash_validation_deadline(&entry.command);
+        if let Action::MergePullRequest {
+            validation_deadline_at_ms,
+            ..
+        } = &mut self.state.outbox.get_mut(&id).unwrap().command.action
+        {
+            *validation_deadline_at_ms = deadline;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2347,21 +2798,50 @@ impl Coordinator {
             return self.apply_gate_revocation_work(now_ms, id, &revocation, outcome);
         }
 
+        let intent = self.state.session.merges.get(&id);
+        let vetoed = outcome == Ok(CommandExecution::SquashPreflightVetoed);
+        let skipped = outcome == Ok(CommandExecution::Settle(CommandOutcome::RevalidateChecks))
+            && intent.is_some_and(|intent| intent.deadline_skipped_put);
+        let held_window = self.state.core.merge_hold()
+            || matches!(entry.command.action, Action::MergePullRequest { validation_deadline_at_ms, .. }
+                if self.squash_validation_deadline(&entry.command) > validation_deadline_at_ms);
+        if (vetoed || (skipped && held_window))
+            && entry.phase == OutboxPhase::Reading
+            && self.unresolved_merge_pr().is_none()
+            && self.command_is_relevant(&entry.command)
+            && intent
+                .is_some_and(|intent| !intent.gate_may_be_green && intent.accepted_sha.is_none())
+        {
+            // Keep the exact verified candidate/action, not a new validation
+            // attempt. Only an unissued squash with a revoked gate can park.
+            self.state
+                .session
+                .merges
+                .get_mut(&id)
+                .unwrap()
+                .deadline_skipped_put = false;
+            self.state
+                .outbox
+                .insert(id, OutboxEntry::ready(entry.command));
+            self.renew_ready_squash_deadline(id);
+            return Ok(());
+        }
         let outcome = match outcome {
+            Ok(CommandExecution::SquashPreflightVetoed)
+                if matches!(entry.command.action, Action::MergePullRequest { .. }) =>
+            {
+                Ok(CommandExecution::Settle(CommandOutcome::RevalidateChecks))
+            }
             Ok(CommandExecution::LabelRemoved) => {
                 let Action::RemoveLabel { label } = &entry.command.action else {
                     return Err(ApplyError::ResultMismatch);
                 };
                 if id >= PANEL_COMMAND_ID_BASE {
-                    if let Some(pending) = self
-                        .state
-                        .pending_panel
-                        .get_mut(&entry.command.pr)
-                        .and_then(|labels| labels.get_mut(label))
-                        .filter(|pending| !pending.expect_present)
-                    {
-                        pending.removed_by_app = true;
-                    }
+                    // The DELETE response is the write confirmation, not the
+                    // POST intent. Emit the canonical exit once here; a later
+                    // verified echo or authoritative reread must not add a
+                    // second lifecycle row.
+                    self.confirm_label_removal(entry.command.pr, label);
                 }
                 Ok(CommandExecution::Settle(CommandOutcome::Completed))
             }
@@ -2369,6 +2849,7 @@ impl Coordinator {
         };
         match outcome {
             Ok(CommandExecution::LabelRemoved) => unreachable!("normalized label result"),
+            Ok(CommandExecution::SquashPreflightVetoed) => Err(ApplyError::ResultMismatch),
             Ok(CommandExecution::Settle(settlement)) => {
                 self.state.outbox.remove(&id);
                 if id >= PANEL_COMMAND_ID_BASE
@@ -2537,7 +3018,8 @@ impl Coordinator {
             Ok(
                 CommandExecution::Settle(_)
                 | CommandExecution::Event(_)
-                | CommandExecution::LabelRemoved,
+                | CommandExecution::LabelRemoved
+                | CommandExecution::SquashPreflightVetoed,
             ) => Err(ApplyError::ResultMismatch),
         }
     }
@@ -2632,6 +3114,369 @@ impl Coordinator {
             self.finish_reconcile(now_ms);
         }
         Ok(())
+    }
+
+    fn apply_comment_work(
+        &mut self,
+        now_ms: u64,
+        comment_id: u64,
+        result: WorkResult,
+    ) -> Result<(), ApplyError> {
+        let Some(pending) = self.state.pending_comments.get(&comment_id).cloned() else {
+            return Err(ApplyError::UnknownWork);
+        };
+        let WorkResult::Comment(outcome) = result else {
+            return Err(ApplyError::ResultMismatch);
+        };
+        let work = match outcome {
+            failure @ (Err(_) | Ok(CommentWork::PermissionUnavailable)) => {
+                let (message, feedback) = match failure {
+                    Err(message) => (message, None),
+                    _ => (
+                        "collaborator permission unavailable".to_owned(),
+                        Some("MergeSpan could not verify this comment command; try again later."),
+                    ),
+                };
+                let attempts = pending.attempts;
+                if attempts >= MAX_ATTEMPTS {
+                    self.comment_terminal_failure(&pending, comment_id, &message, feedback);
+                } else if let Some(current) = self.state.pending_comments.get_mut(&comment_id) {
+                    current.in_flight = false;
+                    current.last_error = Some(message);
+                    current.next_attempt_at_ms = now_ms.saturating_add(backoff_ms(attempts));
+                }
+                return Ok(());
+            }
+            Ok(CommentWork::Ignored) => {
+                self.state.pending_comments.remove(&comment_id);
+                return Ok(());
+            }
+            Ok(CommentWork::Read {
+                app,
+                permission,
+                pull,
+            }) => (app, permission, pull),
+        };
+        let (app, permission, pull) = work;
+        self.remember_app_identity(now_ms, app.clone());
+        if pending.command.login.eq_ignore_ascii_case(&app.login)
+            || !pending.command.mention.eq_ignore_ascii_case(&app.slug)
+        {
+            self.state.pending_comments.remove(&comment_id);
+            return Ok(());
+        }
+
+        let mut observation = None;
+        let mut gone = false;
+        match *pull {
+            PullRequestFetch::Found(read) | PullRequestFetch::FoundFromApp(read, _) => {
+                self.apply_observation(read.clone());
+                observation = Some(read);
+            }
+            PullRequestFetch::Gone => gone = true,
+            PullRequestFetch::Failed(_) => {
+                let attempts = pending.attempts;
+                if attempts >= MAX_ATTEMPTS {
+                    self.comment_terminal_failure(
+                        &pending,
+                        comment_id,
+                        "comment pull request read failed",
+                        Some("MergeSpan could not read this pull request; try again later."),
+                    );
+                } else if let Some(current) = self.state.pending_comments.get_mut(&comment_id) {
+                    current.in_flight = false;
+                    current.last_error = Some("comment pull request read failed".into());
+                    current.next_attempt_at_ms = now_ms.saturating_add(backoff_ms(attempts));
+                }
+                return Ok(());
+            }
+        }
+        let generation = self
+            .state
+            .core
+            .pull_requests
+            .get(&pending.command.number)
+            .map(|record| record.generation)
+            .unwrap_or_default();
+        let pr = pending.command.number;
+
+        if !permission {
+            self.comment_rejected(
+                now_ms,
+                &pending,
+                generation,
+                "You need write permission on this repository to use queue commands.",
+            );
+            self.state.pending_comments.remove(&comment_id);
+            return Ok(());
+        }
+        if gone {
+            self.comment_rejected(now_ms, &pending, generation, "Pull request not found.");
+            self.state.pending_comments.remove(&comment_id);
+            return Ok(());
+        }
+        let command = pending.command.command.as_str();
+        match command {
+            "help" => {
+                self.comment_succeeded(
+                    now_ms,
+                    &pending,
+                    generation,
+                    Some("Commands: queue, urgent, dequeue, refresh, help."),
+                );
+            }
+            "refresh" => {
+                self.comment_succeeded(now_ms, &pending, generation, None);
+            }
+            "queue" | "urgent" => {
+                let Some(read) = observation.as_ref() else {
+                    self.comment_rejected(
+                        now_ms,
+                        &pending,
+                        generation,
+                        "Pull request state is unavailable.",
+                    );
+                    self.state.pending_comments.remove(&comment_id);
+                    return Ok(());
+                };
+                if let Some(reason) = self.comment_enqueue_refusal(read) {
+                    self.comment_rejected(now_ms, &pending, generation, reason);
+                    self.state.pending_comments.remove(&comment_id);
+                    return Ok(());
+                }
+                let queue_label = self.state.config.queue_label.clone();
+                let urgent_label = self.state.config.urgent_label.clone();
+                if !read.labels.contains(&queue_label) {
+                    self.panel_command(
+                        pr,
+                        generation,
+                        Action::AddLabel {
+                            label: queue_label.clone(),
+                        },
+                    );
+                    self.comment_pending_label(&pending, &queue_label, true);
+                }
+                if command == "urgent" && !read.labels.contains(&urgent_label) {
+                    self.panel_command(
+                        pr,
+                        generation,
+                        Action::AddLabel {
+                            label: urgent_label.clone(),
+                        },
+                    );
+                    self.comment_pending_label(&pending, &urgent_label, true);
+                }
+                self.comment_succeeded(now_ms, &pending, generation, None);
+            }
+            "dequeue" => {
+                if self.state.core.active.as_ref().is_some_and(|active| {
+                    active.pr == pr
+                        && matches!(active.phase, mergespan_core::CandidatePhase::Merging { .. })
+                }) {
+                    self.comment_rejected(
+                        now_ms,
+                        &pending,
+                        generation,
+                        "A squash merge was already issued; dequeue cannot cancel it.",
+                    );
+                    self.state.pending_comments.remove(&comment_id);
+                    return Ok(());
+                }
+                let Some(read) = observation.as_ref() else {
+                    self.comment_rejected(
+                        now_ms,
+                        &pending,
+                        generation,
+                        "Pull request state is unavailable.",
+                    );
+                    self.state.pending_comments.remove(&comment_id);
+                    return Ok(());
+                };
+                let queue_label = self.state.config.queue_label.clone();
+                let urgent_label = self.state.config.urgent_label.clone();
+                if read.labels.contains(&queue_label)
+                    && self
+                        .state
+                        .core
+                        .pull_requests
+                        .get(&pr)
+                        .is_some_and(|record| record.unlabel_pending.is_none())
+                {
+                    let id = self.panel_command(
+                        pr,
+                        generation,
+                        Action::RemoveLabel {
+                            label: queue_label.clone(),
+                        },
+                    );
+                    self.comment_pending_label(&pending, &queue_label, false);
+                    if let Some(record) = self.state.core.pull_requests.get_mut(&pr) {
+                        record.unlabel_pending = Some(id);
+                    }
+                }
+                if read.labels.contains(&urgent_label) {
+                    self.panel_command(
+                        pr,
+                        generation,
+                        Action::RemoveLabel {
+                            label: urgent_label.clone(),
+                        },
+                    );
+                    self.comment_pending_label(&pending, &urgent_label, false);
+                }
+                self.comment_succeeded(now_ms, &pending, generation, None);
+            }
+            _ => {
+                self.comment_rejected(
+                    now_ms,
+                    &pending,
+                    generation,
+                    "Unknown command. Use queue, urgent, dequeue, refresh, or help.",
+                );
+            }
+        }
+        self.state.pending_comments.remove(&comment_id);
+        Ok(())
+    }
+
+    fn comment_terminal_failure(
+        &mut self,
+        pending: &PendingComment,
+        comment_id: u64,
+        reason: &str,
+        feedback: Option<&str>,
+    ) {
+        let generation = self
+            .state
+            .core
+            .pull_requests
+            .get(&pending.command.number)
+            .map(|record| record.generation)
+            .unwrap_or_default();
+        let reason = sanitize_comment_reason(reason);
+        self.comment_requested_event(pending, generation, "failed", Some(reason));
+        if let Some(body) = feedback {
+            self.panel_command(
+                pending.command.number,
+                generation,
+                Action::Comment {
+                    body: body.to_owned(),
+                },
+            );
+        }
+        self.state.pending_comments.remove(&comment_id);
+    }
+
+    fn comment_enqueue_refusal(
+        &self,
+        read: &mergespan_core::PullRequestObservation,
+    ) -> Option<&'static str> {
+        if read.state != PrState::Open {
+            return Some("Pull request is not open.");
+        }
+        if read.draft {
+            return Some("Pull request is a draft; mark it ready for review first.");
+        }
+        if read.base_ref != self.state.config.base {
+            return Some("Pull request does not target the configured base branch.");
+        }
+        if self.state.config.same_repo_only
+            && (read.head_repo_full_name.is_empty()
+                || !read
+                    .head_repo_full_name
+                    .eq_ignore_ascii_case(&read.base_repo_full_name))
+        {
+            return Some("Fork pull requests are not accepted by this queue.");
+        }
+        None
+    }
+
+    fn comment_requested_event(
+        &mut self,
+        pending: &PendingComment,
+        generation: Generation,
+        result: &str,
+        reason: Option<String>,
+    ) {
+        self.pending_events.push(QueueEvent::comment(
+            EventKind::CommandRequested,
+            pending.command.number,
+            Some(generation),
+            pending.command.login.clone(),
+            format!("comment:{}", pending.command.comment_id),
+            EventDetail::CommandRequested {
+                command: pending.command.command.clone(),
+                result: result.to_owned(),
+                reason,
+            },
+        ));
+    }
+
+    fn comment_succeeded(
+        &mut self,
+        _now_ms: u64,
+        pending: &PendingComment,
+        generation: Generation,
+        reply: Option<&str>,
+    ) {
+        self.comment_requested_event(pending, generation, "accepted", None);
+        if let Some(reply) = reply {
+            self.panel_command(
+                pending.command.number,
+                generation,
+                Action::Comment {
+                    body: reply.to_owned(),
+                },
+            );
+        }
+        self.panel_command(
+            pending.command.number,
+            generation,
+            Action::React {
+                comment_id: pending.command.comment_id,
+                content: "+1".to_owned(),
+            },
+        );
+    }
+
+    fn comment_pending_label(
+        &mut self,
+        pending: &PendingComment,
+        label: &str,
+        expect_present: bool,
+    ) {
+        self.record_panel_label(
+            pending.command.number,
+            PanelPending {
+                request_id: format!("comment:{}", pending.command.comment_id),
+                action: pending.command.command.clone(),
+                actor: pending.command.login.clone(),
+                permission: "comment".to_owned(),
+                label: label.to_owned(),
+                expect_present,
+                requested_at_ms: pending.received_at_ms,
+                removed_by_app: false,
+                awaiting_actor: None,
+                suppress: false,
+                lifecycle_emitted: false,
+            },
+        );
+    }
+
+    fn comment_rejected(
+        &mut self,
+        _now_ms: u64,
+        pending: &PendingComment,
+        generation: Generation,
+        reason: &str,
+    ) {
+        let reason = sanitize_comment_reason(reason);
+        self.comment_requested_event(pending, generation, "rejected", Some(reason.clone()));
+        self.panel_command(
+            pending.command.number,
+            generation,
+            Action::Comment { body: reason },
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2888,6 +3733,7 @@ impl Coordinator {
         // The observation is authoritative immediately; only its audit row
         // can wait for an exact echo. A PR read may emit multiple label events.
         let mut confirmed = BTreeSet::new();
+        let mut attributed = BTreeMap::new();
         if let Some(labels) = self.state.pending_panel.get_mut(&pr).filter(|_| fresh) {
             labels.retain(|label, pending| {
                 let present = observation.has_label(label);
@@ -2907,9 +3753,46 @@ impl Coordinator {
                         .is_some_and(|(login, app)| login.eq_ignore_ascii_case(app))
                         || (pending.removed_by_app && !activities.contains_key(label)));
                 if self_echo {
-                    confirmed.insert(label.clone());
                     if let Some(record) = self.state.panel_requests.get_mut(&pending.request_id) {
                         record.confirmed = true;
+                    }
+                    if !pending.expect_present && label == &self.state.config.queue_label {
+                        let parked = pending.awaiting_actor.take();
+                        if parked.is_some() || !pending.lifecycle_emitted {
+                            let observed = parked.as_ref().or_else(|| {
+                                events.iter().find(|event| {
+                                    event.pr == Some(pr)
+                                        && event.kind == EventKind::Dequeued
+                                        && event.source == EventSource::Label
+                                })
+                            });
+                            let generation = self
+                                .state
+                                .core
+                                .pull_requests
+                                .get(&pr)
+                                .map(|record| record.generation)
+                                .unwrap_or_default();
+                            self.pending_events
+                                .push(Self::dequeue_event(pr, generation, pending, observed));
+                        }
+                        confirmed.insert(label.clone());
+                    } else if pending.suppress {
+                        confirmed.insert(label.clone());
+                    } else if let Some(mut parked) = pending.awaiting_actor.take() {
+                        // Reconciliation may have observed the transition
+                        // before the verified App echo arrived. Publish that
+                        // exact lifecycle row once with the verified actor;
+                        // suppress this observation's duplicate transition.
+                        parked.actor = Some(pending.actor.clone());
+                        parked.request_id = Some(pending.request_id.clone());
+                        self.pending_events.push(parked);
+                        confirmed.insert(label.clone());
+                    } else {
+                        attributed.insert(
+                            label.clone(),
+                            (pending.actor.clone(), pending.request_id.clone()),
+                        );
                     }
                     return false;
                 }
@@ -2917,6 +3800,10 @@ impl Coordinator {
                     // A later authoritative reversal or competing exact
                     // delivery supersedes the completed DELETE's proof.
                     pending.removed_by_app = false;
+                }
+                if present && !pending.expect_present && pending.lifecycle_emitted {
+                    // A re-add starts a new lifecycle; do not suppress a later exit.
+                    return false;
                 }
                 if let Some(previous) = &pending.awaiting_actor {
                     if matching
@@ -2929,6 +3816,10 @@ impl Coordinator {
                 if let Some(mut previous) = pending.awaiting_actor.take() {
                     if matching && previous.shas.b.as_deref() == Some(&observation.head_sha) {
                         previous.actor = login.map(str::to_owned);
+                        if previous.kind == EventKind::Dequeued {
+                            pending.lifecycle_emitted = true;
+                            confirmed.insert(label.clone());
+                        }
                     }
                     self.pending_events.push(previous);
                 }
@@ -2953,7 +3844,25 @@ impl Coordinator {
             };
             if let Some(label) = label.filter(|_| matches_pr) {
                 let present = event.kind != EventKind::Dequeued;
+                if event.kind == EventKind::Dequeued {
+                    if let Some(pending) = self
+                        .state
+                        .pending_panel
+                        .get_mut(&pr)
+                        .and_then(|labels| labels.get_mut(label))
+                    {
+                        if pending.lifecycle_emitted {
+                            continue;
+                        }
+                    }
+                }
                 if confirmed.contains(label) {
+                    continue;
+                }
+                if let Some((actor, request_id)) = attributed.get(label) {
+                    event.actor = Some(actor.clone());
+                    event.request_id = Some(request_id.clone());
+                    self.pending_events.push(event);
                     continue;
                 }
                 if let Some(activity) =
@@ -2976,6 +3885,18 @@ impl Coordinator {
                             self.pending_events.push(previous);
                         }
                         continue;
+                    }
+                }
+                if !present {
+                    if let Some(pending) = self
+                        .state
+                        .pending_panel
+                        .get_mut(&pr)
+                        .and_then(|labels| labels.get_mut(label))
+                        .filter(|pending| !pending.expect_present)
+                    {
+                        // This row is being published, rather than parked.
+                        pending.lifecycle_emitted = true;
                     }
                 }
             }
@@ -3074,12 +3995,14 @@ impl Coordinator {
                 .map(|cleanup| cleanup.pr),
         );
         let before = state.core.pull_requests.len();
+        let queue_label = state.config.queue_label.clone();
         state.core.pull_requests.retain(|pr, record| {
             Some(*pr) == active_pr
                 || record.queue.is_some()
                 || record.unlabel_pending.is_some()
                 || dependents.contains(pr)
                 || record.is_eligible(&state.config)
+                || (record.state == PrState::Open && record.has_label(&queue_label))
         });
         if state.core.pull_requests.len() < before {
             state.core.pruned_observations_through = Some(state.next_seq);
@@ -3182,18 +4105,20 @@ impl Coordinator {
                 .pending_cleanup
                 .get(&command.id)
                 .is_some_and(|cleanup| cleanup.pr == command.pr),
-            Action::RemoveLabel { .. } => {
-                self.state
-                    .core
-                    .pull_requests
-                    .get(&command.pr)
-                    .and_then(|record| record.unlabel_pending)
-                    == Some(command.id)
+            Action::RemoveLabel { label } => {
+                label == &self.state.config.urgent_label
+                    || self
+                        .state
+                        .core
+                        .pull_requests
+                        .get(&command.pr)
+                        .and_then(|record| record.unlabel_pending)
+                        == Some(command.id)
             }
-            // Comments are append-only and may explain a failure from an older
-            // generation, so they are never fenced by generation.
-            Action::Comment { .. } => true,
-            Action::AddLabel { .. } => true,
+            // Comments/reactions are append-only and may explain a failure
+            // from an older generation, so they are never fenced by generation.
+            Action::Comment { .. } | Action::React { .. } => true,
+            Action::AddLabel { .. } | Action::AddLabels { .. } => true,
             Action::PublishCheckRun { .. } => {
                 match self.state.core.pull_requests.get(&command.pr) {
                     Some(record) => command.generation >= record.generation,
@@ -3350,13 +4275,24 @@ fn action_class(action: &Action) -> ActionClass {
         | Action::MergePullRequest { .. }
         | Action::CleanupCandidate { .. }
         | Action::RemoveLabel { .. } => ActionClass::CriticalMutation,
-        Action::AddLabel { .. } | Action::PublishCheckRun { .. } | Action::Comment { .. } => {
-            ActionClass::Display
-        }
+        Action::AddLabel { .. }
+        | Action::AddLabels { .. }
+        | Action::PublishCheckRun { .. }
+        | Action::Comment { .. }
+        | Action::React { .. } => ActionClass::Display,
         Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. } => {
             ActionClass::Read
         }
     }
+}
+
+fn sanitize_comment_reason(reason: &str) -> String {
+    let one_line: String = reason
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(200)
+        .collect();
+    one_line.trim().to_owned()
 }
 
 fn backoff_ms(attempts: u32) -> u64 {

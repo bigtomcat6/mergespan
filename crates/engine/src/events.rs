@@ -279,7 +279,7 @@ fn event_view(
 }
 
 /// Every event kind in the dashboard contract, in a stable order.
-pub const KINDS: [EventKind; 12] = [
+pub const KINDS: [EventKind; 17] = [
     EventKind::Enqueued,
     EventKind::Urgent,
     EventKind::CandidateCreated,
@@ -292,6 +292,11 @@ pub const KINDS: [EventKind; 12] = [
     EventKind::Paused,
     EventKind::Resumed,
     EventKind::ReconcileRequested,
+    EventKind::ManualPaused,
+    EventKind::ManualResumed,
+    EventKind::Frozen,
+    EventKind::Unfrozen,
+    EventKind::CommandRequested,
 ];
 
 fn kind_is_known(kind: &str) -> bool {
@@ -338,6 +343,11 @@ pub fn kind_str(kind: EventKind) -> &'static str {
         EventKind::Paused => "paused",
         EventKind::Resumed => "resumed",
         EventKind::ReconcileRequested => "reconcile_requested",
+        EventKind::ManualPaused => "manual_paused",
+        EventKind::ManualResumed => "manual_resumed",
+        EventKind::Frozen => "frozen",
+        EventKind::Unfrozen => "unfrozen",
+        EventKind::CommandRequested => "command_requested",
     }
 }
 

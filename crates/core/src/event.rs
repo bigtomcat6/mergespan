@@ -13,6 +13,17 @@ use crate::command::CommandSettlement;
 use crate::events::ObservationActor;
 use crate::model::{ChecksObservation, MergeReadinessObservation, PullRequestObservation};
 
+/// Durable operator hold change. The reducer only records it; scheduling and
+/// the final squash checkpoint live in the runtime-neutral coordinator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualControl {
+    pub reason: String,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub at_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
@@ -30,6 +41,14 @@ pub enum Event {
     CommandSettled(CommandSettlement),
     /// Runtime alarm/timer tick.
     Timer { now_ms: u64 },
-    /// Operator action after a paused queue has been investigated.
+    /// Operator action after a safety pause has been investigated.
     ResumeQueue,
+    /// Write-level manual pause. Independent of the safety pause.
+    ManualPause(ManualControl),
+    /// Clear the manual pause.
+    ManualResume(ManualControl),
+    /// Stop new squash handoffs but keep enrolling and validating candidates.
+    Freeze(ManualControl),
+    /// Clear the freeze.
+    Unfreeze(ManualControl),
 }

@@ -149,6 +149,16 @@ pub enum HintData {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pull_request_numbers: Vec<u64>,
     },
+    /// Parsed issue-comment command. No raw body or unknown text is carried.
+    IssueComment {
+        number: u64,
+        comment_id: u64,
+        user_login: String,
+        user_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mention: Option<String>,
+        command: String,
+    },
     /// Workflow run activity.
     WorkflowRun {
         /// Workflow run ID.
@@ -280,6 +290,27 @@ impl HintEnvelope {
                 app_id: hint.app_id,
                 pull_request_numbers: hint.pull_request_numbers,
             },
+            WebhookPayload::IssueComment(hint) => {
+                let bot = hint
+                    .user_type
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("bot"))
+                    || hint.user_login.to_ascii_lowercase().ends_with("[bot]");
+                HintData::IssueComment {
+                    number: hint.number,
+                    comment_id: hint.comment_id,
+                    user_login: hint.user_login,
+                    user_id: hint.user_id,
+                    // The compact hint carries only the parsed mention and
+                    // command. Non-PR/bot deliveries keep no routable mention.
+                    mention: if hint.is_pull_request && !bot {
+                        hint.mention
+                    } else {
+                        None
+                    },
+                    command: hint.command,
+                }
+            }
             WebhookPayload::WorkflowRun(hint) => HintData::WorkflowRun {
                 id: hint.id,
                 name: hint.name,
@@ -337,6 +368,30 @@ impl Signal {
                 ..
             }
             | HintData::WorkflowRun { head_sha, .. } => Some(Self::Checks(head_sha.clone())),
+            HintData::IssueComment {
+                number,
+                comment_id,
+                user_login,
+                user_id,
+                mention,
+                command,
+            } if hint.action.as_deref() == Some("created")
+                && *number != 0
+                && *comment_id != 0
+                && *user_id != 0
+                && !user_login.is_empty()
+                && mention.as_deref().is_some_and(|slug| !slug.is_empty())
+                && command != "invalid" =>
+            {
+                Some(Self::Comment(crate::coordinator::CommentCommand {
+                    comment_id: *comment_id,
+                    number: *number,
+                    login: user_login.clone(),
+                    user_id: *user_id,
+                    mention: mention.clone().unwrap_or_default(),
+                    command: command.clone(),
+                }))
+            }
             _ => None,
         }
     }
@@ -366,6 +421,11 @@ pub fn warm_webhook_path() -> bool {
         "workflow_run",
         WARM_WORKFLOW_RUN,
         WARM_WORKFLOW_RUN_SIGNATURE,
+    );
+    ok &= warm_one(
+        "issue_comment",
+        WARM_ISSUE_COMMENT,
+        WARM_ISSUE_COMMENT_SIGNATURE,
     );
     // The internal hint signer is used only on the notify path.
     if let Some(signer) = InternalSigner::for_webhook_secret("warmup-not-a-secret") {
@@ -409,6 +469,8 @@ const WARM_CHECK_SUITE_SIGNATURE: &str =
     "sha256=56bc05a22f224dd881b19af7d359fb21a92e632ce43e437fad1c1a2de8ea9166";
 const WARM_WORKFLOW_RUN_SIGNATURE: &str =
     "sha256=5c47143f92ff32385a89a39b82534aa130ed634368ecc53291fe272f5ea420ce";
+const WARM_ISSUE_COMMENT_SIGNATURE: &str =
+    "sha256=73fb032618fa4a5552d55bd91349d403067b7b746dcca5bbe0110511530e2e1b";
 
 const WARM_PUSH: &str = r#"{"ref":"refs/heads/main","before":"0000000000000000000000000000000000000000","after":"1111111111111111111111111111111111111111","head_commit":{"id":"1111111111111111111111111111111111111111"},"repository":{"id":1,"full_name":"warmup/repo","name":"repo","owner":{"login":"warmup"},"default_branch":"main","private":true},"installation":{"id":1},"sender":{"login":"warmup"}}"#;
 
@@ -417,6 +479,8 @@ const WARM_PULL_REQUEST: &str = r#"{"action":"labeled","number":1,"pull_request"
 const WARM_CHECK_RUN: &str = r#"{"action":"completed","check_run":{"id":1,"name":"warmup","head_sha":"1111111111111111111111111111111111111111","status":"completed","conclusion":"success","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":1},"pull_requests":[{"number":1}]},"repository":{"id":1,"full_name":"warmup/repo","name":"repo","owner":{"login":"warmup"},"default_branch":"main","private":true},"installation":{"id":1},"sender":{"login":"warmup"}}"#;
 
 const WARM_CHECK_SUITE: &str = r#"{"action":"completed","check_suite":{"id":1,"head_sha":"1111111111111111111111111111111111111111","head_branch":"warmup","status":"completed","conclusion":"success","app":{"id":15368,"slug":"github-actions"},"pull_requests":[{"number":1}]},"repository":{"id":1,"full_name":"warmup/repo","name":"repo","owner":{"login":"warmup"},"default_branch":"main","private":true},"installation":{"id":1},"sender":{"login":"warmup"}}"#;
+
+const WARM_ISSUE_COMMENT: &str = r#"{"action":"created","issue":{"number":1,"pull_request":{}},"comment":{"id":1,"body":"@warmup help","user":{"login":"warmup","id":1,"type":"User"}},"repository":{"id":1,"full_name":"warmup/repo","name":"repo","owner":{"login":"warmup"},"default_branch":"main","private":true},"installation":{"id":1},"sender":{"login":"warmup"}}"#;
 
 const WARM_WORKFLOW_RUN: &str = r#"{"action":"completed","workflow_run":{"id":1,"name":"warmup","head_sha":"1111111111111111111111111111111111111111","head_branch":"warmup","event":"push","status":"completed","conclusion":"success","workflow_id":1,"run_attempt":1,"run_number":1,"path":".github/workflows/warmup.yml"},"repository":{"id":1,"full_name":"warmup/repo","name":"repo","owner":{"login":"warmup"},"default_branch":"main","private":true},"installation":{"id":1},"sender":{"login":"warmup"}}"#;
 
@@ -435,6 +499,14 @@ mod tests {
     const WORKFLOW_RUN: &str =
         include_str!("../../../crates/github/tests/fixtures/workflow_run_completed.json");
     const PING: &str = include_str!("../../../crates/github/tests/fixtures/ping.json");
+    const COMMENT: &str =
+        include_str!("../../../crates/github/tests/fixtures/issue_comment_created.json");
+    const COMMENT_BOT: &str =
+        include_str!("../../../crates/github/tests/fixtures/issue_comment_bot.json");
+    const COMMENT_EDITED: &str =
+        include_str!("../../../crates/github/tests/fixtures/issue_comment_edited.json");
+    const COMMENT_OFF_PR: &str =
+        include_str!("../../../crates/github/tests/fixtures/issue_comment_off_pr.json");
 
     fn parse_hint(event: &str, body: &str) -> HintEnvelope {
         let webhook = parse_webhook(event, "delivery-hint", body.as_bytes()).unwrap();
@@ -444,6 +516,27 @@ mod tests {
     #[test]
     fn startup_warmup_parses_every_modeled_event() {
         assert!(super::warm_webhook_path());
+    }
+
+    #[test]
+    fn issue_comment_routes_only_directed_created_human_commands() {
+        let hint = parse_hint("issue_comment", COMMENT);
+        let wire = serde_json::to_string(&hint).unwrap();
+        assert!(wire.contains("\"kind\":\"issue_comment\""));
+        assert!(!wire.contains("second line is ignored"));
+        assert!(matches!(
+            Signal::from_hint(&hint),
+            Some(Signal::Comment(command))
+                if command.comment_id == 99001
+                    && command.number == 42
+                    && command.login == "alice"
+                    && command.user_id == 9001
+                    && command.command == "queue"
+        ));
+        for ignored in [COMMENT_BOT, COMMENT_EDITED, COMMENT_OFF_PR] {
+            let hint = parse_hint("issue_comment", ignored);
+            assert!(Signal::from_hint(&hint).is_none());
+        }
     }
 
     #[test]

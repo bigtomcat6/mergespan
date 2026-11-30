@@ -800,7 +800,7 @@
       "replace": [
         [
           "\"login\":\"s\"",
-          "\"login\":\"ééééééééééééééééééééééééééééééééééééééééééééééééééé\""
+          "\"login\":\"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\""
         ]
       ],
       "expected": {
@@ -987,13 +987,13 @@
       "replace": [
         [
           "\"login\":\"s\"",
-          "\"login\":\"éééééééééééééééééééééééééééééééééééééééééééééééééé\""
+          "\"login\":\"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\""
         ]
       ],
       "expected": {
         "status": 202,
         "body": "",
-        "hint_json": "{\"delivery_id\":\"delivery-sender-100\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request\",\"number\":1,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"1111111111111111111111111111111111111111\",\"head_ref\":\"topic\",\"base_sha\":\"0000000000000000000000000000000000000000\",\"base_ref\":\"main\",\"sender_login\":\"éééééééééééééééééééééééééééééééééééééééééééééééééé\"}}",
+        "hint_json": "{\"delivery_id\":\"delivery-sender-100\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request\",\"number\":1,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"1111111111111111111111111111111111111111\",\"head_ref\":\"topic\",\"base_sha\":\"0000000000000000000000000000000000000000\",\"base_ref\":\"main\",\"sender_login\":\"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\"}}",
         "forward": true,
         "internal_signature": "f468dd11976c5bfa19605577a5fd0e804f4b28b2a3a2084ccab7d4d54ea333e1",
         "object_name": "1"
@@ -1171,6 +1171,81 @@
         "forward": true,
         "internal_signature": "fd943d310dc2d6b8a87e5d9fa7632838747fbdbaec7cc45c2f5fb8e1a79dc786",
         "object_name": "1"
+      }
+    },
+    {
+      "name": "issue_comment_forward",
+      "event": "issue_comment",
+      "delivery": "delivery-comment-1",
+      "signature": "valid",
+      "fixture": "issue_comment_created.json",
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-comment-1\",\"event\":\"issue_comment\",\"action\":\"created\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"issue_comment\",\"number\":42,\"comment_id\":99001,\"user_login\":\"alice\",\"user_id\":9001,\"mention\":\"MergeSpan\",\"command\":\"queue\"}}",
+        "forward": true,
+        "internal_signature": "b351b14c4823da85d6a9ba72b2faae02f5abdd1881224ad9b71ad81f077aa423",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "issue_comment_bot_ignored",
+      "event": "issue_comment",
+      "delivery": "delivery-comment-bot",
+      "signature": "valid",
+      "fixture": "issue_comment_bot.json",
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-comment-bot\",\"event\":\"issue_comment\",\"action\":\"created\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"issue_comment\",\"number\":42,\"comment_id\":99002,\"user_login\":\"helper[bot]\",\"user_id\":9002,\"command\":\"queue\"}}",
+        "forward": false,
+        "internal_signature": null,
+        "object_name": null
+      }
+    },
+    {
+      "name": "issue_comment_edited_ignored",
+      "event": "issue_comment",
+      "delivery": "delivery-comment-edited",
+      "signature": "valid",
+      "fixture": "issue_comment_edited.json",
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-comment-edited\",\"event\":\"issue_comment\",\"action\":\"edited\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"issue_comment\",\"number\":42,\"comment_id\":99003,\"user_login\":\"alice\",\"user_id\":9001,\"mention\":\"mergespan\",\"command\":\"dequeue\"}}",
+        "forward": false,
+        "internal_signature": null,
+        "object_name": null
+      }
+    },
+    {
+      "name": "issue_comment_off_pr_ignored",
+      "event": "issue_comment",
+      "delivery": "delivery-comment-off-pr",
+      "signature": "valid",
+      "fixture": "issue_comment_off_pr.json",
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-comment-off-pr\",\"event\":\"issue_comment\",\"action\":\"created\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"issue_comment\",\"number\":77,\"comment_id\":99004,\"user_login\":\"alice\",\"user_id\":9001,\"command\":\"help\"}}",
+        "forward": false,
+        "internal_signature": null,
+        "object_name": null
+      }
+    },
+    {
+      "name": "issue_comment_long_ignored",
+      "event": "issue_comment",
+      "delivery": "delivery-comment-long",
+      "signature": "valid",
+      "fixture": "issue_comment_long.json",
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-comment-long\",\"event\":\"issue_comment\",\"action\":\"created\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"issue_comment\",\"number\":42,\"comment_id\":99005,\"user_login\":\"alice\",\"user_id\":9001,\"command\":\"invalid\"}}",
+        "forward": false,
+        "internal_signature": null,
+        "object_name": null
       }
     }
   ]

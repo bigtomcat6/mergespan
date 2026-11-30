@@ -1723,3 +1723,173 @@ fn successful_merge_reports_one_merged_event() {
     };
     assert!(*matched);
 }
+
+#[test]
+fn manual_pause_is_independent_and_blocks_new_candidates() {
+    let mut harness = Harness::new();
+    let events = harness.apply_events(Event::ManualPause(mergespan_core::ManualControl {
+        reason: "  maintenance window  ".into(),
+        actor: "alice".into(),
+        request_id: Some("req-pause".into()),
+        at_ms: 10,
+    }));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, EventKind::ManualPaused);
+    assert_eq!(events[0].source, EventSource::Panel);
+    assert_eq!(events[0].actor.as_deref(), Some("alice"));
+    assert!(events[0].request_id.as_deref() == Some("req-pause"));
+    let hold = harness.state.manual_pause.as_ref().expect("manual pause");
+    assert_eq!(hold.reason, "maintenance window");
+    assert!(
+        harness.state.paused.is_none(),
+        "safety pause stays separate"
+    );
+
+    let commands = harness.observe(pr_obs(1, "b1", 1));
+    assert!(
+        commands
+            .iter()
+            .all(|command| !matches!(command.action, Action::CreateCandidate { .. })),
+        "manual pause blocks candidate creation"
+    );
+    assert!(harness.state.active.is_none());
+    let waiting_summary = commands
+        .iter()
+        .find_map(|command| match &command.action {
+            Action::PublishCheckRun { summary, .. } => Some(summary),
+            _ => None,
+        })
+        .expect("waiting check summary");
+    assert!(
+        waiting_summary.contains("Queue manually paused: maintenance window"),
+        "{waiting_summary}"
+    );
+
+    // Safety resume never clears the manual hold.
+    harness.apply(Event::ResumeQueue);
+    assert!(harness.state.manual_pause.is_some());
+
+    let commands = harness.apply(Event::ManualResume(mergespan_core::ManualControl {
+        reason: String::new(),
+        actor: "alice".into(),
+        request_id: Some("req-unpause".into()),
+        at_ms: 20,
+    }));
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command.action, Action::CreateCandidate { .. })),
+        "unpause resumes candidate creation"
+    );
+}
+
+#[test]
+fn freeze_allows_candidate_creation_but_marks_the_check_summary() {
+    let mut harness = Harness::new();
+    harness.apply_events(Event::Freeze(mergespan_core::ManualControl {
+        reason: "hold merges".into(),
+        actor: "bob".into(),
+        request_id: Some("req-freeze".into()),
+        at_ms: 10,
+    }));
+    let commands = harness.observe(pr_obs(1, "b1", 1));
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command.action, Action::CreateCandidate { .. })),
+        "freeze still builds a candidate"
+    );
+    let check = commands
+        .iter()
+        .find_map(|command| match &command.action {
+            Action::PublishCheckRun { summary, .. } => Some(summary),
+            _ => None,
+        })
+        .expect("check summary");
+    assert!(check.contains("Queue frozen: hold merges"), "{check}");
+}
+
+#[test]
+fn manual_hold_requires_a_bounded_trimmed_reason() {
+    let mut harness = Harness::new();
+    let events = harness.apply_events(Event::ManualPause(mergespan_core::ManualControl {
+        reason: "x".repeat(201),
+        actor: "alice".into(),
+        request_id: Some("req-long".into()),
+        at_ms: 10,
+    }));
+    assert!(events.is_empty());
+    assert!(harness.state.manual_pause.is_none());
+
+    let events = harness.apply_events(Event::Freeze(mergespan_core::ManualControl {
+        reason: "   ".into(),
+        actor: "alice".into(),
+        request_id: Some("req-empty".into()),
+        at_ms: 11,
+    }));
+    assert!(events.is_empty());
+    assert!(harness.state.freeze.is_none());
+}
+
+#[test]
+fn manual_hold_protects_a_verified_candidate_from_the_old_validation_deadline() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 70, "b70", "c70", "t70");
+    let request_id = pass_checks(&mut harness, &started, 1).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &started, request_id, 2,
+    )));
+    assert!(merge_command(&commands).is_some());
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::PreparingMerge { .. }
+    ));
+    let original_deadline = harness
+        .active()
+        .validation_started_at_ms
+        .expect("validation start")
+        + harness.state.config.timeout_ms();
+
+    harness.apply_events(Event::Freeze(mergespan_core::ManualControl {
+        reason: "hold merges".into(),
+        actor: "alice".into(),
+        request_id: Some("freeze-verified".into()),
+        at_ms: 2_000,
+    }));
+    let commands = harness.timer(original_deadline + 1);
+    assert!(commands.is_empty());
+    assert!(
+        harness.state.active.is_some(),
+        "held verified candidate stays"
+    );
+    assert_eq!(harness.state.queue, Vec::<PrNumber>::new());
+    assert!(
+        harness
+            .record(70)
+            .has_label(&harness.state.config.queue_label)
+    );
+
+    harness.apply(Event::Unfreeze(mergespan_core::ManualControl {
+        reason: String::new(),
+        actor: "alice".into(),
+        request_id: Some("unfreeze-verified".into()),
+        at_ms: original_deadline + 10,
+    }));
+    assert_eq!(
+        harness.active().validation_started_at_ms,
+        Some(original_deadline + 10),
+        "release starts a fresh bounded verification window"
+    );
+    let release = original_deadline + 10;
+    assert!(
+        harness
+            .timer(release + harness.state.config.timeout_ms() - 1)
+            .is_empty()
+    );
+    let commands = harness.timer(release + harness.state.config.timeout_ms());
+    assert!(commands.iter().any(|command| matches!(
+        command.action,
+        Action::RemoveLabel { ref label } if label == "queue"
+    )));
+    assert!(harness.state.active.is_none());
+}

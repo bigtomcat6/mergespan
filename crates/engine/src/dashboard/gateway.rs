@@ -99,6 +99,16 @@ impl RepoGrant {
     }
 }
 
+/// One open pull request shown by the console's add picker.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpenPull {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub draft: bool,
+    pub base_ref: String,
+}
+
 /// One page of repository discovery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoPage {
@@ -189,6 +199,17 @@ pub trait GitHubGateway: Send + Sync {
         identity: &'a UserIdentity,
         repo: &'a RepoRef,
     ) -> Pin<Box<dyn Future<Output = Result<RepoGrant, GatewayError>> + Send + 'a>>;
+
+    /// List open pull requests for the add picker using the already verified
+    /// grant. Implementations use a repository-scoped installation token and
+    /// return at most `limit` bounded summaries. `query` filters number/title
+    /// locally; it is never sent to GitHub.
+    fn open_pull_requests<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        query: &'a str,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<OpenPull>, GatewayError>> + Send + 'a>>;
 }
 
 #[cfg(test)]
@@ -281,6 +302,7 @@ pub mod stub {
         permission_calls: std::sync::Arc<AtomicUsize>,
         exchange_calls: std::sync::Arc<AtomicUsize>,
         next_repository_id: std::sync::Arc<AtomicU64>,
+        open_pulls: std::sync::Arc<Mutex<Vec<OpenPull>>>,
     }
 
     impl StubGateway {
@@ -319,6 +341,12 @@ pub mod stub {
                 },
             );
             drop(grants);
+            self
+        }
+
+        /// Supply the open pull requests the picker API returns.
+        pub fn with_open_pulls(self, pulls: Vec<OpenPull>) -> Self {
+            *self.open_pulls.lock().unwrap() = pulls;
             self
         }
 
@@ -475,6 +503,33 @@ pub mod stub {
                     .filter(|stored| stored.identity == *identity)
                     .map(|stored| stored.grant.clone())
                     .ok_or(GatewayError::NotFound)
+            })
+        }
+
+        fn open_pull_requests<'a>(
+            &'a self,
+            _grant: &'a RepoGrant,
+            query: &'a str,
+            limit: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<OpenPull>, GatewayError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let query = query.to_ascii_lowercase();
+                let mut pulls = self
+                    .open_pulls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|pull| {
+                        query.is_empty()
+                            || pull.number.to_string().contains(&query)
+                            || pull.title.to_ascii_lowercase().contains(&query)
+                    })
+                    .take(limit)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                pulls.sort_by_key(|pull| pull.number);
+                Ok(pulls)
             })
         }
     }

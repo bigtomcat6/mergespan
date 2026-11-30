@@ -98,6 +98,8 @@ pub enum WebhookEvent {
     CheckSuite,
     /// `workflow_run`.
     WorkflowRun,
+    /// `issue_comment`.
+    IssueComment,
 }
 
 impl WebhookEvent {
@@ -110,6 +112,7 @@ impl WebhookEvent {
             Self::CheckRun => "check_run",
             Self::CheckSuite => "check_suite",
             Self::WorkflowRun => "workflow_run",
+            Self::IssueComment => "issue_comment",
         }
     }
 
@@ -122,6 +125,7 @@ impl WebhookEvent {
             "check_run" => Some(Self::CheckRun),
             "check_suite" => Some(Self::CheckSuite),
             "workflow_run" => Some(Self::WorkflowRun),
+            "issue_comment" => Some(Self::IssueComment),
             _ => None,
         }
     }
@@ -185,6 +189,10 @@ pub enum WebhookPayload {
     CheckSuite(CheckSuiteHint),
     /// Workflow run hint.
     WorkflowRun(WorkflowRunHint),
+    /// Parsed issue-comment command hint. The raw comment body is never
+    /// retained: only the signed author identity and the first command line's
+    /// bounded mention/command tokens leave the ingress.
+    IssueComment(IssueCommentHint),
 }
 
 /// Ping details.
@@ -327,6 +335,63 @@ pub struct WorkflowRunHint {
     pub path: Option<String>,
 }
 
+/// Parsed `issue_comment` command hint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueCommentHint {
+    /// Pull request number from the issue.
+    pub number: u64,
+    /// Comment ID, the durable execution key.
+    pub comment_id: u64,
+    /// Comment author login.
+    pub user_login: String,
+    /// Comment author numeric ID.
+    pub user_id: u64,
+    /// Comment author account type when GitHub supplied one.
+    pub user_type: Option<String>,
+    /// True only when the issue carries GitHub's `pull_request` marker.
+    pub is_pull_request: bool,
+    /// Optional leading `@slug` mention without the `@`.
+    pub mention: Option<String>,
+    /// Bounded parsed command token, or `invalid` when the line is not one
+    /// directed command.
+    pub command: String,
+}
+
+/// Maximum characters accepted from the first nonempty comment line.
+pub const MAX_COMMENT_COMMAND_LINE_CHARS: usize = 200;
+/// Maximum accepted command token length.
+pub const MAX_COMMENT_COMMAND_CHARS: usize = 32;
+
+fn parse_comment_command(body: &str) -> (Option<String>, String) {
+    let line = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if line.is_empty() || line.chars().count() > MAX_COMMENT_COMMAND_LINE_CHARS {
+        return (None, "invalid".to_owned());
+    }
+    let mut tokens = line.split_whitespace();
+    let first = tokens.next().unwrap_or("");
+    let Some(slug) = first.strip_prefix('@') else {
+        return (None, "invalid".to_owned());
+    };
+    let mention = (!slug.is_empty()).then(|| slug.to_owned());
+    let Some(command) = tokens.next() else {
+        return (mention, "invalid".to_owned());
+    };
+    if tokens.next().is_some()
+        || command.is_empty()
+        || command.len() > MAX_COMMENT_COMMAND_CHARS
+        || !command
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return (mention, "invalid".to_owned());
+    }
+    (mention, command.to_ascii_lowercase())
+}
+
 /// Parse a webhook after the caller has verified the signature.
 pub fn parse_webhook(
     event_header: &str,
@@ -351,6 +416,7 @@ pub fn parse_webhook(
         WebhookEvent::CheckRun => parse_check_run(delivery_id, payload),
         WebhookEvent::CheckSuite => parse_check_suite(delivery_id, payload),
         WebhookEvent::WorkflowRun => parse_workflow_run(delivery_id, payload),
+        WebhookEvent::IssueComment => parse_issue_comment(delivery_id, payload),
     }
 }
 
@@ -604,6 +670,41 @@ fn parse_workflow_run(delivery_id: &str, payload: &[u8]) -> Result<Webhook, Webh
             run_attempt: run.run_attempt,
             run_number: run.run_number,
             path: run.path,
+        }),
+    })
+}
+
+fn parse_issue_comment(delivery_id: &str, payload: &[u8]) -> Result<Webhook, WebhookError> {
+    let parsed: IssueCommentPayload = serde_json::from_slice(payload).map_err(json_error)?;
+    let action = require_action(parsed.action)?;
+    let repository = require_repository(parse_repository(parsed.repository)?)?;
+    let installation_id = require_installation(parse_installation(parsed.installation)?)?;
+    let sender_login = parse_sender(parsed.sender)?;
+
+    validate_positive_id(parsed.issue.number, "issue.number")?;
+    validate_positive_id(parsed.comment.id, "comment.id")?;
+    if parsed.comment.user.login.trim().is_empty() || parsed.comment.user.login.len() > 100 {
+        return Err(WebhookError::InvalidField("comment.user.login"));
+    }
+    validate_positive_id(parsed.comment.user.id, "comment.user.id")?;
+    let (mention, command) = parse_comment_command(&parsed.comment.body);
+
+    Ok(Webhook {
+        delivery_id: delivery_id.to_owned(),
+        event: WebhookEvent::IssueComment,
+        action: Some(action),
+        repository: Some(repository),
+        installation_id: Some(installation_id),
+        sender_login,
+        payload: WebhookPayload::IssueComment(IssueCommentHint {
+            number: parsed.issue.number,
+            comment_id: parsed.comment.id,
+            user_login: parsed.comment.user.login,
+            user_id: parsed.comment.user.id,
+            user_type: parsed.comment.user.user_type,
+            is_pull_request: parsed.issue.pull_request.is_some(),
+            mention,
+            command,
         }),
     })
 }
@@ -990,6 +1091,43 @@ struct WorkflowRunPayload {
     #[serde(default)]
     sender: Option<SenderPayload>,
     workflow_run: WorkflowRunBody,
+}
+
+#[derive(Deserialize)]
+struct CommentUserPayload {
+    login: String,
+    id: u64,
+    #[serde(rename = "type", default)]
+    user_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IssuePayload {
+    number: u64,
+    #[serde(default)]
+    pull_request: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct CommentPayload {
+    id: u64,
+    #[serde(default)]
+    body: String,
+    user: CommentUserPayload,
+}
+
+#[derive(Deserialize)]
+struct IssueCommentPayload {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    repository: Option<RepositoryPayload>,
+    #[serde(default)]
+    installation: Option<InstallationPayload>,
+    #[serde(default)]
+    sender: Option<SenderPayload>,
+    issue: IssuePayload,
+    comment: CommentPayload,
 }
 
 #[derive(Deserialize)]

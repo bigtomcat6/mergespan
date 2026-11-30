@@ -13,6 +13,11 @@ const CHECK_RUN: &str = include_str!("fixtures/check_run_completed.json");
 const CHECK_SUITE: &str = include_str!("fixtures/check_suite_completed.json");
 const WORKFLOW_RUN: &str = include_str!("fixtures/workflow_run_completed.json");
 const PING: &str = include_str!("fixtures/ping.json");
+const COMMENT: &str = include_str!("fixtures/issue_comment_created.json");
+const COMMENT_BOT: &str = include_str!("fixtures/issue_comment_bot.json");
+const COMMENT_EDITED: &str = include_str!("fixtures/issue_comment_edited.json");
+const COMMENT_OFF_PR: &str = include_str!("fixtures/issue_comment_off_pr.json");
+const COMMENT_LONG: &str = include_str!("fixtures/issue_comment_long.json");
 
 const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -272,6 +277,67 @@ fn signature_header_edge_cases() {
     );
     // Uppercase hex is accepted; the prefix is matched case-insensitively.
     verify_webhook_signature(secret, PR.as_bytes(), &signature.to_ascii_uppercase()).unwrap();
+}
+
+#[test]
+fn issue_comment_parses_only_the_first_directed_command_line() {
+    let webhook = parse_webhook("issue_comment", "delivery-c1", COMMENT.as_bytes()).unwrap();
+    assert_eq!(webhook.event, WebhookEvent::IssueComment);
+    assert_eq!(webhook.action.as_deref(), Some("created"));
+    let WebhookPayload::IssueComment(hint) = webhook.payload else {
+        panic!("wrong payload");
+    };
+    assert_eq!(hint.number, 42);
+    assert_eq!(hint.comment_id, 99001);
+    assert_eq!(hint.user_login, "alice");
+    assert_eq!(hint.user_id, 9001);
+    assert_eq!(hint.user_type.as_deref(), Some("User"));
+    assert!(hint.is_pull_request);
+    assert_eq!(hint.mention.as_deref(), Some("MergeSpan"));
+    assert_eq!(hint.command, "queue");
+}
+
+#[test]
+fn issue_comment_edge_fixtures_keep_the_parser_bounded() {
+    let bot = parse_webhook("issue_comment", "delivery-c2", COMMENT_BOT.as_bytes()).unwrap();
+    let WebhookPayload::IssueComment(bot) = bot.payload else {
+        panic!("wrong payload");
+    };
+    assert_eq!(bot.user_type.as_deref(), Some("Bot"));
+    assert!(bot.user_login.ends_with("[bot]"));
+
+    let edited = parse_webhook("issue_comment", "delivery-c3", COMMENT_EDITED.as_bytes()).unwrap();
+    assert_eq!(edited.action.as_deref(), Some("edited"));
+
+    let off_pr = parse_webhook("issue_comment", "delivery-c4", COMMENT_OFF_PR.as_bytes()).unwrap();
+    let WebhookPayload::IssueComment(off_pr) = off_pr.payload else {
+        panic!("wrong payload");
+    };
+    assert!(!off_pr.is_pull_request);
+    assert_eq!(off_pr.command, "help");
+
+    let long = parse_webhook("issue_comment", "delivery-c5", COMMENT_LONG.as_bytes()).unwrap();
+    let WebhookPayload::IssueComment(long) = long.payload else {
+        panic!("wrong payload");
+    };
+    assert_eq!(long.command, "invalid");
+    assert_eq!(long.mention, None);
+
+    let mut unknown: serde_json::Value = serde_json::from_str(COMMENT).unwrap();
+    unknown["comment"]["body"] = serde_json::json!("  @mergespan shoW  ");
+    let unknown = parse_webhook(
+        "issue_comment",
+        "delivery-c6",
+        &serde_json::to_vec(&unknown).unwrap(),
+    )
+    .unwrap();
+    let WebhookPayload::IssueComment(unknown) = unknown.payload else {
+        panic!("wrong payload");
+    };
+    assert_eq!(
+        unknown.command, "show",
+        "unknown tokens stay bounded and lowercased"
+    );
 }
 
 #[test]

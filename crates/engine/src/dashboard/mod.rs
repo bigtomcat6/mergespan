@@ -46,9 +46,9 @@ pub use http::{
     apply_security_headers, security_headers, Request, Response, MAX_DASHBOARD_BODY_BYTES,
 };
 pub use model::{
-    ActiveView, CheckView, DeliveryView, DiagnosticsView, EventKind, EventShas, EventSource,
-    EventView, ExpectedActual, OutboxView, PausedView, QueueEntry, ReconcileView, RepoSummary,
-    SnapshotView, StateView, Status,
+    ActiveView, BlockedEntry, CheckView, DeliveryView, DiagnosticsView, EventKind, EventShas,
+    EventSource, EventView, ExpectedActual, ManualHoldView, OutboxView, PausedView, QueueEntry,
+    ReconcileView, RepoSummary, SnapshotView, StateView, Status,
 };
 pub use oauth::{CounterEntropy, Entropy, EntropyError};
 pub use policy::Permission;

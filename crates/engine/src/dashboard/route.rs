@@ -164,6 +164,9 @@ pub enum ApiRoute {
     Events {
         repo: RepoRef,
     },
+    OpenPulls {
+        repo: RepoRef,
+    },
     PrEvents {
         repo: RepoRef,
         pr: u64,
@@ -186,6 +189,22 @@ pub enum ApiRoute {
         repo: RepoRef,
     },
     Resume {
+        repo: RepoRef,
+    },
+    Enqueue {
+        repo: RepoRef,
+        pr: u64,
+    },
+    Pause {
+        repo: RepoRef,
+    },
+    Unpause {
+        repo: RepoRef,
+    },
+    Freeze {
+        repo: RepoRef,
+    },
+    Unfreeze {
         repo: RepoRef,
     },
     /// Any other shape under `/api/v1`.
@@ -216,6 +235,9 @@ pub fn parse_api(method: &str, path: &str) -> Result<ApiRoute, RequestError> {
         ("GET", ["repos", owner, repo, "events"]) => Ok(ApiRoute::Events {
             repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
         }),
+        ("GET", ["repos", owner, repo, "open-prs"]) => Ok(ApiRoute::OpenPulls {
+            repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
+        }),
         ("GET", ["repos", owner, repo, "prs", pr, "events"]) => Ok(ApiRoute::PrEvents {
             repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
             pr: parse_pr(pr)?,
@@ -238,6 +260,22 @@ pub fn parse_api(method: &str, path: &str) -> Result<ApiRoute, RequestError> {
             repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
         }),
         ("POST", ["repos", owner, repo, "resume"]) => Ok(ApiRoute::Resume {
+            repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
+        }),
+        ("POST", ["repos", owner, repo, "prs", pr, "add"]) => Ok(ApiRoute::Enqueue {
+            repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
+            pr: parse_pr(pr)?,
+        }),
+        ("POST", ["repos", owner, repo, "pause"]) => Ok(ApiRoute::Pause {
+            repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
+        }),
+        ("POST", ["repos", owner, repo, "unpause"]) => Ok(ApiRoute::Unpause {
+            repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
+        }),
+        ("POST", ["repos", owner, repo, "freeze"]) => Ok(ApiRoute::Freeze {
+            repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
+        }),
+        ("POST", ["repos", owner, repo, "unfreeze"]) => Ok(ApiRoute::Unfreeze {
             repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
         }),
         _ => Ok(ApiRoute::Unknown),
@@ -364,6 +402,31 @@ mod tests {
                 repo: RepoRef::new("acme", "demo")
             }
         );
+        assert_eq!(
+            parse_api("GET", "/api/v1/repos/acme/demo/open-prs").unwrap(),
+            ApiRoute::OpenPulls {
+                repo: RepoRef::new("acme", "demo")
+            }
+        );
+        assert_eq!(
+            parse_api("POST", "/api/v1/repos/acme/demo/prs/12/add").unwrap(),
+            ApiRoute::Enqueue {
+                repo: RepoRef::new("acme", "demo"),
+                pr: 12
+            }
+        );
+        for (method, path) in [
+            ("POST", "/api/v1/repos/acme/demo/pause"),
+            ("POST", "/api/v1/repos/acme/demo/unpause"),
+            ("POST", "/api/v1/repos/acme/demo/freeze"),
+            ("POST", "/api/v1/repos/acme/demo/unfreeze"),
+        ] {
+            assert_ne!(
+                parse_api(method, path).unwrap(),
+                ApiRoute::Unknown,
+                "{method} {path}"
+            );
+        }
         assert_eq!(
             parse_api("PUT", "/api/v1/repos/acme/demo/state").unwrap(),
             ApiRoute::Unknown

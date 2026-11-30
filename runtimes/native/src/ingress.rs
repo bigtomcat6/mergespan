@@ -250,6 +250,7 @@ pub async fn webhook(State(state): State<AppState>, request: axum::extract::Requ
         Ok(AcceptOutcome::IdentityMismatch) => {
             text_response(StatusCode::FORBIDDEN, "identity mismatch")
         }
+        Ok(AcceptOutcome::Busy) => text_response(StatusCode::SERVICE_UNAVAILABLE, "queue busy"),
         Err(error) if error.message() == SHUTTING_DOWN => {
             text_response(StatusCode::SERVICE_UNAVAILABLE, SHUTTING_DOWN)
         }

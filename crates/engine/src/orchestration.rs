@@ -129,6 +129,7 @@ impl Snapshot {
                 }
                 Signal::Checks(head_sha) => WebhookHint::Checks { head_sha },
                 Signal::Reconcile => WebhookHint::Reconcile,
+                Signal::Comment(command) => WebhookHint::Comment(command),
             };
             coordinator.on_webhook_hint(now_ms, hint);
         }
@@ -466,6 +467,88 @@ pub async fn execute<T: Transport, S: Signer>(
                 })
                 .await,
         ),
+        WorkOp::Comment { comment_id } => WorkResult::Comment({
+            match coordinator
+                .state()
+                .pending_comments
+                .get(comment_id)
+                .cloned()
+            {
+                None => Err("comment command is missing".to_string()),
+                Some(pending) => {
+                    let now = match platform::now_ms() {
+                        Some(now) => now,
+                        None => return WorkResult::Comment(Err("clock unavailable".into())),
+                    };
+                    let app = match coordinator.cached_app_identity(now) {
+                        Some(app) => Some(app),
+                        None => match session.app_identity().await {
+                            Ok(app) => {
+                                coordinator.remember_app_identity(now, app.clone());
+                                Some(app)
+                            }
+                            Err(_) => None,
+                        },
+                    };
+                    let Some(app) = app else {
+                        return WorkResult::Comment(Err("GitHub App identity unavailable".into()));
+                    };
+                    if pending.command.login.eq_ignore_ascii_case(&app.login)
+                        || !pending.command.mention.eq_ignore_ascii_case(&app.slug)
+                    {
+                        return WorkResult::Comment(Ok(crate::coordinator::CommentWork::Ignored));
+                    }
+                    let permission = match session
+                        .comment_permission(auth, &pending.command.login, pending.command.user_id)
+                        .await
+                    {
+                        Ok(permission) => permission,
+                        Err(_) => {
+                            return WorkResult::Comment(Ok(
+                                crate::coordinator::CommentWork::PermissionUnavailable,
+                            ));
+                        }
+                    };
+                    if !permission {
+                        return WorkResult::Comment(Ok(crate::coordinator::CommentWork::Read {
+                            app,
+                            permission,
+                            pull: Box::new(PullRequestFetch::Gone),
+                        }));
+                    }
+                    let pull = match session
+                        .observe_pull_request_detailed(
+                            auth,
+                            pending.command.number,
+                            work.seq,
+                            HeadActor::Unknown,
+                        )
+                        .await
+                    {
+                        Ok(read) => {
+                            coordinator.note_pull_request_info(
+                                now,
+                                pending.command.number,
+                                read.title,
+                                read.author,
+                            );
+                            PullRequestFetch::Found(read.observation)
+                        }
+                        Err(QueueError::GitHub(error)) if error.is_not_found() => {
+                            PullRequestFetch::Gone
+                        }
+                        Err(_) => {
+                            PullRequestFetch::Failed("comment pull request read failed".into())
+                        }
+                    };
+                    Ok(crate::coordinator::CommentWork::Read {
+                        app,
+                        permission,
+                        pull: Box::new(pull),
+                    })
+                }
+            }
+        }),
         WorkOp::ObservePullRequest { number } => WorkResult::PullRequest(
             match session
                 .observe_pull_request_detailed(auth, *number, work.seq, HeadActor::Unknown)
@@ -479,7 +562,19 @@ pub async fn execute<T: Transport, S: Signer>(
                     if matches!(work.key, crate::coordinator::WorkKey::Hint(_))
                         && coordinator.app_echo_candidate(&observation).is_some()
                     {
-                        if let Some(sender) = session.app_sender_login().await {
+                        let now = platform::now_ms().unwrap_or(0);
+                        let cached = coordinator.cached_app_identity(now);
+                        let login = match cached {
+                            Some(app) => Some(app.login),
+                            None => match session.app_identity().await {
+                                Ok(app) => {
+                                    coordinator.remember_app_identity(now, app.clone());
+                                    Some(app.login)
+                                }
+                                Err(_) => session.app_sender_login().await,
+                            },
+                        };
+                        if let Some(sender) = login {
                             return WorkResult::PullRequest(PullRequestFetch::FoundFromApp(
                                 observation,
                                 sender,

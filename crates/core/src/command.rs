@@ -77,6 +77,10 @@ pub enum Action {
     AddLabel {
         label: String,
     },
+    /// Apply the dashboard Add request as a single queue-label write.
+    AddLabels {
+        labels: Vec<String>,
+    },
     PublishCheckRun {
         name: String,
         head_sha: Sha,
@@ -86,6 +90,12 @@ pub enum Action {
     },
     Comment {
         body: String,
+    },
+    /// Add one reaction to an issue comment. Used to acknowledge a successful
+    /// comment command; recovery checks the existing reaction before posting.
+    React {
+        comment_id: u64,
+        content: String,
     },
 }
 
@@ -100,8 +110,10 @@ impl Action {
             Self::CleanupCandidate { .. } => "cleanup_candidate",
             Self::RemoveLabel { .. } => "remove_label",
             Self::AddLabel { .. } => "add_label",
+            Self::AddLabels { .. } => "add_labels",
             Self::PublishCheckRun { .. } => "publish_check_run",
             Self::Comment { .. } => "comment",
+            Self::React { .. } => "react",
         }
     }
 }
