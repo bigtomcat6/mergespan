@@ -43,10 +43,29 @@ the App's `/webhook`.
   `null` rejection for non-optional fields, and unknown check statuses or
   conclusions mapped to `"unknown"`. Fields that are parsed but not emitted
   (for example `check_run.details_url` and `workflow_run.path`) are still type
-  checked.
-- The JS entry deliberately rejects invalid UTF-8 (including a BOM), duplicate
-  decoded keys for modeled fields (duplicate unknown keys are ignored), and any
-  modeled `u64` whose lexical form is not a decimal integer.
+  and Unicode checked. The JS entry uses one `JSON.parse` of the verified bytes
+  and then validates the used fields' shape and type; it does not re-scan raw
+  lexemes.
+- Invalid UTF-8 is still a 400. A single leading UTF-8 BOM is stripped by the
+  default `TextDecoder` behavior before `JSON.parse`; `serde_json` rejects a
+  BOM. This is a deliberate JS-only loosening.
+- Decoded strings follow Rust's `String` invariant: every string in a modeled
+  field must be well-formed UTF-16, so an unpaired surrogate escape is a 400
+  before any Durable Object call, and a valid surrogate pair passes through
+  unchanged. This includes modeled fields that are not emitted. Unknown fields
+  are never traversed and are not Unicode-checked, matching serde's ignored
+  values; the top-level best-effort `label.name` treats an ill-formed value as
+  a fallback rather than a 400, as described below.
+- Duplicate object keys follow `JSON.parse` last-value-wins semantics, including
+  modeled fields and the top-level `label`/`name` used for enrichment. Rust's
+  serde-derived structs reject a duplicated modeled field instead, so this is a
+  deliberate JS-only loosening. Duplicate unknown keys remain ignored.
+- A modeled `u64` accepts any JSON number that `JSON.parse` resolves to a
+  non-negative safe integer. Equivalent spellings such as `1.0` or a
+  representable exponent form are therefore accepted and used as the same
+  integer; fractional, negative, non-number, or unsafe values are still 400.
+  `JSON.parse` is also the syntax authority, so it does not impose
+  serde_json's 128-level nesting limit.
 - **Safe-integer divergence:** Rust accepts the full `u64` range. JavaScript
   requires `Number.isSafeInteger` for every modeled `u64` before it reaches
   routing or the hint wire. A signed payload with a value above
@@ -58,9 +77,11 @@ the App's `/webhook`.
   sequence form `"label": ["queue"]`) that is nonempty after Rust `str::trim`
   becomes `kind: "pull_request_label"` carrying `number`,
   `head_sha`, the exact untrimmed `changed_label`, and the verified
-  `sender_login` when present. Missing, null, wrong-typed, duplicated, or
-  whitespace-only labels keep the ordinary `kind: "pull_request"` hint; the
-  trim check uses Rust's Unicode whitespace set, not JavaScript `trim`.
+  `sender_login` when present. Missing, null, wrong-typed, or ill-formed
+  Unicode labels keep the ordinary `kind: "pull_request"` hint, matching the
+  best-effort Rust parse; a duplicated `label` or `name` now follows the JS
+  last-value-wins rule instead of Rust serde's fallback. The trim check uses
+  Rust's Unicode whitespace set, not JavaScript `trim`.
 - The internal call is byte-for-byte the Rust contract: HMAC key
   `SHA-256("mergespan/internal/key/v1\0" || secret)`, canonical string
   `mergespan/internal/v1\n<milliseconds>\nPOST\n/internal/notify\n<hex sha256(body)>`,

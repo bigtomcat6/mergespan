@@ -451,11 +451,95 @@ test("DO unavailability and a read-error stream return fixed 502/400 responses",
   assert.equal(await errorResponse.text(), "invalid request");
 });
 
-test("pathological JSON nesting is rejected like serde_json", () => {
+test("one JSON.parse resolves duplicate keys with the last value", () => {
+  const template = vectors.templates.minimal_pull_request;
+  const duplicated = template
+    .replace('"action":"labeled",', '"action":"labeled","action":"opened",')
+    .replace('"state":"open"', '"state":"open","st\\u0061te":"closed"');
+  const parsed = parseWebhook(
+    "pull_request",
+    "delivery-duplicate-js",
+    new TextEncoder().encode(duplicated),
+  );
+  assert.equal(parsed.kind, "hint");
+  assert.equal(parsed.hint.action, "opened");
+  assert.equal(parsed.hint.data.kind, "pull_request");
+  assert.equal(parsed.hint.data.state, "closed");
+
+  const labeled = template.replace(
+    '"action":"labeled",',
+    '"action":"labeled","label":{"name":"urgent"},"label":{"name":"docs"},',
+  );
+  const enriched = parseWebhook(
+    "pull_request",
+    "delivery-duplicate-label-js",
+    new TextEncoder().encode(labeled),
+  );
+  assert.equal(enriched.kind, "hint");
+  assert.equal(enriched.hint.data.kind, "pull_request_label");
+  assert.equal(enriched.hint.data.changed_label, "docs");
+});
+
+test("BOM and ignored Unicode follow JSON.parse; modeled strings need UTF-16", () => {
+  const json = new TextEncoder().encode('{"zen":"ok"}');
+  const withBom = Uint8Array.from([0xef, 0xbb, 0xbf, ...json]);
+  assert.equal(
+    parseWebhook("ping", "delivery-bom-js", withBom).kind,
+    "ping",
+  );
+
+  // Unknown fields are never traversed, so `JSON.parse` acceptance stands.
+  const ignoredSurrogate = new TextEncoder().encode('{"extra":"\\ud800"}');
+  assert.equal(
+    parseWebhook("ping", "delivery-surrogate-ignored-js", ignoredSurrogate)
+      .kind,
+    "ping",
+  );
+
+  // A modeled Rust `String` cannot carry an unpaired surrogate.
+  const modeledSurrogate = new TextEncoder().encode('{"zen":"\\ud800"}');
+  assert.throws(() =>
+    parseWebhook("ping", "delivery-surrogate-modeled-js", modeledSurrogate),
+  );
+
+  const invalid = Uint8Array.from([
+    0x7b, 0x22, 0x7a, 0x65, 0x6e, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d,
+  ]);
+  assert.throws(() => parseWebhook("ping", "delivery-invalid-js", invalid));
+});
+
+test("equivalent safe-integer spellings reach the same u64", () => {
+  const template = vectors.templates.minimal_pull_request;
+  for (const [spelling, expected] of [
+    ["1.0", 1],
+    ["1e3", 1000],
+    ["1000.0", 1000],
+  ]) {
+    const body = new TextEncoder().encode(
+      template.replace('"repository":{"id":1', `"repository":{"id":${spelling}`),
+    );
+    const parsed = parseWebhook("pull_request", "delivery-number-js", body);
+    assert.equal(parsed.kind, "hint");
+    assert.equal(parsed.hint.repository_id, expected, spelling);
+  }
+
+  for (const spelling of ["1.5", "-1", "1e400"]) {
+    const body = new TextEncoder().encode(
+      template.replace('"repository":{"id":1', `"repository":{"id":${spelling}`),
+    );
+    assert.throws(
+      () => parseWebhook("pull_request", "delivery-number-bad-js", body),
+      spelling,
+    );
+  }
+});
+
+test("deep ignored nesting is bounded by the JS runtime, not serde_json", () => {
   const body = `{"extra":${"[".repeat(200)}${"]".repeat(200)}}`;
-  assert.throws(
-    () =>
-      parseWebhook("ping", "delivery-nesting", new TextEncoder().encode(body)),
+  assert.equal(
+    parseWebhook("ping", "delivery-nesting", new TextEncoder().encode(body))
+      .kind,
+    "ping",
   );
 });
 

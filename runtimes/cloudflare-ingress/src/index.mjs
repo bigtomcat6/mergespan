@@ -359,12 +359,12 @@ export function parseWebhook(event, delivery, bodyBytes) {
   }
 
   const text = decodeUtf8(bodyBytes);
+  let root;
   try {
-    JSON.parse(text);
+    root = JSON.parse(text);
   } catch {
     throw new InvalidWebhook();
   }
-  const root = scanJson(text);
 
   switch (event) {
     case "ping":
@@ -506,19 +506,14 @@ function errorResponse(message, status) {
 }
 
 function decodeUtf8(bytes) {
-  let text;
   try {
-    text = new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: true,
-    }).decode(bytes);
+    // Fatal decoding still rejects invalid UTF-8; the default `ignoreBOM: false`
+    // strips one leading UTF-8 BOM before `JSON.parse` sees the text. Rust's
+    // `serde_json` rejects a BOM, so this is a deliberate JS-only loosening.
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
     throw new InvalidWebhook();
   }
-  if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
-    throw new InvalidWebhook();
-  }
-  return text;
 }
 
 function validateDeliveryId(value) {
@@ -559,378 +554,116 @@ function isKnownEvent(value) {
   );
 }
 
-// ---- JSON syntax tree with raw number lexemes and duplicate keys ----------
-
-function scanJson(text) {
-  let index = 0;
-  const length = text.length;
-
-  function fail() {
-    throw new InvalidWebhook();
-  }
-
-  function skipWhitespace() {
-    while (index < length) {
-      const code = text.charCodeAt(index);
-      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
-        index += 1;
-      } else {
-        break;
-      }
-    }
-  }
-
-  function expectToken(token) {
-    if (text.slice(index, index + token.length) !== token) {
-      fail();
-    }
-    index += token.length;
-  }
-
-  function parseString() {
-    if (text.charCodeAt(index) !== 0x22) {
-      fail();
-    }
-    index += 1;
-    let output = "";
-    while (index < length) {
-      const code = text.charCodeAt(index);
-      index += 1;
-      if (code === 0x22) {
-        return output;
-      }
-      if (code === 0x5c) {
-        if (index >= length) {
-          fail();
-        }
-        const escape = text.charCodeAt(index);
-        index += 1;
-        switch (escape) {
-          case 0x22:
-            output += '"';
-            break;
-          case 0x5c:
-            output += "\\";
-            break;
-          case 0x2f:
-            output += "/";
-            break;
-          case 0x62:
-            output += "\b";
-            break;
-          case 0x66:
-            output += "\f";
-            break;
-          case 0x6e:
-            output += "\n";
-            break;
-          case 0x72:
-            output += "\r";
-            break;
-          case 0x74:
-            output += "\t";
-            break;
-          case 0x75: {
-            const high = parseHex4();
-            if (high >= 0xd800 && high <= 0xdbff) {
-              if (
-                text.charCodeAt(index) !== 0x5c ||
-                text.charCodeAt(index + 1) !== 0x75
-              ) {
-                fail();
-              }
-              index += 2;
-              const low = parseHex4();
-              if (low < 0xdc00 || low > 0xdfff) {
-                fail();
-              }
-              output += String.fromCodePoint(
-                0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00),
-              );
-            } else if (high >= 0xdc00 && high <= 0xdfff) {
-              fail();
-            } else {
-              output += String.fromCharCode(high);
-            }
-            break;
-          }
-          default:
-            fail();
-        }
-        continue;
-      }
-      if (code < 0x20) {
-        fail();
-      }
-      output += text.charAt(index - 1);
-    }
-    fail();
-  }
-
-  function parseHex4() {
-    if (index + 4 > length) {
-      fail();
-    }
-    const hex = text.slice(index, index + 4);
-    if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
-      fail();
-    }
-    index += 4;
-    return Number.parseInt(hex, 16);
-  }
-
-  function parseNumber() {
-    const start = index;
-    if (text.charCodeAt(index) === 0x2d) {
-      index += 1;
-    }
-    if (text.charCodeAt(index) === 0x30) {
-      index += 1;
-    } else {
-      const first = text.charCodeAt(index);
-      if (first < 0x31 || first > 0x39) {
-        fail();
-      }
-      index += 1;
-      while (index < length) {
-        const code = text.charCodeAt(index);
-        if (code >= 0x30 && code <= 0x39) {
-          index += 1;
-        } else {
-          break;
-        }
-      }
-    }
-    if (text.charCodeAt(index) === 0x2e) {
-      index += 1;
-      const digits = index;
-      while (index < length) {
-        const code = text.charCodeAt(index);
-        if (code >= 0x30 && code <= 0x39) {
-          index += 1;
-        } else {
-          break;
-        }
-      }
-      if (index === digits) {
-        fail();
-      }
-    }
-    const exponent = text.charCodeAt(index);
-    if (exponent === 0x65 || exponent === 0x45) {
-      index += 1;
-      const sign = text.charCodeAt(index);
-      if (sign === 0x2b || sign === 0x2d) {
-        index += 1;
-      }
-      const digits = index;
-      while (index < length) {
-        const code = text.charCodeAt(index);
-        if (code >= 0x30 && code <= 0x39) {
-          index += 1;
-        } else {
-          break;
-        }
-      }
-      if (index === digits) {
-        fail();
-      }
-    }
-    return { type: "number", raw: text.slice(start, index) };
-  }
-
-  function parseArray(depth) {
-    index += 1;
-    skipWhitespace();
-    const items = [];
-    if (text.charCodeAt(index) === 0x5d) {
-      index += 1;
-      return { type: "array", items };
-    }
-    for (;;) {
-      items.push(parseValue(depth + 1));
-      skipWhitespace();
-      const code = text.charCodeAt(index);
-      index += 1;
-      if (code === 0x5d) {
-        return { type: "array", items };
-      }
-      if (code !== 0x2c) {
-        fail();
-      }
-    }
-  }
-
-  function parseObject(depth) {
-    index += 1;
-    skipWhitespace();
-    const entries = [];
-    if (text.charCodeAt(index) === 0x7d) {
-      index += 1;
-      return { type: "object", entries };
-    }
-    for (;;) {
-      skipWhitespace();
-      if (text.charCodeAt(index) !== 0x22) {
-        fail();
-      }
-      const key = parseString();
-      skipWhitespace();
-      if (text.charCodeAt(index) !== 0x3a) {
-        fail();
-      }
-      index += 1;
-      entries.push([key, parseValue(depth + 1)]);
-      skipWhitespace();
-      const code = text.charCodeAt(index);
-      index += 1;
-      if (code === 0x7d) {
-        return { type: "object", entries };
-      }
-      if (code !== 0x2c) {
-        fail();
-      }
-    }
-  }
-
-  function parseValue(depth) {
-    // serde_json's default recursion limit is 128. Keeping the raw scan
-    // shallower than that both mirrors its 400 for pathological nesting and
-    // bounds this recursive scanner's own stack.
-    if (depth > 128) {
-      fail();
-    }
-    skipWhitespace();
-    const code = text.charCodeAt(index);
-    switch (code) {
-      case 0x7b:
-        return parseObject(depth);
-      case 0x5b:
-        return parseArray(depth);
-      case 0x22:
-        return { type: "string", value: parseString() };
-      case 0x74:
-        expectToken("true");
-        return { type: "boolean", value: true };
-      case 0x66:
-        expectToken("false");
-        return { type: "boolean", value: false };
-      case 0x6e:
-        expectToken("null");
-        return { type: "null" };
-      default:
-        if (code === 0x2d || (code >= 0x30 && code <= 0x39)) {
-          return parseNumber();
-        }
-        fail();
-    }
-  }
-
-  const root = parseValue(0);
-  skipWhitespace();
-  if (index !== length) {
-    fail();
-  }
-  return root;
-}
-
-// ---- schema checks mirroring the serde models ----------------------------
+// ---- shape checks mirroring the serde models ----------------------------
 
 function objectFields(node, modeled, required) {
-  if (node === undefined || node === null || node.type === "null") {
+  if (node === undefined || node === null) {
     if (required) {
       throw new InvalidWebhook();
     }
     return null;
   }
-  if (node.type !== "object") {
+  if (!isPlainJsonObject(node)) {
     throw new InvalidWebhook();
   }
+  // `JSON.parse` already resolved duplicate object keys: the last value wins.
+  // Rust's derived serde structs reject a duplicated modeled key instead, a
+  // deliberate JS-only loosening documented in the ingress README.
   const fields = new Map();
-  for (const [key, value] of node.entries) {
-    if (modeled.has(key)) {
-      if (fields.has(key)) {
-        throw new InvalidWebhook();
-      }
-      fields.set(key, value);
+  for (const key of modeled) {
+    if (Object.hasOwn(node, key)) {
+      fields.set(key, node[key]);
     }
   }
   return fields;
 }
 
+function isPlainJsonObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function requiredNode(fields, key) {
-  const node = fields.get(key);
-  if (node === undefined || node.type === "null") {
+  const value = fields.get(key);
+  if (value === undefined || value === null) {
     throw new InvalidWebhook();
   }
-  return node;
+  return value;
 }
 
 function optionalNode(fields, key) {
-  const node = fields.get(key);
-  if (node === undefined || node.type === "null") {
+  const value = fields.get(key);
+  if (value === undefined || value === null) {
     return undefined;
   }
-  return node;
+  return value;
 }
 
 function requireString(fields, key) {
-  const node = fields.get(key);
-  if (node === undefined || node.type !== "string") {
+  const value = fields.get(key);
+  if (typeof value !== "string") {
     throw new InvalidWebhook();
   }
-  return node.value;
+  return requireWellFormed(value);
 }
 
 function optionalString(fields, key) {
-  const node = optionalNode(fields, key);
-  if (node === undefined) {
+  const value = optionalNode(fields, key);
+  if (value === undefined) {
     return undefined;
   }
-  if (node.type !== "string") {
+  if (typeof value !== "string") {
     throw new InvalidWebhook();
   }
-  return node.value;
+  return requireWellFormed(value);
+}
+
+// Every Rust model field that stores a string is a `String`, so an unpaired
+// UTF-16 surrogate escape accepted by `JSON.parse` cannot cross the internal
+// wire. Reject it as a malformed modeled field. Unknown fields are never
+// traversed, matching serde's ignored values, which are not Unicode-checked.
+function requireWellFormed(value) {
+  if (!value.isWellFormed()) {
+    throw new InvalidWebhook();
+  }
+  return value;
 }
 
 function defaultBool(fields, key) {
-  const node = fields.get(key);
-  if (node === undefined) {
+  const value = fields.get(key);
+  if (value === undefined) {
     return false;
   }
-  if (node.type !== "boolean") {
+  if (typeof value !== "boolean") {
     throw new InvalidWebhook();
   }
-  return node.value;
+  return value;
 }
 
 function requireU64(fields, key) {
-  const node = fields.get(key);
-  if (node === undefined || node.type !== "number") {
+  const value = fields.get(key);
+  if (typeof value !== "number") {
     throw new InvalidWebhook();
   }
-  return checkedU64(node);
+  return checkedU64(value);
 }
 
 function optionalU64(fields, key) {
-  const node = optionalNode(fields, key);
-  if (node === undefined) {
+  const value = optionalNode(fields, key);
+  if (value === undefined) {
     return undefined;
   }
-  if (node.type !== "number") {
+  if (typeof value !== "number") {
     throw new InvalidWebhook();
   }
-  return checkedU64(node);
+  return checkedU64(value);
 }
 
-function checkedU64(node) {
+function checkedU64(value) {
   // Rust accepts the whole u64 range. The JS entry deliberately refuses any
-  // integer it cannot represent exactly: `Number.isSafeInteger` is required
-  // before a value can reach routing or the hint wire.
-  if (!/^(0|[1-9][0-9]*)$/.test(node.raw) || node.raw.length > 16) {
-    throw new InvalidWebhook();
-  }
-  const value = Number(node.raw);
+  // value it cannot represent exactly: `Number.isSafeInteger` is required
+  // before a value can reach routing or the hint wire. `JSON.parse` has
+  // already applied its numeric spelling rules, so 1.0 and a representable
+  // exponent form reach this check as the same safe integer.
   if (!Number.isSafeInteger(value) || value < 0 || value > MAX_SAFE_U64) {
     throw new InvalidWebhook();
   }
@@ -946,14 +679,14 @@ function positiveU64(fields, key) {
 }
 
 function optionalObjectArray(fields, key, modeled) {
-  const node = fields.get(key);
-  if (node === undefined) {
+  const value = fields.get(key);
+  if (value === undefined) {
     return [];
   }
-  if (node.type !== "array") {
+  if (!Array.isArray(value)) {
     throw new InvalidWebhook();
   }
-  return node.items.map((item) => objectFields(item, modeled, true));
+  return value.map((item) => objectFields(item, modeled, true));
 }
 
 function parseRepository(node) {
@@ -1135,9 +868,11 @@ function parsePullRequest(delivery, root) {
 
   if (action === "labeled" || action === "unlabeled") {
     const changedLabel = verifiedLabelName(root);
-    // `with_verified_label` is best effort: a missing, null, duplicated, or
-    // wrong-shaped top-level label keeps the ordinary PullRequest hint. It
-    // tests emptiness with Rust `str::trim` but stores the exact field.
+    // `with_verified_label` is best effort: a missing, null, or wrong-shaped
+    // top-level label keeps the ordinary PullRequest hint. A duplicated
+    // label/name follows `JSON.parse` last-value-wins here; Rust serde would
+    // treat the duplicate as a parse failure and also fall back. It tests
+    // emptiness with Rust `str::trim` but stores the exact field.
     if (changedLabel !== undefined && rustTrim(changedLabel).length !== 0) {
       hint.data = {
         kind: "pull_request_label",
@@ -1155,33 +890,37 @@ function parsePullRequest(delivery, root) {
 
 /**
  * Best-effort top-level `label.name` extraction matching the private
- * `{ label: { name: String } }` struct in `with_verified_label`: duplicate
- * fields or a wrong type make serde fail and leave the hint unchanged.
- * Serde's derived struct also accepts the one-field sequence form
- * (`"label": ["queue"]`), but only with exactly one string element; an empty,
- * extra, or non-string element fails. Unknown fields and duplicate unknown
- * keys are ignored.
+ * `{ label: { name: String } }` struct in `with_verified_label`: a wrong
+ * shape leaves the hint unchanged. Serde's derived struct also accepts the
+ * one-field sequence form (`"label": ["queue"]`), but only with exactly one
+ * string element; an empty, extra, or non-string element falls back.
+ * `JSON.parse` resolves a duplicated `label` or `name` by keeping the last
+ * value; Rust serde would reject the duplicate and fall back instead. Unknown
+ * fields, including duplicated unknown keys, are ignored. An ill-formed UTF-16
+ * string (an unpaired surrogate) also falls back: the Rust `String` in the
+ * second best-effort parse rejects it before enrichment.
  */
 function verifiedLabelName(root) {
-  const labelEntries = root.entries.filter(([key]) => key === "label");
-  if (labelEntries.length !== 1) {
+  if (!isPlainJsonObject(root) || !Object.hasOwn(root, "label")) {
     return undefined;
   }
-  const label = labelEntries[0][1];
-  if (label.type === "array") {
-    if (label.items.length !== 1 || label.items[0].type !== "string") {
+  const label = root.label;
+  if (Array.isArray(label)) {
+    if (
+      label.length !== 1 ||
+      typeof label[0] !== "string" ||
+      !label[0].isWellFormed()
+    ) {
       return undefined;
     }
-    return label.items[0].value;
+    return label[0];
   }
-  if (label.type !== "object") {
+  if (!isPlainJsonObject(label) || !Object.hasOwn(label, "name")) {
     return undefined;
   }
-  const nameEntries = label.entries.filter(([key]) => key === "name");
-  if (nameEntries.length !== 1 || nameEntries[0][1].type !== "string") {
-    return undefined;
-  }
-  return nameEntries[0][1].value;
+  return typeof label.name === "string" && label.name.isWellFormed()
+    ? label.name
+    : undefined;
 }
 
 function parsePrRef(node) {

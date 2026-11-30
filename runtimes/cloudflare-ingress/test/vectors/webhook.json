@@ -198,27 +198,6 @@
       }
     },
     {
-      "name": "pull_request_labeled_duplicate_label_falls_back",
-      "event": "pull_request",
-      "delivery": "delivery-pr-duplicate-label",
-      "signature": "valid",
-      "fixture": "pull_request_labeled.json",
-      "replace": [
-        [
-          "\"action\": \"labeled\",",
-          "\"action\": \"labeled\",\n  \"label\": { \"name\": \"urgent\" },\n  \"label\": { \"name\": \"docs\" },"
-        ]
-      ],
-      "expected": {
-        "status": 202,
-        "body": "",
-        "hint_json": "{\"delivery_id\":\"delivery-pr-duplicate-label\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"pull_request\",\"number\":42,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"head_ref\":\"feature/agent-work\",\"base_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"base_ref\":\"main\",\"head_repo_id\":123,\"base_repo_id\":123,\"labels\":[\"queue\"],\"sender_login\":\"alice\"}}",
-        "forward": true,
-        "internal_signature": "929539c68864fb7f637583d7beb64dd3740b3316f9d85782152f143c23fae5bc",
-        "object_name": "123"
-      }
-    },
-    {
       "name": "pull_request_sha256_lengths",
       "event": "pull_request",
       "delivery": "delivery-pr-sha256",
@@ -643,36 +622,6 @@
       }
     },
     {
-      "name": "body_bom",
-      "event": "pull_request",
-      "delivery": "delivery-bom",
-      "signature": "valid",
-      "body_hex": "efbbbf7b7d",
-      "expected": {
-        "status": 400,
-        "body": "invalid webhook",
-        "hint_json": null,
-        "forward": false,
-        "internal_signature": null,
-        "object_name": null
-      }
-    },
-    {
-      "name": "body_lone_surrogate",
-      "event": "pull_request",
-      "delivery": "delivery-lone-surrogate",
-      "signature": "valid",
-      "body": "{\"zen\":\"\\ud800\"}",
-      "expected": {
-        "status": 400,
-        "body": "invalid webhook",
-        "hint_json": null,
-        "forward": false,
-        "internal_signature": null,
-        "object_name": null
-      }
-    },
-    {
       "name": "unsupported_event_bad_json",
       "event": "issues",
       "delivery": "delivery-unsupported-bad-json",
@@ -681,48 +630,6 @@
       "expected": {
         "status": 202,
         "body": "",
-        "hint_json": null,
-        "forward": false,
-        "internal_signature": null,
-        "object_name": null
-      }
-    },
-    {
-      "name": "duplicate_modeled_key",
-      "event": "pull_request",
-      "delivery": "delivery-duplicate",
-      "signature": "valid",
-      "template": "minimal_pull_request",
-      "replace": [
-        [
-          "\"state\":\"open\"",
-          "\"state\":\"open\",\"state\":\"open\""
-        ]
-      ],
-      "expected": {
-        "status": 400,
-        "body": "invalid webhook",
-        "hint_json": null,
-        "forward": false,
-        "internal_signature": null,
-        "object_name": null
-      }
-    },
-    {
-      "name": "duplicate_escaped_modeled_key",
-      "event": "pull_request",
-      "delivery": "delivery-duplicate-escaped",
-      "signature": "valid",
-      "template": "minimal_pull_request",
-      "replace": [
-        [
-          "\"state\":\"open\"",
-          "\"state\":\"open\",\"st\\u0061te\":\"open\""
-        ]
-      ],
-      "expected": {
-        "status": 400,
-        "body": "invalid webhook",
         "hint_json": null,
         "forward": false,
         "internal_signature": null,
@@ -748,27 +655,6 @@
         "forward": true,
         "internal_signature": "f876ee0e1e622637b0ba10671b4b816ea542a9209240bbb2712c9784e74bd4da",
         "object_name": "1"
-      }
-    },
-    {
-      "name": "non_decimal_u64",
-      "event": "pull_request",
-      "delivery": "delivery-float",
-      "signature": "valid",
-      "template": "minimal_pull_request",
-      "replace": [
-        [
-          "\"repository\":{\"id\":1",
-          "\"repository\":{\"id\":1.0"
-        ]
-      ],
-      "expected": {
-        "status": 400,
-        "body": "invalid webhook",
-        "hint_json": null,
-        "forward": false,
-        "internal_signature": null,
-        "object_name": null
       }
     },
     {
@@ -1126,6 +1012,165 @@
         "forward": false,
         "internal_signature": null,
         "object_name": null
+      }
+    },
+    {
+      "name": "pull_request_illformed_state_rejected",
+      "event": "pull_request",
+      "delivery": "delivery-illformed-state",
+      "signature": "valid",
+      "template": "minimal_pull_request",
+      "replace": [
+        [
+          "\"state\":\"open\"",
+          "\"state\":\"open\\ud800\""
+        ]
+      ],
+      "expected": {
+        "status": 400,
+        "body": "invalid webhook",
+        "hint_json": null,
+        "forward": false,
+        "internal_signature": null,
+        "object_name": null
+      }
+    },
+    {
+      "name": "pull_request_illformed_labels_rejected",
+      "event": "pull_request",
+      "delivery": "delivery-illformed-labels",
+      "signature": "valid",
+      "template": "minimal_pull_request",
+      "replace": [
+        [
+          "\"head\":{",
+          "\"labels\":[{\"name\":\"x\\ud800\"}],\"head\":{"
+        ]
+      ],
+      "expected": {
+        "status": 400,
+        "body": "invalid webhook",
+        "hint_json": null,
+        "forward": false,
+        "internal_signature": null,
+        "object_name": null
+      }
+    },
+    {
+      "name": "pull_request_illformed_label_object_falls_back",
+      "event": "pull_request",
+      "delivery": "delivery-illformed-label-object",
+      "signature": "valid",
+      "template": "minimal_pull_request",
+      "replace": [
+        [
+          "\"action\":\"labeled\",",
+          "\"action\":\"labeled\",\"label\":{\"name\":\"x\\ud800\"},"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-illformed-label-object\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request\",\"number\":1,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"1111111111111111111111111111111111111111\",\"head_ref\":\"topic\",\"base_sha\":\"0000000000000000000000000000000000000000\",\"base_ref\":\"main\",\"sender_login\":\"s\"}}",
+        "forward": true,
+        "internal_signature": "bb1ccd58a69754812f37b8ae271dc82b5c073bef6aae2c89aa4c2a7d70264a12",
+        "object_name": "1"
+      }
+    },
+    {
+      "name": "pull_request_illformed_label_sequence_falls_back",
+      "event": "pull_request",
+      "delivery": "delivery-illformed-label-sequence",
+      "signature": "valid",
+      "template": "minimal_pull_request",
+      "replace": [
+        [
+          "\"action\":\"labeled\",",
+          "\"action\":\"labeled\",\"label\":[\"x\\ud800\"],"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-illformed-label-sequence\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request\",\"number\":1,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"1111111111111111111111111111111111111111\",\"head_ref\":\"topic\",\"base_sha\":\"0000000000000000000000000000000000000000\",\"base_ref\":\"main\",\"sender_login\":\"s\"}}",
+        "forward": true,
+        "internal_signature": "2133874c66e35d7395add2d0c14d66ab5cd36c9b527d8b42757ed4f2aa06b496",
+        "object_name": "1"
+      }
+    },
+    {
+      "name": "pull_request_unknown_unicode_ignored",
+      "event": "pull_request",
+      "delivery": "delivery-unknown-unicode",
+      "signature": "valid",
+      "template": "minimal_pull_request",
+      "replace": [
+        [
+          "{\"action\":\"labeled\"",
+          "{\"extra\":\"x\\ud800\",\"action\":\"labeled\""
+        ],
+        [
+          "\"state\":\"open\"",
+          "\"state\":\"open\",\"extra\":\"y\\ud800\""
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-unknown-unicode\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request\",\"number\":1,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"1111111111111111111111111111111111111111\",\"head_ref\":\"topic\",\"base_sha\":\"0000000000000000000000000000000000000000\",\"base_ref\":\"main\",\"sender_login\":\"s\"}}",
+        "forward": true,
+        "internal_signature": "e9a2255c07a402ac89c95274748b4527db4d2c6bc4f1cb3b17c1ac699347db01",
+        "object_name": "1"
+      }
+    },
+    {
+      "name": "pull_request_valid_surrogate_pairs_forward",
+      "event": "pull_request",
+      "delivery": "delivery-valid-pairs",
+      "signature": "valid",
+      "template": "minimal_pull_request",
+      "replace": [
+        [
+          "\"state\":\"open\"",
+          "\"state\":\"open\\ud83d\\ude00\""
+        ],
+        [
+          "\"head\":{",
+          "\"labels\":[{\"name\":\"q\\ud83d\\ude00\"}],\"head\":{"
+        ],
+        [
+          "\"login\":\"s\"",
+          "\"login\":\"s\\ud83d\\ude00\""
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-valid-pairs\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request\",\"number\":1,\"state\":\"open\ud83d\ude00\",\"draft\":false,\"merged\":false,\"head_sha\":\"1111111111111111111111111111111111111111\",\"head_ref\":\"topic\",\"base_sha\":\"0000000000000000000000000000000000000000\",\"base_ref\":\"main\",\"labels\":[\"q\ud83d\ude00\"],\"sender_login\":\"s\ud83d\ude00\"}}",
+        "forward": true,
+        "internal_signature": "9e81f10991d59fff7d164fb2b270c9d2be72d12d98b1db3df18565dc9b4f0933",
+        "object_name": "1"
+      }
+    },
+    {
+      "name": "pull_request_valid_label_surrogate_pair_forward",
+      "event": "pull_request",
+      "delivery": "delivery-valid-label",
+      "signature": "valid",
+      "template": "minimal_pull_request",
+      "replace": [
+        [
+          "\"action\":\"labeled\",",
+          "\"action\":\"labeled\",\"label\":{\"name\":\"x\\ud83d\\ude00\"},"
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-valid-label\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request_label\",\"number\":1,\"head_sha\":\"1111111111111111111111111111111111111111\",\"changed_label\":\"x\ud83d\ude00\",\"sender_login\":\"s\"}}",
+        "forward": true,
+        "internal_signature": "fd943d310dc2d6b8a87e5d9fa7632838747fbdbaec7cc45c2f5fb8e1a79dc786",
+        "object_name": "1"
       }
     }
   ]
