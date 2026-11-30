@@ -777,7 +777,9 @@ const SCHEMA: &[&str] = &[
          detail_json TEXT NOT NULL
      )",
     "CREATE INDEX IF NOT EXISTS queue_events_at_idx ON queue_events (at_ms)",
+    "CREATE INDEX IF NOT EXISTS queue_events_at_id_idx ON queue_events (at_ms, id)",
     "CREATE INDEX IF NOT EXISTS queue_events_pr_at_idx ON queue_events (pr, at_ms)",
+    "CREATE INDEX IF NOT EXISTS queue_events_pr_at_id_desc_idx      ON queue_events (pr, at_ms DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS queue_events_a_idx ON queue_events (a)",
     "CREATE INDEX IF NOT EXISTS queue_events_b_idx ON queue_events (b)",
     "CREATE INDEX IF NOT EXISTS queue_events_c_idx ON queue_events (c)",

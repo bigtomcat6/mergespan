@@ -664,6 +664,18 @@ where
             .map_err(|_| G::Error::from_static("event history unavailable"))
     }
 
+    /// One retained event by its stable numeric row id.
+    pub fn event_by_id(&self, id: i64) -> Result<Option<crate::events::EventView>, G::Error> {
+        let pr_info = self.load()?.and_then(|(_, snapshot)| {
+            snapshot
+                .coordinator
+                .as_ref()
+                .map(|state| state.pr_info.clone())
+        });
+        crate::events::load_event_by_id(self.store, id, &pr_info.unwrap_or_default())
+            .map_err(|_| G::Error::from_static("event history unavailable"))
+    }
+
     /// Every retained event for one pull request, oldest first.
     pub fn pr_timeline(&self, pr: u64) -> Result<Vec<crate::events::EventView>, G::Error> {
         let pr_info = self.load()?.and_then(|(_, snapshot)| {
@@ -674,6 +686,16 @@ where
         });
         crate::events::load_pr_events(self.store, pr, &pr_info.unwrap_or_default())
             .map_err(|_| G::Error::from_static("event history unavailable"))
+    }
+
+    /// Bounded statistics over retained queue events. No network call.
+    pub fn stats(
+        &self,
+        query: &crate::stats::StatsQuery,
+        now_ms: u64,
+    ) -> Result<crate::stats::StatsView, G::Error> {
+        crate::stats::compute(self.store, query, now_ms)
+            .map_err(|_| G::Error::from_static("queue statistics unavailable"))
     }
 
     /// Diagnostics page payload.

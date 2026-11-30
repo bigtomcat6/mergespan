@@ -105,7 +105,18 @@ pub enum DashboardOperation {
     PrEvents {
         pr: u64,
     },
+    EventById {
+        id: u64,
+    },
     Diagnostics {
+        now_ms: u64,
+    },
+    Stats {
+        since_ms: u64,
+        until_ms: u64,
+        priority: String,
+    },
+    Setup {
         now_ms: u64,
     },
     RawState,
@@ -125,7 +136,10 @@ impl DashboardOperation {
             | Self::State { .. }
             | Self::Events { .. }
             | Self::PrEvents { .. }
-            | Self::Diagnostics { .. } => Permission::Read,
+            | Self::EventById { .. }
+            | Self::Diagnostics { .. }
+            | Self::Stats { .. }
+            | Self::Setup { .. } => Permission::Read,
             Self::RawState => Permission::Write,
             Self::Action { action, .. } => action.required_permission(),
         }
@@ -139,7 +153,16 @@ pub struct WireEventQuery {
     pub cursor: Option<String>,
     pub limit: usize,
     pub q: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
     pub since_ms: Option<u64>,
+    #[serde(default)]
+    pub until_ms: Option<u64>,
 }
 
 impl WireEventQuery {
@@ -149,7 +172,11 @@ impl WireEventQuery {
             cursor: query.cursor.clone(),
             limit: query.limit,
             q: query.q.as_ref().map(search_text),
+            source: query.source.clone(),
+            result: query.result.clone(),
+            actor: query.actor.clone(),
             since_ms: query.since_ms,
+            until_ms: query.until_ms,
         }
     }
 
@@ -165,7 +192,11 @@ impl WireEventQuery {
             cursor: self.cursor,
             limit: self.limit,
             q,
+            source: self.source,
+            result: self.result,
+            actor: self.actor,
             since_ms: self.since_ms,
+            until_ms: self.until_ms,
         })
     }
 }
@@ -291,11 +322,22 @@ mod tests {
                 cursor: Some("7".into()),
                 limit: 50,
                 q: Some("127".into()),
+                source: Some("label".into()),
+                result: Some("merged".into()),
+                actor: Some("alice".into()),
                 since_ms: Some(1),
+                until_ms: Some(2),
             },
         }));
         round_trip(&base(DashboardOperation::PrEvents { pr: 127 }));
+        round_trip(&base(DashboardOperation::EventById { id: 44 }));
         round_trip(&base(DashboardOperation::Diagnostics { now_ms: 2 }));
+        round_trip(&base(DashboardOperation::Stats {
+            since_ms: 1,
+            until_ms: 2,
+            priority: "all".into(),
+        }));
+        round_trip(&base(DashboardOperation::Setup { now_ms: 3 }));
         round_trip(&base(DashboardOperation::RawState));
         round_trip(&base(DashboardOperation::Action {
             action: WireAction::Urgent { pr: 127 },
@@ -363,7 +405,11 @@ mod tests {
             cursor: None,
             limit: 50,
             q: Some(EventQueryNeedle::PullRequest(127)),
+            source: None,
+            result: None,
+            actor: None,
             since_ms: None,
+            until_ms: None,
         };
         let wire = WireEventQuery::from_query(&query);
         assert_eq!(wire.q.as_deref(), Some("127"));
@@ -379,7 +425,11 @@ mod tests {
             cursor: None,
             limit: 50,
             q: Some("not a sha!".into()),
+            source: None,
+            result: None,
+            actor: None,
             since_ms: None,
+            until_ms: None,
         };
         assert!(invalid.into_query().is_none());
     }

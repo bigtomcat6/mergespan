@@ -19,7 +19,9 @@ use mergespan_engine::dashboard::model::{DiagnosticsView, RepoSummary, StateView
 use mergespan_engine::dashboard::oauth::CounterEntropy;
 use mergespan_engine::dashboard::service::Dashboard;
 use mergespan_engine::dashboard::session::Session;
+use mergespan_engine::dashboard::setup::SetupContext;
 use mergespan_engine::dashboard::{EventView, NoAssets};
+use mergespan_engine::stats::{StatsQuery, StatsView};
 
 const NOW: u64 = 1_700_000_000_000;
 const ORIGIN: &str = "https://dashboard.example.com";
@@ -80,11 +82,39 @@ impl DashboardBackend for CountingBackend {
         Box::pin(async { Self::reached() })
     }
 
+    fn event_by_id<'a>(
+        &'a self,
+        _grant: &'a RepoGrant,
+        _id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<EventView, BackendError>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Self::reached() })
+    }
+
     fn diagnostics<'a>(
         &'a self,
         _grant: &'a RepoGrant,
         _now_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<DiagnosticsView, BackendError>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Self::reached() })
+    }
+
+    fn stats<'a>(
+        &'a self,
+        _grant: &'a RepoGrant,
+        _query: &'a StatsQuery,
+        _now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<StatsView, BackendError>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Self::reached() })
+    }
+
+    fn setup_context<'a>(
+        &'a self,
+        _grant: &'a RepoGrant,
+        _now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<SetupContext, BackendError>> + Send + 'a>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Self::reached() })
     }

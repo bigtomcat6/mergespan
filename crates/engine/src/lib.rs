@@ -29,6 +29,7 @@ pub mod panel;
 pub mod platform;
 pub mod queue_api;
 pub mod read_model;
+pub mod stats;
 pub mod store;
 
 pub use platform::{Clock, LogSink};

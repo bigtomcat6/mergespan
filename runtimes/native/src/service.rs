@@ -389,7 +389,7 @@ impl RepositoryRuntime {
         let mut stop = self.stop.clone();
         let command = RepositoryCommand::Dashboard {
             grant: grant.clone(),
-            operation,
+            operation: Box::new(operation),
             reply,
         };
         tokio::select! {
@@ -425,7 +425,7 @@ enum RepositoryCommand {
     Accept(Box<AcceptCommand>),
     Dashboard {
         grant: RepoGrant,
-        operation: DashboardOperation,
+        operation: Box<DashboardOperation>,
         reply: oneshot::Sender<Result<serde_json::Value, BackendError>>,
     },
 }
@@ -863,7 +863,7 @@ async fn actor_loop(
                         let result = tokio::select! {
                             biased;
                             () = wait_for_stop(&mut stop) => Err(BackendError::Unavailable),
-                            result = bridge::dispatch(&durable, operation) => result,
+                            result = bridge::dispatch(&durable, *operation) => result,
                         };
                         let _ = reply.send(result);
                         continue;

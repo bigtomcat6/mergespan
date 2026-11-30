@@ -22,6 +22,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use super::policy::Permission;
+use super::setup::{SetupCheck, SetupContext};
 
 /// A repository path component pair.
 ///
@@ -200,6 +201,16 @@ pub trait GitHubGateway: Send + Sync {
         repo: &'a RepoRef,
     ) -> Pin<Box<dyn Future<Output = Result<RepoGrant, GatewayError>> + Send + 'a>>;
 
+    /// Read-only setup evidence with the App's existing credentials.
+    fn setup_checks<'a>(
+        &'a self,
+        _grant: &'a RepoGrant,
+        _context: &'a SetupContext,
+        _now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SetupCheck>, GatewayError>> + Send + 'a>> {
+        Box::pin(async move { Ok(super::setup::unavailable_remote()) })
+    }
+
     /// List open pull requests for the add picker using the already verified
     /// grant. Implementations use a repository-scoped installation token and
     /// return at most `limit` bounded summaries. `query` filters number/title
@@ -302,6 +313,8 @@ pub mod stub {
         permission_calls: std::sync::Arc<AtomicUsize>,
         exchange_calls: std::sync::Arc<AtomicUsize>,
         next_repository_id: std::sync::Arc<AtomicU64>,
+        setup_checks: std::sync::Arc<Mutex<Vec<SetupCheck>>>,
+        setup_calls: std::sync::Arc<AtomicUsize>,
         open_pulls: std::sync::Arc<Mutex<Vec<OpenPull>>>,
     }
 
@@ -392,6 +405,15 @@ pub mod stub {
             self.exchange_calls.load(Ordering::SeqCst)
         }
 
+        pub fn with_setup_checks(self, checks: Vec<SetupCheck>) -> Self {
+            *self.setup_checks.lock().unwrap() = checks;
+            self
+        }
+
+        pub fn setup_calls(&self) -> usize {
+            self.setup_calls.load(Ordering::SeqCst)
+        }
+
         pub fn revoke(&self, user_id: u64, repo: &RepoRef) {
             self.grants
                 .lock()
@@ -476,6 +498,24 @@ pub mod stub {
                 Ok(RepoPage {
                     grants: page,
                     next_cursor: None,
+                })
+            })
+        }
+
+        fn setup_checks<'a>(
+            &'a self,
+            _grant: &'a RepoGrant,
+            _context: &'a SetupContext,
+            _now_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SetupCheck>, GatewayError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.setup_calls.fetch_add(1, Ordering::SeqCst);
+                let checks = self.setup_checks.lock().unwrap().clone();
+                Ok(if checks.is_empty() {
+                    crate::dashboard::setup::unavailable_remote()
+                } else {
+                    checks
                 })
             })
         }

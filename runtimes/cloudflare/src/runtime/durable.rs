@@ -168,10 +168,35 @@ impl RepositoryObject {
                 }
                 BridgeOperation::PrEvents { pr }
             }
+            DashboardOperation::EventById { id } => {
+                if id == 0 {
+                    return Response::error("invalid dashboard query", 400);
+                }
+                BridgeOperation::EventById { id }
+            }
             DashboardOperation::Diagnostics { now_ms } => BridgeOperation::Diagnostics {
                 permission: permission.into(),
                 now_ms,
             },
+            DashboardOperation::Stats {
+                since_ms,
+                until_ms,
+                priority,
+            } => {
+                let Some(priority) = mergespan_engine::stats::PriorityFilter::parse(&priority)
+                else {
+                    return Response::error("invalid dashboard query", 400);
+                };
+                BridgeOperation::Stats {
+                    query: mergespan_engine::stats::StatsQuery {
+                        since_ms,
+                        until_ms,
+                        priority,
+                    },
+                    now_ms: time,
+                }
+            }
+            DashboardOperation::Setup { now_ms } => BridgeOperation::Setup { now_ms },
             DashboardOperation::RawState => BridgeOperation::RawState,
             DashboardOperation::Action {
                 action,

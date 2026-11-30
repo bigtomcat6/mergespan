@@ -34,6 +34,7 @@ use mergespan_engine::dashboard::{
     gateway::{
         GatewayError, GitHubGateway, RepoGrant, RepoListLimits, RepoPage, RepoRef, UserIdentity,
     },
+    setup::{self, SetupCheck, SetupContext},
     DashboardConfig, Permission, MAX_REPOSITORY_CURSOR_STATE_BYTES,
 };
 use mergespan_github::api::{
@@ -532,6 +533,16 @@ impl CloudflareGateway {
         Ok(installation)
     }
 
+    async fn setup_checks(
+        &self,
+        grant: &RepoGrant,
+        context: &SetupContext,
+    ) -> Result<Vec<SetupCheck>, GatewayError> {
+        let api = self.api().await?;
+        let now = now_unix()?;
+        Ok(setup::remote_checks(&api, self.app_id, grant, context, now).await)
+    }
+
     async fn api(&self) -> Result<Api, GatewayError> {
         let signer = RsaSigner::from_github_pem(&self.private_key_pem)
             .await
@@ -768,6 +779,20 @@ impl GitHubGateway for CloudflareGateway {
         let repo = repo.clone();
         Box::pin(local::spawn(async move {
             gateway.resolve_grant(&identity, &repo).await
+        }))
+    }
+
+    fn setup_checks<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        context: &'a SetupContext,
+        _now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SetupCheck>, GatewayError>> + Send + 'a>> {
+        let gateway = self.clone();
+        let grant = grant.clone();
+        let context = context.clone();
+        Box::pin(local::spawn(async move {
+            gateway.setup_checks(&grant, &context).await
         }))
     }
 

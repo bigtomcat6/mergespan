@@ -77,7 +77,9 @@ fn is_page_path(path: &str) -> bool {
     match segments.as_slice() {
         [owner, repo] => valid_segment(owner) && valid_segment(repo),
         [owner, repo, page] => {
-            valid_segment(owner) && valid_segment(repo) && matches!(*page, "events" | "diagnostics")
+            valid_segment(owner)
+                && valid_segment(repo)
+                && matches!(*page, "events" | "diagnostics" | "statistics")
         }
         _ => false,
     }
@@ -171,7 +173,17 @@ pub enum ApiRoute {
         repo: RepoRef,
         pr: u64,
     },
+    EventById {
+        repo: RepoRef,
+        id: u64,
+    },
     Diagnostics {
+        repo: RepoRef,
+    },
+    Stats {
+        repo: RepoRef,
+    },
+    Setup {
         repo: RepoRef,
     },
     StateJson {
@@ -242,7 +254,18 @@ pub fn parse_api(method: &str, path: &str) -> Result<ApiRoute, RequestError> {
             repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
             pr: parse_pr(pr)?,
         }),
+        ("GET", ["repos", owner, repo, "events", id]) => Ok(ApiRoute::EventById {
+            repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
+            id: parse_pr(id)?,
+        }),
         ("GET", ["repos", owner, repo, "diagnostics"]) => Ok(ApiRoute::Diagnostics {
+            repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
+        }),
+        ("GET", ["repos", owner, repo, "stats"])
+        | ("GET", ["repos", owner, repo, "statistics"]) => Ok(ApiRoute::Stats {
+            repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
+        }),
+        ("GET", ["repos", owner, repo, "setup"]) => Ok(ApiRoute::Setup {
             repo: RepoRef::new(parse_repo_segment(owner)?, parse_repo_segment(repo)?),
         }),
         ("GET", ["repos", owner, repo, "diagnostics", "state.json"]) => Ok(ApiRoute::StateJson {
@@ -319,6 +342,10 @@ mod tests {
             classify_public("GET", "/acme/demo/diagnostics"),
             PublicRoute::Page
         );
+        assert_eq!(
+            classify_public("GET", "/acme/demo/statistics"),
+            PublicRoute::Page
+        );
         assert_eq!(classify_public("GET", "/app.css"), PublicRoute::Asset);
         assert_eq!(classify_public("GET", "/assets/app.js"), PublicRoute::Asset);
         assert_eq!(classify_public("GET", "/acme/client.js"), PublicRoute::Page);
@@ -388,6 +415,25 @@ mod tests {
             ApiRoute::PrEvents {
                 repo: RepoRef::new("acme", "demo"),
                 pr: 12
+            }
+        );
+        assert_eq!(
+            parse_api("GET", "/api/v1/repos/acme/demo/events/44").unwrap(),
+            ApiRoute::EventById {
+                repo: RepoRef::new("acme", "demo"),
+                id: 44
+            }
+        );
+        assert_eq!(
+            parse_api("GET", "/api/v1/repos/acme/demo/stats").unwrap(),
+            ApiRoute::Stats {
+                repo: RepoRef::new("acme", "demo")
+            }
+        );
+        assert_eq!(
+            parse_api("GET", "/api/v1/repos/acme/demo/setup").unwrap(),
+            ApiRoute::Setup {
+                repo: RepoRef::new("acme", "demo")
             }
         );
         assert_eq!(

@@ -12,6 +12,8 @@ use super::http::RequestError;
 use super::model::{DiagnosticsView, EventKind, EventView, RepoSummary, StateView, Status};
 use super::policy::Permission;
 use super::session::Session;
+use super::setup::SetupContext;
+use crate::stats::{StatsQuery, StatsView};
 
 /// Query parameters for `GET .../events`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,7 +22,11 @@ pub struct EventQuery {
     pub cursor: Option<String>,
     pub limit: usize,
     pub q: Option<EventQueryNeedle>,
+    pub source: Option<String>,
+    pub result: Option<String>,
+    pub actor: Option<String>,
     pub since_ms: Option<u64>,
+    pub until_ms: Option<u64>,
 }
 
 /// Search needle accepted by the events endpoint.
@@ -127,11 +133,32 @@ pub trait DashboardBackend: Send + Sync {
         pr: u64,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<EventView>, BackendError>> + Send + 'a>>;
 
+    fn event_by_id<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<EventView, BackendError>> + Send + 'a>>;
+
     fn diagnostics<'a>(
         &'a self,
         grant: &'a RepoGrant,
         now_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<DiagnosticsView, BackendError>> + Send + 'a>>;
+
+    fn stats<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        query: &'a StatsQuery,
+        now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<StatsView, BackendError>> + Send + 'a>>;
+
+    /// Durable setup facts. Remote GitHub evidence is gathered separately by
+    /// the gateway so this read stays inside the repository Durable Object.
+    fn setup_context<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<SetupContext, BackendError>> + Send + 'a>>;
 
     fn raw_state<'a>(
         &'a self,
@@ -283,6 +310,24 @@ pub mod stub {
                 if let Some(kind) = query.kinds.first() {
                     events.retain(|event| event.kind == *kind);
                 }
+                if let Some(source) = query.source.as_deref() {
+                    let source = match source {
+                        "system" => Some(crate::dashboard::model::EventSource::System),
+                        "label" => Some(crate::dashboard::model::EventSource::Label),
+                        "panel" => Some(crate::dashboard::model::EventSource::Panel),
+                        "comment" => Some(crate::dashboard::model::EventSource::Comment),
+                        _ => None,
+                    };
+                    if let Some(source) = source {
+                        events.retain(|event| event.source == source);
+                    }
+                }
+                if let Some(result) = query.result.as_deref() {
+                    events.retain(|event| event.result.as_deref() == Some(result));
+                }
+                if let Some(actor) = query.actor.as_deref() {
+                    events.retain(|event| event.actor.as_deref() == Some(actor));
+                }
                 Ok(EventPage {
                     events,
                     next_cursor: None,
@@ -310,6 +355,25 @@ pub mod stub {
             })
         }
 
+        fn event_by_id<'a>(
+            &'a self,
+            _grant: &'a RepoGrant,
+            id: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<EventView, BackendError>> + Send + 'a>> {
+            Box::pin(async move {
+                let state = self.inner.lock().unwrap();
+                if state.missing {
+                    return Err(BackendError::NotFound);
+                }
+                state
+                    .events
+                    .iter()
+                    .find(|event| event.id == id.to_string())
+                    .cloned()
+                    .ok_or(BackendError::NotFound)
+            })
+        }
+
         fn diagnostics<'a>(
             &'a self,
             _grant: &'a RepoGrant,
@@ -322,6 +386,26 @@ pub mod stub {
                     return Err(BackendError::NotFound);
                 }
                 Ok(state.diagnostics.clone())
+            })
+        }
+
+        fn stats<'a>(
+            &'a self,
+            _grant: &'a RepoGrant,
+            _query: &'a StatsQuery,
+            _now_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<StatsView, BackendError>> + Send + 'a>> {
+            Box::pin(async move { Ok(crate::stats::empty(_query, _now_ms)) })
+        }
+
+        fn setup_context<'a>(
+            &'a self,
+            _grant: &'a RepoGrant,
+            now_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<SetupContext, BackendError>> + Send + 'a>> {
+            Box::pin(async move {
+                let _ = now_ms;
+                Ok(SetupContext::default())
             })
         }
 
@@ -394,6 +478,39 @@ pub mod stub {
 /// Re-export for convenience.
 pub use stub::StubBackend;
 
+/// Parse the statistics window. The window itself is clamped to the 90-day
+/// retention floor by [`crate::stats::compute`]; a malformed value is a 400.
+pub fn parse_stats_query(
+    request: &super::http::Request,
+    now_ms: u64,
+) -> Result<StatsQuery, RequestError> {
+    let until_ms = match request.query_param("until_ms")? {
+        Some(value) if value.is_empty() => now_ms,
+        Some(value) => value.parse().map_err(|_| RequestError::InvalidQuery)?,
+        None => now_ms,
+    };
+    let effective_until = until_ms.min(now_ms);
+    let since_ms = match request.query_param("since_ms")? {
+        Some(value) if value.is_empty() => {
+            effective_until.saturating_sub(crate::stats::DEFAULT_STATS_WINDOW_MS)
+        }
+        Some(value) => value.parse().map_err(|_| RequestError::InvalidQuery)?,
+        None => effective_until.saturating_sub(crate::stats::DEFAULT_STATS_WINDOW_MS),
+    };
+    let priority = match request.query_param("priority")? {
+        Some(value) if value.is_empty() => crate::stats::PriorityFilter::All,
+        Some(value) => {
+            crate::stats::PriorityFilter::parse(&value).ok_or(RequestError::InvalidQuery)?
+        }
+        None => crate::stats::PriorityFilter::All,
+    };
+    Ok(StatsQuery {
+        since_ms,
+        until_ms,
+        priority,
+    })
+}
+
 /// Helper for runtimes that need to parse query parameters. Kept here so the
 /// engine remains the only place that knows the contract.
 pub fn parse_event_query(request: &super::http::Request) -> Result<EventQuery, RequestError> {
@@ -427,7 +544,41 @@ pub fn parse_event_query(request: &super::http::Request) -> Result<EventQuery, R
             parsed
         }
     };
+    let source = match request.query_param("source")? {
+        Some(value) if value.is_empty() => None,
+        Some(value) if matches!(value.as_str(), "system" | "label" | "panel" | "comment") => {
+            Some(value)
+        }
+        Some(_) => return Err(RequestError::InvalidQuery),
+        None => None,
+    };
+    let result = match request.query_param("result")? {
+        Some(value) if value.is_empty() => None,
+        Some(value)
+            if value.len() <= 64
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':')
+                }) =>
+        {
+            Some(value)
+        }
+        Some(_) => return Err(RequestError::InvalidQuery),
+        None => None,
+    };
+    let actor = match request.query_param("actor")? {
+        Some(value) if value.is_empty() => None,
+        Some(value) if value.len() <= 100 && !value.bytes().any(|byte| byte.is_ascii_control()) => {
+            Some(value)
+        }
+        Some(_) => return Err(RequestError::InvalidQuery),
+        None => None,
+    };
     let since_ms = match request.query_param("since_ms")? {
+        Some(value) if value.is_empty() => None,
+        Some(value) => Some(value.parse().map_err(|_| RequestError::InvalidQuery)?),
+        None => None,
+    };
+    let until_ms = match request.query_param("until_ms")? {
         Some(value) if value.is_empty() => None,
         Some(value) => Some(value.parse().map_err(|_| RequestError::InvalidQuery)?),
         None => None,
@@ -456,6 +607,10 @@ pub fn parse_event_query(request: &super::http::Request) -> Result<EventQuery, R
         cursor,
         limit,
         q,
+        source,
+        result,
+        actor,
         since_ms,
+        until_ms,
     })
 }

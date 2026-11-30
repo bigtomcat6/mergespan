@@ -202,11 +202,15 @@ pub enum EventKind {
     Paused,
     Resumed,
     ReconcileRequested,
+    /// P1 comment/command intent. Read-only here; producing it belongs to the
+    /// write-side event owner.
+    CommandRequested,
+    /// P1 optional manual pause/resume controls.
     ManualPaused,
     ManualResumed,
+    /// P1 optional freeze controls.
     Frozen,
     Unfrozen,
-    CommandRequested,
 }
 
 impl EventKind {
@@ -225,11 +229,11 @@ impl EventKind {
             Self::Paused => "paused",
             Self::Resumed => "resumed",
             Self::ReconcileRequested => "reconcile_requested",
+            Self::CommandRequested => "command_requested",
             Self::ManualPaused => "manual_paused",
             Self::ManualResumed => "manual_resumed",
             Self::Frozen => "frozen",
             Self::Unfrozen => "unfrozen",
-            Self::CommandRequested => "command_requested",
         }
     }
 
@@ -248,11 +252,11 @@ impl EventKind {
             "paused" => Self::Paused,
             "resumed" => Self::Resumed,
             "reconcile_requested" => Self::ReconcileRequested,
+            "command_requested" => Self::CommandRequested,
             "manual_paused" => Self::ManualPaused,
             "manual_resumed" => Self::ManualResumed,
             "frozen" => Self::Frozen,
             "unfrozen" => Self::Unfrozen,
-            "command_requested" => Self::CommandRequested,
             _ => return None,
         })
     }
@@ -265,6 +269,7 @@ pub enum EventSource {
     System,
     Label,
     Panel,
+    /// P1 comment command provenance.
     Comment,
 }
 
@@ -301,6 +306,9 @@ pub struct EventView {
     /// Cached PR author. Additive to §3; omitted when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    /// Server-derived result label, when stored evidence provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 /// One webhook delivery row in the diagnostics view.

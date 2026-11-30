@@ -31,6 +31,7 @@ pub mod relay;
 pub mod route;
 pub mod service;
 pub mod session;
+pub mod setup;
 
 pub use assets::{Asset, NoAssets, StaticAssets};
 pub use backend::{
@@ -64,3 +65,4 @@ pub use session::{
     MAX_REPOSITORY_CURSOR_STATE_BYTES, MIN_SESSION_SECRET_BYTES, SESSION_COOKIE_NAME,
     SESSION_LIFETIME_MS,
 };
+pub use setup::{SetupCheck, SetupContext, SetupView, SETUP_CACHE_MS};

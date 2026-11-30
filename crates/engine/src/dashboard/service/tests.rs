@@ -22,6 +22,7 @@ use crate::dashboard::oauth::CounterEntropy;
 use crate::dashboard::policy::Permission;
 use crate::dashboard::service::Dashboard;
 use crate::dashboard::session::{Session, SessionSigner};
+use crate::dashboard::setup::{SetupCheck, FAILED, PASSED};
 use crate::dashboard::{MAX_REPOSITORY_CURSOR_BYTES, MAX_REPOSITORY_CURSOR_STATE_BYTES};
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -1384,4 +1385,141 @@ fn write_only_add_manual_hold_and_picker_endpoints() {
         &entropy,
     ));
     assert_eq!(response.status, 200);
+}
+
+#[test]
+fn stats_and_setup_are_readable_with_bounded_defaults() {
+    let dashboard = dashboard(Permission::Read, false);
+    let entropy = CounterEntropy::new();
+    let stats = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/stats",
+            Some(("alice", "csrf")),
+        ),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(stats.status, 200);
+    let body = json(&stats);
+    assert_eq!(body["coverage"]["state"], "complete");
+    assert_eq!(body["window"]["priority"], "all");
+    assert!(body.get("definitions").is_some());
+
+    let setup = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/setup",
+            Some(("alice", "csrf")),
+        ),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(setup.status, 200);
+    // The default stub gateway returns explicit unknown evidence.
+    assert_eq!(json(&setup)["summary"], "unknown");
+}
+
+#[test]
+fn setup_is_cached_and_manual_refresh_rechecks() {
+    let repo = RepoRef::new(REPO.0, REPO.1);
+    let backend = StubBackend::idle(Permission::Read);
+    let gateway = StubGateway::new()
+        .allow(7, "alice", repo.clone(), Permission::Read)
+        .with_grants(vec![repo_grant(repo.clone(), Permission::Read)])
+        .with_setup_checks(vec![SetupCheck::new(
+            "app_permissions",
+            "App permissions",
+            PASSED,
+            "observed",
+            "none",
+        )]);
+    let dashboard = Dashboard::new(config(), backend, gateway.clone(), NoAssets).unwrap();
+    let entropy = CounterEntropy::new();
+    let first = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/setup",
+            Some(("alice", "csrf")),
+        ),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(first.status, 200);
+    assert_eq!(json(&first)["summary"], "passed");
+    assert_eq!(json(&first)["cached"], false);
+    assert_eq!(gateway.setup_calls(), 1);
+
+    let cached = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/setup",
+            Some(("alice", "csrf")),
+        ),
+        NOW + 1_000,
+        &entropy,
+    ));
+    assert_eq!(json(&cached)["cached"], true);
+    assert_eq!(gateway.setup_calls(), 1);
+
+    let refreshed = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/setup?refresh=1",
+            Some(("alice", "csrf")),
+        ),
+        NOW + 2_000,
+        &entropy,
+    ));
+    assert_eq!(json(&refreshed)["cached"], false);
+    assert_eq!(gateway.setup_calls(), 2);
+
+    let failed = SetupCheck::new("manual_controls", "Manual controls", FAILED, "set", "clear");
+    let gateway = StubGateway::new()
+        .allow(7, "alice", repo.clone(), Permission::Read)
+        .with_grants(vec![repo_grant(repo, Permission::Read)])
+        .with_setup_checks(vec![
+            SetupCheck::new(
+                "app_permissions",
+                "App permissions",
+                PASSED,
+                "observed",
+                "none",
+            ),
+            failed,
+        ]);
+    let dashboard = Dashboard::new(
+        config(),
+        StubBackend::idle(Permission::Read),
+        gateway,
+        NoAssets,
+    )
+    .unwrap();
+    let response = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/setup",
+            Some(("alice", "csrf")),
+        ),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(json(&response)["summary"], "failed");
+}
+
+#[test]
+fn unknown_or_expired_event_id_is_404_after_read_permission() {
+    let dashboard = dashboard(Permission::Read, false);
+    let entropy = CounterEntropy::new();
+    let response = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/events/999999",
+            Some(("alice", "csrf")),
+        ),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(response.status, 404);
+    assert_eq!(json(&response)["error"]["code"], "not_found");
 }

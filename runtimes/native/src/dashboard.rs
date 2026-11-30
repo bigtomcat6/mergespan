@@ -35,6 +35,7 @@ use mergespan_engine::dashboard::{
     gateway::{
         GatewayError, GitHubGateway, RepoGrant, RepoListLimits, RepoPage, RepoRef, UserIdentity,
     },
+    setup::{self, SetupCheck, SetupContext},
 };
 use mergespan_github::api::{ApiRequest, GitHubApi, Transport};
 use mergespan_github::auth::{Auth, SecretString, Signer};
@@ -84,6 +85,10 @@ impl DashboardBackend for RepositoryRuntime {
         Box::pin(self.dashboard(grant, DashboardOperation::PrEvents { pr }))
     }
 
+    fn event_by_id<'a>(&'a self, grant: &'a RepoGrant, id: u64) -> BackendFuture<'a, EventView> {
+        Box::pin(self.dashboard(grant, DashboardOperation::EventById { id }))
+    }
+
     fn diagnostics<'a>(
         &'a self,
         grant: &'a RepoGrant,
@@ -96,6 +101,29 @@ impl DashboardBackend for RepositoryRuntime {
                 now_ms,
             },
         ))
+    }
+
+    fn stats<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        query: &'a mergespan_engine::stats::StatsQuery,
+        now_ms: u64,
+    ) -> BackendFuture<'a, mergespan_engine::stats::StatsView> {
+        Box::pin(self.dashboard(
+            grant,
+            DashboardOperation::Stats {
+                query: query.clone(),
+                now_ms,
+            },
+        ))
+    }
+
+    fn setup_context<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        now_ms: u64,
+    ) -> BackendFuture<'a, mergespan_engine::dashboard::setup::SetupContext> {
+        Box::pin(self.dashboard(grant, DashboardOperation::Setup { now_ms }))
     }
 
     fn raw_state<'a>(&'a self, grant: &'a RepoGrant) -> BackendFuture<'a, Option<String>> {
@@ -751,6 +779,18 @@ impl GitHubGateway for NativeGateway {
                 Some(grant) => Ok(grant),
                 None => Err(GatewayError::NotFound),
             }
+        })
+    }
+
+    fn setup_checks<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        context: &'a SetupContext,
+        _now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SetupCheck>, GatewayError>> + Send + 'a>> {
+        Box::pin(async move {
+            let api = self.api();
+            Ok(setup::remote_checks(&api, self.app_id, grant, context, now_unix()).await)
         })
     }
 

@@ -77,6 +77,10 @@ pub struct EventView {
     /// Cached PR author. Additive to §3; omitted when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    /// Server-derived result label. Legacy rows without a result stay `None`;
+    /// no actor or outcome is invented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 /// Event page filters. All filters are optional; an empty filter returns the
@@ -89,6 +93,12 @@ pub struct EventQuery {
     pub pr: Option<u64>,
     /// Restrict to events whose A/B/C/S commit starts with this value.
     pub sha: Option<String>,
+    /// Restrict to one provenance (`system`, `label`, `panel`, `comment`).
+    pub source: Option<String>,
+    /// Restrict to one derived result (the same value exposed as `result`).
+    pub result: Option<String>,
+    /// Restrict to one exact actor login.
+    pub actor: Option<String>,
     /// Inclusive lower timestamp bound.
     pub since_ms: Option<u64>,
     /// Exclusive upper timestamp bound.
@@ -159,6 +169,34 @@ pub fn load_events<B: crate::store::SqlExecutor>(
         }
         sql.push(')');
     }
+    if let Some(source) = query
+        .source
+        .as_deref()
+        .filter(|source| matches!(*source, "system" | "label" | "panel" | "comment"))
+    {
+        sql.push_str(" AND source = ?");
+        params.push(SqlValue::Text(source.to_owned()));
+    }
+    if let Some(result) = query
+        .result
+        .as_deref()
+        .map(str::trim)
+        .filter(|result| !result.is_empty() && result.len() <= 64)
+    {
+        sql.push_str(" AND (");
+        sql.push_str(result_filter_sql());
+        sql.push_str(") = ?");
+        params.push(SqlValue::Text(result.to_owned()));
+    }
+    if let Some(actor) = query
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|actor| !actor.is_empty() && actor.len() <= 100)
+    {
+        sql.push_str(" AND actor = ?");
+        params.push(SqlValue::Text(actor.to_owned()));
+    }
     if let Some(since) = query.since_ms {
         sql.push_str(" AND at_ms >= ?");
         params.push(SqlValue::Integer(since as i64));
@@ -191,6 +229,20 @@ pub fn load_events<B: crate::store::SqlExecutor>(
         events,
         next_cursor,
     })
+}
+
+/// One retained event by its stable numeric row id.
+pub fn load_event_by_id<B: crate::store::SqlExecutor>(
+    store: &SqlStore<B>,
+    id: i64,
+    pr_info: &std::collections::BTreeMap<u64, crate::coordinator::PrInfo>,
+) -> Result<Option<EventView>, StoreError> {
+    let rows = store.backend().query(
+        "SELECT id, at_ms, kind, pr, generation, source, actor, request_id, a, b, c, s, \
+         detail_json FROM queue_events WHERE id = ?",
+        &[SqlValue::Integer(id)],
+    )?;
+    rows.first().map(|row| event_view(row, pr_info)).transpose()
 }
 
 /// All retained events for one pull request, oldest first.
@@ -251,9 +303,12 @@ fn event_view(
         .and_then(|pr| u64::try_from(pr).ok());
     let info = pr.and_then(|pr| pr_info.get(&pr));
     let kind = row.text(2)?.to_owned();
-    if !kind_is_known(&kind) {
+    if kind.is_empty() {
         return Err(StoreError::InvalidValue("event.kind"));
     }
+    let detail: Value = serde_json::from_str(row.text(12)?)
+        .map_err(|_| StoreError::InvalidValue("event.detail"))?;
+    let result = event_result(&kind, &detail);
     Ok(EventView {
         id: id.to_string(),
         at_ms: u64::try_from(row.integer(1)?).unwrap_or_default(),
@@ -271,11 +326,66 @@ fn event_view(
             c: row.optional_text(10)?.map(str::to_owned),
             s: row.optional_text(11)?.map(str::to_owned),
         },
-        detail: serde_json::from_str(row.text(12)?)
-            .map_err(|_| StoreError::InvalidValue("event.detail"))?,
+        result,
+        detail,
         title: info.map(|info| info.title.clone()),
         author: info.and_then(|info| info.author.clone()),
     })
+}
+
+/// SQL mirror of [`event_result`]. Filters run before the keyset LIMIT, so a
+/// result filter cannot leak or drop a page inconsistently.
+fn result_filter_sql() -> &'static str {
+    "CASE        WHEN kind = 'panel' THEN json_extract(detail_json, '$.result')        WHEN kind = 'merged' THEN CASE WHEN json_extract(detail_json, '$.matched') = 1 THEN 'merged' ELSE 'merged_mismatch' END        WHEN kind = 'dequeued' THEN COALESCE(json_extract(detail_json, '$.reason'), 'removed')        WHEN kind = 'candidate_rebuilt' THEN CASE WHEN json_extract(detail_json, '$.reason') IS NULL THEN NULL ELSE 'rebuilt:' || json_extract(detail_json, '$.reason') END        WHEN kind = 'paused' THEN 'paused'        WHEN kind = 'resumed' THEN 'resumed'        WHEN kind = 'checks_passed' THEN 'passed'        WHEN kind = 'verified' THEN 'verified'        WHEN kind = 'interrupted' THEN 'interrupted'        WHEN kind = 'enqueued' THEN 'enqueued'        WHEN kind = 'urgent' THEN 'urgent'        WHEN kind IN ('reconcile_requested','command_requested') THEN 'requested'        WHEN kind = 'manual_paused' THEN 'manual_pause'        WHEN kind = 'manual_resumed' THEN 'manual_resume'        WHEN kind = 'frozen' THEN 'frozen'        WHEN kind = 'unfrozen' THEN 'unfrozen'        ELSE json_extract(detail_json, '$.result')      END"
+}
+
+/// Derive a display-only result from stored fields. Legacy rows without a
+/// result remain `None`; this never fabricates attribution.
+fn event_result(kind: &str, detail: &Value) -> Option<String> {
+    if kind == "panel" {
+        return detail
+            .get("result")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    match kind {
+        "merged" => Some(
+            if detail.get("matched").and_then(Value::as_bool) == Some(true) {
+                "merged"
+            } else {
+                "merged_mismatch"
+            }
+            .into(),
+        ),
+        "dequeued" => Some(
+            detail
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("removed")
+                .to_owned(),
+        ),
+        "paused" => Some("paused".into()),
+        "resumed" => Some("resumed".into()),
+        "checks_passed" => Some("passed".into()),
+        "verified" => Some("verified".into()),
+        "candidate_rebuilt" => detail
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(|reason| format!("rebuilt:{reason}")),
+        "interrupted" => Some("interrupted".into()),
+        "enqueued" => Some("enqueued".into()),
+        "urgent" => Some("urgent".into()),
+        "reconcile_requested" => Some("requested".into()),
+        "command_requested" => Some("requested".into()),
+        "manual_paused" => Some("manual_pause".into()),
+        "manual_resumed" => Some("manual_resume".into()),
+        "frozen" => Some("frozen".into()),
+        "unfrozen" => Some("unfrozen".into()),
+        _ => detail
+            .get("result")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    }
 }
 
 /// Every event kind in the dashboard contract, in a stable order.
@@ -299,15 +409,21 @@ pub const KINDS: [EventKind; 17] = [
     EventKind::CommandRequested,
 ];
 
-fn kind_is_known(kind: &str) -> bool {
-    KINDS.iter().any(|known| kind_str(*known) == kind)
-}
-
 /// Parse a dashboard `kinds` query value. Unknown values are ignored.
 pub fn parse_kinds(values: impl IntoIterator<Item = String>) -> Vec<String> {
     values
         .into_iter()
-        .filter(|value| KINDS.iter().any(|kind| kind_str(*kind) == value))
+        .filter(|value| {
+            KINDS.iter().any(|kind| kind_str(*kind) == value)
+                || matches!(
+                    value.as_str(),
+                    "command_requested"
+                        | "manual_paused"
+                        | "manual_resumed"
+                        | "frozen"
+                        | "unfrozen"
+                )
+        })
         .collect()
 }
 
@@ -498,6 +614,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(by_time.events.len(), 2);
+
+        let by_result = load_events(
+            &store,
+            &EventQuery {
+                result: Some("merged_mismatch".into()),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(by_result.events.len(), 1);
+        assert_eq!(by_result.events[0].kind, "merged");
+
+        let by_until = load_events(
+            &store,
+            &EventQuery {
+                until_ms: Some(300),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(by_until.events.len(), 2);
+        assert_eq!(by_until.events[0].id, "2");
+
+        let by_source = load_events(
+            &store,
+            &EventQuery {
+                source: Some("system".into()),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(by_source.events.len(), 4);
+        assert_eq!(by_source.events[0].result.as_deref(), Some("paused"));
+    }
+
+    #[test]
+    fn event_by_id_is_stable_and_missing_rows_are_none() {
+        let store = store();
+        let rows = rows_at(
+            &[
+                event(EventKind::Enqueued, Some(7), 0, "a"),
+                event(EventKind::Merged, Some(7), 0, "b"),
+            ],
+            &[100, 200],
+        );
+        store
+            .checkpoint_with_events(
+                crate::store::StateRecord {
+                    generation: 2,
+                    state_json: "{}".into(),
+                    updated_at_ms: 200,
+                },
+                &rows,
+            )
+            .unwrap();
+        let found = load_event_by_id(&store, 1, &Default::default())
+            .unwrap()
+            .expect("event 1");
+        assert_eq!(found.id, "1");
+        assert_eq!(found.kind, "enqueued");
+        assert!(load_event_by_id(&store, 99, &Default::default())
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -559,6 +741,152 @@ mod tests {
         assert_eq!(deliveries[1].result, "duplicate");
         assert_eq!(deliveries[0].event.as_deref(), Some("pull_request"));
         assert_eq!(load_deliveries(&store, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn new_and_unknown_kinds_stay_readable_and_results_are_derived() {
+        let store = store();
+        let mut rows = rows_for(&[event(EventKind::Merged, Some(5), 0, "a")], 100).unwrap();
+        rows.push(crate::store::QueueEventRow {
+            at_ms: 200,
+            kind: "command_requested".into(),
+            pr: Some(5),
+            generation: None,
+            source: "comment".into(),
+            actor: Some("alice".into()),
+            request_id: Some("comment:123".into()),
+            a: None,
+            b: None,
+            c: None,
+            s: None,
+            detail_json: r#"{"type":"command_requested","command":"urgent"}"#.into(),
+        });
+        rows.push(crate::store::QueueEventRow {
+            at_ms: 250,
+            kind: "manual_paused".into(),
+            pr: Some(5),
+            generation: None,
+            source: "comment".into(),
+            actor: Some("alice".into()),
+            request_id: Some("comment:124".into()),
+            a: None,
+            b: None,
+            c: None,
+            s: None,
+            detail_json: r#"{"type":"manual_control","action":"pause"}"#.into(),
+        });
+        rows.push(crate::store::QueueEventRow {
+            at_ms: 300,
+            kind: "future_kind".into(),
+            pr: Some(5),
+            generation: None,
+            source: "comment".into(),
+            actor: None,
+            request_id: None,
+            a: None,
+            b: None,
+            c: None,
+            s: None,
+            detail_json: r#"{"type":"future_kind"}"#.into(),
+        });
+        store
+            .checkpoint_with_events(
+                crate::store::StateRecord {
+                    generation: 2,
+                    state_json: "{}".into(),
+                    updated_at_ms: 300,
+                },
+                &rows,
+            )
+            .unwrap();
+        let page = load_events(&store, &EventQuery::default(), &Default::default()).unwrap();
+        assert_eq!(page.events.len(), 4);
+        assert_eq!(page.events[0].kind, "future_kind");
+        assert_eq!(page.events[1].kind, "manual_paused");
+        assert_eq!(page.events[1].result.as_deref(), Some("manual_pause"));
+        assert_eq!(page.events[2].kind, "command_requested");
+        assert_eq!(page.events[2].source, "comment");
+        assert_eq!(page.events[2].actor.as_deref(), Some("alice"));
+        assert_eq!(page.events[2].request_id.as_deref(), Some("comment:123"));
+        assert_eq!(page.events[2].result.as_deref(), Some("requested"));
+        assert_eq!(page.events[3].result.as_deref(), Some("merged_mismatch"));
+        let by_source = load_events(
+            &store,
+            &EventQuery {
+                source: Some("comment".into()),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(by_source.events.len(), 3);
+        let by_result = load_events(
+            &store,
+            &EventQuery {
+                result: Some("requested".into()),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(by_result.events.len(), 1);
+        assert_eq!(by_result.events[0].kind, "command_requested");
+        let by_actor = load_events(
+            &store,
+            &EventQuery {
+                actor: Some("alice".into()),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(by_actor.events.len(), 2);
+        assert!(by_actor
+            .events
+            .iter()
+            .all(|event| event.actor.as_deref() == Some("alice")));
+
+        let first = load_events(
+            &store,
+            &EventQuery {
+                source: Some("comment".into()),
+                limit: 1,
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0].kind, "future_kind");
+        let cursor = first.next_cursor.expect("another filtered page");
+        let second = load_events(
+            &store,
+            &EventQuery {
+                source: Some("comment".into()),
+                limit: 1,
+                cursor: Some(cursor),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.events[0].kind, "manual_paused");
+        let cursor = second.next_cursor.expect("another filtered page");
+        let third = load_events(
+            &store,
+            &EventQuery {
+                source: Some("comment".into()),
+                limit: 1,
+                cursor: Some(cursor),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(third.events.len(), 1);
+        assert_eq!(third.events[0].kind, "command_requested");
+        assert_eq!(third.next_cursor, None);
     }
 
     #[test]

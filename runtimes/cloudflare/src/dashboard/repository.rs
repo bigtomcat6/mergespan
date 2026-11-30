@@ -28,7 +28,9 @@ use mergespan_engine::dashboard::backend::{
 use mergespan_engine::dashboard::gateway::RepoGrant;
 use mergespan_engine::dashboard::model::{DiagnosticsView, RepoSummary, StateView};
 use mergespan_engine::dashboard::relay::do_relay_signer;
+use mergespan_engine::dashboard::setup::SetupContext;
 use mergespan_engine::dashboard::Session;
+use mergespan_engine::stats::{StatsQuery, StatsView};
 use serde::de::DeserializeOwned;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
@@ -188,6 +190,27 @@ impl DashboardBackend for CloudflareRepository {
         }))
     }
 
+    fn event_by_id<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        id: u64,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<mergespan_engine::dashboard::EventView, BackendError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let this = self.clone();
+        let grant = grant.clone();
+        Box::pin(local::spawn(async move {
+            let body = this
+                .call(&grant, None, DashboardOperation::EventById { id })
+                .await?;
+            Self::parse(&body)
+        }))
+    }
+
     fn diagnostics<'a>(
         &'a self,
         grant: &'a RepoGrant,
@@ -198,6 +221,52 @@ impl DashboardBackend for CloudflareRepository {
         Box::pin(local::spawn(async move {
             let body = this
                 .call(&grant, None, DashboardOperation::Diagnostics { now_ms })
+                .await?;
+            Self::parse(&body)
+        }))
+    }
+
+    fn stats<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        query: &'a StatsQuery,
+        now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<StatsView, BackendError>> + Send + 'a>> {
+        let this = self.clone();
+        let grant = grant.clone();
+        let query = query.clone();
+        Box::pin(local::spawn(async move {
+            let body = this
+                .call(
+                    &grant,
+                    None,
+                    DashboardOperation::Stats {
+                        since_ms: query.since_ms,
+                        until_ms: query.until_ms,
+                        priority: query.priority.as_str().into(),
+                    },
+                )
+                .await?;
+            Self::parse(&body)
+                .or_else(|_| Err(BackendError::Unavailable))
+                .map(|view: StatsView| view)
+                .map_err(|error| {
+                    let _ = now_ms;
+                    error
+                })
+        }))
+    }
+
+    fn setup_context<'a>(
+        &'a self,
+        grant: &'a RepoGrant,
+        now_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<SetupContext, BackendError>> + Send + 'a>> {
+        let this = self.clone();
+        let grant = grant.clone();
+        Box::pin(local::spawn(async move {
+            let body = this
+                .call(&grant, None, DashboardOperation::Setup { now_ms })
                 .await?;
             Self::parse(&body)
         }))

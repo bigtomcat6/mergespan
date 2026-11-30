@@ -233,6 +233,12 @@ struct CachedGrant {
     expires_at_ms: u64,
 }
 
+#[derive(Clone, Debug)]
+struct CachedSetup {
+    view: super::setup::SetupView,
+    expires_at_ms: u64,
+}
+
 /// The dashboard service, generic over its three injected boundaries.
 pub struct Dashboard<B, G, A> {
     config: DashboardConfig,
@@ -243,6 +249,7 @@ pub struct Dashboard<B, G, A> {
     gateway: G,
     assets: A,
     permission_cache: Mutex<HashMap<String, CachedGrant>>,
+    setup_cache: Mutex<HashMap<String, CachedSetup>>,
 }
 
 impl<B, G, A> fmt::Debug for Dashboard<B, G, A> {
@@ -282,6 +289,7 @@ where
             gateway,
             assets,
             permission_cache: Mutex::new(HashMap::new()),
+            setup_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -476,7 +484,10 @@ where
             ApiRoute::Events { repo } => self.events(&session, &repo, request, now_ms).await,
             ApiRoute::OpenPulls { repo } => self.open_pulls(&session, &repo, request, now_ms).await,
             ApiRoute::PrEvents { repo, pr } => self.pr_events(&session, &repo, pr, now_ms).await,
+            ApiRoute::EventById { repo, id } => self.event_by_id(&session, &repo, id, now_ms).await,
             ApiRoute::Diagnostics { repo } => self.diagnostics(&session, &repo, now_ms).await,
+            ApiRoute::Stats { repo } => self.stats(&session, &repo, request, now_ms).await,
+            ApiRoute::Setup { repo } => self.setup(&session, &repo, request, now_ms).await,
             ApiRoute::StateJson { repo } => self.state_json(&session, &repo, now_ms).await,
             ApiRoute::Urgent { repo, pr } => {
                 self.action(
@@ -868,6 +879,35 @@ where
         }
     }
 
+    async fn event_by_id(
+        &self,
+        session: &Session,
+        repo: &RepoRef,
+        id: u64,
+        now_ms: u64,
+    ) -> Response {
+        let grant = match self
+            .permission(
+                session,
+                repo,
+                PermissionRequest::Cached,
+                now_ms,
+                Required::Read,
+            )
+            .await
+        {
+            Ok(grant) => grant,
+            Err(response) => return response,
+        };
+        match self.backend.event_by_id(&grant, id).await {
+            Ok(event) => json_no_store(200, event),
+            Err(BackendError::NotFound) => {
+                json_error(404, "not_found", "the event is not retained")
+            }
+            Err(error) => backend_error_response(error),
+        }
+    }
+
     async fn diagnostics(&self, session: &Session, repo: &RepoRef, now_ms: u64) -> Response {
         let grant = match self
             .permission(
@@ -887,6 +927,96 @@ where
             Err(BackendError::NotFound) => json_no_store(200, DiagnosticsView::default()),
             Err(backend_error) => backend_error_response(backend_error),
         }
+    }
+
+    async fn stats(
+        &self,
+        session: &Session,
+        repo: &RepoRef,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        let grant = match self
+            .permission(
+                session,
+                repo,
+                PermissionRequest::Cached,
+                now_ms,
+                Required::Read,
+            )
+            .await
+        {
+            Ok(grant) => grant,
+            Err(response) => return response,
+        };
+        let query = match super::backend::parse_stats_query(request, now_ms) {
+            Ok(query) => query,
+            Err(_) => return json_error(400, "invalid_request", "a query parameter is invalid"),
+        };
+        match self.backend.stats(&grant, &query, now_ms).await {
+            Ok(view) => json_no_store(200, view),
+            Err(BackendError::NotFound) => json_no_store(200, crate::stats::empty(&query, now_ms)),
+            Err(backend_error) => backend_error_response(backend_error),
+        }
+    }
+
+    async fn setup(
+        &self,
+        session: &Session,
+        repo: &RepoRef,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        let grant = match self
+            .permission(
+                session,
+                repo,
+                PermissionRequest::Cached,
+                now_ms,
+                Required::Read,
+            )
+            .await
+        {
+            Ok(grant) => grant,
+            Err(response) => return response,
+        };
+        let force = matches!(request.query_param("refresh"), Ok(Some(value)) if value == "1");
+        let key = repo.cache_key();
+        if !force {
+            let cached = self
+                .setup_cache
+                .lock()
+                .expect("setup cache poisoned")
+                .get(&key)
+                .cloned();
+            if let Some(mut entry) = cached.filter(|entry| entry.expires_at_ms > now_ms) {
+                entry.view.cached = true;
+                return json_no_store(200, entry.view);
+            }
+        }
+        let context = match self.backend.setup_context(&grant, now_ms).await {
+            Ok(context) => context,
+            Err(backend_error) => return backend_error_response(backend_error),
+        };
+        let remote = match self.gateway.setup_checks(&grant, &context, now_ms).await {
+            Ok(checks) => checks,
+            Err(GatewayError::Unauthorized) => {
+                return json_error(401, "unauthorized", "GitHub authorization failed")
+            }
+            Err(_) => return json_error(502, "upstream_error", "GitHub could not be reached"),
+        };
+        let view = super::setup::combine(now_ms, false, remote, context.checks);
+        self.setup_cache
+            .lock()
+            .expect("setup cache poisoned")
+            .insert(
+                key,
+                CachedSetup {
+                    view: view.clone(),
+                    expires_at_ms: now_ms.saturating_add(super::setup::SETUP_CACHE_MS),
+                },
+            );
+        json_no_store(200, view)
     }
 
     async fn state_json(&self, session: &Session, repo: &RepoRef, now_ms: u64) -> Response {
@@ -1231,6 +1361,8 @@ pub use super::model::{
 };
 pub use super::policy::Permission;
 pub use super::route::{classify_public, ApiRoute, PublicRoute};
+pub use super::setup::{SetupCheck, SetupContext, SetupView, SETUP_CACHE_MS};
+pub use crate::stats::{StatsQuery, StatsView};
 
 /// Convenience alias for runtimes that compose the service directly.
 pub type DashboardService<B, G, A> = Dashboard<B, G, A>;

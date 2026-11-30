@@ -46,8 +46,18 @@ pub enum DashboardOperation {
     PrEvents {
         pr: u64,
     },
+    EventById {
+        id: u64,
+    },
     Diagnostics {
         permission: Permission,
+        now_ms: u64,
+    },
+    Stats {
+        query: crate::stats::StatsQuery,
+        now_ms: u64,
+    },
+    Setup {
         now_ms: u64,
     },
     RawState,
@@ -155,6 +165,59 @@ where
             Ok(events) => serde_json::to_value(events).map_err(unavailable),
             Err(_) => Err(BackendError::Unavailable),
         },
+        DashboardOperation::EventById { id } => {
+            let id = i64::try_from(id).map_err(|_| BackendError::Invalid)?;
+            match durable.event_by_id(id) {
+                Ok(Some(event)) => serde_json::to_value(event).map_err(unavailable),
+                Ok(None) => Err(BackendError::NotFound),
+                Err(_) => Err(BackendError::Unavailable),
+            }
+        }
+        DashboardOperation::Stats { query, now_ms } => match durable.stats(&query, now_ms) {
+            Ok(view) => serde_json::to_value(view).map_err(unavailable),
+            Err(_) => Err(BackendError::Unavailable),
+        },
+        DashboardOperation::Setup { now_ms } => {
+            let snapshot = durable.load().map_err(|_| BackendError::Unavailable)?;
+            let coordinator = snapshot
+                .as_ref()
+                .and_then(|(_, snapshot)| snapshot.coordinator.as_ref());
+            let raw_state = durable
+                .store
+                .load_state()
+                .map_err(|_| BackendError::Unavailable)?;
+            let view = coordinator.map(|state| {
+                crate::read_model::state_view(state, crate::panel::Permission::Read, now_ms)
+            });
+            let delivery = crate::dashboard::setup::delivery_health(durable.store, now_ms)
+                .map_err(|_| BackendError::Unavailable)?;
+            let mut candidate_shas =
+                crate::dashboard::setup::recent_candidate_shas(durable.store, 5)
+                    .map_err(|_| BackendError::Unavailable)?;
+            if let Some(active) = view.as_ref().and_then(|view| view.active.as_ref()) {
+                if let Some(candidate) = active.c.clone() {
+                    if !candidate_shas.contains(&candidate) {
+                        candidate_shas.insert(0, candidate);
+                    }
+                }
+            }
+            let checks = crate::dashboard::setup::local_checks(
+                coordinator,
+                view.as_ref(),
+                raw_state.as_ref().map(|record| record.state_json.as_str()),
+                &delivery,
+                now_ms,
+            );
+            let context = crate::dashboard::setup::SetupContext {
+                base: coordinator.map(|state| state.config.base.clone()),
+                required_checks: coordinator
+                    .map(|state| state.config.required_checks.clone())
+                    .unwrap_or_default(),
+                candidate_shas,
+                checks,
+            };
+            serde_json::to_value(context).map_err(unavailable)
+        }
         DashboardOperation::Diagnostics { permission, now_ms } => {
             match durable.diagnostics(permission, now_ms) {
                 Ok(Some(view)) => serde_json::to_value(view).map_err(unavailable),
@@ -213,8 +276,11 @@ fn task_a_query(query: super::backend::EventQuery) -> EngineEventQuery {
             .collect(),
         pr,
         sha,
+        source: query.source,
+        result: query.result,
+        actor: query.actor,
         since_ms: query.since_ms,
-        until_ms: None,
+        until_ms: query.until_ms,
         cursor: query.cursor,
         limit: query.limit,
     }
@@ -267,7 +333,11 @@ mod tests {
             cursor: Some("9".into()),
             limit: 0,
             q: Some(EventQueryNeedle::PullRequest(17)),
+            source: None,
+            result: None,
+            actor: None,
             since_ms: Some(5),
+            until_ms: None,
         };
         let translated = task_a_query(query);
         assert_eq!(translated.kinds, vec!["merged".to_owned()]);
@@ -279,7 +349,11 @@ mod tests {
             cursor: None,
             limit: 101,
             q: Some(EventQueryNeedle::Sha("abcdef0".into())),
+            source: None,
+            result: None,
+            actor: None,
             since_ms: None,
+            until_ms: None,
         };
         let translated = task_a_query(query);
         assert_eq!(translated.pr, None);
