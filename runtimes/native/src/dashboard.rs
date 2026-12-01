@@ -37,6 +37,7 @@ use mergespan_engine::dashboard::{
     },
     setup::{self, SetupCheck, SetupContext},
 };
+use mergespan_engine::orchestration::Identity;
 use mergespan_github::api::{ApiRequest, GitHubApi, Transport};
 use mergespan_github::auth::{Auth, SecretString, Signer};
 use mergespan_github::error::{ApiErrorKind, Error as GitHubError};
@@ -136,17 +137,28 @@ impl DashboardBackend for RepositoryRuntime {
         action: PanelAction,
         context: ActionContext<'a>,
     ) -> BackendFuture<'a, ActionOutcome> {
-        Box::pin(self.dashboard(
-            grant,
-            DashboardOperation::action(
-                action,
-                context.actor.to_owned(),
-                context.request_id.to_owned(),
-                grant.permission.into(),
-                context.acknowledged,
-                mergespan_engine::platform::now_ms().unwrap_or(0),
-            ),
-        ))
+        let identity = Identity::from_parts(
+            grant.repository_id,
+            grant.installation_id,
+            &grant.repo.owner,
+            &grant.repo.repo,
+        );
+        Box::pin(async move {
+            let identity = identity.map_err(|_| BackendError::NotFound)?;
+            self.dashboard(
+                grant,
+                DashboardOperation::action(
+                    action,
+                    identity,
+                    context.actor.to_owned(),
+                    context.request_id.to_owned(),
+                    grant.permission.into(),
+                    context.acknowledged,
+                    mergespan_engine::platform::now_ms().unwrap_or(0),
+                ),
+            )
+            .await
+        })
     }
 
     fn repositories<'a>(

@@ -121,8 +121,11 @@ pub struct PanelRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelRejection {
-    /// The repository has no persisted queue yet.
+    /// The repository has no persisted queue yet. Only a reconcile may
+    /// initialize it.
     NotInitialized,
+    /// The persisted snapshot belongs to a different repository identity.
+    IdentityMismatch,
     PermissionDenied,
     /// The queue is not paused (or blocked), so resume is meaningless.
     NotPaused,

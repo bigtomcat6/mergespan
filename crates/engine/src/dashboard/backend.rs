@@ -78,11 +78,11 @@ pub struct ActionContext<'a> {
     pub acknowledged: bool,
 }
 
-/// Stable reason for an admission conflict.
+/// Stable reason for a conflict.
 ///
-/// These are the four cases where persisted state proves the requested pull
-/// request cannot enter the queue. [`Self::message`] is static so the public
-/// API never reflects backend or GitHub details.
+/// These are cases where persisted state proves the requested operation cannot
+/// proceed. [`Self::message`] is static so the public API never reflects
+/// backend or GitHub details.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictReason {
@@ -90,6 +90,9 @@ pub enum ConflictReason {
     PullRequestClosed,
     BaseMismatch,
     ForkNotSupported,
+    /// A dashboard write arrived before the repository had any durable
+    /// coordinator. Reconcile is the only action that may initialize it.
+    NotInitialized,
 }
 
 impl ConflictReason {
@@ -100,6 +103,10 @@ impl ConflictReason {
             Self::PullRequestClosed => "the pull request is closed or merged and cannot be queued",
             Self::BaseMismatch => "the pull request targets a different base branch",
             Self::ForkNotSupported => "pull requests from forks are not supported",
+            Self::NotInitialized => {
+                "MergeSpan has not received any events for this repository yet. \
+                 Try Reconcile first."
+            }
         }
     }
 }

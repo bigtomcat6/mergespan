@@ -136,6 +136,14 @@ impl RepositoryObject {
         if !valid_segment(&request.owner) || !valid_segment(&request.repo) {
             return Response::error("invalid repository", 400);
         }
+        let Ok(identity) = Identity::from_parts(
+            request.repository_id,
+            request.installation_id,
+            &request.owner,
+            &request.repo,
+        ) else {
+            return Response::error("invalid repository", 400);
+        };
         if !request
             .permission
             .allows(request.operation.required_permission())
@@ -207,6 +215,7 @@ impl RepositoryObject {
                 acknowledged,
             } => BridgeOperation::action(
                 action.into_action(),
+                identity,
                 actor,
                 request_id,
                 permission.into(),

@@ -11,7 +11,7 @@
 //! retry/block policy depends on.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use mergespan_core::{
@@ -24,7 +24,8 @@ use mergespan_github::model::{CreateInstallationTokenRequest, Repo};
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{
-    Coordinator, CoordinatorState, PullRequestFetch, Signal, WebhookHint, Work, WorkOp, WorkResult,
+    Coordinator, CoordinatorState, PanelRecord, PullRequestFetch, Signal, WebhookHint, Work,
+    WorkOp, WorkResult,
 };
 use crate::hint::HintEnvelope;
 use crate::platform;
@@ -50,14 +51,31 @@ impl Identity {
     /// Derives the identity from a verified hint. Rejects zero IDs and
     /// repository names that GitHub cannot round-trip.
     pub fn from_hint(hint: &HintEnvelope) -> Result<Self, IdentityError> {
-        let repo = Repo::new(&hint.repository_owner, &hint.repository_name)
-            .map_err(|_| IdentityError::InvalidRepository)?;
-        if hint.repository_id == 0 || hint.installation_id == 0 {
+        Self::from_parts(
+            hint.repository_id,
+            hint.installation_id,
+            &hint.repository_owner,
+            &hint.repository_name,
+        )
+    }
+
+    /// Builds the identity from the console-authorized numeric ids and the
+    /// canonical `owner/name`. The same validation as [`Self::from_hint`]
+    /// applies, so a console request can never persist a different identity
+    /// shape than a webhook.
+    pub fn from_parts(
+        repository_id: u64,
+        installation_id: u64,
+        owner: &str,
+        name: &str,
+    ) -> Result<Self, IdentityError> {
+        let repo = Repo::new(owner, name).map_err(|_| IdentityError::InvalidRepository)?;
+        if repository_id == 0 || installation_id == 0 {
             return Err(IdentityError::InvalidIdentity);
         }
         Ok(Self {
-            id: hint.repository_id,
-            installation: hint.installation_id,
+            id: repository_id,
+            installation: installation_id,
             repo: repo.full_name().to_ascii_lowercase(),
         })
     }
@@ -104,6 +122,12 @@ pub struct Snapshot {
     pub pending: BTreeSet<Signal>,
     pub retry_at: u64,
     pub failures: u32,
+    /// Reconcile receipts accepted before the first coordinator existed. The
+    /// next slice merges them into `CoordinatorState::panel_requests` in the
+    /// same checkpoint that creates the coordinator. Older checkpoints omit
+    /// the field and deserialize as empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bootstrap_panel_requests: BTreeMap<String, PanelRecord>,
 }
 
 impl Snapshot {
@@ -114,6 +138,7 @@ impl Snapshot {
             pending: BTreeSet::new(),
             retry_at: 0,
             failures: 0,
+            bootstrap_panel_requests: BTreeMap::new(),
         }
     }
 
@@ -1164,5 +1189,13 @@ mod tests {
         assert!(replies[0].1.contains("could not verify"), "{replies:?}");
         assert!(!log.urls().iter().any(|url| url.contains("/pulls/")));
         assert!(!log.urls().iter().any(|url| url.contains("/branches/")));
+    }
+
+    #[test]
+    fn snapshots_written_before_bootstrap_receipts_still_decode() {
+        let json = r#"{"identity":{"id":1,"installation":2,"repo":"acme/demo"},
+            "coordinator":null,"pending":[],"retry_at":0,"failures":0}"#;
+        let snapshot: Snapshot = serde_json::from_str(json).unwrap();
+        assert!(snapshot.bootstrap_panel_requests.is_empty());
     }
 }

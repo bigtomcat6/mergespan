@@ -153,6 +153,9 @@ pub const PANEL_ECHO_TTL_MS: u64 = 15 * 60 * 1000;
 pub const APP_IDENTITY_CACHE_MS: u64 = 5 * 60 * 1000;
 /// Maximum accepted comment commands awaiting execution.
 pub const MAX_PENDING_COMMENTS: usize = 64;
+/// Maximum dashboard request receipts retained per repository, oldest evicted
+/// first. Replays return the original outcome without acting twice.
+pub(crate) const MAX_PANEL_REQUESTS: usize = 256;
 /// Bound on the per-PR authoritative observation cache used by dashboard
 /// admission. It is advisory evidence, never a queue input.
 const MAX_OBSERVED_PULL_REQUESTS: usize = 16;
@@ -600,6 +603,24 @@ pub struct PanelRecord {
     pub accepted_at_ms: u64,
     pub result: String,
     pub confirmed: bool,
+}
+
+/// Insert one dashboard receipt under the shared bound.
+pub(crate) fn insert_panel_record(
+    records: &mut BTreeMap<String, PanelRecord>,
+    request_id: String,
+    record: PanelRecord,
+) {
+    records.insert(request_id, record);
+    if records.len() > MAX_PANEL_REQUESTS {
+        let oldest = records
+            .iter()
+            .min_by_key(|(_, record)| record.accepted_at_ms)
+            .map(|(id, _)| id.clone());
+        if let Some(oldest) = oldest {
+            records.remove(&oldest);
+        }
+    }
 }
 
 /// Label change requested by the dashboard and awaiting its App echo.
@@ -1136,6 +1157,15 @@ impl Coordinator {
 
     pub fn state(&self) -> &CoordinatorState {
         &self.state
+    }
+
+    /// Merge receipts accepted before the coordinator existed into the durable
+    /// replay map. Called once when first-initialization crosses into the
+    /// normal `apply_panel_request` path; the shared bound still applies.
+    pub(crate) fn merge_panel_requests(&mut self, records: BTreeMap<String, PanelRecord>) {
+        for (request_id, record) in records {
+            insert_panel_record(&mut self.state.panel_requests, request_id, record);
+        }
     }
 
     pub fn repo(&self) -> &str {
@@ -2261,7 +2291,8 @@ impl Coordinator {
     }
 
     fn record_panel(&mut self, request: &PanelRequest, now_ms: u64, result: &str) {
-        self.state.panel_requests.insert(
+        insert_panel_record(
+            &mut self.state.panel_requests,
             request.request_id.clone(),
             PanelRecord {
                 action: request.action.as_str().to_owned(),
@@ -2273,17 +2304,6 @@ impl Coordinator {
                 confirmed: false,
             },
         );
-        if self.state.panel_requests.len() > 256 {
-            let oldest = self
-                .state
-                .panel_requests
-                .iter()
-                .min_by_key(|(_, record)| record.accepted_at_ms)
-                .map(|(id, _)| id.clone());
-            if let Some(oldest) = oldest {
-                self.state.panel_requests.remove(&oldest);
-            }
-        }
     }
 
     fn panel_event(

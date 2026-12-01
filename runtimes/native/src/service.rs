@@ -43,11 +43,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mergespan_engine::dashboard::BackendError;
+use mergespan_engine::dashboard::backend::ConflictReason;
 use mergespan_engine::dashboard::bridge::{self, DashboardOperation};
 use mergespan_engine::dashboard::gateway::RepoGrant;
 use mergespan_engine::durable::{AcceptOutcome, Alarm, Durable, Exclusive, RuntimeError};
 use mergespan_engine::hint::HintEnvelope;
 use mergespan_engine::orchestration::{Budget, Budgeted, Connector, Identity};
+use mergespan_engine::panel::PanelAction;
 use mergespan_engine::platform;
 use mergespan_engine::store::SqlStore;
 use mergespan_github::api::{GitHubApi, Transport, TransportRequest, TransportResponse};
@@ -602,11 +604,37 @@ impl Registry {
                     reply,
                 } => {
                     let id = grant.repository_id;
-                    if !self.allows_repo(&grant.repo.owner, &grant.repo.repo)
-                        || !self.repos.contains_key(&id)
-                    {
+                    if !self.allows_repo(&grant.repo.owner, &grant.repo.repo) {
                         let _ = reply.send(Err(BackendError::NotFound));
                         continue;
+                    }
+                    if !self.repos.contains_key(&id) {
+                        // A console reconcile is the only dashboard write that
+                        // may create the repository checkpoint. Every other
+                        // write must match the Cloudflare DO and report the
+                        // actionable conflict instead of a generic 404. Reads
+                        // keep their existing not-found answer and never
+                        // create state.
+                        let missing = match operation.as_ref() {
+                            DashboardOperation::Action {
+                                action: PanelAction::Reconcile,
+                                ..
+                            } => {
+                                if self.start_repo(id).is_err() {
+                                    let _ = reply.send(Err(BackendError::Unavailable));
+                                    continue;
+                                }
+                                None
+                            }
+                            DashboardOperation::Action { .. } => {
+                                Some(BackendError::ConflictWith(ConflictReason::NotInitialized))
+                            }
+                            _ => Some(BackendError::NotFound),
+                        };
+                        if let Some(error) = missing {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
                     }
                     (
                         id,
@@ -1084,6 +1112,150 @@ mod tests {
         }).await;
     }
 
+    #[tokio::test]
+    async fn dashboard_reconcile_initializes_a_repository_before_any_webhook() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use mergespan_engine::dashboard::{
+            Dashboard, DashboardConfig, Permission, RepoRef, Session, SessionSigner, UserIdentity,
+            gateway::stub::StubGateway,
+        };
+        use tower::ServiceExt;
+
+        const NOT_INITIALIZED: &str =
+            "MergeSpan has not received any events for this repository yet. Try Reconcile first.";
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                install_adapters();
+                let dir = TempDir::new().unwrap();
+                let (stop_tx, stop) = watch::channel(false);
+                let (commands, inbox) = mpsc::channel(64);
+                let registry = Registry::startup(
+                    dir.path(),
+                    123,
+                    SigningKey::from_pem(&test_key_pem()).unwrap(),
+                    RuntimeTransport::Test(Rc::new(TestTransport::default())),
+                    None,
+                    stop.clone(),
+                    SliceProbe::default(),
+                )
+                .unwrap();
+                let runtime = RepositoryRuntime { commands, stop };
+                let dispatcher = tokio::task::spawn_local(registry.dispatch(inbox));
+
+                let grant = RepoGrant {
+                    user_id: 7,
+                    installation_id: 2,
+                    repository_id: 42,
+                    repo: RepoRef::new("acme", "demo"),
+                    permission: Permission::Admin,
+                };
+                let gateway = StubGateway::new()
+                    .allow_grant(
+                        UserIdentity {
+                            id: 7,
+                            login: "alice".into(),
+                        },
+                        grant.clone(),
+                    )
+                    .with_grants(vec![grant]);
+                let secret = [0x5a; 32];
+                let origin = "https://dashboard.example.com";
+                let config =
+                    DashboardConfig::new(origin, "synthetic-client-id", "synthetic-secret", secret)
+                        .unwrap();
+                let dashboard = Dashboard::new(
+                    config,
+                    runtime.clone(),
+                    gateway,
+                    crate::assets::EmbeddedAssets,
+                )
+                .unwrap();
+                let app = router(
+                    AppState::new("fake-webhook-key".into(), Arc::new(runtime))
+                        .with_dashboard(Some(Arc::new(dashboard))),
+                );
+                let token = SessionSigner::new(&secret).unwrap().issue(&Session {
+                    user_id: 7,
+                    login: "alice".into(),
+                    csrf_token: "csrf".into(),
+                    expires_at_ms: u64::MAX,
+                });
+                let request = |method, path: &str, request_id, body| {
+                    app.clone().oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .header("cookie", format!("mergespan_session={token}"))
+                            .header("origin", origin)
+                            .header("x-mergespan-csrf", "csrf")
+                            .header("x-mergespan-request-id", request_id)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                };
+                async fn json(response: axum::response::Response) -> serde_json::Value {
+                    serde_json::from_slice(
+                        &to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+                    )
+                    .unwrap()
+                }
+
+                // Reads remain read-only: an authorized repository with no
+                // snapshot is idle and a GET must not create one.
+                let response = request("GET", "/api/v1/repos/acme/demo/state", "", "")
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(json(response).await["status"], "idle");
+                assert!(!repo_database_path(dir.path(), 42).exists());
+
+                // A non-reconcile write with no snapshot is an actionable 409.
+                let response = request("POST", "/api/v1/repos/acme/demo/prs/7/urgent", "req-1", "")
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                assert_eq!(json(response).await["error"]["message"], NOT_INITIALIZED);
+
+                // Reconcile is the one write that initializes the repository.
+                let response = request("POST", "/api/v1/repos/acme/demo/reconcile", "req-2", "")
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+                let response = request(
+                    "GET",
+                    "/api/v1/repos/acme/demo/events?kinds=reconcile_requested",
+                    "",
+                    "",
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let page = json(response).await;
+                let events = page["events"].as_array().unwrap();
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0]["kind"], "reconcile_requested");
+                assert_eq!(events[0]["request_id"], "req-2");
+
+                // The snapshot now exists but has no coordinator yet: every
+                // other write still gets the same actionable conflict.
+                let response = request("POST", "/api/v1/repos/acme/demo/prs/7/urgent", "req-3", "")
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                assert_eq!(json(response).await["error"]["message"], NOT_INITIALIZED);
+
+                stop_tx.send_replace(true);
+                dispatcher.await.unwrap();
+            })
+            .await;
+    }
+
     fn delivery(
         repo_id: u64,
         id: &'static str,
@@ -1186,6 +1358,7 @@ mod tests {
             pending: Default::default(),
             retry_at: 0,
             failures: 0,
+            bootstrap_panel_requests: Default::default(),
         };
         (snapshot, "seed")
     }

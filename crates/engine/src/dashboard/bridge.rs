@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::durable::{Alarm, Durable};
 use crate::events::EventQuery as EngineEventQuery;
+use crate::orchestration::Identity;
 use crate::panel::{PanelAction, PanelOutcome, PanelRejection, PanelRequest, Permission};
 use crate::store::SqlExecutor;
 
@@ -63,6 +64,10 @@ pub enum DashboardOperation {
     RawState,
     Action {
         action: PanelAction,
+        /// Console-authorized repository identity. The durable driver uses it
+        /// to create a fresh checkpoint only for a reconcile and to refuse a
+        /// stored snapshot that belongs to a different identity.
+        identity: Identity,
         pr: Option<u64>,
         actor: String,
         request_id: String,
@@ -75,8 +80,10 @@ pub enum DashboardOperation {
 impl DashboardOperation {
     /// Convert the runtime wire action plus its target PR into task A's
     /// PR-less action.
+    #[allow(clippy::too_many_arguments)]
     pub fn action(
         action: WireAction,
+        identity: Identity,
         actor: String,
         request_id: String,
         permission: Permission,
@@ -96,6 +103,7 @@ impl DashboardOperation {
         };
         Self::Action {
             action,
+            identity,
             pr,
             actor,
             request_id,
@@ -234,6 +242,7 @@ where
         },
         DashboardOperation::Action {
             action,
+            identity,
             pr,
             actor,
             request_id,
@@ -249,7 +258,7 @@ where
                 permission,
                 acknowledged,
             };
-            match durable.panel(now_ms, request).await {
+            match durable.panel(now_ms, identity, request).await {
                 Ok(PanelOutcome::Accepted(accepted)) => {
                     Ok(serde_json::json!({ "request_id": accepted.request_id }))
                 }
@@ -290,8 +299,12 @@ fn task_a_query(query: super::backend::EventQuery) -> EngineEventQuery {
 fn rejection(reason: PanelRejection) -> BackendError {
     match reason {
         PanelRejection::InvalidRequest => BackendError::Invalid,
-        PanelRejection::PermissionDenied => BackendError::Forbidden,
-        PanelRejection::NotInitialized => BackendError::NotFound,
+        PanelRejection::PermissionDenied | PanelRejection::IdentityMismatch => {
+            BackendError::Forbidden
+        }
+        PanelRejection::NotInitialized => {
+            BackendError::ConflictWith(ConflictReason::NotInitialized)
+        }
         PanelRejection::DraftPullRequest => {
             BackendError::ConflictWith(ConflictReason::DraftPullRequest)
         }
@@ -321,6 +334,7 @@ mod tests {
     fn action_wire_shape_maps_to_task_a() {
         let op = DashboardOperation::action(
             WireAction::Urgent { pr: 17 },
+            Identity::from_parts(42, 11, "acme", "demo").unwrap(),
             "alice".into(),
             "req-1".into(),
             Permission::Write,
@@ -381,8 +395,12 @@ mod tests {
             BackendError::Forbidden
         );
         assert_eq!(
+            rejection(PanelRejection::IdentityMismatch),
+            BackendError::Forbidden
+        );
+        assert_eq!(
             rejection(PanelRejection::NotInitialized),
-            BackendError::NotFound
+            BackendError::ConflictWith(ConflictReason::NotInitialized)
         );
         for conflict in [
             PanelRejection::NotPaused,
@@ -396,6 +414,18 @@ mod tests {
         ] {
             assert_eq!(rejection(conflict), BackendError::Conflict);
         }
+    }
+
+    #[test]
+    fn uninitialized_write_has_an_actionable_message() {
+        assert_eq!(
+            ConflictReason::NotInitialized.message(),
+            "MergeSpan has not received any events for this repository yet. Try Reconcile first."
+        );
+        assert_eq!(
+            rejection(PanelRejection::NotInitialized),
+            BackendError::ConflictWith(ConflictReason::NotInitialized)
+        );
     }
 
     #[test]

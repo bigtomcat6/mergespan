@@ -209,6 +209,10 @@ fn typed_admission_conflicts_are_409_with_distinct_static_messages() {
             ConflictReason::ForkNotSupported,
             "pull requests from forks are not supported",
         ),
+        (
+            ConflictReason::NotInitialized,
+            "MergeSpan has not received any events for this repository yet. Try Reconcile first.",
+        ),
     ];
     for (reason, message) in cases {
         let response = super::backend_error_response(BackendError::ConflictWith(reason));

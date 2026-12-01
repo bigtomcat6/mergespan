@@ -615,14 +615,21 @@ impl<B: SqlExecutor> SqlStore<B> {
         let at_ms = record.updated_at_ms;
 
         self.backend.transaction(&mut |tx| {
+            // Upsert so the first console reconcile can create the state row;
+            // the generation predicate keeps the same monotonic fence once it
+            // exists.
             let written = tx.execute(
-                "UPDATE repository_state SET generation = ?, state_json = ?, updated_at_ms = ? \
-                 WHERE singleton = 1 AND generation < ?",
+                "INSERT INTO repository_state \
+                 (singleton, generation, state_json, updated_at_ms) VALUES (1, ?, ?, ?) \
+                 ON CONFLICT(singleton) DO UPDATE SET \
+                 generation = excluded.generation, \
+                 state_json = excluded.state_json, \
+                 updated_at_ms = excluded.updated_at_ms \
+                 WHERE excluded.generation > repository_state.generation",
                 &[
                     SqlValue::Integer(generation),
                     SqlValue::Text(record.state_json.clone()),
                     SqlValue::Integer(at_ms),
-                    SqlValue::Integer(generation),
                 ],
             )?;
             if written != 1 {

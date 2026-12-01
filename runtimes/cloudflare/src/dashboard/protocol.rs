@@ -303,7 +303,7 @@ pub struct ActionResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DashboardError {
     pub error: String,
-    /// Present only for the four typed admission conflicts.
+    /// Present only for the typed conflicts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ConflictReason>,
 }
@@ -497,6 +497,7 @@ mod tests {
             (ConflictReason::PullRequestClosed, "pull_request_closed"),
             (ConflictReason::BaseMismatch, "base_mismatch"),
             (ConflictReason::ForkNotSupported, "fork_not_supported"),
+            (ConflictReason::NotInitialized, "not_initialized"),
         ];
         for (reason, wire) in cases {
             let (status, error) = DashboardError::from_backend(BackendError::ConflictWith(reason));

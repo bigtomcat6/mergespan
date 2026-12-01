@@ -15,10 +15,11 @@
 
 use std::future::Future;
 
-use mergespan_core::Action;
+use mergespan_core::{Action, EventDetail, EventKind, QueueEvent};
 
 use crate::coordinator::{
-    Coordinator, LabelActivity, Signal, Work, WorkKey, WorkOp, WorkResult, MAX_PENDING_COMMENTS,
+    insert_panel_record, Coordinator, LabelActivity, PanelRecord, Signal, Work, WorkKey, WorkOp,
+    WorkResult, MAX_PENDING_COMMENTS,
 };
 use crate::hint::{HintData, HintEnvelope};
 use crate::orchestration::{connect, execute, Connector, Identity, Snapshot};
@@ -459,6 +460,13 @@ where
                     None => new_coordinator
                         .ok_or_else(|| G::Error::from_static("coordinator missing"))?,
                 };
+                // Receipts accepted while no coordinator existed become part
+                // of the coordinator's normal idempotency map in the same
+                // checkpoint that creates it.
+                if !latest.bootstrap_panel_requests.is_empty() {
+                    coordinator
+                        .merge_panel_requests(std::mem::take(&mut latest.bootstrap_panel_requests));
+                }
                 latest.apply_signals(&mut coordinator, time_ms);
                 let work = coordinator.on_alarm(time_ms);
                 let intent_error = if let Some(Work {
@@ -617,22 +625,39 @@ where
 
     /// Apply one idempotent dashboard request under the single-writer gate and
     /// persist its state and event in one checkpoint.
+    ///
+    /// `identity` is the console-authorized repository identity: installation,
+    /// numeric repository id and canonical owner/name. A fresh repository can
+    /// only be created by a reconcile; the checkpoint stores the identity and a
+    /// pending reconcile signal, and the next slice loads the base
+    /// configuration and scans queue-labeled pull requests through the same
+    /// path as the first webhook.
     pub async fn panel(
         &self,
         now_ms: u64,
+        identity: Identity,
         request: crate::panel::PanelRequest,
     ) -> Result<crate::panel::PanelOutcome, G::Error> {
         self.gate
             .exclusive(async || {
-                let Some((revision, mut latest)) = self.load()? else {
-                    return Ok(crate::panel::PanelOutcome::rejected(
-                        crate::panel::PanelRejection::NotInitialized,
-                    ));
+                let (revision, mut latest) = match self.load()? {
+                    Some((revision, snapshot)) => {
+                        if snapshot.identity != identity {
+                            // Refuse before taking or changing any coordinator
+                            // state: a mismatched console grant can never
+                            // overwrite the stored repository identity.
+                            return Ok(crate::panel::PanelOutcome::rejected(
+                                crate::panel::PanelRejection::IdentityMismatch,
+                            ));
+                        }
+                        (revision, snapshot)
+                    }
+                    None => (0, Snapshot::new(identity)),
                 };
                 let Some(state) = latest.coordinator.take() else {
-                    return Ok(crate::panel::PanelOutcome::rejected(
-                        crate::panel::PanelRejection::NotInitialized,
-                    ));
+                    return self
+                        .panel_without_coordinator(revision, latest, request, now_ms)
+                        .await;
                 };
                 let mut coordinator = Coordinator::from_state(state)
                     .map_err(|_| G::Error::from_static("invalid coordinator state"))?;
@@ -672,6 +697,98 @@ where
                 Ok(outcome)
             })
             .await
+    }
+
+    /// A repository with no coordinator yet can only be initialized by a
+    /// console reconcile. The request is validated and replayed exactly like
+    /// the normal panel path: a bounded receipt is checkpointed with the
+    /// reconcile event and pending slice signal, and the next slice merges it
+    /// into the coordinator's durable `panel_requests` map. [`Self::run_slice`]
+    /// then loads the base configuration, creates the coordinator and scans
+    /// queue-labeled pull requests through the first-webhook path.
+    async fn panel_without_coordinator(
+        &self,
+        revision: u64,
+        mut latest: Snapshot,
+        request: crate::panel::PanelRequest,
+        now_ms: u64,
+    ) -> Result<crate::panel::PanelOutcome, G::Error> {
+        if request.request_id.trim().is_empty()
+            || request.request_id.len() > 128
+            || request.actor.trim().is_empty()
+            || request.actor.len() > 100
+        {
+            return Ok(crate::panel::PanelOutcome::rejected(
+                crate::panel::PanelRejection::InvalidRequest,
+            ));
+        }
+        if let Some(existing) = latest.bootstrap_panel_requests.get(&request.request_id) {
+            if existing.action == request.action.as_str() && existing.pr == request.pr {
+                return Ok(crate::panel::PanelOutcome::Accepted(
+                    crate::panel::PanelAcceptance {
+                        request_id: request.request_id,
+                        duplicate: true,
+                        deferred: existing.result == "accepted_deferred",
+                    },
+                ));
+            }
+            return Ok(crate::panel::PanelOutcome::rejected(
+                crate::panel::PanelRejection::IdempotencyConflict,
+            ));
+        }
+        if !request.permission.allows(&request.action) {
+            return Ok(crate::panel::PanelOutcome::rejected(
+                crate::panel::PanelRejection::PermissionDenied,
+            ));
+        }
+        if !matches!(&request.action, crate::panel::PanelAction::Reconcile) {
+            return Ok(crate::panel::PanelOutcome::rejected(
+                crate::panel::PanelRejection::NotInitialized,
+            ));
+        }
+        insert_panel_record(
+            &mut latest.bootstrap_panel_requests,
+            request.request_id.clone(),
+            PanelRecord {
+                action: request.action.as_str().to_owned(),
+                pr: request.pr,
+                actor: request.actor.clone(),
+                permission: request.permission.as_str().to_owned(),
+                accepted_at_ms: now_ms,
+                result: "accepted".to_owned(),
+                confirmed: false,
+            },
+        );
+        latest.pending.insert(Signal::Reconcile);
+        let event = QueueEvent::panel(
+            EventKind::ReconcileRequested,
+            None,
+            None,
+            request.actor.clone(),
+            request.request_id.clone(),
+            EventDetail::Panel {
+                action: request.action.as_str().to_owned(),
+                actor: request.actor.clone(),
+                permission: request.permission.as_str().to_owned(),
+                result: "accepted".to_owned(),
+                reason: None,
+            },
+        );
+        // The acknowledged write always has a durable wakeup, even if this
+        // isolate dies before returning the HTTP response.
+        self.alarm
+            .arm(now_ms.saturating_add(SLICE_MS), true)
+            .await?;
+        let time_ms =
+            platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+        self.checkpoint_events(revision, &latest, &[event], time_ms)?;
+        Ok(crate::panel::PanelOutcome::Accepted(
+            crate::panel::PanelAcceptance {
+                request_id: request.request_id,
+                duplicate: false,
+                deferred: false,
+            },
+        ))
     }
 
     /// Current dashboard state. `None` before the repository's first webhook.
@@ -764,10 +881,18 @@ mod tests {
     use super::*;
     use crate::coordinator::WebhookHint;
     use crate::hint::{HintData, HintEnvelope};
-    use crate::panel::{PanelAction, PanelOutcome, PanelRequest, Permission};
+    use crate::orchestration::{Budget, Budgeted, Connector};
+    use crate::panel::{
+        PanelAcceptance, PanelAction, PanelOutcome, PanelRejection, PanelRequest, Permission,
+    };
     use crate::store::{DeliveryAttempt, SqlSession, SqlStore};
+    use mergespan_github::api::{GitHubApi, Transport, TransportRequest, TransportResponse};
+    use mergespan_github::auth::Signer;
+    use mergespan_github::error::{SignerError, TransportError};
     use rusqlite::Connection;
+    use std::cell::{Cell, RefCell};
     use std::future::Future;
+    use std::rc::Rc;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct TestError;
@@ -799,6 +924,165 @@ mod tests {
         async fn arm(&self, _: u64, _: bool) -> Result<(), Self::Error> {
             Ok(())
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingAlarm(Cell<Option<u64>>);
+
+    impl RecordingAlarm {
+        fn at_ms(&self) -> Option<u64> {
+            self.0.get()
+        }
+    }
+
+    impl Alarm for RecordingAlarm {
+        type Error = TestError;
+
+        async fn arm(&self, at_ms: u64, _: bool) -> Result<(), Self::Error> {
+            self.0.set(Some(at_ms));
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct SliceSigner;
+
+    impl Signer for SliceSigner {
+        async fn sign_rs256(&self, _: &[u8]) -> Result<Vec<u8>, SignerError> {
+            Ok(vec![0x5a; 256])
+        }
+    }
+
+    #[derive(Clone)]
+    struct SliceTransport {
+        requests: Rc<RefCell<Vec<String>>>,
+    }
+
+    fn json_response(status: u16, value: serde_json::Value) -> TransportResponse {
+        TransportResponse {
+            status,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&value).unwrap(),
+        }
+    }
+
+    impl Transport for SliceTransport {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            self.requests.borrow_mut().push(request.url.clone());
+            let url = request.url.split('?').next().unwrap();
+            let sha = "a".repeat(40);
+            if url.ends_with("/access_tokens") {
+                return Ok(json_response(
+                    201,
+                    serde_json::json!({
+                        "token": "synthetic-token",
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    }),
+                ));
+            }
+            if url.ends_with("/branches/main") {
+                return Ok(json_response(
+                    200,
+                    serde_json::json!({"name": "main", "commit": {"sha": sha}}),
+                ));
+            }
+            if url.contains("/contents/") && url.ends_with("mergespan.toml") {
+                return Ok(json_response(
+                    200,
+                    serde_json::json!({
+                        "type": "file",
+                        "encoding": "base64",
+                        "content": "cmVxdWlyZWRfY2hlY2tzID0gWydidWlsZCddCnNhbWVfcmVwb19vbmx5ID0gdHJ1ZQo=",
+                        "sha": "f".repeat(40),
+                        "path": ".github/mergespan.toml",
+                        "size": 51
+                    }),
+                ));
+            }
+            if url.ends_with("/pulls") {
+                return Ok(json_response(
+                    200,
+                    serde_json::json!([{
+                        "number": 7,
+                        "state": "open",
+                        "draft": false,
+                        "merged": false,
+                        "labels": [{"name": "queue"}],
+                        "head": {
+                            "sha": "b".repeat(40),
+                            "ref": "topic",
+                            "repo": {"id": 123, "full_name": "acme/demo"}
+                        },
+                        "base": {
+                            "sha": sha,
+                            "ref": "main",
+                            "repo": {"id": 123, "full_name": "acme/demo"}
+                        }
+                    }]),
+                ));
+            }
+            Ok(json_response(
+                404,
+                serde_json::json!({"message": "not found"}),
+            ))
+        }
+    }
+
+    struct SliceConnector {
+        requests: Rc<RefCell<Vec<String>>>,
+        budget: Rc<Budget>,
+    }
+
+    impl Connector for SliceConnector {
+        type Error = ();
+        type Transport = Budgeted<SliceTransport>;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self::Transport, Self::Signer>, Self::Error> {
+            Ok(GitHubApi::new(
+                Budgeted::new(
+                    self.budget.clone(),
+                    SliceTransport {
+                        requests: self.requests.clone(),
+                    },
+                ),
+                SliceSigner,
+            ))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            self.budget.retry_at()
+        }
+    }
+
+    fn identity() -> Identity {
+        Identity::from_hint(&hint()).unwrap()
+    }
+
+    fn store_with_snapshot(snapshot: Snapshot) -> SqlStore<Connection> {
+        let store = SqlStore::open(Connection::open_in_memory().unwrap()).unwrap();
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        store
+    }
+
+    fn partial_store(identity: Identity) -> SqlStore<Connection> {
+        store_with_snapshot(Snapshot::new(identity))
     }
 
     fn hint() -> HintEnvelope {
@@ -873,6 +1157,7 @@ mod tests {
             pending: Default::default(),
             retry_at: 0,
             failures: 0,
+            bootstrap_panel_requests: Default::default(),
         };
         store
             .commit_inbound(InboundCommit {
@@ -908,7 +1193,7 @@ mod tests {
             gate: &gate,
             alarm: &alarm,
         };
-        let outcome = futures_lite_block_on(durable.panel(500, panel("req-1")));
+        let outcome = futures_lite_block_on(durable.panel(500, identity(), panel("req-1")));
         assert!(matches!(outcome, Ok(PanelOutcome::Accepted(_))));
 
         // The event is durable and the alarm was armed for the label command.
@@ -921,7 +1206,7 @@ mod tests {
         assert_eq!(page.events[0].request_id.as_deref(), Some("req-1"));
 
         // Replaying the same request id is idempotent at the HTTP surface.
-        let replay = futures_lite_block_on(durable.panel(501, panel("req-1")));
+        let replay = futures_lite_block_on(durable.panel(501, identity(), panel("req-1")));
         assert!(matches!(
             replay,
             Ok(PanelOutcome::Accepted(ref accepted)) if accepted.duplicate
@@ -942,8 +1227,156 @@ mod tests {
     }
 
     #[test]
-    fn panel_before_the_first_webhook_is_not_initialized() {
+    fn reconcile_before_the_first_webhook_creates_the_checkpoint_and_requests_a_slice() {
         let store = SqlStore::open(Connection::open_in_memory().unwrap()).unwrap();
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let identity = Identity::from_parts(123, 456, "Acme", "Demo").unwrap();
+        assert_eq!(
+            futures_lite_block_on(durable.panel(500, identity.clone(), panel("req-x"))),
+            Ok(PanelOutcome::Accepted(PanelAcceptance {
+                request_id: "req-x".into(),
+                duplicate: false,
+                deferred: false,
+            }))
+        );
+
+        let (generation, snapshot) = durable.load().unwrap().unwrap();
+        assert_eq!(generation, 1);
+        assert_eq!(snapshot.identity, identity);
+        assert!(snapshot.coordinator.is_none());
+        assert_eq!(snapshot.pending.len(), 1);
+        assert!(snapshot.pending.contains(&Signal::Reconcile));
+        assert_eq!(
+            alarm.at_ms(),
+            Some(1500),
+            "the accepted reconcile must arm the next slice"
+        );
+
+        let page = durable
+            .events(&crate::events::EventQuery::default())
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].kind, "reconcile_requested");
+        assert_eq!(page.events[0].source, "panel");
+        assert_eq!(page.events[0].actor.as_deref(), Some("alice"));
+        assert_eq!(page.events[0].request_id.as_deref(), Some("req-x"));
+
+        // Reads never initialize a coordinator.
+        assert!(durable.state_view(Permission::Read, 501).unwrap().is_none());
+        assert!(durable.pr_timeline(7).unwrap().is_empty());
+    }
+
+    #[test]
+    fn writes_other_than_reconcile_are_rejected_before_initialization() {
+        let identity = identity();
+        let actions = [
+            PanelAction::Urgent,
+            PanelAction::Dequeue,
+            PanelAction::Resume,
+            PanelAction::Enqueue { urgent: true },
+            PanelAction::Pause {
+                reason: "hold".into(),
+            },
+            PanelAction::Unpause,
+            PanelAction::Freeze {
+                reason: "freeze".into(),
+            },
+            PanelAction::Unfreeze,
+        ];
+        for partial in [false, true] {
+            for action in &actions {
+                let store = if partial {
+                    partial_store(identity.clone())
+                } else {
+                    SqlStore::open(Connection::open_in_memory().unwrap()).unwrap()
+                };
+                let gate = Gate;
+                let alarm = RecordingAlarm::default();
+                let durable = Durable {
+                    store: &store,
+                    gate: &gate,
+                    alarm: &alarm,
+                };
+                let mut request = panel("req-write");
+                request.action = action.clone();
+                request.pr = Some(7);
+                if matches!(&request.action, PanelAction::Resume) {
+                    request.permission = Permission::Admin;
+                }
+                assert_eq!(
+                    futures_lite_block_on(durable.panel(500, identity.clone(), request)),
+                    Ok(PanelOutcome::Rejected(PanelRejection::NotInitialized)),
+                    "{action:?} partial={partial}"
+                );
+                if partial {
+                    let (_, snapshot) = durable.load().unwrap().unwrap();
+                    assert!(snapshot.coordinator.is_none());
+                    assert!(snapshot.pending.is_empty());
+                } else {
+                    assert!(
+                        durable.load().unwrap().is_none(),
+                        "a rejected write must not create a snapshot"
+                    );
+                }
+                assert!(durable
+                    .events(&crate::events::EventQuery::default())
+                    .unwrap()
+                    .events
+                    .is_empty());
+                assert_eq!(alarm.at_ms(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn panel_refuses_a_snapshot_with_a_different_console_identity_before_mutation() {
+        let identity = identity();
+        for partial in [false, true] {
+            for other in [
+                Identity::from_parts(123, 999, "acme", "demo").unwrap(),
+                Identity::from_parts(999, 456, "acme", "demo").unwrap(),
+                Identity::from_parts(123, 456, "other", "demo").unwrap(),
+            ] {
+                let store = if partial {
+                    partial_store(identity.clone())
+                } else {
+                    seeded_store()
+                };
+                let gate = Gate;
+                let alarm = RecordingAlarm::default();
+                let durable = Durable {
+                    store: &store,
+                    gate: &gate,
+                    alarm: &alarm,
+                };
+                let before = store.load_state().unwrap().unwrap();
+                assert_eq!(
+                    futures_lite_block_on(durable.panel(500, other, panel("req-mismatch"))),
+                    Ok(PanelOutcome::Rejected(PanelRejection::IdentityMismatch)),
+                    "partial={partial}"
+                );
+                let after = store.load_state().unwrap().unwrap();
+                assert_eq!(after.generation, before.generation);
+                assert_eq!(after.state_json, before.state_json);
+                assert_eq!(alarm.at_ms(), None);
+                assert!(durable
+                    .events(&crate::events::EventQuery::default())
+                    .unwrap()
+                    .events
+                    .is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_slice_initializes_the_coordinator_and_scans_queue_labels() {
+        let store = partial_store(Identity::from_parts(123, 456, "acme", "demo").unwrap());
         let gate = Gate;
         let alarm = AlarmTarget;
         let durable = Durable {
@@ -952,13 +1385,243 @@ mod tests {
             alarm: &alarm,
         };
         assert!(matches!(
-            futures_lite_block_on(durable.panel(1, panel("req-x"))),
-            Ok(PanelOutcome::Rejected(
-                crate::panel::PanelRejection::NotInitialized
-            ))
+            futures_lite_block_on(durable.panel(500, identity(), panel("req-x"))),
+            Ok(PanelOutcome::Accepted(_))
         ));
-        assert!(durable.state_view(Permission::Read, 1).unwrap().is_none());
-        assert!(durable.pr_timeline(7).unwrap().is_empty());
+
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let connector = SliceConnector {
+            requests: requests.clone(),
+            budget: Rc::new(Budget::default()),
+        };
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+
+        let (_, snapshot) = durable.load().unwrap().unwrap();
+        let state = snapshot
+            .coordinator
+            .expect("the next slice must initialize the coordinator");
+        assert_eq!(state.config.base, "main");
+        assert_eq!(
+            state.config.required_checks,
+            vec!["build".to_owned()],
+            "the base-branch configuration must be loaded"
+        );
+        assert!(
+            state.core.pull_requests.contains_key(&7),
+            "the initialization slice must scan queue-labeled pull requests"
+        );
+        assert!(requests
+            .borrow()
+            .iter()
+            .any(|url| { url.split('?').next().unwrap().ends_with("/pulls") }));
+    }
+
+    #[test]
+    fn bootstrap_reconcile_receipt_is_idempotent_before_and_after_initialization() {
+        let store = SqlStore::open(Connection::open_in_memory().unwrap()).unwrap();
+        let gate = Gate;
+        let alarm = AlarmTarget;
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let identity = Identity::from_parts(123, 456, "acme", "demo").unwrap();
+
+        assert_eq!(
+            futures_lite_block_on(durable.panel(500, identity.clone(), panel("req-boot"))),
+            Ok(PanelOutcome::Accepted(PanelAcceptance {
+                request_id: "req-boot".into(),
+                duplicate: false,
+                deferred: false,
+            }))
+        );
+        let (generation, _) = durable.load().unwrap().unwrap();
+        assert_eq!(generation, 1);
+        assert_eq!(
+            durable
+                .events(&crate::events::EventQuery::default())
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+
+        // A retry before the first slice must reuse the first receipt instead
+        // of appending another audit event or checkpoint.
+        assert_eq!(
+            futures_lite_block_on(durable.panel(501, identity.clone(), panel("req-boot"))),
+            Ok(PanelOutcome::Accepted(PanelAcceptance {
+                request_id: "req-boot".into(),
+                duplicate: true,
+                deferred: false,
+            }))
+        );
+        let (retry_generation, _) = durable.load().unwrap().unwrap();
+        assert_eq!(retry_generation, generation);
+        assert_eq!(
+            durable
+                .events(&crate::events::EventQuery::default())
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+
+        // The same id with a different action is an idempotency conflict even
+        // while the coordinator does not exist yet.
+        let mut conflicting = panel("req-boot");
+        conflicting.action = PanelAction::Urgent;
+        conflicting.pr = Some(7);
+        assert_eq!(
+            futures_lite_block_on(durable.panel(502, identity.clone(), conflicting)),
+            Ok(PanelOutcome::Rejected(PanelRejection::IdempotencyConflict))
+        );
+        assert_eq!(durable.load().unwrap().unwrap().0, generation);
+        assert_eq!(
+            durable
+                .events(&crate::events::EventQuery::default())
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+
+        // Initialization must carry the bootstrap receipt into the
+        // coordinator's existing idempotency map.
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let connector = SliceConnector {
+            requests,
+            budget: Rc::new(Budget::default()),
+        };
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        let (initialized_generation, initialized) = durable.load().unwrap().unwrap();
+        assert!(
+            initialized.bootstrap_panel_requests.is_empty(),
+            "the bootstrap receipt moved into the coordinator"
+        );
+        let coordinator = initialized
+            .coordinator
+            .as_ref()
+            .expect("the slice must initialize the coordinator");
+        let record = coordinator
+            .panel_requests
+            .get("req-boot")
+            .expect("the bootstrap receipt must survive initialization");
+        assert_eq!(record.action, "reconcile");
+        assert_eq!(record.pr, None);
+        assert_eq!(record.result, "accepted");
+        let initialized_events = durable
+            .events(&crate::events::EventQuery::default())
+            .unwrap()
+            .events
+            .len();
+
+        // The same replay after initialization must also be idempotent.
+        assert_eq!(
+            futures_lite_block_on(durable.panel(600, identity.clone(), panel("req-boot"))),
+            Ok(PanelOutcome::Accepted(PanelAcceptance {
+                request_id: "req-boot".into(),
+                duplicate: true,
+                deferred: false,
+            }))
+        );
+        assert_eq!(
+            store.load_state().unwrap().unwrap().generation,
+            initialized_generation
+        );
+        assert_eq!(
+            durable
+                .events(&crate::events::EventQuery::default())
+                .unwrap()
+                .events
+                .len(),
+            initialized_events
+        );
+
+        // A reused id with another action remains a conflict after
+        // initialization too.
+        let mut conflicting = panel("req-boot");
+        conflicting.action = PanelAction::Urgent;
+        conflicting.pr = Some(7);
+        assert_eq!(
+            futures_lite_block_on(durable.panel(601, identity, conflicting)),
+            Ok(PanelOutcome::Rejected(PanelRejection::IdempotencyConflict))
+        );
+        assert_eq!(
+            store.load_state().unwrap().unwrap().generation,
+            initialized_generation
+        );
+        assert_eq!(
+            durable
+                .events(&crate::events::EventQuery::default())
+                .unwrap()
+                .events
+                .len(),
+            initialized_events
+        );
+    }
+
+    #[test]
+    fn reconcile_bootstrap_preserves_pending_hints_and_failure_backoff() {
+        let identity = identity();
+        let mut snapshot = Snapshot::new(identity.clone());
+        snapshot.pending.insert(Signal::Pull(7));
+        snapshot.retry_at = 9_999;
+        snapshot.failures = 3;
+        let store = store_with_snapshot(snapshot.clone());
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        assert!(matches!(
+            futures_lite_block_on(durable.panel(500, identity, panel("req-partial"))),
+            Ok(PanelOutcome::Accepted(_))
+        ));
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert!(after.pending.contains(&Signal::Pull(7)));
+        assert!(after.pending.contains(&Signal::Reconcile));
+        assert_eq!(after.pending.len(), snapshot.pending.len() + 1);
+        assert_eq!(after.retry_at, snapshot.retry_at);
+        assert_eq!(after.failures, snapshot.failures);
+        assert_eq!(after.coordinator, None);
+    }
+
+    #[test]
+    fn bootstrap_receipts_use_the_coordinator_bound_and_evict_the_oldest() {
+        let store = SqlStore::open(Connection::open_in_memory().unwrap()).unwrap();
+        let gate = Gate;
+        let alarm = AlarmTarget;
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let identity = Identity::from_parts(123, 456, "acme", "demo").unwrap();
+        let limit = crate::coordinator::MAX_PANEL_REQUESTS;
+        for n in 0..=limit {
+            let request = panel(&format!("req-{n}"));
+            assert!(
+                matches!(
+                    futures_lite_block_on(durable.panel(
+                        u64::try_from(n).unwrap() + 1,
+                        identity.clone(),
+                        request,
+                    )),
+                    Ok(PanelOutcome::Accepted(_))
+                ),
+                "request {n}"
+            );
+        }
+        let (_, snapshot) = durable.load().unwrap().unwrap();
+        assert_eq!(snapshot.bootstrap_panel_requests.len(), limit);
+        assert!(!snapshot.bootstrap_panel_requests.contains_key("req-0"));
+        assert!(snapshot
+            .bootstrap_panel_requests
+            .contains_key(&format!("req-{limit}")));
     }
 
     #[test]
@@ -1085,7 +1748,7 @@ mod tests {
             request.action = PanelAction::Dequeue;
             request.pr = Some(42);
             request.permission = permission;
-            let outcome = futures_lite_block_on(durable.panel(10, request)).unwrap();
+            let outcome = futures_lite_block_on(durable.panel(10, identity(), request)).unwrap();
             assert_eq!(
                 matches!(outcome, PanelOutcome::Accepted(_)),
                 permission == Permission::Write
@@ -1290,14 +1953,14 @@ mod tests {
                 .unwrap());
             }
             assert!(matches!(
-                futures_lite_block_on(durable.panel(201, panel("race-reconcile"))),
+                futures_lite_block_on(durable.panel(201, identity(), panel("race-reconcile"))),
                 Ok(PanelOutcome::Accepted(_))
             ));
             let mut dequeue = panel("too-late");
             dequeue.action = PanelAction::Dequeue;
             dequeue.pr = Some(command.pr);
             assert_eq!(
-                futures_lite_block_on(durable.panel(201, dequeue)),
+                futures_lite_block_on(durable.panel(201, identity(), dequeue)),
                 Ok(PanelOutcome::Rejected(
                     crate::panel::PanelRejection::MergeInProgress
                 ))
