@@ -10,7 +10,9 @@
 //! This is intentionally an internal, versioned contract owned by task C.
 //! The DO dispatches to the shared durable read/action API.
 
-use mergespan_engine::dashboard::backend::{EventQuery, EventQueryNeedle, PanelAction};
+use mergespan_engine::dashboard::backend::{
+    BackendError, ConflictReason, EventQuery, EventQueryNeedle, PanelAction,
+};
 use mergespan_engine::dashboard::gateway::RepoGrant;
 use mergespan_engine::dashboard::model::EventKind;
 use mergespan_engine::dashboard::policy::Permission;
@@ -291,6 +293,60 @@ pub struct ActionResponse {
     pub request_id: String,
 }
 
+/// Internal DO -> Worker failure body.
+///
+/// The Worker never forwards this body. It rebuilds the typed
+/// [`BackendError`] from the status (and, for a 409, the optional reason) and
+/// the shared dashboard service renders the public error. An older DO omits
+/// `reason`, so an upgraded Worker still answers the generic conflict. An
+/// older Worker ignores it, so a new DO is safe during rollout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardError {
+    pub error: String,
+    /// Present only for the four typed admission conflicts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ConflictReason>,
+}
+
+impl DashboardError {
+    /// Status and body for one backend failure.
+    pub fn from_backend(error: BackendError) -> (u16, Self) {
+        let (status, code, reason) = match error {
+            BackendError::Conflict => (409, "conflict", None),
+            BackendError::ConflictWith(reason) => (409, "conflict", Some(reason)),
+            BackendError::NotFound => (404, "not_found", None),
+            BackendError::Forbidden => (403, "forbidden", None),
+            BackendError::Invalid => (400, "invalid_request", None),
+            BackendError::Unavailable => (503, "unavailable", None),
+        };
+        (
+            status,
+            Self {
+                error: code.into(),
+                reason,
+            },
+        )
+    }
+
+    /// Rebuild a failure from a non-2xx DO response.
+    ///
+    /// A missing, unknown or malformed reason on a 409 stays the generic
+    /// conflict, never a broader error.
+    pub fn decode(status: u16, body: &[u8]) -> BackendError {
+        match status {
+            409 => serde_json::from_slice::<Self>(body)
+                .ok()
+                .and_then(|error| error.reason)
+                .map(BackendError::ConflictWith)
+                .unwrap_or(BackendError::Conflict),
+            400 => BackendError::Invalid,
+            403 => BackendError::Forbidden,
+            404 => BackendError::NotFound,
+            _ => BackendError::Unavailable,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +488,56 @@ mod tests {
             until_ms: None,
         };
         assert!(invalid.into_query().is_none());
+    }
+
+    #[test]
+    fn typed_admission_conflicts_survive_the_do_relay() {
+        let cases = [
+            (ConflictReason::DraftPullRequest, "draft_pull_request"),
+            (ConflictReason::PullRequestClosed, "pull_request_closed"),
+            (ConflictReason::BaseMismatch, "base_mismatch"),
+            (ConflictReason::ForkNotSupported, "fork_not_supported"),
+        ];
+        for (reason, wire) in cases {
+            let (status, error) = DashboardError::from_backend(BackendError::ConflictWith(reason));
+            assert_eq!(status, 409);
+            let body = serde_json::to_vec(&error).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["reason"],
+                serde_json::json!(wire)
+            );
+            assert_eq!(
+                DashboardError::decode(status, &body),
+                BackendError::ConflictWith(reason)
+            );
+        }
+
+        let (status, error) = DashboardError::from_backend(BackendError::Conflict);
+        assert_eq!(status, 409);
+        let body = serde_json::to_vec(&error).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["reason"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            DashboardError::decode(status, &body),
+            BackendError::Conflict
+        );
+
+        // A Worker upgraded before its DO (or a malformed reply) keeps the
+        // existing generic conflict rather than losing the status.
+        assert_eq!(
+            DashboardError::decode(409, br#"{"error":"conflict"}"#),
+            BackendError::Conflict
+        );
+        assert_eq!(
+            DashboardError::decode(409, b"not json"),
+            BackendError::Conflict
+        );
+        assert_eq!(
+            DashboardError::decode(409, br#"{"error":"conflict","reason":"unknown"}"#),
+            BackendError::Conflict
+        );
     }
 
     #[test]

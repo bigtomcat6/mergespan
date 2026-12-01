@@ -35,8 +35,8 @@ pub mod setup;
 
 pub use assets::{Asset, NoAssets, StaticAssets};
 pub use backend::{
-    parse_event_query, ActionContext, ActionOutcome, BackendError, DashboardBackend, EventPage,
-    EventQuery, EventQueryNeedle, PanelAction, StubBackend,
+    parse_event_query, ActionContext, ActionOutcome, BackendError, ConflictReason,
+    DashboardBackend, EventPage, EventQuery, EventQueryNeedle, PanelAction, StubBackend,
 };
 pub use csrf::{CSRF_HEADER_NAME, REQUEST_ID_HEADER_NAME};
 pub use gateway::{

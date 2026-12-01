@@ -1289,6 +1289,7 @@ fn backend_error_response(error: BackendError) -> Response {
             "conflict",
             "the current state does not allow this action",
         ),
+        BackendError::ConflictWith(reason) => json_error(409, "conflict", reason.message()),
         BackendError::NotFound => {
             json_error(404, "not_found", "the requested resource does not exist")
         }

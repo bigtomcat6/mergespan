@@ -21,7 +21,7 @@ use crate::events::EventQuery as EngineEventQuery;
 use crate::panel::{PanelAction, PanelOutcome, PanelRejection, PanelRequest, Permission};
 use crate::store::SqlExecutor;
 
-use super::backend::{BackendError, EventQueryNeedle, PanelAction as WireAction};
+use super::backend::{BackendError, ConflictReason, EventQueryNeedle, PanelAction as WireAction};
 use super::gateway::RepoRef;
 use super::model::{
     DiagnosticsView as WireDiagnosticsView, EventKind as WireEventKind, RepoSummary,
@@ -292,6 +292,16 @@ fn rejection(reason: PanelRejection) -> BackendError {
         PanelRejection::InvalidRequest => BackendError::Invalid,
         PanelRejection::PermissionDenied => BackendError::Forbidden,
         PanelRejection::NotInitialized => BackendError::NotFound,
+        PanelRejection::DraftPullRequest => {
+            BackendError::ConflictWith(ConflictReason::DraftPullRequest)
+        }
+        PanelRejection::PullRequestClosed => {
+            BackendError::ConflictWith(ConflictReason::PullRequestClosed)
+        }
+        PanelRejection::BaseMismatch => BackendError::ConflictWith(ConflictReason::BaseMismatch),
+        PanelRejection::ForkNotSupported => {
+            BackendError::ConflictWith(ConflictReason::ForkNotSupported)
+        }
         PanelRejection::NotPaused
         | PanelRejection::PausedPullRequestMismatch
         | PanelRejection::NotQueued
@@ -299,11 +309,7 @@ fn rejection(reason: PanelRejection) -> BackendError {
         | PanelRejection::AcknowledgmentRequired
         | PanelRejection::QueueBlocked
         | PanelRejection::IdempotencyConflict
-        | PanelRejection::GateIdentityUnavailable
-        | PanelRejection::DraftPullRequest
-        | PanelRejection::PullRequestClosed
-        | PanelRejection::BaseMismatch
-        | PanelRejection::ForkNotSupported => BackendError::Conflict,
+        | PanelRejection::GateIdentityUnavailable => BackendError::Conflict,
     }
 }
 
@@ -387,12 +393,30 @@ mod tests {
             PanelRejection::QueueBlocked,
             PanelRejection::IdempotencyConflict,
             PanelRejection::GateIdentityUnavailable,
-            PanelRejection::DraftPullRequest,
-            PanelRejection::PullRequestClosed,
-            PanelRejection::BaseMismatch,
-            PanelRejection::ForkNotSupported,
         ] {
             assert_eq!(rejection(conflict), BackendError::Conflict);
+        }
+    }
+
+    #[test]
+    fn admission_rejections_keep_their_typed_reason() {
+        let cases = [
+            (
+                PanelRejection::DraftPullRequest,
+                ConflictReason::DraftPullRequest,
+            ),
+            (
+                PanelRejection::PullRequestClosed,
+                ConflictReason::PullRequestClosed,
+            ),
+            (PanelRejection::BaseMismatch, ConflictReason::BaseMismatch),
+            (
+                PanelRejection::ForkNotSupported,
+                ConflictReason::ForkNotSupported,
+            ),
+        ];
+        for (panel, reason) in cases {
+            assert_eq!(rejection(panel), BackendError::ConflictWith(reason));
         }
     }
 }

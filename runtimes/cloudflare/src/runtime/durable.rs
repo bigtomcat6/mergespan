@@ -3,7 +3,9 @@ use crate::config::{
     DO_DASHBOARD_PATH, DO_NOTIFY_PATH, GITHUB_WEBHOOK_SECRET, REPOSITORY_BINDING, SESSION_SECRET,
 };
 use crate::dashboard::classify::valid_segment;
-use crate::dashboard::protocol::{DashboardOperation, DashboardRequest, PROTOCOL_VERSION};
+use crate::dashboard::protocol::{
+    DashboardError, DashboardOperation, DashboardRequest, PROTOCOL_VERSION,
+};
 use crate::hint::HintEnvelope;
 use crate::internal::InternalSigner;
 use crate::runtime::body::{read_bounded, BodyError, MAX_INTERNAL_BODY_BYTES};
@@ -318,14 +320,8 @@ fn dashboard_response(value: serde_json::Value) -> worker::Result<Response> {
 }
 
 fn backend_response(error: BackendError) -> worker::Result<Response> {
-    let (status, code) = match error {
-        BackendError::Conflict => (409, "conflict"),
-        BackendError::NotFound => (404, "not_found"),
-        BackendError::Forbidden => (403, "forbidden"),
-        BackendError::Invalid => (400, "invalid_request"),
-        BackendError::Unavailable => (503, "unavailable"),
-    };
-    let mut response = Response::from_json(&serde_json::json!({ "error": code }))?;
+    let (status, error) = DashboardError::from_backend(error);
+    let mut response = Response::from_json(&error)?;
     response.headers_mut().set("cache-control", "no-store")?;
     response
         .headers_mut()

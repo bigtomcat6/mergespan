@@ -78,12 +78,41 @@ pub struct ActionContext<'a> {
     pub acknowledged: bool,
 }
 
+/// Stable reason for an admission conflict.
+///
+/// These are the four cases where persisted state proves the requested pull
+/// request cannot enter the queue. [`Self::message`] is static so the public
+/// API never reflects backend or GitHub details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictReason {
+    DraftPullRequest,
+    PullRequestClosed,
+    BaseMismatch,
+    ForkNotSupported,
+}
+
+impl ConflictReason {
+    /// User-facing explanation rendered with the public `conflict` code.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::DraftPullRequest => "the pull request is a draft and cannot be queued",
+            Self::PullRequestClosed => "the pull request is closed or merged and cannot be queued",
+            Self::BaseMismatch => "the pull request targets a different base branch",
+            Self::ForkNotSupported => "pull requests from forks are not supported",
+        }
+    }
+}
+
 /// Backend failures. The service maps these to HTTP statuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendError {
     /// The current state does not allow the requested action (for example
     /// resuming when the queue is not paused). Maps to 409.
     Conflict,
+    /// The same 409 with a stable, user-facing admission reason. Every other
+    /// genuine conflict stays the generic [`Self::Conflict`].
+    ConflictWith(ConflictReason),
     /// A repository, pull request or snapshot was not found. Maps to 404.
     NotFound,
     /// The current permission does not allow the action (a race after the
@@ -99,6 +128,7 @@ impl std::fmt::Display for BackendError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Conflict => formatter.write_str("backend conflict"),
+            Self::ConflictWith(reason) => formatter.write_str(reason.message()),
             Self::NotFound => formatter.write_str("backend not found"),
             Self::Forbidden => formatter.write_str("backend forbidden"),
             Self::Invalid => formatter.write_str("backend invalid request"),

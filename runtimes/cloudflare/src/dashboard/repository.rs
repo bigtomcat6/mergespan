@@ -40,7 +40,8 @@ use crate::runtime::now;
 
 use super::local;
 use super::protocol::{
-    ActionResponse, DashboardOperation, DashboardRequest, WireAction, WireEventQuery,
+    ActionResponse, DashboardError, DashboardOperation, DashboardRequest, WireAction,
+    WireEventQuery,
 };
 
 /// Upper bound on a DO dashboard reply (well above a 100-event page).
@@ -122,11 +123,7 @@ impl CloudflareRepository {
         }
         match status {
             200..=299 => Ok(body),
-            400 => Err(BackendError::Invalid),
-            403 => Err(BackendError::Forbidden),
-            404 => Err(BackendError::NotFound),
-            409 => Err(BackendError::Conflict),
-            _ => Err(BackendError::Unavailable),
+            _ => Err(DashboardError::decode(status, &body)),
         }
     }
 

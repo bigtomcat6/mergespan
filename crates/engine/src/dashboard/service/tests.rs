@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
 use crate::dashboard::assets::{Asset, NoAssets, StaticAssets};
-use crate::dashboard::backend::{PanelAction, StubBackend};
+use crate::dashboard::backend::{BackendError, ConflictReason, PanelAction, StubBackend};
 use crate::dashboard::gateway::stub::StubGateway;
 use crate::dashboard::gateway::{
     GatewayError, GitHubGateway, RepoGrant, RepoListLimits, RepoPage, RepoRef, UserIdentity,
@@ -188,6 +188,44 @@ fn admin_resume_is_409_when_not_paused_and_202_when_paused() {
     let response = block_on(paused.handle(request_paused, NOW, &entropy));
     assert_eq!(response.status, 202);
     assert_eq!(json(&response)["request_id"], "req-1");
+}
+
+#[test]
+fn typed_admission_conflicts_are_409_with_distinct_static_messages() {
+    let cases = [
+        (
+            ConflictReason::DraftPullRequest,
+            "the pull request is a draft and cannot be queued",
+        ),
+        (
+            ConflictReason::PullRequestClosed,
+            "the pull request is closed or merged and cannot be queued",
+        ),
+        (
+            ConflictReason::BaseMismatch,
+            "the pull request targets a different base branch",
+        ),
+        (
+            ConflictReason::ForkNotSupported,
+            "pull requests from forks are not supported",
+        ),
+    ];
+    for (reason, message) in cases {
+        let response = super::backend_error_response(BackendError::ConflictWith(reason));
+        assert_eq!(response.status, 409);
+        let body = json(&response);
+        assert_eq!(body["error"]["code"], "conflict");
+        assert_eq!(body["error"]["message"], message);
+    }
+
+    let response = super::backend_error_response(BackendError::Conflict);
+    assert_eq!(response.status, 409);
+    let body = json(&response);
+    assert_eq!(body["error"]["code"], "conflict");
+    assert_eq!(
+        body["error"]["message"],
+        "the current state does not allow this action"
+    );
 }
 
 #[test]
