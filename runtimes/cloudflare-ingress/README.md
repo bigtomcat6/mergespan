@@ -81,6 +81,12 @@ its own `/webhook` as the fallback.
   best-effort Rust parse; a duplicated `label` or `name` now follows the JS
   last-value-wins rule instead of Rust serde's fallback. The trim check uses
   Rust's Unicode whitespace set, not JavaScript `trim`.
+- The webhook verification key import and the internal signing key derivation
+  are cached per isolate for the current `GITHUB_WEBHOOK_SECRET` value. A
+  rotated secret replaces the cache entry, concurrent cold calls share one
+  import/derive, and a transient WebCrypto rejection is evicted so the next
+  delivery retries. The internal key is derived only when a verified delivery
+  routes to the Durable Object; invalid and ignored deliveries never derive it.
 - The internal call is byte-for-byte the Rust contract: HMAC key
   `SHA-256("mergespan/internal/key/v1\0" || secret)`, canonical string
   `mergespan/internal/v1\n<milliseconds>\nPOST\n/internal/notify\n<hex sha256(body)>`,

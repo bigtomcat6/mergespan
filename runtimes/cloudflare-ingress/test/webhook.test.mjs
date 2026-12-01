@@ -96,6 +96,71 @@ async function signature256(secret, body) {
   return `sha256=${hex}`;
 }
 
+const INTERNAL_KEY_LABEL_BYTES = new TextEncoder().encode(
+  "mergespan/internal/key/v1\0",
+);
+
+function beginsWith(bytes, prefix) {
+  if (bytes.length < prefix.length) {
+    return false;
+  }
+  for (let index = 0; index < prefix.length; index += 1) {
+    if (bytes[index] !== prefix[index]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function internalDerivations(probe) {
+  return probe.digests.filter(({ bytes }) =>
+    beginsWith(bytes, INTERNAL_KEY_LABEL_BYTES),
+  ).length;
+}
+
+function signingImports(probe) {
+  return probe.importKeys.filter(({ usages }) => usages.includes("sign")).length;
+}
+
+async function withSubtleProbe(run) {
+  const subtle = crypto.subtle;
+  const realImportKey = subtle.importKey;
+  const realDigest = subtle.digest;
+  const probe = { importKeys: [], digests: [] };
+  subtle.importKey = function (
+    format,
+    keyData,
+    algorithm,
+    extractable,
+    usages,
+  ) {
+    probe.importKeys.push({
+      algorithm: algorithm?.name,
+      hash: algorithm?.hash,
+      extractable,
+      usages: [...usages],
+    });
+    return realImportKey.call(
+      subtle,
+      format,
+      keyData,
+      algorithm,
+      extractable,
+      usages,
+    );
+  };
+  subtle.digest = function (algorithm, data) {
+    probe.digests.push({ algorithm, bytes: new Uint8Array(data) });
+    return realDigest.call(subtle, algorithm, data);
+  };
+  try {
+    return await run(probe);
+  } finally {
+    subtle.importKey = realImportKey;
+    subtle.digest = realDigest;
+  }
+}
+
 class FakeRepository {
   constructor(failure) {
     this.failure = failure;
@@ -392,6 +457,205 @@ test("internal signing uses the Rust key domain and canonical bytes", async () =
     signature,
     await signInternalRequest(vectors.secret, vectors.timestamp_ms, `${body} `),
   );
+});
+
+test("webhook key import is reused, coalesced, and replaced on secret rotation", async () => {
+  const body = new TextEncoder().encode('{"ref":"refs/heads/main"}');
+  const first = "synthetic-verify-secret-one";
+  const second = "synthetic-verify-secret-two";
+  const firstSignature = await signature256(first, body);
+  const secondSignature = await signature256(second, body);
+
+  await withSubtleProbe(async (probe) => {
+    assert.equal(
+      await verifyWebhookSignature(first, body, firstSignature),
+      true,
+    );
+    assert.equal(probe.importKeys.length, 1);
+    assert.deepEqual(probe.importKeys[0], {
+      algorithm: "HMAC",
+      hash: "SHA-256",
+      extractable: false,
+      usages: ["verify"],
+    });
+
+    // A warm delivery with the same secret reuses the imported key.
+    assert.equal(
+      await verifyWebhookSignature(first, body, firstSignature),
+      true,
+    );
+    assert.equal(probe.importKeys.length, 1);
+
+    // Simultaneous cold deliveries share one in-flight import.
+    assert.deepEqual(
+      await Promise.all([
+        verifyWebhookSignature(second, body, secondSignature),
+        verifyWebhookSignature(second, body, secondSignature),
+        verifyWebhookSignature(second, body, secondSignature),
+      ]),
+      [true, true, true],
+    );
+    assert.equal(probe.importKeys.length, 2);
+
+    // Only the current secret is retained, so rotating back imports again.
+    assert.equal(
+      await verifyWebhookSignature(first, body, firstSignature),
+      true,
+    );
+    assert.equal(probe.importKeys.length, 3);
+  });
+});
+
+test("internal key derivation is reused, coalesced, and replaced on secret rotation", async () => {
+  const body = '{"data":{"kind":"push"},"delivery_id":"d"}';
+  const first = "synthetic-internal-secret-one";
+  const second = "synthetic-internal-secret-two";
+
+  await withSubtleProbe(async (probe) => {
+    await signInternalRequest(first, vectors.timestamp_ms, body);
+    assert.equal(internalDerivations(probe), 1);
+    assert.equal(signingImports(probe), 1);
+
+    // A warm delivery with the same secret reuses the derived key.
+    await signInternalRequest(first, vectors.timestamp_ms, body);
+    assert.equal(internalDerivations(probe), 1);
+    assert.equal(signingImports(probe), 1);
+
+    // Simultaneous cold deliveries share one in-flight derivation.
+    const concurrent = await Promise.all([
+      signInternalRequest(second, vectors.timestamp_ms, body),
+      signInternalRequest(second, vectors.timestamp_ms, body),
+      signInternalRequest(second, vectors.timestamp_ms, body),
+    ]);
+    assert.equal(new Set(concurrent).size, 1);
+    assert.match(concurrent[0], /^[0-9a-f]{64}$/);
+    assert.equal(internalDerivations(probe), 2);
+    assert.equal(signingImports(probe), 2);
+
+    // Only the current secret is retained, so rotating back derives again.
+    await signInternalRequest(first, vectors.timestamp_ms, body);
+    assert.equal(internalDerivations(probe), 3);
+    assert.equal(signingImports(probe), 3);
+  });
+});
+
+test("transient WebCrypto key failures are evicted rather than memoized", async () => {
+  const body = new TextEncoder().encode('{"ref":"refs/heads/main"}');
+  const verifySecret = "synthetic-verify-retry";
+  const verifySignature = await signature256(verifySecret, body);
+  const signSecret = "synthetic-internal-retry";
+  const signBody = '{"data":{"kind":"push"}}';
+
+  const subtle = crypto.subtle;
+  const realImportKey = subtle.importKey;
+  let verifyFailures = 0;
+  let signFailures = 0;
+  subtle.importKey = function (
+    format,
+    keyData,
+    algorithm,
+    extractable,
+    usages,
+  ) {
+    if (usages.includes("verify") && verifyFailures === 0) {
+      verifyFailures += 1;
+      return Promise.reject(new Error("transient verify import"));
+    }
+    if (usages.includes("sign") && signFailures === 0) {
+      signFailures += 1;
+      return Promise.reject(new Error("transient sign import"));
+    }
+    return realImportKey.call(
+      subtle,
+      format,
+      keyData,
+      algorithm,
+      extractable,
+      usages,
+    );
+  };
+  try {
+    assert.equal(
+      await verifyWebhookSignature(verifySecret, body, verifySignature),
+      false,
+    );
+    assert.equal(
+      await verifyWebhookSignature(verifySecret, body, verifySignature),
+      true,
+    );
+
+    await assert.rejects(() =>
+      signInternalRequest(signSecret, vectors.timestamp_ms, signBody),
+    );
+    assert.match(
+      await signInternalRequest(signSecret, vectors.timestamp_ms, signBody),
+      /^[0-9a-f]{64}$/,
+    );
+  } finally {
+    subtle.importKey = realImportKey;
+  }
+});
+
+test("invalid and unrouted deliveries never derive the internal key", async () => {
+  const secret = "synthetic-routing-secret";
+  const invalidBody = new TextEncoder().encode("{}");
+  const invalidSignature = await signature256(`${secret}-wrong`, invalidBody);
+  const ignoredBody = new TextEncoder().encode("{}");
+  const ignoredSignature = await signature256(secret, ignoredBody);
+  const pingBody = new TextEncoder().encode('{"zen":"ok"}');
+  const pingSignature = await signature256(secret, pingBody);
+
+  await withSubtleProbe(async (probe) => {
+    const invalid = await handleRequest(
+      new Request("https://ingress.test/webhook", {
+        method: "POST",
+        headers: {
+          "x-github-event": "push",
+          "x-github-delivery": "delivery-synthetic-invalid",
+          "x-hub-signature-256": invalidSignature,
+        },
+        body: invalidBody,
+      }),
+      { GITHUB_WEBHOOK_SECRET: secret, REPOSITORY: new FakeRepository() },
+      () => vectors.timestamp_ms,
+    );
+    assert.equal(invalid.status, 401);
+
+    const ignored = await handleRequest(
+      new Request("https://ingress.test/webhook", {
+        method: "POST",
+        headers: {
+          "x-github-event": "deployment",
+          "x-github-delivery": "delivery-synthetic-ignored",
+          "x-hub-signature-256": ignoredSignature,
+        },
+        body: ignoredBody,
+      }),
+      { GITHUB_WEBHOOK_SECRET: secret, REPOSITORY: new FakeRepository() },
+      () => vectors.timestamp_ms,
+    );
+    assert.equal(ignored.status, 202);
+
+    const ping = await handleRequest(
+      new Request("https://ingress.test/webhook", {
+        method: "POST",
+        headers: {
+          "x-github-event": "ping",
+          "x-github-delivery": "delivery-synthetic-ping",
+          "x-hub-signature-256": pingSignature,
+        },
+        body: pingBody,
+      }),
+      { GITHUB_WEBHOOK_SECRET: secret, REPOSITORY: new FakeRepository() },
+      () => vectors.timestamp_ms,
+    );
+    assert.equal(ping.status, 200);
+    assert.equal(await ping.text(), "pong");
+
+    assert.equal(internalDerivations(probe), 0);
+    await signInternalRequest(secret, vectors.timestamp_ms, '{"data":{}}');
+    assert.equal(internalDerivations(probe), 1);
+  });
 });
 
 test("body read errors become 400 without an unbounded buffer", async () => {

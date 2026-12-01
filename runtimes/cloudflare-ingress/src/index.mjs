@@ -33,6 +33,38 @@ const MAX_SAFE_U64 = Number.MAX_SAFE_INTEGER;
 
 const encoder = new TextEncoder();
 
+// A key import and the internal key derivation are asynchronous cold-start
+// costs paid once per isolate and configured secret, not once per delivery.
+// Keep one entry per purpose: rotating the secret replaces it, so no old
+// secret accumulates. Concurrent callers share the in-flight promise, and a
+// rejected import/derive is evicted so the next delivery retries it.
+function createSingleKeyCache() {
+  let current = null;
+  return {
+    get(secret, create) {
+      if (current !== null && current.secret === secret) {
+        return current.promise;
+      }
+      const entry = { secret, promise: null };
+      try {
+        entry.promise = Promise.resolve(create(secret));
+      } catch (error) {
+        entry.promise = Promise.reject(error);
+      }
+      current = entry;
+      entry.promise.catch(() => {
+        if (current === entry) {
+          current = null;
+        }
+      });
+      return entry.promise;
+    },
+  };
+}
+
+const webhookVerifyKeyCache = createSingleKeyCache();
+const internalSigningKeyCache = createSingleKeyCache();
+
 const TOP_PULL_REQUEST_KEYS = new Set([
   "action",
   "repository",
@@ -345,17 +377,21 @@ export async function verifyWebhookSignature(secret, body, signatureHeader) {
     return false;
   }
   try {
-    const key = await crypto.subtle.importKey(
-      "raw",
-      encoder.encode(secret),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["verify"],
-    );
+    const key = await webhookVerifyKeyCache.get(secret, importWebhookKey);
     return await crypto.subtle.verify("HMAC", key, hexToBytes(hex), body);
   } catch {
     return false;
   }
+}
+
+function importWebhookKey(secret) {
+  return crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
 }
 
 /**
@@ -603,7 +639,11 @@ export async function signInternalRequest(secret, timestampMs, body) {
   return hexLower(signature);
 }
 
-async function internalKey(secret) {
+function internalKey(secret) {
+  return internalSigningKeyCache.get(secret, deriveInternalKey);
+}
+
+async function deriveInternalKey(secret) {
   const secretBytes = encoder.encode(secret);
   const label = encoder.encode(INTERNAL_KEY_LABEL);
   const input = new Uint8Array(label.length + secretBytes.length);
