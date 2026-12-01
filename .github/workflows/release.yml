@@ -1,0 +1,274 @@
+# MergeSpan release workflow
+#
+# Tag pushes build and publish the release artifacts. Manual dispatch only runs
+# the same validation, checks, builds and asset verification; it never
+# publishes. The release workflow deliberately does not deploy the Worker or
+# any native host.
+#
+# The build job calls the same .github/actions/ci-build composite action as
+# ci.yml. A release therefore passes the same fmt/clippy/test/JS/wasm checks,
+# static ELF review, Worker size budget and smoke test before any artifact can
+# be published; the CI job itself, its name and its required-check status do
+# not change.
+#
+# Tag validation uses actions/checkout's authenticated full-history fetch (all
+# branches and tags); a no-tag dry run fetches only its HEAD. The final
+# publish-time refresh uses the job token only for one trusted fetch and writes
+# no credential. Published tags must never be moved or deleted; the
+# close-to-publish recheck is not an atomic tag lock.
+#
+# Runner selection follows the repository-wide rule: public repositories use a
+# GitHub-hosted runner; private repositories use the self-hosted Linux label.
+# The publish job is the only job with contents: write.
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to validate and build (optional; default: current main commit)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: validate tag and version
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      commit: ${{ steps.check.outputs.commit }}
+      tag_verified: ${{ steps.check.outputs.tag_verified }}
+    steps:
+      - name: Check out release history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Pin HEAD by SHA so checkout cannot recreate a moved or deleted tag at the event SHA.
+          ref: ${{ github.sha }}
+          # Tag validation needs all branches and tags; a no-tag dry run only
+          # needs the checked-out HEAD. fetch-depth 0 makes the action perform
+          # its own authenticated fetch and then remove the token because
+          # credentials must not persist. Do not replace this with an
+          # unauthenticated raw `git fetch` for a private repository.
+          fetch-depth: ${{ (github.event_name != 'push' && inputs.tag == '') && 1 || 0 }}
+          persist-credentials: false
+
+      - name: Test release helper scripts
+        shell: bash
+        run: |
+          bash .github/scripts/check-release-tag.test.sh
+          bash .github/scripts/fetch-origin.test.sh
+
+      - name: Validate release identity
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          tag=
+          if [ "$EVENT_NAME" = "push" ]; then
+            # The workflow is tag-only, but fail closed if the ref shape is
+            # ever changed. The name comes from the environment, not an inline
+            # expression, so a hostile tag cannot become shell source.
+            test "$REF_TYPE" = "tag" || {
+              echo "::error title=Release ref is not a tag::push releases require a tag ref."
+              exit 1
+            }
+            tag="$REF_NAME"
+          else
+            tag="$INPUT_TAG"
+            if [ -n "$tag" ]; then
+              git checkout --detach --quiet "refs/tags/$tag"
+            fi
+          fi
+
+          if [ -n "$tag" ]; then
+            tag_commit=$(git rev-parse --verify "refs/tags/${tag}^{commit}")
+            head_commit=$(git rev-parse --verify HEAD)
+            test "$head_commit" = "$tag_commit" || {
+              echo "::error title=Tag checkout mismatch::HEAD $head_commit is not the peeled tag commit $tag_commit."
+              exit 1
+            }
+          fi
+
+          TAG="$tag" \
+          REPO_DIR=. \
+          MAIN_REF=refs/remotes/origin/main \
+          EVENT_NAME="$EVENT_NAME" \
+            .github/scripts/check-release-tag.sh
+
+  build:
+    name: build, check and package
+    needs: validate
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out the validated commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      # The exact CI cache/toolchain/check/build sequence lives in one common
+      # composite action used by ci.yml too. Release-specific packing and
+      # publishing remain below and never change the CI gate.
+      - name: Run shared build and checks
+        uses: ./.github/actions/ci-build
+
+      - name: Package Worker and release checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
+          OUT_DIR: dist
+        run: |
+          set -euo pipefail
+          bash .github/scripts/package-worker.sh
+          (
+            cd dist
+            for file in \
+              mergespan-linux-amd64 \
+              mergespan-linux-arm64 \
+              "mergespan-worker-$VERSION.tar.gz"; do
+              sha256sum "$file" > "$file.sha256"
+            done
+          )
+          find dist -maxdepth 1 -type f -printf '%f\n' | sort
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: verify release assets
+    needs: [validate, build]
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+    timeout-minutes: 10
+    steps:
+      - name: Check out the validated commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download the release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Verify assets, checksums and Worker package
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
+          DIST_DIR: dist
+        run: bash .github/scripts/verify-release-assets.sh
+
+  publish:
+    name: publish tagged release
+    needs: [validate, build, verify]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.validate.outputs.tag_verified == 'true'
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Check out release history at the built commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          # A full-history action fetch is authenticated and includes every
+          # branch and tag; credentials are removed afterwards.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Verify assets before publishing
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
+          DIST_DIR: dist
+        run: bash .github/scripts/verify-release-assets.sh
+
+      - name: Revalidate the tag after the build delay
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          EXPECTED_COMMIT: ${{ needs.validate.outputs.commit }}
+          EVENT_NAME: push
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Authenticated refresh immediately before publishing. The checkout
+          # action already fetched full history, but a tag moved or deleted
+          # during the build must not publish artifacts for a different
+          # commit. The helper uses the job token only for this fetch and
+          # writes no credential to disk. This close-to-publish check is not
+          # an atomic tag lock; published tags must never be moved or deleted.
+          GITHUB_TOKEN="$GITHUB_TOKEN" bash .github/scripts/fetch-origin.sh
+          TAG="$TAG" \
+          EXPECTED_COMMIT="$EXPECTED_COMMIT" \
+          REPO_DIR=. \
+          MAIN_REF=refs/remotes/origin/main \
+          EVENT_NAME=push \
+            .github/scripts/check-release-tag.sh
+          head_commit=$(git rev-parse --verify HEAD)
+          test "$head_commit" = "$EXPECTED_COMMIT" || {
+            echo "::error title=Built commit mismatch::Checked-out HEAD $head_commit is not the built commit $EXPECTED_COMMIT."
+            exit 1
+          }
+
+      - name: Publish the verified tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          assets=()
+          while IFS= read -r path; do
+            assets+=("$path")
+          done < <(find dist -maxdepth 1 -type f -printf '%p\n' | LC_ALL=C sort)
+          test "${#assets[@]}" -eq 6 || {
+            echo "::error title=Unexpected release asset count::Expected six assets, found ${#assets[@]}."
+            exit 1
+          }
+          gh release create "$TAG" \
+            --verify-tag \
+            --generate-notes \
+            --title "$TAG" \
+            "${assets[@]}"

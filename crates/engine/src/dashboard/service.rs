@@ -922,11 +922,17 @@ where
             Ok(grant) => grant,
             Err(response) => return response,
         };
-        match self.backend.diagnostics(&grant, now_ms).await {
-            Ok(view) => json_no_store(200, view),
-            Err(BackendError::NotFound) => json_no_store(200, DiagnosticsView::default()),
-            Err(backend_error) => backend_error_response(backend_error),
-        }
+        let mut view = match self.backend.diagnostics(&grant, now_ms).await {
+            Ok(view) => view,
+            Err(BackendError::NotFound) => DiagnosticsView::default(),
+            Err(backend_error) => return backend_error_response(backend_error),
+        };
+        // Build identity is a property of the running service, not of the
+        // repository snapshot, so initialized and uninitialized repositories
+        // report the same version and commit.
+        view.version = crate::build_info::VERSION.to_owned();
+        view.commit = crate::build_info::GIT_COMMIT.to_owned();
+        json_no_store(200, view)
     }
 
     async fn stats(

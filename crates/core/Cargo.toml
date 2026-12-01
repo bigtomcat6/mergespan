@@ -1,6 +1,6 @@
 [package]
 name = "mergespan-core"
-version = "0.1.0"
+version.workspace = true
 description = "Pure MergeSpan queue state machine"
 edition.workspace = true
 license.workspace = true

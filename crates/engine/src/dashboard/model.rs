@@ -348,12 +348,20 @@ pub struct SnapshotView {
 }
 
 /// The diagnostics view returned by `GET .../diagnostics`.
+///
+/// `version` and `commit` are the running build's identity, filled by the
+/// service from compile-time metadata so an uninitialized repository reports
+/// them too.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsView {
     pub deliveries: Vec<DeliveryView>,
     pub outbox: Vec<OutboxView>,
     pub reconcile: ReconcileView,
     pub snapshot: SnapshotView,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub commit: String,
 }
 
 #[cfg(test)]
@@ -375,6 +383,17 @@ mod tests {
         assert_eq!(value["permission"], "write");
         assert_eq!(value["status"], "idle");
         assert!(value["active"].is_null());
+    }
+
+    #[test]
+    fn diagnostics_view_accepts_backend_payload_without_build_identity() {
+        let mut value = serde_json::to_value(DiagnosticsView::default()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("version");
+        object.remove("commit");
+        let parsed: DiagnosticsView = serde_json::from_value(value).unwrap();
+        assert!(parsed.version.is_empty());
+        assert!(parsed.commit.is_empty());
     }
 
     #[test]

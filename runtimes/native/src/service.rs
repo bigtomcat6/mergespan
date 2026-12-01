@@ -1086,6 +1086,11 @@ mod tests {
             let response = request("GET", "/api/v1/repos/acme/demo/diagnostics", "", "").await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let diagnostics = json(response).await;
+            assert_eq!(diagnostics["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(
+                diagnostics["commit"],
+                mergespan_engine::build_info::GIT_COMMIT
+            );
             let delivery = &diagnostics["deliveries"][0];
             assert_eq!(delivery["delivery_id"], "label-1");
             assert_eq!(delivery["event"], "pull_request");

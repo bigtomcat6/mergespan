@@ -94,3 +94,24 @@ migrates it.
   reachability.
 * `GET /health` and `POST /webhook` are the only public routes. Everything
   else is a 404, matching the Cloudflare Worker.
+
+## Release artifacts
+
+`v*` tag pushes publish six assets through `.github/workflows/release.yml`:
+`mergespan-linux-amd64`, `mergespan-linux-arm64`,
+`mergespan-worker-<version>.tar.gz`, and one `.sha256` file for each. The two
+native binaries are the static ELF64 builds used by the systemd/Docker
+instructions above. Download a binary and its `.sha256`, then verify it before
+installing:
+
+```sh
+sha256sum -c mergespan-linux-amd64.sha256
+```
+
+The Worker tarball is a deployment artifact, not a source tree: it contains
+the built `index.js`, `index_bg.wasm`, `package.json`, `worker/shim.mjs`, the `web/` dashboard
+assets, a README and a generated `wrangler.toml` without a build command.
+Extract it and run `wrangler deploy` there; do not run Cargo or `worker-build`
+inside it. See the root [release and rollback section](../README.md#9-releases-tagged-deployment-and-rollback)
+for tagging, production target selection, Worker Version tags and rollback
+limits.

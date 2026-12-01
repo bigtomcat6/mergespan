@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod build_info;
 pub mod coordinator;
 pub mod dashboard;
 pub mod durable;

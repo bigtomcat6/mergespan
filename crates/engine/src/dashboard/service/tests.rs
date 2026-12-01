@@ -817,6 +817,49 @@ fn diagnostics_has_zero_counters_for_empty_backend() {
 }
 
 #[test]
+fn diagnostics_reports_build_metadata_for_initialized_and_uninitialized_repositories() {
+    let repo = RepoRef::new(REPO.0, REPO.1);
+    let gateway = StubGateway::new()
+        .allow(7, "alice", repo.clone(), Permission::Read)
+        .with_grants(vec![repo_grant(repo, Permission::Read)]);
+    let entropy = CounterEntropy::new();
+
+    for missing in [false, true] {
+        let backend = if missing {
+            StubBackend::missing(Permission::Read)
+        } else {
+            StubBackend::idle(Permission::Read)
+        };
+        let dashboard = Dashboard::new(config(), backend, gateway.clone(), NoAssets).unwrap();
+        let response = block_on(dashboard.handle(
+            request(
+                "GET",
+                "/api/v1/repos/acme/demo/diagnostics",
+                Some(("alice", "csrf")),
+            ),
+            NOW,
+            &entropy,
+        ));
+        assert_eq!(response.status, 200, "missing={missing}");
+        let value = json(&response);
+        assert_eq!(
+            value["version"],
+            env!("CARGO_PKG_VERSION"),
+            "missing={missing}"
+        );
+        let commit = value["commit"]
+            .as_str()
+            .unwrap_or_else(|| panic!("commit must be a string when missing={missing}"));
+        assert_eq!(commit, crate::build_info::GIT_COMMIT, "missing={missing}");
+        assert!(
+            commit == "unknown"
+                || (commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())),
+            "commit must be a full lowercase Git SHA or unknown, got {commit:?}"
+        );
+    }
+}
+
+#[test]
 fn page_and_asset_fallbacks_work_without_task_b_assets() {
     let dashboard = dashboard(Permission::Read, false);
     let entropy = CounterEntropy::new();

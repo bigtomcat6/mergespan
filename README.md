@@ -175,7 +175,7 @@ does not enable paid features or change quotas/backstop.
 Toolchain:
 
 - `worker-build` **0.9.0**, pinned: `cargo install worker-build --version 0.9.0 --locked`.
-- `wrangler`: no version has been verified here. Use the installed CLI, record `wrangler --version` before deploying, and do not upgrade during a test. Pin it once T2 confirms a version.
+- `wrangler`: Wrangler 4.169.1 was checked locally and `wrangler deploy --help` documents `--tag` and `--message` as Worker Version metadata. The repository does not pin a global Wrangler version; record `wrangler --version` before deploying and do not upgrade during a release.
 - `wasm-bindgen` / `wasm-opt`: follow the versions required by worker-build 0.9.0; pending T2's build-chain result.
 - `GITHUB_APP_ID` is a non-secret identifier: set it as a plain `[vars]` entry in `runtimes/cloudflare/wrangler.toml`.
 
@@ -295,6 +295,9 @@ cargo check --locked \
   --target wasm32-unknown-unknown
 cargo install worker-build --version 0.9.0 --locked
 cd runtimes/cloudflare && worker-build --release
+bash .github/scripts/check-release-tag.test.sh
+bash .github/scripts/fetch-origin.test.sh
+actionlint .github/workflows/*.yml
 ```
 
 The native runtime deliberately has no wasm target; the wasm check selects the
@@ -306,7 +309,7 @@ Native static validation additionally runs in CI:
 binary with `PT_INTERP` or `DT_NEEDED`, and finally builds the distroless
 image from the prebuilt amd64 binary.
 
-CI runs one job named `ci` on `pull_request` to `main` (same-repository branches only), with `contents: read`; `runs-on` comes from `vars.CI_RUNS_ON` (default `ubuntu-24.04`). It runs the same steps, records the compressed Worker size in the job summary, and fails above the 1 MB budget — a target, not a measurement. Self-hosted hosts must preinstall the pinned toolchain (U5).
+CI runs one job named `ci` on `pull_request` to `main` (same-repository branches only), with `contents: read`; `runs-on` comes from `vars.CI_RUNS_ON` (default `ubuntu-24.04`). Its cache/toolchain/check/build rows live in `.github/actions/ci-build` and are shared with the release workflow, so the commands cannot drift; the `ci` job name, trigger, runner, permissions and required-check status are unchanged. It records the compressed Worker size in the job summary and fails above the 1 MB budget — a target, not a measurement. Self-hosted hosts must preinstall the pinned toolchain (U5).
 
 ## 8. Live sandbox test (not run)
 
@@ -316,3 +319,136 @@ After U1–U3, deployment, ruleset, and config:
 2. Expect a `mergespan` check run on the PR head, branch `mergespan/queue/<n>`, and the verification workflow on the candidate SHA.
 3. On green, expect a squash merge whose parent is the pre-merge `main` and whose tree equals candidate C, then deletion of the candidate branch.
 4. Then exercise the v0.1 scenarios: two queued PRs, failed check, push while queued, `urgent` interruption, close while verifying, main advance before merge, merge conflict, webhook replay, and redeploy mid-check.
+
+## 9. Releases, tagged deployment and rollback
+
+The release version has one source of truth: `[workspace.package] version` in
+the root `Cargo.toml`. Every crate and runtime inherits it with
+`version.workspace = true`, so the native binary, Worker and dashboard
+diagnostics report the same version. Diagnostics also report the full Git
+commit compiled into the build (`unknown` if the workspace was not the Git top-level or had no Git metadata);
+`GET /health` remains a liveness-only response and does not carry version
+data.
+
+### Release flow
+
+1. Change `[workspace.package] version` with a normal PR (a `0.x` minor bump
+   for any breaking Durable Object storage or configuration-format change).
+   Run `cargo check --workspace` without `--locked` to refresh `Cargo.lock`.
+   Review the lockfile diff to confirm only workspace package versions changed,
+   then commit the updated lockfile with the PR.
+2. Merge the PR to `main` with the repository's squash-merge policy.
+3. From a clean local `main` that contains the squash commit, manually tag
+   that commit and push it:
+
+   ```sh
+   git fetch origin --tags
+   git switch main
+   git pull --ff-only origin main
+   git tag -a vX.Y.Z -m "MergeSpan vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+
+   Lightweight tags are also peeled correctly, but the repository convention
+   is an annotated release tag. The tag must be `v` plus the exact workspace
+   version and its peeled commit must be on `origin/main`.
+4. The tag push runs `.github/workflows/release.yml`. It runs the same
+   `.github/actions/ci-build` source used by CI (same cache, toolchain, fmt,
+   clippy, test, JS, wasm, static-ELF and Worker-budget steps), builds both
+   static Linux binaries and the Worker, packages all artifacts, verifies the
+   six release assets and only then publishes them with generated notes. It
+   does not deploy anything.
+
+Published tags are immutable by policy: never move or delete a `vX.Y.Z` tag
+after it is published. The publish job refreshes refs with the job token and
+revalidates the tag immediately before `gh release create --verify-tag`, but
+GitHub offers no atomic tag-to-commit lock here and this workflow does not
+depend on a repository ruleset or change repository settings. The refresh uses
+the job token only for that one fetch, creates no new secret, and persists no
+credential. That is a best-effort close-to-publish check, not an atomic
+immutability guarantee. If a
+tag was moved or deleted, or a release must be retried after its assets were
+published, publish a new version/tag; do not reuse the old one. Re-running the
+workflow for an unchanged tag is only for a failed run before publication.
+
+A manual `workflow_dispatch` is a dry run: it validates the current `main`
+version and HEAD (or an optional existing tag input), runs all checks, builds
+and verifies the artifacts, and skips the publish job:
+
+```sh
+gh workflow run release.yml --ref main
+# Optional: dry-run an existing tag instead of the current main commit
+gh workflow run release.yml --ref main -f tag=vX.Y.Z
+```
+
+The workflow must be on the default `main` branch before its dispatch entry is
+generally available.
+
+Release assets are exactly six files:
+
+- `mergespan-linux-amd64` and `mergespan-linux-arm64` — static ELF64 binaries.
+- `mergespan-worker-<version>.tar.gz` — the built Worker package.
+- one `.sha256` file for each of the three artifacts.
+
+The Worker package contains `build/index.js`, `build/index_bg.wasm`,
+`build/package.json`, `build/worker/shim.mjs`, the complete `web/` dashboard asset directory, a
+`README.md`, and a generated `wrangler.toml` copied from
+`runtimes/cloudflare/wrangler.toml` with its `[build]` table removed and
+`[assets] directory` set to `web`. It is a deployment artifact, not a source
+tree: it has no `crates/`, `runtimes/`, `Cargo.toml`, `Cargo.lock` or CI
+files. Extract it and deploy it with the pinned Wrangler CLI; do not run
+`cargo` or `worker-build` inside it. The native binaries are the same artifacts
+used by systemd or the distroless Dockerfile in [deploy/README.md](deploy/README.md).
+
+### Deploy a production tag (Worker)
+
+`runtimes/cloudflare/wrangler.toml` currently declares `name = "mergespan"`.
+The repository history calls that deployment a sandbox, but nothing in this
+repository proves that a separate production Worker exists. Confirm the
+Cloudflare account, Worker name and environment before deploying; do not
+assume `mergespan` is a sandbox that is isolated from production.
+
+Deploy from a clean tagged checkout so the generated build identity is the tag
+commit:
+
+```sh
+git fetch origin --tags
+git switch --detach vX.Y.Z
+cd runtimes/cloudflare
+wrangler deploy --tag vX.Y.Z --message "MergeSpan vX.Y.Z"
+```
+
+`wrangler deploy` selects the target from the checked-in configuration
+(`name`, bindings, environment via `-e`) and the authenticated Cloudflare
+account. `--tag` and `--message` attach Worker Version metadata only; they do
+not select a Worker, change routing, bypass rules or make `wrangler deploy`
+idempotent. The `[build]` command still runs `worker-build --release` from the
+tagged source. Verify the pinned CLI supports these flags before relying on
+them: Wrangler 4.169.1 documents both for `wrangler deploy`.
+
+If the sandbox and production deployments are confirmed to be different
+targets, the sandbox can continue to follow `main`; release tags only affect
+the target selected by the command above.
+
+### Rollback
+
+Roll back code by redeploying the previous clean tag:
+
+```sh
+git switch --detach vA.B.C
+cd runtimes/cloudflare
+wrangler deploy --tag vA.B.C --message "rollback to MergeSpan vA.B.C"
+```
+
+`wrangler rollback [version-id]` restores a previous Worker version, but
+neither rollback path reverts Durable Object SQLite storage or a deployed
+storage migration. MergeSpan state, deduplication records and the outbox stay
+at the newer format. Check code/storage compatibility before rolling back a
+release that changed Durable Object storage or configuration formats; restore
+data separately if the older code cannot read the newer storage.
+
+For `0.x` releases, treat any breaking Durable Object storage or
+configuration-format change as a minor bump, and state the incompatibility
+explicitly in the release notes. `--generate-notes` derives notes from merged
+PR titles and will not explain a storage or configuration incompatibility by
+itself.
