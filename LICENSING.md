@@ -25,6 +25,7 @@ added to this table in the same change that adds the files.
 | --- | --- | --- |
 | `examples/mergespan.toml` | `0BSD` | Target-repository configuration example meant to be copied into another repository. |
 | `deploy/**` | `0BSD` | systemd unit, native config example, distroless Dockerfile and deployment README meant to be copied onto an operator's host. |
+| `skills/**` | `0BSD` | Agent skills meant to be copied or linked into repositories that use MergeSpan. |
 
 ## Contributions
 
