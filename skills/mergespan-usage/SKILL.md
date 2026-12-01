@@ -35,7 +35,7 @@ may use another slug: use the login of its `[bot]` account without `[bot]`.
 
 ## Who can use it
 
-- Every command and console action needs write access to the repository.
+- Every command needs write access to the repository.
 - A comment command from someone without write access gets a 😕 reaction and
   nothing else: no reply, no label change.
 - Comments from bots and from the App itself are ignored.
@@ -53,12 +53,10 @@ A pull request is queued only when all of these hold:
 Ways to put it in:
 
 - add the label: `gh pr edit <number> --add-label queue`;
-- comment `@mergespan queue`;
-- a maintainer uses "Add pull request" in the MergeSpan console.
+- comment `@mergespan queue`.
 
 A labelled pull request that is not eligible (draft, fork, wrong base) is not
-queued. The console lists it with the reason, and it joins the queue once the
-reason is fixed.
+queued. It joins the queue on its own once the reason is fixed.
 
 ## Comment commands
 
@@ -80,9 +78,8 @@ nothing else on that line. One command per comment, case-insensitive.
 - Editing a comment does not run it again. Post a new comment instead.
 - `dequeue` cannot cancel a squash merge that was already issued.
 
-Labels are the source of truth. Commands and console actions only change
-labels; removing the `queue` label by hand also takes the pull request out of
-the queue.
+Labels are the source of truth. Commands only change labels; removing the
+`queue` label by hand also takes the pull request out of the queue.
 
 ## While a pull request is queued
 
@@ -118,19 +115,13 @@ why:
 
 A pull request also leaves the queue when it is closed, converted to draft or
 retargeted, or when its `queue` label is removed (by hand or with `dequeue`).
-A draft or retargeted pull request that still has the label waits in the
-console's list and rejoins on its own once it is eligible again.
+A draft or retargeted pull request that still has the label rejoins on its own
+once it is eligible again.
 
-## Pause and freeze
+## Paused or frozen queue
 
-Maintainers can **pause** the queue (no new candidates, no merges) or **freeze**
-it (candidates are still verified, nothing is merged) from the console, with a
-reason. The `mergespan` check summary on queued pull requests shows the state
-and the reason. Agents never pause, freeze, resume or unfreeze unless the user
-asks.
-
-## Console
-
-The operator's MergeSpan console shows the queue, the activity log,
-statistics and setup checks. Its URL depends on the deployment, and it needs a
-GitHub login with access to the repository. Ask the user when you need it.
+The `mergespan` check summary on a queued pull request can say
+`Queue manually paused: <reason>` (no new candidates, no merges) or
+`Queue frozen: <reason>` (candidates are still verified, nothing is merged).
+The pull request keeps its place. Do not remove the label or push to get around
+it. Wait, and tell the user if it blocks your task.
