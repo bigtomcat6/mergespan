@@ -29,7 +29,7 @@ use crate::coordinator::{
 use crate::hint::HintEnvelope;
 use crate::platform;
 use crate::queue_api::{
-    CommandExecution, QueueError, QueueSession, SessionContext, SquashCheckpoint,
+    CommandExecution, CommentPermission, QueueError, QueueSession, SessionContext, SquashCheckpoint,
 };
 
 /// Hard ceiling on GitHub calls in one alarm slice. One coordinator work item
@@ -498,23 +498,35 @@ pub async fn execute<T: Transport, S: Signer>(
                     {
                         return WorkResult::Comment(Ok(crate::coordinator::CommentWork::Ignored));
                     }
-                    let permission = match session
+                    // A confirmed denial is repository-scoped and never reaches
+                    // the pull request. Repeats inside the ten-minute window
+                    // skip the collaborator lookup entirely.
+                    if coordinator.comment_denial_cached(pending.command.user_id, now) {
+                        return WorkResult::Comment(Ok(crate::coordinator::CommentWork::Denied {
+                            app,
+                            fresh: false,
+                        }));
+                    }
+                    match session
                         .comment_permission(auth, &pending.command.login, pending.command.user_id)
                         .await
                     {
-                        Ok(permission) => permission,
-                        Err(_) => {
+                        Ok(CommentPermission::Allowed) => {}
+                        Ok(CommentPermission::Denied) => {
+                            return WorkResult::Comment(Ok(
+                                crate::coordinator::CommentWork::Denied { app, fresh: true },
+                            ));
+                        }
+                        Ok(CommentPermission::Invalid) => {
+                            return WorkResult::Comment(Ok(
+                                crate::coordinator::CommentWork::Ignored,
+                            ));
+                        }
+                        Ok(CommentPermission::Unknown) | Err(_) => {
                             return WorkResult::Comment(Ok(
                                 crate::coordinator::CommentWork::PermissionUnavailable,
                             ));
                         }
-                    };
-                    if !permission {
-                        return WorkResult::Comment(Ok(crate::coordinator::CommentWork::Read {
-                            app,
-                            permission,
-                            pull: Box::new(PullRequestFetch::Gone),
-                        }));
                     }
                     let pull = match session
                         .observe_pull_request_detailed(
@@ -543,7 +555,6 @@ pub async fn execute<T: Transport, S: Signer>(
                     };
                     Ok(crate::coordinator::CommentWork::Read {
                         app,
-                        permission,
                         pull: Box::new(pull),
                     })
                 }
@@ -613,5 +624,545 @@ pub async fn execute<T: Transport, S: Signer>(
                 Err(_) => Err("queue observation unavailable".into()),
             }
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::{
+        AppIdentity, CommentCommand, CommentWork, Coordinator, WebhookHint, Work, WorkKey, WorkOp,
+        COMMENT_DENIAL_CACHE_MS, MAX_ATTEMPTS,
+    };
+    use crate::platform::set_test_now;
+    use mergespan_core::{Action, Config, EventDetail, EventKind, EventSource};
+    use mergespan_github::api::{GitHubApi, TransportRequest, TransportResponse};
+    use mergespan_github::auth::{Auth, Signer};
+    use mergespan_github::error::{SignerError, TransportError};
+    use mergespan_github::model::Repo;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Deny,
+        Allow,
+        Error,
+        NotFound,
+    }
+
+    #[derive(Clone, Default)]
+    struct RequestLog(Rc<RefCell<Vec<String>>>);
+
+    impl RequestLog {
+        fn push(&self, request: &TransportRequest) {
+            self.0.borrow_mut().push(request.url.clone());
+        }
+
+        fn len(&self) -> usize {
+            self.0.borrow().len()
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.0.borrow().clone()
+        }
+    }
+
+    struct CommentTransport {
+        mode: Mode,
+        log: RequestLog,
+    }
+
+    impl Transport for CommentTransport {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            self.log.push(&request);
+            if request.url.ends_with("/app") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({"id": 12345, "slug": "mergespan"}),
+                ));
+            }
+            if request.url.contains("/collaborators/") {
+                if matches!(self.mode, Mode::Error) {
+                    return Ok(json(
+                        500,
+                        serde_json::json!({"message": "permission lookup failed"}),
+                    ));
+                }
+                if matches!(self.mode, Mode::NotFound) {
+                    return Ok(json(404, serde_json::json!({"message": "Not Found"})));
+                }
+                let permission = match self.mode {
+                    Mode::Allow => "write",
+                    _ => "read",
+                };
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "permission": permission,
+                        "user": {"id": 9002}
+                    }),
+                ));
+            }
+            assert!(self.mode == Mode::Allow, "unexpected request");
+            if request.url.ends_with("/pulls/5") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "number": 5,
+                        "state": "open",
+                        "draft": false,
+                        "merged": false,
+                        "labels": [],
+                        "head": {
+                            "sha": "b".repeat(40),
+                            "ref": "topic",
+                            "repo": {"id": 1, "full_name": "acme/demo"}
+                        },
+                        "base": {
+                            "sha": "a".repeat(40),
+                            "ref": "main",
+                            "repo": {"id": 1, "full_name": "acme/demo"}
+                        }
+                    }),
+                ));
+            }
+            if request.url.ends_with("/branches/main") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "name": "main",
+                        "commit": {"sha": "a".repeat(40)}
+                    }),
+                ));
+            }
+            panic!("unexpected URL: {}", request.url);
+        }
+    }
+
+    fn json(status: u16, body: serde_json::Value) -> TransportResponse {
+        TransportResponse {
+            status,
+            body: serde_json::to_vec(&body).unwrap(),
+            headers: vec![],
+        }
+    }
+
+    struct TestSign;
+
+    impl Signer for TestSign {
+        async fn sign_rs256(&self, _: &[u8]) -> Result<Vec<u8>, SignerError> {
+            Ok(vec![0; 32])
+        }
+    }
+
+    fn run_ready<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("test transport yielded"),
+        }
+    }
+
+    fn config() -> Config {
+        Config::from_toml("required_checks=['ci']\nsame_repo_only=true").unwrap()
+    }
+
+    fn app() -> AppIdentity {
+        AppIdentity {
+            id: 12345,
+            slug: "mergespan".into(),
+            login: "mergespan[bot]".into(),
+        }
+    }
+
+    fn harness(
+        mode: Mode,
+        now: u64,
+    ) -> (
+        Coordinator,
+        RequestLog,
+        crate::queue_api::QueueSession<CommentTransport, TestSign>,
+    ) {
+        set_test_now(Some(now));
+        let log = RequestLog::default();
+        let session = crate::queue_api::QueueSession::new(
+            GitHubApi::new(
+                CommentTransport {
+                    mode,
+                    log: log.clone(),
+                },
+                TestSign,
+            ),
+            Repo::new("acme", "demo").unwrap(),
+            12345,
+            config(),
+        )
+        .unwrap();
+        let mut coordinator = Coordinator::new("acme/demo", config(), None);
+        coordinator.remember_app_identity(now, app());
+        (coordinator, log, session)
+    }
+
+    fn add_comment(coordinator: &mut Coordinator, comment_id: u64, now: u64) {
+        coordinator.on_webhook_hint(
+            now,
+            WebhookHint::Comment(CommentCommand {
+                comment_id,
+                number: 5,
+                login: "mallory".into(),
+                user_id: 9002,
+                mention: "mergespan".into(),
+                command: "help".into(),
+            }),
+        );
+    }
+
+    fn run_comment<T: Transport, S: Signer>(
+        session: &crate::queue_api::QueueSession<T, S>,
+        auth: &Auth,
+        coordinator: &mut Coordinator,
+        comment_id: u64,
+        now: u64,
+    ) -> (Work, WorkResult) {
+        let work = Work {
+            key: WorkKey::Comment(comment_id),
+            seq: comment_id,
+            op: WorkOp::Comment { comment_id },
+            recovery: false,
+            backstop_at_ms: now,
+        };
+        let result = run_ready(execute(
+            session,
+            auth,
+            coordinator,
+            &work,
+            false,
+            async |_, _| true,
+        ));
+        (work, result)
+    }
+
+    fn confused_reactions(coordinator: &Coordinator) -> Vec<u64> {
+        coordinator
+            .state()
+            .outbox
+            .values()
+            .filter_map(|entry| match &entry.command.action {
+                Action::React {
+                    comment_id,
+                    content,
+                } if content == "confused" => Some(*comment_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn reply_comments(coordinator: &Coordinator) -> Vec<(u64, String)> {
+        coordinator
+            .state()
+            .outbox
+            .values()
+            .filter_map(|entry| match &entry.command.action {
+                Action::Comment {
+                    reply_to: Some(comment_id),
+                    body,
+                } => Some((*comment_id, body.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn denied_comment_is_cached_and_repeats_skip_permission_and_pr_reads() {
+        let now = 1_000;
+        let (mut coordinator, log, session) = harness(Mode::Deny, now);
+        let auth = Auth::installation_token("test-only");
+
+        add_comment(&mut coordinator, 41, now);
+        let (work, result) = run_comment(&session, &auth, &mut coordinator, 41, now);
+        assert!(matches!(
+            result,
+            WorkResult::Comment(Ok(CommentWork::Denied { .. }))
+        ));
+        assert_eq!(log.len(), 1, "only the permission lookup is allowed");
+        assert!(log.urls()[0].contains("/collaborators/mallory/permission"));
+        coordinator.apply_work(now, work.key, result).unwrap();
+        assert!(coordinator.comment_denial_cached(9002, now));
+        assert!(reply_comments(&coordinator).is_empty());
+        assert_eq!(confused_reactions(&coordinator), vec![41]);
+
+        add_comment(&mut coordinator, 42, now + 1);
+        let (work, result) = run_comment(&session, &auth, &mut coordinator, 42, now + 1);
+        assert!(matches!(
+            result,
+            WorkResult::Comment(Ok(CommentWork::Denied { .. }))
+        ));
+        assert_eq!(
+            log.len(),
+            1,
+            "a cached denial must not call GitHub again: {:?}",
+            log.urls()
+        );
+        coordinator.apply_work(now + 1, work.key, result).unwrap();
+        let mut reactions = confused_reactions(&coordinator);
+        reactions.sort_unstable();
+        assert_eq!(reactions, vec![41, 42]);
+        assert!(reply_comments(&coordinator).is_empty());
+        assert!(coordinator.state().outbox.values().all(|entry| !matches!(
+            entry.command.action,
+            Action::AddLabel { .. } | Action::AddLabels { .. } | Action::RemoveLabel { .. }
+        )));
+        let events = coordinator.take_events();
+        let rejected: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == EventKind::CommandRequested)
+            .collect();
+        assert_eq!(rejected.len(), 2, "{events:?}");
+        for event in rejected {
+            assert_eq!(event.source, EventSource::Comment);
+            assert_eq!(event.actor.as_deref(), Some("mallory"));
+            assert!(matches!(
+                event.detail,
+                EventDetail::CommandRequested { ref result, ref reason, .. }
+                    if result == "rejected"
+                        && reason.as_deref().is_some_and(|reason| reason.contains("write permission"))
+            ));
+        }
+    }
+
+    #[test]
+    fn denied_comment_cache_expires_and_a_new_command_is_checked_again() {
+        let now = 4_000;
+        let (mut coordinator, log, session) = harness(Mode::Deny, now);
+        let auth = Auth::installation_token("test-only");
+        let permission_lookups = || {
+            log.urls()
+                .iter()
+                .filter(|url| url.contains("/collaborators/"))
+                .count()
+        };
+
+        add_comment(&mut coordinator, 45, now);
+        let (work, result) = run_comment(&session, &auth, &mut coordinator, 45, now);
+        assert!(matches!(
+            result,
+            WorkResult::Comment(Ok(CommentWork::Denied { fresh: true, .. }))
+        ));
+        assert_eq!(permission_lookups(), 1);
+        coordinator.apply_work(now, work.key, result).unwrap();
+        assert_eq!(
+            coordinator.state().comment_denials[0].expires_at_ms,
+            now + COMMENT_DENIAL_CACHE_MS
+        );
+
+        // Inside both the denial and App-identity windows, nothing is asked of
+        // GitHub and the hit does not extend the deadline.
+        let hit = now + 60_000;
+        set_test_now(Some(hit));
+        add_comment(&mut coordinator, 46, hit);
+        let (work, result) = run_comment(&session, &auth, &mut coordinator, 46, hit);
+        assert!(matches!(
+            result,
+            WorkResult::Comment(Ok(CommentWork::Denied { fresh: false, .. }))
+        ));
+        assert_eq!(log.urls().len(), 1, "{:?}", log.urls());
+        coordinator.apply_work(hit, work.key, result).unwrap();
+        assert_eq!(
+            coordinator.state().comment_denials[0].expires_at_ms,
+            now + COMMENT_DENIAL_CACHE_MS
+        );
+
+        // At the deadline the cached denial is gone: the command reaches the
+        // collaborator endpoint again and a new ten-minute window starts.
+        let expired = now + COMMENT_DENIAL_CACHE_MS;
+        set_test_now(Some(expired));
+        // The five-minute App-identity cache has also expired; refresh it so
+        // this test still observes only the collaborator lookup.
+        coordinator.remember_app_identity(expired, app());
+        add_comment(&mut coordinator, 47, expired);
+        let (work, result) = run_comment(&session, &auth, &mut coordinator, 47, expired);
+        assert!(matches!(
+            result,
+            WorkResult::Comment(Ok(CommentWork::Denied { fresh: true, .. }))
+        ));
+        assert_eq!(permission_lookups(), 2);
+        coordinator.apply_work(expired, work.key, result).unwrap();
+        assert_eq!(
+            coordinator.state().comment_denials[0].expires_at_ms,
+            expired + COMMENT_DENIAL_CACHE_MS
+        );
+
+        // The renewed window is a hit again.
+        set_test_now(Some(expired + 1));
+        add_comment(&mut coordinator, 48, expired + 1);
+        let (work, result) = run_comment(&session, &auth, &mut coordinator, 48, expired + 1);
+        assert!(matches!(
+            result,
+            WorkResult::Comment(Ok(CommentWork::Denied { fresh: false, .. }))
+        ));
+        assert_eq!(permission_lookups(), 2);
+        coordinator
+            .apply_work(expired + 1, work.key, result)
+            .unwrap();
+        assert_eq!(
+            coordinator.state().comment_denials[0].expires_at_ms,
+            expired + COMMENT_DENIAL_CACHE_MS
+        );
+
+        assert!(reply_comments(&coordinator).is_empty());
+        let mut reactions = confused_reactions(&coordinator);
+        reactions.sort_unstable();
+        assert_eq!(reactions, vec![45, 46, 47, 48]);
+        assert!(coordinator.state().outbox.values().all(|entry| !matches!(
+            entry.command.action,
+            Action::AddLabel { .. } | Action::AddLabels { .. } | Action::RemoveLabel { .. }
+        )));
+        assert!(!log.urls().iter().any(|url| url.contains("/pulls/")));
+        assert!(!log.urls().iter().any(|url| url.contains("/branches/")));
+    }
+
+    #[test]
+    fn authorized_writer_is_checked_again_and_has_no_positive_cache() {
+        let now = 5_000;
+        let (mut coordinator, log, session) = harness(Mode::Allow, now);
+        let auth = Auth::installation_token("test-only");
+
+        add_comment(&mut coordinator, 49, now);
+        let (work, result) = run_comment(&session, &auth, &mut coordinator, 49, now);
+        assert!(matches!(
+            result,
+            WorkResult::Comment(Ok(CommentWork::Read { .. }))
+        ));
+        coordinator.apply_work(now, work.key, result).unwrap();
+
+        set_test_now(Some(now + 1));
+        add_comment(&mut coordinator, 50, now + 1);
+        let (work, result) = run_comment(&session, &auth, &mut coordinator, 50, now + 1);
+        assert!(matches!(
+            result,
+            WorkResult::Comment(Ok(CommentWork::Read { .. }))
+        ));
+        let permission_lookups = log
+            .urls()
+            .iter()
+            .filter(|url| url.contains("/collaborators/"))
+            .count();
+        assert_eq!(
+            permission_lookups, 2,
+            "authorized results must not become a positive cache"
+        );
+        coordinator.apply_work(now + 1, work.key, result).unwrap();
+        assert!(coordinator.state().comment_denials.is_empty());
+        assert!(confused_reactions(&coordinator).is_empty());
+        assert_eq!(reply_comments(&coordinator).len(), 2);
+    }
+
+    #[test]
+    fn authorized_comment_reads_the_pr_and_is_never_cached_as_denied() {
+        let now = 2_000;
+        let (mut coordinator, log, session) = harness(Mode::Allow, now);
+        let auth = Auth::installation_token("test-only");
+
+        add_comment(&mut coordinator, 43, now);
+        let (work, result) = run_comment(&session, &auth, &mut coordinator, 43, now);
+        assert!(matches!(
+            result,
+            WorkResult::Comment(Ok(CommentWork::Read { .. }))
+        ));
+        let urls = log.urls();
+        assert_eq!(urls.len(), 3, "{urls:?}");
+        assert!(urls[0].contains("/collaborators/mallory/permission"));
+        assert!(urls[1].ends_with("/pulls/5"));
+        assert!(urls[2].ends_with("/branches/main"));
+        assert!(!coordinator.comment_denial_cached(9002, now));
+        coordinator.apply_work(now, work.key, result).unwrap();
+        assert!(!coordinator.comment_denial_cached(9002, now));
+        assert!(confused_reactions(&coordinator).is_empty());
+        assert_eq!(reply_comments(&coordinator).len(), 1);
+    }
+
+    #[test]
+    fn unknown_permission_response_does_not_become_a_denial_or_reaction() {
+        let now = 6_000;
+        let (mut coordinator, log, session) = harness(Mode::NotFound, now);
+        let auth = Auth::installation_token("test-only");
+        add_comment(&mut coordinator, 51, now);
+
+        let work = coordinator
+            .on_alarm(now)
+            .expect("the permission check must be issued");
+        assert!(matches!(work.op, WorkOp::Comment { comment_id: 51 }));
+        let result = run_ready(execute(
+            &session,
+            &auth,
+            &mut coordinator,
+            &work,
+            false,
+            async |_, _| true,
+        ));
+        assert!(matches!(
+            result,
+            WorkResult::Comment(Ok(CommentWork::PermissionUnavailable))
+        ));
+        assert_eq!(log.len(), 1, "only the permission lookup is attempted");
+        assert!(log.urls()[0].contains("/collaborators/mallory/permission"));
+        coordinator.apply_work(now, work.key, result).unwrap();
+
+        assert!(coordinator.state().comment_denials.is_empty());
+        assert!(!coordinator.comment_denial_cached(9002, now));
+        assert!(confused_reactions(&coordinator).is_empty());
+        assert!(reply_comments(&coordinator).is_empty());
+        assert_eq!(coordinator.state().pending_comments[&51].attempts, 1);
+        assert!(!log.urls().iter().any(|url| url.contains("/pulls/")));
+    }
+
+    #[test]
+    fn permission_error_retries_and_is_never_cached() {
+        let now = 3_000;
+        let (mut coordinator, log, session) = harness(Mode::Error, now);
+        let auth = Auth::installation_token("test-only");
+        add_comment(&mut coordinator, 44, now);
+
+        let mut at = now;
+        for attempt in 0..MAX_ATTEMPTS {
+            let work = coordinator
+                .on_alarm(at)
+                .expect("the permission retry must stay wakeable");
+            assert!(matches!(work.op, WorkOp::Comment { comment_id: 44 }));
+            let result = run_ready(execute(
+                &session,
+                &auth,
+                &mut coordinator,
+                &work,
+                false,
+                async |_, _| true,
+            ));
+            assert!(matches!(
+                result,
+                WorkResult::Comment(Ok(CommentWork::PermissionUnavailable))
+            ));
+            coordinator.apply_work(at, work.key, result).unwrap();
+            assert!(!coordinator.comment_denial_cached(9002, at));
+            assert!(coordinator.state().comment_denials.is_empty());
+            if attempt + 1 < MAX_ATTEMPTS {
+                at = coordinator.state().pending_comments[&44].next_attempt_at_ms;
+            }
+        }
+        assert!(coordinator.state().pending_comments.is_empty());
+        assert!(confused_reactions(&coordinator).is_empty());
+        let replies = reply_comments(&coordinator);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0].0, 44);
+        assert!(replies[0].1.contains("could not verify"), "{replies:?}");
+        assert!(!log.urls().iter().any(|url| url.contains("/pulls/")));
+        assert!(!log.urls().iter().any(|url| url.contains("/branches/")));
     }
 }

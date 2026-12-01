@@ -104,7 +104,7 @@
 //! install and the platform rebuilds its session before the next alarm work.
 
 use mergespan_core::EventSource;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use mergespan_core::{
@@ -153,6 +153,13 @@ pub const PANEL_ECHO_TTL_MS: u64 = 15 * 60 * 1000;
 pub const APP_IDENTITY_CACHE_MS: u64 = 5 * 60 * 1000;
 /// Maximum accepted comment commands awaiting execution.
 pub const MAX_PENDING_COMMENTS: usize = 64;
+
+/// Lifetime of one confirmed comment-permission denial. A hit never extends
+/// this deadline, so a denied author retries the live GitHub check after it
+/// elapses.
+pub const COMMENT_DENIAL_CACHE_MS: u64 = 10 * 60 * 1000;
+/// Maximum confirmed denials retained per repository, oldest evicted first.
+pub const COMMENT_DENIAL_CACHE_LIMIT: usize = 1000;
 
 const BACKOFF_BASE_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 60_000;
@@ -266,6 +273,10 @@ pub struct CoordinatorState {
     /// self echoes. Five-minute success cache; absent until first resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_identity: Option<CachedAppIdentity>,
+    /// Confirmed comment-author denials, oldest first. Denials are
+    /// repository-scoped by construction and never refreshed by a hit.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub comment_denials: VecDeque<CommentDenial>,
 }
 
 /// Verified GitHub App identity returned by `GET /app`.
@@ -280,6 +291,15 @@ pub struct AppIdentity {
 pub struct CachedAppIdentity {
     pub identity: AppIdentity,
     pub verified_at_ms: u64,
+}
+
+/// One confirmed comment-author permission denial. The numeric user ID is the
+/// key; entries belong to this repository's coordinator state, so independent
+/// repositories never share a permission decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentDenial {
+    pub user_id: u64,
+    pub expires_at_ms: u64,
 }
 
 /// One parsed comment command awaiting the DO's permission/state reads.
@@ -687,15 +707,21 @@ pub enum WorkOp {
 /// Outcome of the read phase of one comment command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommentWork {
-    /// Mention did not match this App or the author is this App itself.
+    /// The mention did not match this App, the author is this App itself, or
+    /// the signed identity cannot be queried. Nothing was cached.
     Ignored,
-    /// App identity and mention matched, but the permission read failed.
+    /// App identity and mention matched, but the permission read failed or
+    /// did not prove write access. This result is never cached and keeps the
+    /// existing retry plus one final reply.
     PermissionUnavailable,
-    /// Fresh reads completed. `permission` is the exact REST collaborator
-    /// allowlist result, never `author_association`.
+    /// GitHub definitively reported no write permission. No pull request read
+    /// occurred; the only response is a `confused` reaction on the original
+    /// comment. `fresh` is true only for a new GitHub denial; a cache hit must
+    /// never extend the denial's deadline.
+    Denied { app: AppIdentity, fresh: bool },
+    /// The permission read allowed the command and fresh reads completed.
     Read {
         app: AppIdentity,
-        permission: bool,
         pull: Box<PullRequestFetch>,
     },
 }
@@ -860,6 +886,7 @@ impl Coordinator {
                 reconcile_requested_at_ms: None,
                 pending_comments: BTreeMap::new(),
                 app_identity: None,
+                comment_denials: VecDeque::new(),
             },
             pending_events: Vec::new(),
         }
@@ -915,6 +942,9 @@ impl Coordinator {
             .max(state.core.pruned_observations_through.unwrap_or_default());
         state.next_read_id = state.next_read_id.max(SYNTHETIC_COMMAND_ID_BASE);
         state.next_panel_id = state.next_panel_id.max(PANEL_COMMAND_ID_BASE);
+        while state.comment_denials.len() > COMMENT_DENIAL_CACHE_LIMIT {
+            state.comment_denials.pop_front();
+        }
 
         // Older checkpoints only recorded a reply owner in the echo record.
         // Restore it only when the exact outbox command is known.
@@ -1002,6 +1032,48 @@ impl Coordinator {
         self.state.app_identity = Some(CachedAppIdentity {
             identity,
             verified_at_ms: now_ms,
+        });
+    }
+
+    /// True when this numeric user has a confirmed, unexpired denial for this
+    /// repository. A hit is read-only: it neither extends the deadline nor
+    /// changes the FIFO position.
+    pub fn comment_denial_cached(&self, user_id: u64, now_ms: u64) -> bool {
+        user_id != 0
+            && self
+                .state
+                .comment_denials
+                .iter()
+                .any(|denial| denial.user_id == user_id && now_ms < denial.expires_at_ms)
+    }
+
+    /// Record one definite GitHub permission denial for ten minutes.
+    ///
+    /// Repeated denials for the same user are not refreshed. Expired entries
+    /// are removed here, and the oldest live entry is evicted once the bound
+    /// is reached, so the cache is a bounded FIFO around
+    /// [`COMMENT_DENIAL_CACHE_LIMIT`].
+    pub fn remember_comment_denial(&mut self, now_ms: u64, user_id: u64) {
+        if user_id == 0 {
+            return;
+        }
+        if self
+            .state
+            .comment_denials
+            .iter()
+            .any(|denial| denial.user_id == user_id && denial.expires_at_ms > now_ms)
+        {
+            return;
+        }
+        self.state
+            .comment_denials
+            .retain(|denial| denial.expires_at_ms > now_ms && denial.user_id != user_id);
+        while self.state.comment_denials.len() >= COMMENT_DENIAL_CACHE_LIMIT {
+            self.state.comment_denials.pop_front();
+        }
+        self.state.comment_denials.push_back(CommentDenial {
+            user_id,
+            expires_at_ms: now_ms.saturating_add(COMMENT_DENIAL_CACHE_MS),
         });
     }
 
@@ -2195,9 +2267,10 @@ impl Coordinator {
     pub fn on_alarm(&mut self, now_ms: u64) -> Option<Work> {
         if self.state.blocked.is_some() {
             // A fail-closed block normally stops the queue. The only
-            // exceptions are the operator's exact App gate revocation and a
-            // comment-scoped feedback reply. The latter is append-only: it
-            // cannot mutate queue or label state while the queue is blocked.
+            // exceptions are the operator's exact App gate revocation, a
+            // comment-scoped feedback reply, and an already-queued `confused`
+            // rejection. The latter two are append-only: they cannot mutate
+            // queue or label state while the queue is blocked.
             if let Some(revocation) = self
                 .state
                 .blocked
@@ -2263,12 +2336,14 @@ impl Coordinator {
 
     /// Earliest instant at which [`Self::on_alarm`] should run again.
     ///
-    /// `None` while a hard block has neither an operator gate revocation nor
-    /// one append-only comment feedback reply to finish.
+    /// `None` while a hard block has neither an operator gate revocation, one
+    /// append-only comment feedback reply, nor a queued `confused` rejection
+    /// to finish.
     pub fn next_alarm_at_ms(&self, now_ms: u64) -> Option<u64> {
         if let Some(blocked) = &self.state.blocked {
-            // A pending operator-resume gate revocation and comment-scoped
-            // feedback may still wake a blocked queue. Nothing else may.
+            // A pending operator-resume gate revocation, comment-scoped
+            // feedback and an already-queued `confused` rejection may still
+            // wake a blocked queue. Nothing else may.
             if let Some(revocation) = &blocked.gate_revocation {
                 return Some(revocation.next_attempt_at_ms.max(now_ms));
             }
@@ -3346,7 +3421,7 @@ impl Coordinator {
         let WorkResult::Comment(outcome) = result else {
             return Err(ApplyError::ResultMismatch);
         };
-        let work = match outcome {
+        let (app, pull, fresh_denial) = match outcome {
             failure @ (Err(_) | Ok(CommentWork::PermissionUnavailable)) => {
                 let (message, feedback) = match failure {
                     Err(message) => (message, None),
@@ -3369,13 +3444,9 @@ impl Coordinator {
                 self.state.pending_comments.remove(&comment_id);
                 return Ok(());
             }
-            Ok(CommentWork::Read {
-                app,
-                permission,
-                pull,
-            }) => (app, permission, pull),
+            Ok(CommentWork::Denied { app, fresh }) => (app, None, fresh),
+            Ok(CommentWork::Read { app, pull }) => (app, Some(pull), false),
         };
-        let (app, permission, pull) = work;
         self.remember_app_identity(now_ms, app.clone());
         if pending.command.login.eq_ignore_ascii_case(&app.login)
             || !pending.command.mention.eq_ignore_ascii_case(&app.slug)
@@ -3383,6 +3454,20 @@ impl Coordinator {
             self.state.pending_comments.remove(&comment_id);
             return Ok(());
         }
+        // A definite denial must not read the pull request or touch labels.
+        // Answer only with the `confused` reaction on the original comment.
+        let Some(pull) = pull else {
+            let generation = self
+                .state
+                .core
+                .pull_requests
+                .get(&pending.command.number)
+                .map(|record| record.generation)
+                .unwrap_or_default();
+            self.comment_denied(now_ms, &pending, generation, fresh_denial);
+            self.state.pending_comments.remove(&comment_id);
+            return Ok(());
+        };
 
         let mut observation = None;
         let mut gone = false;
@@ -3417,17 +3502,6 @@ impl Coordinator {
             .map(|record| record.generation)
             .unwrap_or_default();
         let pr = pending.command.number;
-
-        if !permission {
-            self.comment_rejected(
-                now_ms,
-                &pending,
-                generation,
-                "You need write permission on this repository to use queue commands.",
-            );
-            self.state.pending_comments.remove(&comment_id);
-            return Ok(());
-        }
         if gone {
             self.comment_rejected(now_ms, &pending, generation, "Pull request not found.");
             self.state.pending_comments.remove(&comment_id);
@@ -3776,6 +3850,34 @@ impl Coordinator {
         let reason = sanitize_comment_reason(reason);
         self.comment_requested_event(pending, generation, "rejected", Some(reason.clone()));
         self.comment_reply_command(pending, generation, &reason);
+    }
+
+    /// A definite permission denial records the same rejected audit event but
+    /// never writes text, labels, refs or merge state. The only side effect is
+    /// the original comment's reaction; a reaction failure is not replaced
+    /// with a textual reply.
+    fn comment_denied(
+        &mut self,
+        now_ms: u64,
+        pending: &PendingComment,
+        generation: Generation,
+        fresh: bool,
+    ) {
+        if fresh {
+            self.remember_comment_denial(now_ms, pending.command.user_id);
+        }
+        let reason = sanitize_comment_reason(
+            "You need write permission on this repository to use queue commands.",
+        );
+        self.comment_requested_event(pending, generation, "rejected", Some(reason));
+        self.panel_command(
+            pending.command.number,
+            generation,
+            Action::React {
+                comment_id: pending.command.comment_id,
+                content: "confused".to_owned(),
+            },
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4697,13 +4799,17 @@ enum ActionClass {
 }
 
 fn is_blocked_feedback(action: &Action) -> bool {
-    matches!(
-        action,
+    match action {
+        // A rejection reaction is append-only and cannot mutate queue or
+        // label state, so an already-queued `confused` may finish draining
+        // while the queue is hard-blocked. `+1` keeps its existing scheduling
+        // acknowledgement semantics and is not drained here.
+        Action::React { content, .. } if content == "confused" => true,
         Action::Comment {
-            reply_to: Some(_),
-            ..
-        }
-    )
+            reply_to: Some(_), ..
+        } => true,
+        _ => false,
+    }
 }
 
 fn action_class(action: &Action) -> ActionClass {

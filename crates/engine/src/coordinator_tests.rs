@@ -1457,7 +1457,6 @@ fn apply_comment(
                     slug: "mergespan".into(),
                     login: "mergespan[bot]".into(),
                 },
-                permission: true,
                 pull: Box::new(PullRequestFetch::Found(observation)),
             })),
         )
@@ -2551,7 +2550,6 @@ fn comment_queue_command_adds_label_reacts_and_audits_the_commenter() {
                     slug: "mergespan".into(),
                     login: "mergespan[bot]".into(),
                 },
-                permission: true,
                 pull: Box::new(PullRequestFetch::Found(observation)),
             })),
         )
@@ -2589,7 +2587,7 @@ fn comment_queue_command_adds_label_reacts_and_audits_the_commenter() {
 }
 
 #[test]
-fn comment_permission_denial_replies_once_without_a_reaction() {
+fn comment_permission_denial_reacts_confused_without_a_reply_or_labels() {
     let mut coordinator = coordinator();
     coordinator.state.pending_comments.insert(
         78,
@@ -2614,40 +2612,343 @@ fn comment_permission_denial_replies_once_without_a_reaction() {
         .apply_work(
             4,
             WorkKey::Comment(78),
-            WorkResult::Comment(Ok(CommentWork::Read {
+            WorkResult::Comment(Ok(CommentWork::Denied {
                 app: AppIdentity {
                     id: 12345,
                     slug: "mergespan".into(),
                     login: "mergespan[bot]".into(),
                 },
-                permission: false,
-                pull: Box::new(PullRequestFetch::Gone),
+                fresh: true,
             })),
         )
         .unwrap();
     assert!(coordinator.state.pending_comments.is_empty());
+    assert!(coordinator.comment_denial_cached(9002, 4));
+    assert!(reply_comments(&coordinator).is_empty());
+    assert!(label_actions(&coordinator).is_empty());
+    let reactions: Vec<_> = coordinator
+        .state
+        .outbox
+        .values()
+        .filter_map(|entry| match &entry.command.action {
+            Action::React {
+                comment_id,
+                content,
+            } => Some((*comment_id, content.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reactions, vec![(78, "confused".to_owned())]);
+    let events = coordinator.take_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let rejected = &events[0];
+    assert_eq!(rejected.kind, EventKind::CommandRequested);
+    assert_eq!(rejected.source, EventSource::Comment);
+    assert_eq!(rejected.actor.as_deref(), Some("mallory"));
+    assert_eq!(rejected.request_id.as_deref(), Some("comment:78"));
+    assert!(matches!(
+        rejected.detail,
+        EventDetail::CommandRequested { ref command, ref result, ref reason }
+            if command == "help"
+                && result == "rejected"
+                && reason.as_deref().is_some_and(|reason| reason.contains("write permission"))
+    ));
+}
+
+#[test]
+fn comment_permission_denial_cache_lasts_ten_minutes_without_refreshing_on_hits() {
+    let mut coordinator = coordinator();
+    coordinator.remember_comment_denial(1_000, 9002);
+    assert!(!coordinator.comment_denial_cached(9003, 1_000));
+    assert!(coordinator.comment_denial_cached(9002, 1_000));
+    assert!(coordinator.comment_denial_cached(9002, 1_000 + COMMENT_DENIAL_CACHE_MS - 1));
+    // Hitting the cache neither extends the entry nor inserts a duplicate.
+    assert_eq!(coordinator.state.comment_denials.len(), 1);
+    coordinator.remember_comment_denial(1_000 + COMMENT_DENIAL_CACHE_MS - 1, 9002);
+    assert_eq!(coordinator.state.comment_denials.len(), 1);
+    assert!(!coordinator.comment_denial_cached(9002, 1_000 + COMMENT_DENIAL_CACHE_MS));
+
+    let restored = Coordinator::decode(&coordinator.encode().unwrap()).unwrap();
+    assert!(restored.comment_denial_cached(9002, 1_000 + COMMENT_DENIAL_CACHE_MS - 1));
+    assert!(!restored.comment_denial_cached(9002, 1_000 + COMMENT_DENIAL_CACHE_MS));
+}
+
+#[test]
+fn comment_permission_denial_cache_starts_a_new_window_after_expiry() {
+    let mut coordinator = coordinator();
+    coordinator.remember_comment_denial(1_000, 9002);
+    assert_eq!(
+        coordinator.state.comment_denials[0].expires_at_ms,
+        1_000 + COMMENT_DENIAL_CACHE_MS
+    );
+
+    // A repeat before the deadline is a cache hit, not a refresh.
+    coordinator.remember_comment_denial(1_000 + COMMENT_DENIAL_CACHE_MS - 1, 9002);
+    assert_eq!(
+        coordinator.state.comment_denials[0].expires_at_ms,
+        1_000 + COMMENT_DENIAL_CACHE_MS
+    );
+    assert!(!coordinator.comment_denial_cached(9002, 1_000 + COMMENT_DENIAL_CACHE_MS));
+
+    // A fresh denial at the expired boundary begins a new ten-minute window.
+    coordinator.remember_comment_denial(1_000 + COMMENT_DENIAL_CACHE_MS, 9002);
+    assert_eq!(coordinator.state.comment_denials.len(), 1);
+    assert_eq!(
+        coordinator.state.comment_denials[0].expires_at_ms,
+        1_000 + 2 * COMMENT_DENIAL_CACHE_MS
+    );
+    assert!(coordinator.comment_denial_cached(9002, 1_000 + 2 * COMMENT_DENIAL_CACHE_MS - 1));
+    assert!(!coordinator.comment_denial_cached(9002, 1_000 + 2 * COMMENT_DENIAL_CACHE_MS));
+
+    // The same happens again on the next expiry, never on a hit alone.
+    coordinator.remember_comment_denial(1_000 + 2 * COMMENT_DENIAL_CACHE_MS, 9002);
+    assert_eq!(
+        coordinator.state.comment_denials[0].expires_at_ms,
+        1_000 + 3 * COMMENT_DENIAL_CACHE_MS
+    );
+}
+
+#[test]
+fn comment_permission_denial_cache_hit_does_not_refresh_after_expiry() {
+    let mut coordinator = coordinator();
+    coordinator.remember_comment_denial(1_000, 9002);
+    coordinator.state.pending_comments.insert(
+        82,
+        PendingComment {
+            command: CommentCommand {
+                comment_id: 82,
+                number: 5,
+                login: "mallory".into(),
+                user_id: 9002,
+                mention: "mergespan".into(),
+                command: "help".into(),
+            },
+            received_at_ms: 1,
+            attempts: 0,
+            next_attempt_at_ms: 1,
+            in_flight: false,
+            last_error: None,
+            superseded_labels: Default::default(),
+        },
+    );
+
+    // A cache-hit result can be applied after its deadline. It still answers
+    // this command, but must not mint a new denial window from the stale hit.
+    coordinator
+        .apply_work(
+            1_000 + COMMENT_DENIAL_CACHE_MS,
+            WorkKey::Comment(82),
+            WorkResult::Comment(Ok(CommentWork::Denied {
+                app: AppIdentity {
+                    id: 12345,
+                    slug: "mergespan".into(),
+                    login: "mergespan[bot]".into(),
+                },
+                fresh: false,
+            })),
+        )
+        .unwrap();
+    assert!(!coordinator.comment_denial_cached(9002, 1_000 + COMMENT_DENIAL_CACHE_MS));
+    assert_eq!(coordinator.state.comment_denials.len(), 1);
+    assert_eq!(
+        coordinator.state.comment_denials[0].expires_at_ms,
+        1_000 + COMMENT_DENIAL_CACHE_MS
+    );
+    assert!(reply_comments(&coordinator).is_empty());
+    assert!(label_actions(&coordinator).is_empty());
+    let reactions: Vec<_> = coordinator
+        .state
+        .outbox
+        .values()
+        .filter_map(|entry| match &entry.command.action {
+            Action::React {
+                comment_id,
+                content,
+            } => Some((*comment_id, content.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reactions, vec![(82, "confused".to_owned())]);
+}
+
+#[test]
+fn comment_permission_denial_cache_is_bounded_fifo() {
+    let mut coordinator = coordinator();
+    for user_id in 1..=COMMENT_DENIAL_CACHE_LIMIT as u64 {
+        coordinator.remember_comment_denial(0, user_id);
+    }
+    assert_eq!(
+        coordinator.state.comment_denials.len(),
+        COMMENT_DENIAL_CACHE_LIMIT
+    );
+    let front = coordinator.state.comment_denials.front().unwrap().clone();
+    assert!(coordinator.comment_denial_cached(1, 1));
+    assert_eq!(
+        coordinator.state.comment_denials.front().unwrap(),
+        &front,
+        "a cache hit must not refresh the entry or change FIFO order"
+    );
+    coordinator.remember_comment_denial(1, COMMENT_DENIAL_CACHE_LIMIT as u64 + 1);
+    assert_eq!(
+        coordinator.state.comment_denials.len(),
+        COMMENT_DENIAL_CACHE_LIMIT
+    );
+    assert!(
+        !coordinator.comment_denial_cached(1, 1),
+        "oldest is evicted"
+    );
+    assert!(coordinator.comment_denial_cached(2, 1));
+    assert!(coordinator.comment_denial_cached(COMMENT_DENIAL_CACHE_LIMIT as u64 + 1, 1));
+    assert!(
+        !coordinator.comment_denial_cached(0, 1),
+        "user id 0 is never cached"
+    );
+}
+
+#[test]
+fn comment_permission_denial_cache_restore_keeps_the_newest_entries() {
+    let mut coordinator = coordinator();
+    for user_id in 1..=COMMENT_DENIAL_CACHE_LIMIT as u64 + 5 {
+        coordinator.state.comment_denials.push_back(CommentDenial {
+            user_id,
+            expires_at_ms: 1_000,
+        });
+    }
+    let restored = Coordinator::decode(&coordinator.encode().unwrap()).unwrap();
+    assert_eq!(
+        restored.state.comment_denials.len(),
+        COMMENT_DENIAL_CACHE_LIMIT
+    );
+    assert!(!restored.comment_denial_cached(1, 1), "oldest is dropped");
+    assert!(restored.comment_denial_cached(6, 1));
+    assert!(restored.comment_denial_cached(COMMENT_DENIAL_CACHE_LIMIT as u64 + 5, 1));
+}
+
+#[test]
+fn comment_permission_denial_cache_is_scoped_to_one_repository() {
+    let mut first = coordinator();
+    let mut second = Coordinator::new("other/repo", config(), Some("cfg2".into()));
+    first.remember_comment_denial(1_000, 9002);
+    assert!(first.comment_denial_cached(9002, 1_001));
+    assert!(!second.comment_denial_cached(9002, 1_001));
+    second.remember_comment_denial(1_001, 9002);
+    assert!(second.comment_denial_cached(9002, 1_002));
+}
+
+#[test]
+fn comment_permission_unavailable_retries_then_replies_once() {
+    let mut coordinator = coordinator();
+    coordinator.state.pending_comments.insert(
+        80,
+        PendingComment {
+            command: CommentCommand {
+                comment_id: 80,
+                number: 5,
+                login: "alice".into(),
+                user_id: 9001,
+                mention: "mergespan".into(),
+                command: "help".into(),
+            },
+            received_at_ms: 1,
+            attempts: 0,
+            next_attempt_at_ms: 1,
+            in_flight: false,
+            last_error: None,
+            superseded_labels: Default::default(),
+        },
+    );
+    let mut now = 1;
+    for attempt in 0..MAX_ATTEMPTS {
+        let work = coordinator
+            .next_comment_work(now)
+            .expect("the permission backoff must stay wakeable");
+        assert_eq!(work.key, WorkKey::Comment(80));
+        coordinator
+            .apply_work(
+                now,
+                work.key,
+                WorkResult::Comment(Ok(CommentWork::PermissionUnavailable)),
+            )
+            .unwrap();
+        if attempt + 1 < MAX_ATTEMPTS {
+            now = coordinator.state.pending_comments[&80].next_attempt_at_ms;
+            assert!(coordinator.state.pending_comments.contains_key(&80));
+        }
+    }
+    assert!(coordinator.state.pending_comments.is_empty());
+    assert!(coordinator.state.comment_denials.is_empty());
     assert!(!coordinator
         .state
         .outbox
         .values()
         .any(|entry| matches!(entry.command.action, Action::React { .. })));
-    let comments: Vec<_> = coordinator
+    let replies = reply_comments(&coordinator);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0].0, 80);
+    assert!(replies[0].1.contains("could not verify"), "{replies:?}");
+}
+
+#[test]
+fn denied_comment_reaction_failure_does_not_fall_back_to_a_reply() {
+    let mut coordinator = coordinator();
+    coordinator.state.pending_comments.insert(
+        81,
+        PendingComment {
+            command: CommentCommand {
+                comment_id: 81,
+                number: 5,
+                login: "mallory".into(),
+                user_id: 9002,
+                mention: "mergespan".into(),
+                command: "queue".into(),
+            },
+            received_at_ms: 1,
+            attempts: 0,
+            next_attempt_at_ms: 1,
+            in_flight: false,
+            last_error: None,
+            superseded_labels: Default::default(),
+        },
+    );
+    coordinator
+        .apply_work(
+            2,
+            WorkKey::Comment(81),
+            WorkResult::Comment(Ok(CommentWork::Denied {
+                app: AppIdentity {
+                    id: 12345,
+                    slug: "mergespan".into(),
+                    login: "mergespan[bot]".into(),
+                },
+                fresh: true,
+            })),
+        )
+        .unwrap();
+    let reaction = coordinator
         .state
         .outbox
-        .values()
-        .filter_map(|entry| match &entry.command.action {
-            Action::Comment {
-                body,
-                reply_to: Some(comment_id),
-            } => Some((*comment_id, body.clone())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(comments.len(), 1);
-    assert_eq!(comments[0].0, 78, "the marker carries the trigger");
-    assert!(comments[0].1.starts_with("@mallory "), "{comments:?}");
-    assert!(comments[0].1.contains("write permission"), "{comments:?}");
-    assert!(!comments[0].1.contains('\n'));
+        .iter()
+        .find_map(|(id, entry)| matches!(entry.command.action, Action::React { .. }).then_some(*id))
+        .expect("confused reaction");
+    let mut now = 2;
+    for _ in 0..MAX_ATTEMPTS {
+        let work = coordinator
+            .advance_outbox(reaction, now)
+            .expect("the reaction retries");
+        coordinator
+            .apply_work(
+                now,
+                work.key,
+                WorkResult::Command(Ok(CommandExecution::Retry("reaction timed out".into()))),
+            )
+            .unwrap();
+        if let Some(entry) = coordinator.state.outbox.get(&reaction) {
+            now = entry.next_attempt_at_ms.max(now + 1);
+        }
+    }
+    assert!(!coordinator.state.outbox.contains_key(&reaction));
+    assert!(reply_comments(&coordinator).is_empty());
+    assert!(label_actions(&coordinator).is_empty());
 }
 
 #[test]
@@ -2687,7 +2988,6 @@ fn comment_enqueue_of_a_draft_rejects_with_one_line_reason() {
                     slug: "mergespan".into(),
                     login: "mergespan[bot]".into(),
                 },
-                permission: true,
                 pull: Box::new(PullRequestFetch::Found(observation)),
             })),
         )
@@ -2875,7 +3175,6 @@ fn comment_intents_verify_in_received_order_across_permission_backoff() {
                     slug: "mergespan".into(),
                     login: "mergespan[bot]".into(),
                 },
-                permission: true,
                 pull: Box::new(PullRequestFetch::Found(stale)),
             })),
         )
@@ -2898,7 +3197,6 @@ fn comment_intents_verify_in_received_order_across_permission_backoff() {
                     slug: "mergespan".into(),
                     login: "mergespan[bot]".into(),
                 },
-                permission: true,
                 pull: Box::new(PullRequestFetch::Found(stale)),
             })),
         )
@@ -3584,6 +3882,106 @@ fn blocked_label_failure_dispatches_only_its_scoped_feedback_reply() {
     assert!(label_actions(&queue).iter().any(|(_, kind, labels)| {
         *kind == "remove" && labels.iter().any(|label| label == "urgent")
     }));
+}
+
+#[test]
+fn persisted_sending_confused_reaction_is_replayed_as_recovery() {
+    let mut queue = coordinator();
+    queue.state.outbox.insert(
+        60,
+        OutboxEntry::ready(Command {
+            id: 60,
+            pr: 5,
+            generation: 3,
+            action: Action::React {
+                comment_id: 78,
+                content: "confused".into(),
+            },
+        }),
+    );
+    queue.state.outbox.get_mut(&60).unwrap().phase = OutboxPhase::Sending;
+
+    let work = queue
+        .advance_outbox(60, 1)
+        .expect("an interrupted Sending must replay read-first");
+    assert!(work.recovery);
+    let command = command_of(&work);
+    assert!(matches!(
+        command.action,
+        Action::React {
+            comment_id: 78,
+            ref content,
+        } if content == "confused"
+    ));
+    assert_eq!(
+        queue.state.outbox[&60].phase,
+        OutboxPhase::Recovering,
+        "the replay must carry the recovery flag used by the idempotent POST"
+    );
+}
+
+#[test]
+fn hard_block_drains_a_queued_confused_rejection_but_not_plus_one() {
+    let mut queue = coordinator();
+    queue.state.outbox.insert(
+        51,
+        OutboxEntry::ready(Command {
+            id: 51,
+            pr: 5,
+            generation: 3,
+            action: Action::React {
+                comment_id: 78,
+                content: "confused".into(),
+            },
+        }),
+    );
+    queue.state.outbox.insert(
+        52,
+        OutboxEntry::ready(Command {
+            id: 52,
+            pr: 5,
+            generation: 3,
+            action: Action::React {
+                comment_id: 77,
+                content: "+1".into(),
+            },
+        }),
+    );
+    queue.state.blocked = Some(BlockedState {
+        pr: Some(5),
+        command_id: Some(50),
+        message: "hard stop".into(),
+        at_ms: 1,
+        gate_revocation: None,
+    });
+
+    assert_eq!(
+        queue.next_alarm_at_ms(2),
+        Some(2),
+        "the rejection reaction must be wakeable while blocked"
+    );
+    let work = queue.on_alarm(2).expect("the queued confused drains");
+    let command = command_of(&work);
+    assert!(matches!(
+        command.action,
+        Action::React {
+            comment_id: 78,
+            ref content,
+        } if content == "confused"
+    ));
+    queue
+        .apply_work(2, work.key, settle(CommandOutcome::Completed))
+        .unwrap();
+
+    assert!(queue.is_blocked(), "feedback must not release the block");
+    assert!(queue.state.outbox.contains_key(&52), "+1 stays queued");
+    assert_eq!(
+        queue.next_alarm_at_ms(3),
+        None,
+        "the +1 acknowledgement does not wake a blocked queue"
+    );
+    assert!(queue.on_alarm(4).is_none());
+    assert!(reply_comments(&queue).is_empty());
 }
 
 #[test]
@@ -4476,7 +4874,6 @@ fn dequeue_write_confirmation_emits_one_canonical_lifecycle_for_panel_and_commen
                             slug: "mergespan".into(),
                             login: "mergespan[bot]".into(),
                         },
-                        permission: true,
                         pull: Box::new(PullRequestFetch::Found(observation)),
                     })),
                 )
@@ -4584,7 +4981,6 @@ fn lost_comment_delete_response_reconciles_then_attributes_the_parked_exit_once(
                     slug: "mergespan".into(),
                     login: "mergespan[bot]".into(),
                 },
-                permission: true,
                 pull: Box::new(PullRequestFetch::Found(pr_obs(
                     2,
                     "head2",

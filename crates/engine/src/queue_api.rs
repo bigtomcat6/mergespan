@@ -141,6 +141,23 @@ pub enum CommandExecution {
     Blocked(String),
 }
 
+/// Result of the collaborator permission read for one comment command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentPermission {
+    /// The numeric user matched and the permission is write, maintain or admin.
+    Allowed,
+    /// GitHub returned a recognized no-write role for the matching numeric
+    /// user. This is the only result that may enter the denial cache.
+    Denied,
+    /// The signed command lacks a valid identity to query. This is not a
+    /// confirmed denial and must never enter the denial cache.
+    Invalid,
+    /// The response does not prove an allow or a denial: a 404, a missing or
+    /// mismatched numeric user, an absent permission, or an unrecognized
+    /// value. Callers must retry and keep the final reply, never cache it.
+    Unknown,
+}
+
 /// Persisted intent for a candidate branch.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BranchIntent {
@@ -394,15 +411,19 @@ impl<T, S> QueueSession<T, S> {
     /// Fresh collaborator permission for one comment author.
     ///
     /// Uses the actual REST permission value and the returned numeric user ID;
-    /// `author_association` is never consulted. Only write, maintain and admin
-    /// are accepted. A missing/mismatched user or an unknown permission is a
-    /// denial, not an error.
+    /// `author_association` is never consulted. A response allows only write,
+    /// maintain and admin for the matching user. A recognized no-write role
+    /// (`read`, `triage` or `none`) for that same user is a definite
+    /// [`CommentPermission::Denied`]. A 404 is documented as a generic
+    /// resource-not-found, so it is [`CommentPermission::Unknown`] rather than
+    /// proof of denial, as are a missing/mismatched user and an unrecognized
+    /// permission value.
     pub async fn comment_permission(
         &self,
         auth: &Auth,
         login: &str,
         user_id: u64,
-    ) -> Result<bool, QueueError>
+    ) -> Result<CommentPermission, QueueError>
     where
         T: Transport,
         S: Signer,
@@ -418,14 +439,18 @@ impl<T, S> QueueSession<T, S> {
             #[serde(default)]
             user: Option<User>,
         }
+        // GitHub usernames are ASCII alphanumerics, hyphens and - for
+        // Enterprise Managed Users - underscores. The latter is path-safe in
+        // this segment and must be accepted so a legitimate EMU writer is not
+        // rejected before the actual permission read.
         if user_id == 0
             || login.is_empty()
             || login.len() > 100
             || !login
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         {
-            return Ok(false);
+            return Ok(CommentPermission::Invalid);
         }
         let request = ApiRequest::get(format!(
             "/repos/{}/{}/collaborators/{login}/permission",
@@ -433,16 +458,20 @@ impl<T, S> QueueSession<T, S> {
             self.repo.name()
         ))?;
         match self.api.send::<Body>(request, auth).await {
-            Ok(response) => Ok(response
-                .body
-                .user
-                .as_ref()
-                .is_some_and(|user| user.id == user_id)
-                && matches!(
-                    response.body.permission.as_str(),
-                    "write" | "maintain" | "admin"
-                )),
-            Err(error) if error.is_not_found() => Ok(false),
+            Ok(response) => {
+                let Some(user) = response.body.user.as_ref() else {
+                    return Ok(CommentPermission::Unknown);
+                };
+                if user.id != user_id {
+                    return Ok(CommentPermission::Unknown);
+                }
+                Ok(match response.body.permission.as_str() {
+                    "write" | "maintain" | "admin" => CommentPermission::Allowed,
+                    "read" | "triage" | "none" => CommentPermission::Denied,
+                    _ => CommentPermission::Unknown,
+                })
+            }
+            Err(error) if error.is_not_found() => Ok(CommentPermission::Unknown),
             Err(error) => Err(QueueError::GitHub(error)),
         }
     }
@@ -959,15 +988,21 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         if comment_id == 0 {
             return Err(QueueError::Invalid("comment id is zero".into()));
         }
-        if content != "+1" {
+        if !matches!(content, "+1" | "confused") {
             return Err(QueueError::Invalid(
                 "refusing unexpected reaction content".into(),
             ));
         }
-        // The outbox marks `Sending` before the POST. Recovery cannot prove
-        // whether that POST landed, so preserve at-most-once instead of
-        // blindly posting a second reaction.
-        if recovery {
+        // `+1` acknowledges scheduling only. The outbox marks `Sending`
+        // before the POST, and recovery cannot prove whether that POST landed,
+        // so preserve at-most-once instead of blindly posting it again.
+        //
+        // A `confused` rejection is different: GitHub documents the
+        // issue-comment reaction POST as idempotent for the same author and
+        // content, answering 200 when the reaction already exists. Re-issuing
+        // it safely recovers a reaction that was persisted as `Sending` but
+        // never actually posted.
+        if recovery && content == "+1" {
             return Ok(CommandExecution::Settle(CommandOutcome::Completed));
         }
         let body = serde_json::json!({ "content": content });
@@ -4466,9 +4501,9 @@ mod tests {
     }
 
     #[test]
-    fn comment_permission_accepts_only_write_maintain_and_admin() {
+    fn comment_permission_requires_matching_user_and_recognized_role() {
         let auth = Auth::installation_token("test-only");
-        let permission = |status: u16, value: &str, user_id: u64| {
+        let permission_for = |login: &str, status: u16, value: &str, user_id: u64| {
             let session = label_session(LabelTransport::new(vec![TransportResponse {
                 status,
                 body: serde_json::to_vec(&serde_json::json!({
@@ -4478,22 +4513,190 @@ mod tests {
                 .unwrap(),
                 headers: vec![],
             }]));
-            run_ready(session.comment_permission(&auth, "alice", 9001)).unwrap()
+            run_ready(session.comment_permission(&auth, login, 9001)).unwrap()
         };
         for allowed in ["write", "maintain", "admin"] {
-            assert!(permission(200, allowed, 9001), "{allowed} must be accepted");
+            assert_eq!(
+                permission_for("alice", 200, allowed, 9001),
+                CommentPermission::Allowed,
+                "{allowed} must be accepted"
+            );
         }
-        for denied in ["read", "none", "triage", "unknown", ""] {
-            assert!(!permission(200, denied, 9001), "{denied} must be denied");
+        for denied in ["read", "triage", "none"] {
+            assert_eq!(
+                permission_for("alice", 200, denied, 9001),
+                CommentPermission::Denied,
+                "{denied} is a recognized low role for the matching user"
+            );
         }
-        assert!(!permission(200, "write", 9002));
-        assert!(!permission(404, "write", 9001));
+        for unknown in ["unknown", "", "pull"] {
+            assert_eq!(
+                permission_for("alice", 200, unknown, 9001),
+                CommentPermission::Unknown,
+                "{unknown} does not prove a denial"
+            );
+        }
+        assert_eq!(
+            permission_for("alice", 200, "write", 9002),
+            CommentPermission::Unknown,
+            "a different numeric user does not prove a denial"
+        );
+        assert_eq!(
+            permission_for("alice", 404, "write", 9001),
+            CommentPermission::Unknown,
+            "404 is a generic resource-not-found, not proof of denial"
+        );
         let missing_user = label_session(LabelTransport::new(vec![TransportResponse {
             status: 200,
             body: serde_json::to_vec(&serde_json::json!({"permission": "admin"})).unwrap(),
             headers: vec![],
         }]));
-        assert!(!run_ready(missing_user.comment_permission(&auth, "alice", 9001)).unwrap());
+        assert_eq!(
+            run_ready(missing_user.comment_permission(&auth, "alice", 9001)).unwrap(),
+            CommentPermission::Unknown
+        );
+        let invalid_id = label_session(LabelTransport::new(vec![]));
+        assert_eq!(
+            run_ready(invalid_id.comment_permission(&auth, "alice", 0)).unwrap(),
+            CommentPermission::Invalid
+        );
+        let invalid_login = label_session(LabelTransport::new(vec![]));
+        assert_eq!(
+            run_ready(invalid_login.comment_permission(&auth, "alice/", 9001)).unwrap(),
+            CommentPermission::Invalid
+        );
+    }
+
+    #[test]
+    fn comment_permission_accepts_a_path_safe_emu_username() {
+        let auth = Auth::installation_token("test-only");
+        let session = label_session(LabelTransport::new(vec![TransportResponse {
+            status: 200,
+            body: serde_json::to_vec(&serde_json::json!({
+                "permission": "write",
+                "user": {"id": 9001}
+            }))
+            .unwrap(),
+            headers: vec![],
+        }]));
+        assert_eq!(
+            run_ready(session.comment_permission(&auth, "octo_emu_user_7", 9001)).unwrap(),
+            CommentPermission::Allowed,
+            "a legitimate Enterprise Managed User writer must pass the path check"
+        );
+        let requests = session.api.transport().requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]
+            .url
+            .ends_with("/repos/acme/demo/collaborators/octo_emu_user_7/permission"));
+    }
+
+    #[test]
+    fn react_accepts_only_acknowledgement_and_confused_content() {
+        let auth = Auth::installation_token("test-only");
+        let session = label_session(LabelTransport::new(vec![TransportResponse {
+            status: 201,
+            body: br#"{"id": 1}"#.to_vec(),
+            headers: vec![],
+        }]));
+        let command = Command {
+            id: 1,
+            pr: 7,
+            generation: 1,
+            action: Action::React {
+                comment_id: 42,
+                content: "confused".into(),
+            },
+        };
+        let outcome =
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
+        assert_eq!(outcome, CommandExecution::Settle(CommandOutcome::Completed));
+        let requests = session.api.transport().requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::Post);
+        assert!(requests[0]
+            .url
+            .ends_with("/repos/acme/demo/issues/comments/42/reactions"));
+        let body: serde_json::Value =
+            serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["content"], "confused");
+
+        let unexpected = label_session(LabelTransport::new(vec![]));
+        let command = Command {
+            id: 2,
+            pr: 7,
+            generation: 1,
+            action: Action::React {
+                comment_id: 42,
+                content: "-1".into(),
+            },
+        };
+        assert!(
+            run_ready(unexpected.execute(&auth, &command, 1, &mut SessionContext::default()))
+                .is_err()
+        );
+        assert!(unexpected.api.transport().requests.borrow().is_empty());
+    }
+
+    #[test]
+    fn confused_reaction_recovery_reissues_an_idempotent_post_but_plus_one_settles() {
+        let auth = Auth::installation_token("test-only");
+
+        // Recovery from a persisted `Sending` cannot know whether the POST
+        // landed. GitHub documents the issue-comment reaction POST as
+        // idempotent for the same author and content, answering 200 when the
+        // reaction already exists, so re-issuing `confused` is safe.
+        let session = label_session(LabelTransport::new(vec![empty_response(200)]));
+        let command = Command {
+            id: 3,
+            pr: 7,
+            generation: 1,
+            action: Action::React {
+                comment_id: 42,
+                content: "confused".into(),
+            },
+        };
+        let outcome = run_ready(session.execute_with_recovery(
+            &auth,
+            &command,
+            1,
+            &mut SessionContext::default(),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(outcome, CommandExecution::Settle(CommandOutcome::Completed));
+        let requests = session.api.transport().requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::Post);
+        assert!(requests[0]
+            .url
+            .ends_with("/repos/acme/demo/issues/comments/42/reactions"));
+        let body: serde_json::Value =
+            serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["content"], "confused");
+
+        // The `+1` acknowledgement keeps its existing at-most-once semantics:
+        // a persisted Sending settles without a second POST.
+        let ack = label_session(LabelTransport::new(vec![]));
+        let command = Command {
+            id: 4,
+            pr: 7,
+            generation: 1,
+            action: Action::React {
+                comment_id: 42,
+                content: "+1".into(),
+            },
+        };
+        let outcome = run_ready(ack.execute_with_recovery(
+            &auth,
+            &command,
+            2,
+            &mut SessionContext::default(),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(outcome, CommandExecution::Settle(CommandOutcome::Completed));
+        assert!(ack.api.transport().requests.borrow().is_empty());
     }
 
     #[test]

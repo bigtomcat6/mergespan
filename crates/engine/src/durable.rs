@@ -1103,14 +1103,24 @@ mod tests {
                 .apply_work(
                     retry_at,
                     comment,
-                    WorkResult::Comment(Ok(CommentWork::Read {
-                        app: AppIdentity {
-                            id: 1,
-                            slug: "mergespan".into(),
-                            login: "mergespan[bot]".into(),
-                        },
-                        permission: comment_allowed,
-                        pull: Box::new(PullRequestFetch::Found(observation)),
+                    WorkResult::Comment(Ok(if comment_allowed {
+                        CommentWork::Read {
+                            app: AppIdentity {
+                                id: 1,
+                                slug: "mergespan".into(),
+                                login: "mergespan[bot]".into(),
+                            },
+                            pull: Box::new(PullRequestFetch::Found(observation)),
+                        }
+                    } else {
+                        CommentWork::Denied {
+                            app: AppIdentity {
+                                id: 1,
+                                slug: "mergespan".into(),
+                                login: "mergespan[bot]".into(),
+                            },
+                            fresh: true,
+                        }
                     })),
                 )
                 .unwrap();

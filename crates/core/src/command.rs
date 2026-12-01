@@ -98,7 +98,9 @@ pub enum Action {
         reply_to: Option<u64>,
     },
     /// Add one reaction to an issue comment. Used to acknowledge a successful
-    /// comment command; recovery checks the existing reaction before posting.
+    /// command (`+1`) or reject a definitively unauthorized one (`confused`);
+    /// `+1` recovery is at-most-once, while `confused` may be safely re-posted
+    /// because GitHub treats the same author and content as idempotent.
     React {
         comment_id: u64,
         content: String,
