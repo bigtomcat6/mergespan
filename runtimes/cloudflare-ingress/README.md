@@ -131,9 +131,24 @@ then this Worker can be deleted. No DO data or migration is involved.
 
 ## Status
 
-- Deployed for the sandbox App. Live Free-plan CPU (J2, 225 deliveries, all
-  202, no 1102): per-event p95 3–4 ms, max 6 ms, including the first request
-  after deployment.
+- Deployed for the sandbox App. Live Free-plan CPU, all deliveries 202 and no
+  1102 in any run:
+  - J2 (225 deliveries): per-event p95 3–4 ms, max 6 ms, including the first
+    request after deployment.
+  - V2 (2026-12-01, 100 `issue_comment` commands plus 100 non-queue label
+    events as a control): p95 about 5.4 ms, max 9.1 ms. With deliveries
+    spaced out, both groups measured p95 about 6.4 ms (comment 6.435 ms,
+    control 6.410 ms), so the tail comes from the platform, not from one
+    event path. An earlier 20-comment burst had one 12.4 ms sample, also
+    without a 1102.
+- Acceptance for ingress changes: no 1102 errors, and the changed event path is
+  not slower than a control group of other events measured in the same run. A
+  fixed p95/max line is not used, because spaced-out traffic alone puts every
+  event type near 6.4 ms p95.
+- Known risk: comment commands have no reconcile backstop. If an
+  `issue_comment` delivery fails with 1102, GitHub does not retry it and the
+  command is lost; the commenter sees no 👍 and has to post it again. Other
+  events are recovered by the Durable Object's 60 s reconcile.
 - The Durable Object alarm transport emits one non-secret structured marker
   only when the App-JWT installation-token response passes the GitHub client's
   acceptance checks:

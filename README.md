@@ -145,8 +145,10 @@ status/body-cap behavior are unchanged. See
 deliberate JS safe-integer rejection above `2^53 - 1`.
 
 The split is used because the Rust/Wasm webhook path exceeded 10 ms CPU on
-fresh isolates; the JS entry measured max 6 ms on Workers Free (J2, 225 live
-deliveries). The sandbox App's webhook URL points at the ingress Worker. The
+fresh isolates. The JS entry has had no 1102 errors in live runs on Workers
+Free (max 9.1 ms in the latest 200-delivery run); the measurements and the
+acceptance rule are in `runtimes/cloudflare-ingress/README.md`. The sandbox
+App's webhook URL points at the ingress Worker. The
 default Worker keeps serving `/webhook` as the fallback, so pointing the App
 back at it is the rollback.
 
