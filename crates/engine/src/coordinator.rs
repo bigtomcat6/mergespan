@@ -153,6 +153,13 @@ pub const PANEL_ECHO_TTL_MS: u64 = 15 * 60 * 1000;
 pub const APP_IDENTITY_CACHE_MS: u64 = 5 * 60 * 1000;
 /// Maximum accepted comment commands awaiting execution.
 pub const MAX_PENDING_COMMENTS: usize = 64;
+/// Bound on the per-PR authoritative observation cache used by dashboard
+/// admission. It is advisory evidence, never a queue input.
+const MAX_OBSERVED_PULL_REQUESTS: usize = 16;
+/// How long a dashboard admission observation remains authoritative. After
+/// this, the Add is treated as unobserved and the asynchronous prewrite read
+/// decides; the expiry is checked by admission itself, not by later traffic.
+pub const OBSERVED_PULL_REQUEST_TTL_MS: u64 = 15 * 60 * 1000;
 
 /// Lifetime of one confirmed comment-permission denial. A hit never extends
 /// this deadline, so a denied author retries the live GitHub check after it
@@ -254,6 +261,11 @@ pub struct CoordinatorState {
     /// Pull-request display cache: engine reads fill the title and author.
     #[serde(default)]
     pub pr_info: BTreeMap<PrNumber, PrInfo>,
+    /// Last authoritative single-PR observation per pull request. Dashboard
+    /// admission uses it only to reject a known-ineligible request without a
+    /// new GitHub read; absence means "not observed", never "closed".
+    #[serde(default)]
+    pub observed_pull_requests: BTreeMap<PrNumber, ObservedPullRequest>,
     /// When each queued pull request entered the queue.
     #[serde(default)]
     pub queue_since: BTreeMap<PrNumber, u64>,
@@ -381,6 +393,20 @@ pub struct OutboxEntry {
     /// The trigger to answer on terminal failure, even after echo cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) comment_reply_owner: Option<(u64, String)>,
+    /// Dashboard Add attribution persisted with the accepted label command.
+    /// Unlike the expiring echo record, this survives until the command
+    /// settles so a late terminal failure can still be attributed once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) panel_add: Option<PanelAddAttribution>,
+}
+
+/// Actor and request identity for one accepted dashboard Add label command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PanelAddAttribution {
+    pub request_id: String,
+    pub actor: String,
+    pub urgent: bool,
+    pub generation: Option<Generation>,
 }
 
 impl OutboxEntry {
@@ -395,6 +421,7 @@ impl OutboxEntry {
             issued_seq: None,
             superseded: false,
             comment_reply_owner: None,
+            panel_add: None,
         }
     }
 }
@@ -518,6 +545,51 @@ pub struct PrInfo {
     pub updated_at_ms: u64,
 }
 
+/// Compact authoritative observation kept for dashboard admission checks.
+///
+/// This is deliberately separate from the core's tracked records: the core
+/// forgets settled pull requests, while the dashboard may still receive an Add
+/// for the same PR. A missing entry means the repository has no authoritative
+/// observation, so admission must defer the final eligibility check to the
+/// asynchronous label write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedPullRequest {
+    pub state: PrState,
+    pub draft: bool,
+    pub base_ref: String,
+    #[serde(default)]
+    pub base_repo_full_name: String,
+    #[serde(default)]
+    pub head_repo_full_name: String,
+    /// Observation cursor; a lower sequence never replaces a higher one.
+    pub seq: Seq,
+    /// Runtime clock when the observation was stored. Missing in old
+    /// checkpoints, which therefore expire immediately instead of becoming
+    /// permanent admission evidence.
+    #[serde(default)]
+    pub observed_at_ms: u64,
+}
+
+impl ObservedPullRequest {
+    fn from_observation(observation: &PullRequestObservation, observed_at_ms: u64) -> Self {
+        Self {
+            state: observation.state,
+            draft: observation.draft,
+            base_ref: observation.base_ref.clone(),
+            base_repo_full_name: observation.base_repo_full_name.clone(),
+            head_repo_full_name: observation.head_repo_full_name.clone(),
+            seq: observation.seq,
+            observed_at_ms,
+        }
+    }
+
+    fn is_fresh(&self, now_ms: u64) -> bool {
+        self.observed_at_ms != 0
+            && now_ms >= self.observed_at_ms
+            && now_ms.saturating_sub(self.observed_at_ms) <= OBSERVED_PULL_REQUEST_TTL_MS
+    }
+}
+
 /// One accepted dashboard request, kept for idempotent replay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelRecord {
@@ -538,8 +610,8 @@ pub struct PanelPending {
     pub actor: String,
     pub permission: String,
     /// Durable outbox command that owns this pending label change, when known.
-    /// Older checkpoints omit it; those entries remain readable and simply
-    /// cannot attribute a later terminal failure to one exact command.
+    /// Older checkpoints omit it; migration only attributes an unlinked
+    /// echo when the checkpoint proves which command created it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_id: Option<CommandId>,
     /// Queue generation this intent belongs to. Older checkpoints omit it and
@@ -570,6 +642,12 @@ pub struct PanelPending {
 }
 
 impl PanelPending {
+    fn is_panel_enqueue(&self) -> bool {
+        self.expect_present
+            && self.action == "enqueue"
+            && matches!(self.permission.as_str(), "write" | "admin")
+    }
+
     fn comment_reply_owner(&self) -> Option<(u64, String)> {
         if self.permission != "comment" {
             return None;
@@ -880,6 +958,7 @@ impl Coordinator {
                 recorded_exits: BTreeMap::new(),
                 failed_panel_dequeue: None,
                 pr_info: BTreeMap::new(),
+                observed_pull_requests: BTreeMap::new(),
                 queue_since: BTreeMap::new(),
                 active_checks: None,
                 next_history_prune_ms: 0,
@@ -933,6 +1012,9 @@ impl Coordinator {
         for record in state.core.pull_requests.values() {
             max_seq = max_seq.max(record.last_seq);
         }
+        for observation in state.observed_pull_requests.values() {
+            max_seq = max_seq.max(observation.seq);
+        }
         if let Some(active) = &state.core.active {
             max_seq = max_seq.max(active.checks_seq);
         }
@@ -956,6 +1038,67 @@ impl Coordinator {
                     }
                 }
             }
+        }
+        for (id, entry) in &mut state.outbox {
+            let Action::AddLabels { labels, .. } = &entry.command.action else {
+                continue;
+            };
+            if *id < PANEL_COMMAND_ID_BASE
+                || *id != entry.command.id
+                || entry.comment_reply_owner.is_some()
+            {
+                continue;
+            }
+            let Some(pending) = state.pending_panel.get(&entry.command.pr) else {
+                continue;
+            };
+            let mut owners = labels
+                .iter()
+                .filter_map(|label| pending.get(label))
+                .filter(|echo| {
+                    if !echo.is_panel_enqueue()
+                        || echo
+                            .generation
+                            .is_some_and(|generation| generation != entry.command.generation)
+                    {
+                        return false;
+                    }
+                    match echo.command_id {
+                        Some(owner) => owner == *id,
+                        // A uniquely outstanding write isn't enough: a newer
+                        // write may already have settled. Only the last allocated
+                        // command can claim an unlinked, matching accepted intent.
+                        None => {
+                            !entry.superseded
+                                && id.checked_add(1) == Some(state.next_panel_id)
+                                && state.panel_requests.get(&echo.request_id).is_some_and(
+                                    |intent| {
+                                        intent.action == echo.action
+                                            && intent.pr == Some(entry.command.pr)
+                                            && intent.actor == echo.actor
+                                            && intent.permission == echo.permission
+                                            && intent.accepted_at_ms == echo.requested_at_ms
+                                            && !intent.confirmed
+                                    },
+                                )
+                        }
+                    }
+                });
+            let Some(owner) = owners.next() else { continue };
+            if owners
+                .any(|other| other.request_id != owner.request_id || other.actor != owner.actor)
+            {
+                continue;
+            }
+            entry.panel_add = Some(PanelAddAttribution {
+                request_id: owner.request_id.clone(),
+                actor: owner.actor.clone(),
+                urgent: labels.len() > 1 || labels.contains(&state.config.urgent_label),
+                generation: (entry.command.generation != 0).then_some(entry.command.generation),
+            });
+            // Keep the persisted attempt, including Sending and supersession.
+            // The action stays the legacy `add_labels` body; the fork guard is
+            // applied transiently at issue time from this durable attribution.
         }
 
         // Older checkpoints have no typed DELETE failure marker. Core's
@@ -1515,6 +1658,65 @@ impl Coordinator {
         }
     }
 
+    /// Reject an Add only when a persisted, authoritative observation proves
+    /// the pull request cannot enter this queue. No GitHub read happens here:
+    /// an unobserved PR stays unknown and the asynchronous label write performs
+    /// the final check.
+    fn panel_admission_rejection(&self, now_ms: u64, pr: PrNumber) -> Option<PanelRejection> {
+        let observation = self
+            .state
+            .observed_pull_requests
+            .get(&pr)
+            .filter(|observation| observation.is_fresh(now_ms));
+        let (state, draft, base_ref, base_repo, head_repo) = if let Some(observation) = observation
+        {
+            (
+                observation.state,
+                observation.draft,
+                observation.base_ref.as_str(),
+                observation.base_repo_full_name.as_str(),
+                observation.head_repo_full_name.as_str(),
+            )
+        } else {
+            // Older checkpoints have no observation cache. Use a tracked
+            // record only while the core still treats it as live queue state;
+            // queued-label leftovers are stale evidence and fall through to the
+            // async prewrite read.
+            let record = self.state.core.pull_requests.get(&pr).filter(|_| {
+                self.state
+                    .core
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.pr == pr)
+                    || self.state.core.queue.contains(&pr)
+            })?;
+            (
+                record.state,
+                record.draft,
+                record.base_ref.as_str(),
+                record.base_repo_full_name.as_str(),
+                record.head_repo_full_name.as_str(),
+            )
+        };
+        if state != PrState::Open {
+            return Some(PanelRejection::PullRequestClosed);
+        }
+        if draft {
+            return Some(PanelRejection::DraftPullRequest);
+        }
+        if base_ref != self.state.config.base {
+            return Some(PanelRejection::BaseMismatch);
+        }
+        let repo = self.state.repo.as_str();
+        let same_repo = !head_repo.is_empty()
+            && head_repo.eq_ignore_ascii_case(repo)
+            && (base_repo.is_empty() || base_repo.eq_ignore_ascii_case(repo));
+        if !head_repo.is_empty() && !same_repo {
+            return Some(PanelRejection::ForkNotSupported);
+        }
+        None
+    }
+
     fn panel_enqueue(&mut self, now_ms: u64, request: &PanelRequest, urgent: bool) -> PanelOutcome {
         let Some(pr) = request.pr else {
             return PanelOutcome::rejected(PanelRejection::InvalidRequest);
@@ -1527,6 +1729,9 @@ impl Coordinator {
                 && matches!(active.phase, mergespan_core::CandidatePhase::Merging { .. })
         }) {
             return PanelOutcome::rejected(PanelRejection::MergeInProgress);
+        }
+        if let Some(rejection) = self.panel_admission_rejection(now_ms, pr) {
+            return PanelOutcome::rejected(rejection);
         }
         let generation = self
             .state
@@ -1543,8 +1748,17 @@ impl Coordinator {
             command_generation,
             Action::AddLabels {
                 labels: labels.clone(),
+                panel_add: false,
             },
         );
+        if let Some(entry) = self.state.outbox.get_mut(&command_id) {
+            entry.panel_add = Some(PanelAddAttribution {
+                request_id: request.request_id.clone(),
+                actor: request.actor.clone(),
+                urgent,
+                generation,
+            });
+        }
         for label in labels {
             self.record_panel_label(
                 pr,
@@ -2577,6 +2791,17 @@ impl Coordinator {
 
     fn issue_command(&mut self, id: CommandId, now_ms: u64, recovery: bool) -> Option<Work> {
         let mut entry = self.state.outbox.get(&id)?.clone();
+        // Dashboard Adds need their fork guard on every replay. The flag is
+        // transient: linked commands carry durable `panel_add` attribution,
+        // while an unlinked legacy panel-id bundle is still selected by the
+        // same fallback. The persisted action remains the old `add_labels`.
+        if entry.panel_add.is_some()
+            || (id >= PANEL_COMMAND_ID_BASE && entry.comment_reply_owner.is_none())
+        {
+            if let Action::AddLabels { panel_add, .. } = &mut entry.command.action {
+                *panel_add = true;
+            }
+        }
         let class = action_class(&entry.command.action);
         if self.unsent_squash_recovery() != Some(id) {
             let deadline = self.squash_validation_deadline(&entry.command);
@@ -2848,7 +3073,7 @@ impl Coordinator {
         let mut listed = BTreeSet::new();
         for observation in observations {
             listed.insert(observation.number);
-            self.apply_observation(observation);
+            self.apply_observation(now_ms, observation);
         }
 
         let blocked = self.unresolved_merge_pr();
@@ -3173,7 +3398,7 @@ impl Coordinator {
                 // sure the core phase cannot stay wedged on a command that
                 // will never be executed again.
                 let critical = action_class(&entry.command.action) == ActionClass::CriticalMutation;
-                self.apply_event(event);
+                self.apply_event(now_ms, event);
                 if critical && self.command_is_relevant(&entry.command) {
                     self.state.outbox.remove(&id);
                     self.apply_core_event(Event::CommandSettled(CommandSettlement {
@@ -3232,6 +3457,7 @@ impl Coordinator {
                 };
                 let hint = self.state.hints.remove(&number).expect("known pull hint");
                 self.apply_observation_with_evidence(
+                    now_ms,
                     observation.clone(),
                     hint.label_activities,
                     verified_app,
@@ -3240,7 +3466,7 @@ impl Coordinator {
             }
             PullRequestFetch::Gone => {
                 self.state.hints.remove(&number);
-                self.observe_gone(number);
+                self.observe_gone(number, now_ms);
                 Ok(())
             }
             PullRequestFetch::Failed(_) => {
@@ -3297,7 +3523,7 @@ impl Coordinator {
                         poll.last_error = None;
                     }
                 }
-                self.apply_event(Event::ChecksObserved(observation));
+                self.apply_event(now_ms, Event::ChecksObserved(observation));
                 Ok(())
             }
             Ok(CommandExecution::Retry(message)) | Ok(CommandExecution::Blocked(message)) => {
@@ -3378,11 +3604,11 @@ impl Coordinator {
                 if observation.number != number {
                     return Err(ApplyError::ResultMismatch);
                 }
-                self.apply_observation(observation);
+                self.apply_observation(now_ms, observation);
                 false
             }
             PullRequestFetch::Gone => {
-                self.observe_gone(number);
+                self.observe_gone(number, now_ms);
                 false
             }
             PullRequestFetch::Failed(_) => true,
@@ -3473,7 +3699,7 @@ impl Coordinator {
         let mut gone = false;
         match *pull {
             PullRequestFetch::Found(read) | PullRequestFetch::FoundFromApp(read, _) => {
-                self.apply_observation(read.clone());
+                self.apply_observation(now_ms, read.clone());
                 observation = Some(read);
             }
             PullRequestFetch::Gone => gone = true,
@@ -3553,6 +3779,7 @@ impl Coordinator {
                 let action = if command == "urgent" {
                     Action::AddLabels {
                         labels: labels.clone(),
+                        panel_add: false,
                     }
                 } else {
                     Action::AddLabel {
@@ -3797,12 +4024,14 @@ impl Coordinator {
 
     /// A label command owned by a comment failed terminally. Remove its
     /// pending echo record and answer the triggering comment once with the
-    /// sanitized reason. Panel-owned commands keep their existing audit path.
+    /// sanitized reason. Panel-owned Adds record one observable failure event
+    /// before their pending echo is forgotten; lifecycle rows stay untouched.
     fn comment_label_failure(&mut self, entry: &OutboxEntry, reason: &str) {
         let Command { id, pr, action, .. } = &entry.command;
         let Some(mut labels) = label_intent_labels(action) else {
             return;
         };
+        self.panel_label_failure(entry, reason);
         for label in &labels {
             self.drop_pending_label_command(*pr, label, *id);
         }
@@ -3838,6 +4067,39 @@ impl Coordinator {
             *comment_id,
             &format!("MergeSpan could not update label {labels}: {reason}"),
         );
+    }
+
+    /// Record one durable, operator-visible failure for a panel-owned Add.
+    /// Attribution comes from the accepted outbox command, not the expiring
+    /// echo record, so a late settlement after restart still emits exactly one
+    /// row. This never emits an enqueued/dequeued lifecycle row.
+    fn panel_label_failure(&mut self, entry: &OutboxEntry, reason: &str) {
+        let Some(attribution) = &entry.panel_add else {
+            return;
+        };
+        let reason = sanitize_comment_reason(reason);
+        let reason = if reason.is_empty() {
+            "GitHub did not confirm the label change.".to_owned()
+        } else {
+            reason
+        };
+        self.pending_events.push(QueueEvent::panel(
+            EventKind::CommandRequested,
+            Some(entry.command.pr),
+            attribution.generation,
+            attribution.actor.clone(),
+            attribution.request_id.clone(),
+            EventDetail::CommandRequested {
+                command: if attribution.urgent {
+                    "add_urgent"
+                } else {
+                    "add"
+                }
+                .to_owned(),
+                result: "failed".to_owned(),
+                reason: Some(reason),
+            },
+        ));
     }
 
     fn comment_rejected(
@@ -4017,13 +4279,14 @@ impl Coordinator {
     // Observations and core events
     // -----------------------------------------------------------------------
 
-    fn apply_event(&mut self, event: Event) {
+    fn apply_event(&mut self, now_ms: u64, event: Event) {
         match &event {
             Event::PullRequestObserved(observation) => {
-                self.apply_observation(observation.clone());
+                self.apply_observation(now_ms, observation.clone());
                 return;
             }
             Event::PullRequestObservedFrom(observation, _) => {
+                self.remember_pull_request_observation(now_ms, observation);
                 self.state.next_seq = self.state.next_seq.max(observation.seq);
             }
             Event::ChecksObserved(observation) => {
@@ -4032,7 +4295,7 @@ impl Coordinator {
             }
             Event::MergeReadinessObserved(observation) => {
                 let pr = observation.pull_request.clone();
-                self.apply_pr_event(event, &pr, &BTreeMap::new(), None);
+                self.apply_pr_event(now_ms, event, &pr, &BTreeMap::new(), None);
                 return;
             }
             _ => {}
@@ -4048,6 +4311,39 @@ impl Coordinator {
             return;
         }
         self.state.active_checks = Some(observation.clone());
+    }
+
+    /// Keep the latest authoritative admission evidence for one pull request.
+    /// Bounded and advisory: admission still treats a missing entry as unknown.
+    fn remember_pull_request_observation(
+        &mut self,
+        now_ms: u64,
+        observation: &PullRequestObservation,
+    ) {
+        if self
+            .state
+            .observed_pull_requests
+            .get(&observation.number)
+            .is_some_and(|previous| previous.seq > observation.seq)
+        {
+            return;
+        }
+        self.state.observed_pull_requests.insert(
+            observation.number,
+            ObservedPullRequest::from_observation(observation, now_ms),
+        );
+        while self.state.observed_pull_requests.len() > MAX_OBSERVED_PULL_REQUESTS {
+            let Some(oldest) = self
+                .state
+                .observed_pull_requests
+                .iter()
+                .min_by_key(|(_, observation)| observation.seq)
+                .map(|(pr, _)| *pr)
+            else {
+                break;
+            };
+            self.state.observed_pull_requests.remove(&oldest);
+        }
     }
 
     /// Cache the title and author of a pull request the engine just read.
@@ -4076,8 +4372,8 @@ impl Coordinator {
         std::mem::take(&mut self.pending_events)
     }
 
-    fn apply_observation(&mut self, observation: PullRequestObservation) {
-        self.apply_observation_with_evidence(observation, BTreeMap::new(), None);
+    fn apply_observation(&mut self, now_ms: u64, observation: PullRequestObservation) {
+        self.apply_observation_with_evidence(now_ms, observation, BTreeMap::new(), None);
     }
 
     fn matching_label_activity<'a>(
@@ -4109,11 +4405,13 @@ impl Coordinator {
 
     fn apply_observation_with_evidence(
         &mut self,
+        now_ms: u64,
         observation: PullRequestObservation,
         activities: BTreeMap<String, Option<LabelActivity>>,
         verified_app: Option<&str>,
     ) {
         self.apply_pr_event(
+            now_ms,
             Event::PullRequestObserved(observation.clone()),
             &observation,
             &activities,
@@ -4123,11 +4421,13 @@ impl Coordinator {
 
     fn apply_pr_event(
         &mut self,
+        now_ms: u64,
         event: Event,
         observation: &PullRequestObservation,
         activities: &BTreeMap<String, Option<LabelActivity>>,
         verified_app: Option<&str>,
     ) {
+        self.remember_pull_request_observation(now_ms, observation);
         let pr = observation.number;
         let previous = self.state.core.pull_requests.get(&pr);
         let fresh = self.unresolved_merge_pr() != Some(pr)
@@ -4322,7 +4622,11 @@ impl Coordinator {
         }
     }
 
-    fn observe_gone(&mut self, number: PrNumber) {
+    fn observe_gone(&mut self, number: PrNumber, _now_ms: u64) {
+        // A 404 means "gone", not a confirmed closed snapshot. Do not cache
+        // this synthetic observation, and evict any older open/closed evidence
+        // for the number; the async prewrite read decides.
+        self.state.observed_pull_requests.remove(&number);
         let Some(record) = self.state.core.pull_requests.get(&number).cloned() else {
             return;
         };
@@ -4430,7 +4734,7 @@ impl Coordinator {
                     entry.superseded = true;
                     self.state.outbox.insert(id, entry);
                 }
-            } else if let Action::AddLabels { labels } = &mut entry.command.action {
+            } else if let Action::AddLabels { labels, .. } = &mut entry.command.action {
                 // A bundled add keeps the labels this intent did not replace.
                 // Its already-issued POST may still contain the old label, so
                 // the newer intent must settle after it, but any retry now
@@ -4706,6 +5010,9 @@ impl Coordinator {
     /// Maintain the display-only view caches. Every field here is advisory:
     /// no queue decision reads it.
     fn sync_view_state(&mut self, now_ms: u64) {
+        self.state
+            .observed_pull_requests
+            .retain(|_, observation| observation.is_fresh(now_ms));
         let queued: BTreeSet<PrNumber> = self.state.core.queue.iter().copied().collect();
         self.state.queue_since.retain(|pr, _| queued.contains(pr));
         for pr in &self.state.core.queue {
@@ -4832,7 +5139,7 @@ fn action_class(action: &Action) -> ActionClass {
 fn label_intent_labels(action: &Action) -> Option<Vec<String>> {
     match action {
         Action::AddLabel { label } | Action::RemoveLabel { label } => Some(vec![label.clone()]),
-        Action::AddLabels { labels } => Some(labels.clone()),
+        Action::AddLabels { labels, .. } => Some(labels.clone()),
         _ => None,
     }
 }

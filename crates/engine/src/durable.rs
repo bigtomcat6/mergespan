@@ -1508,6 +1508,7 @@ mod tests {
                 issued_seq: None,
                 superseded: false,
                 comment_reply_owner: None,
+                panel_add: None,
             },
         );
         state.outbox.insert(
@@ -1522,6 +1523,7 @@ mod tests {
                 issued_seq: None,
                 superseded: false,
                 comment_reply_owner: None,
+                panel_add: None,
             },
         );
         state.next_seq = 9;

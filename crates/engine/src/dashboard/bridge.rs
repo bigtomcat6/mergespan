@@ -299,7 +299,11 @@ fn rejection(reason: PanelRejection) -> BackendError {
         | PanelRejection::AcknowledgmentRequired
         | PanelRejection::QueueBlocked
         | PanelRejection::IdempotencyConflict
-        | PanelRejection::GateIdentityUnavailable => BackendError::Conflict,
+        | PanelRejection::GateIdentityUnavailable
+        | PanelRejection::DraftPullRequest
+        | PanelRejection::PullRequestClosed
+        | PanelRejection::BaseMismatch
+        | PanelRejection::ForkNotSupported => BackendError::Conflict,
     }
 }
 
@@ -383,6 +387,10 @@ mod tests {
             PanelRejection::QueueBlocked,
             PanelRejection::IdempotencyConflict,
             PanelRejection::GateIdentityUnavailable,
+            PanelRejection::DraftPullRequest,
+            PanelRejection::PullRequestClosed,
+            PanelRejection::BaseMismatch,
+            PanelRejection::ForkNotSupported,
         ] {
             assert_eq!(rejection(conflict), BackendError::Conflict);
         }

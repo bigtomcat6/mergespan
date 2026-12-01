@@ -77,9 +77,16 @@ pub enum Action {
     AddLabel {
         label: String,
     },
-    /// Apply the dashboard Add request as a single queue-label write.
+    /// Apply a bundled label add, for example a comment `urgent` command or a
+    /// dashboard Add. `panel_add` is a runtime-only admission hint: dashboard
+    /// Adds require it so their fork guard is preserved across retries and
+    /// restarts without changing the durable `add_labels` action tag. It is
+    /// skipped when false so older runtimes keep decoding checkpoints written
+    /// by this one.
     AddLabels {
         labels: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        panel_add: bool,
     },
     PublishCheckRun {
         name: String,
@@ -118,6 +125,9 @@ impl Action {
             Self::CleanupCandidate { .. } => "cleanup_candidate",
             Self::RemoveLabel { .. } => "remove_label",
             Self::AddLabel { .. } => "add_label",
+            Self::AddLabels {
+                panel_add: true, ..
+            } => "panel_add_labels",
             Self::AddLabels { .. } => "add_labels",
             Self::PublishCheckRun { .. } => "publish_check_run",
             Self::Comment { .. } => "comment",
@@ -211,4 +221,89 @@ pub struct CommandSettlement {
     /// Runtime clock when the command settled; used as the validation start.
     pub at_ms: u64,
     pub outcome: CommandOutcome,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The command model deployed before the dashboard guard flag. It has the
+    /// old `add_labels` action and no `panel_add` field.
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct LegacyCommand {
+        id: CommandId,
+        pr: PrNumber,
+        generation: Generation,
+        action: LegacyAction,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(tag = "action", rename_all = "snake_case")]
+    enum LegacyAction {
+        AddLabels { labels: Vec<String> },
+    }
+
+    #[test]
+    fn add_labels_keeps_the_legacy_wire_shape_and_defaults_the_panel_guard() {
+        let labels = vec!["queue".to_owned(), "urgent".to_owned()];
+        let old_body = json!({
+            "id": 4,
+            "pr": 7,
+            "generation": 1,
+            "action": {"action": "add_labels", "labels": labels}
+        });
+        let command: Command = serde_json::from_value(old_body).unwrap();
+        assert_eq!(
+            command.action,
+            Action::AddLabels {
+                labels: labels.clone(),
+                panel_add: false,
+            }
+        );
+        assert_eq!(command.action.kind(), "add_labels");
+
+        assert_eq!(
+            serde_json::to_value(Action::AddLabels {
+                labels: labels.clone(),
+                panel_add: false,
+            })
+            .unwrap(),
+            json!({"action": "add_labels", "labels": labels})
+        );
+
+        let guarded = serde_json::to_value(Command {
+            id: 4,
+            pr: 7,
+            generation: 1,
+            action: Action::AddLabels {
+                labels: labels.clone(),
+                panel_add: true,
+            },
+        })
+        .unwrap();
+        assert_eq!(guarded["action"]["action"], "add_labels");
+        assert_eq!(guarded["action"]["panel_add"], true);
+        assert_eq!(
+            serde_json::from_value::<LegacyCommand>(guarded).unwrap(),
+            LegacyCommand {
+                id: 4,
+                pr: 7,
+                generation: 1,
+                action: LegacyAction::AddLabels { labels },
+            },
+            "the deployed model must still decode checkpoints written by this one"
+        );
+    }
+
+    #[test]
+    fn the_removed_branch_only_panel_action_tag_is_not_accepted() {
+        assert!(
+            serde_json::from_value::<Action>(json!({
+                "action": "panel_add_labels",
+                "labels": ["queue"]
+            }))
+            .is_err()
+        );
+    }
 }

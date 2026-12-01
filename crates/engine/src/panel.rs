@@ -143,6 +143,17 @@ pub enum PanelRejection {
     GateIdentityUnavailable,
     /// The request id or actor is empty.
     InvalidRequest,
+    /// The last authoritative observation marked the pull request as a draft.
+    DraftPullRequest,
+    /// The last authoritative observation marked the pull request closed or
+    /// merged.
+    PullRequestClosed,
+    /// The last authoritative observation targeted a different base branch
+    /// than this queue's configured base.
+    BaseMismatch,
+    /// The last authoritative observation was from a fork while this queue
+    /// requires same-repository pull requests.
+    ForkNotSupported,
 }
 
 /// Accepted operator request.

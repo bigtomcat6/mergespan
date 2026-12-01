@@ -570,7 +570,7 @@ where
     ));
 
     let rulesets = api
-        .send::<Vec<RulesetSummary>>(
+        .paginate::<Vec<RulesetSummary>, _, _>(
             ApiRequest::get(format!("/repos/{}/{}/rulesets", repo.owner(), repo.name()))
                 .expect("validated repository path")
                 .with_query("includes_parents", "true")
@@ -578,20 +578,21 @@ where
                 .with_query("per_page", "100")
                 .expect("static query"),
             &auth,
+            MAX_PAGINATION_PAGES,
+            |page| page,
         )
         .await;
     match rulesets {
         Ok(response) => {
             let mut details = Vec::new();
-            let mut queue_detail_failed = false;
-            let mut base_detail_failed = false;
-            for ruleset in response.body.iter().take(20) {
-                let queue_match = ruleset.target == "branch"
-                    && ruleset.enforcement == "active"
-                    && ruleset_matches(ruleset, "mergespan/queue/probe");
-                let base_match = base.as_deref().is_some_and(|base| {
-                    ruleset.target == "branch" && ruleset_matches(ruleset, base)
-                });
+            let mut gaps = RulesetGaps::default();
+            // The list response carries no conditions/rules/bypass_actors, so
+            // every active branch ruleset is a plausible match and needs one
+            // detail read. Disabled and tag rulesets cannot apply.
+            for ruleset in response
+                .iter()
+                .filter(|ruleset| ruleset.target == "branch" && ruleset.enforcement == "active")
+            {
                 match api
                     .send::<RulesetDetail>(
                         ApiRequest::get(format!(
@@ -605,37 +606,26 @@ where
                     )
                     .await
                 {
-                    Ok(response) => details.push((ruleset.clone(), response.body)),
-                    Err(_) => {
-                        queue_detail_failed |= queue_match;
-                        base_detail_failed |= base_match;
+                    Ok(response) => {
+                        if fetched_conditions(ruleset, &response.body).is_none() {
+                            gaps.record_missing_conditions();
+                        }
+                        details.push((ruleset.clone(), response.body));
                     }
+                    Err(error) => gaps.record_error(error.status()),
                 }
             }
-            let queue = queue_rules_check(&details, app_id);
-            checks.push(if queue_detail_failed && queue.status == FAILED {
-                SetupCheck::new(
-                    "queue_branch_rules",
-                    "Candidate branch rules",
-                    UNKNOWN,
-                    "A matching candidate ruleset could not be read in detail, so its bypass list is unknown.",
-                    "Recheck when the GitHub API is reachable.",
-                )
-            } else {
-                queue
-            });
-            let bypass = base_bypass_check(&details, base.as_deref(), branch_rules.as_deref());
-            checks.push(if base_detail_failed && bypass.status != FAILED {
-                SetupCheck::new(
-                    "base_bypass",
-                    "Base ruleset bypass list",
-                    UNKNOWN,
-                    "A matching base ruleset could not be read in detail, so its bypass list is unknown.",
-                    "Recheck when the GitHub API is reachable.",
-                )
-            } else {
-                bypass
-            });
+            let default_branch = repo_body
+                .as_ref()
+                .and_then(|body| body.default_branch.as_deref());
+            checks.push(queue_rules_check(&details, &gaps, app_id, default_branch));
+            checks.push(base_bypass_check(
+                &details,
+                &gaps,
+                base.as_deref(),
+                default_branch,
+                branch_rules.as_deref(),
+            ));
         }
         Err(error) => {
             let denied = matches!(error.status(), Some(403 | 404));
@@ -1031,12 +1021,70 @@ struct RefName {
 
 #[derive(Clone, Debug, Deserialize)]
 struct RulesetDetail {
+    /// The list endpoint may omit conditions; the detail endpoint is the
+    /// authoritative source for which refs the ruleset applies to.
+    #[serde(default)]
+    conditions: Option<RulesetConditions>,
     /// GitHub omits this field when the caller cannot see the bypass list.
     /// `None` is not the same as an explicit empty list.
     #[serde(default)]
     bypass_actors: Option<Vec<BypassActor>>,
-    #[serde(default)]
     rules: Vec<Rule>,
+}
+
+/// Evidence that a potentially applicable active branch ruleset could not be
+/// fully read. This blocks `passed` and (for queue rules) `failed` because an
+/// unread ruleset could still match the branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RulesetGaps {
+    restricted: bool,
+    unknown: bool,
+}
+
+/// How a ruleset's ref conditions cover the numeric candidate refs under
+/// `refs/heads/mergespan/queue/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueCoverage {
+    /// Every actual `mergespan/queue/<PR number>` ref is covered.
+    All,
+    /// Some numeric candidate refs are covered, but the scope is incomplete.
+    Some,
+    /// No numeric candidate ref is covered.
+    None,
+    /// The patterns cannot be proven to cover or exclude numeric candidates.
+    Unknown,
+}
+
+impl RulesetGaps {
+    fn record_error(&mut self, status: Option<u16>) {
+        if matches!(status, Some(403 | 404)) {
+            self.restricted = true;
+        } else {
+            self.unknown = true;
+        }
+    }
+
+    fn record_missing_conditions(&mut self) {
+        self.unknown = true;
+    }
+
+    fn status(self) -> Option<&'static str> {
+        if self.restricted {
+            Some(RESTRICTED)
+        } else if self.unknown {
+            Some(UNKNOWN)
+        } else {
+            None
+        }
+    }
+
+    fn remediation(self) -> &'static str {
+        if self.restricted {
+            "A repository administrator can confirm the ruleset without granting MergeSpan Administration."
+        } else {
+            "Recheck when the GitHub API is reachable."
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1045,6 +1093,8 @@ struct BypassActor {
     actor_id: Option<u64>,
     #[serde(default)]
     actor_type: String,
+    #[serde(default)]
+    bypass_mode: String,
 }
 
 fn base_rules_check(rules: Option<&[Rule]>, squash: Option<bool>, app_id: u64) -> SetupCheck {
@@ -1149,61 +1199,92 @@ fn base_rules_check(rules: Option<&[Rule]>, squash: Option<bool>, app_id: u64) -
     }
 }
 
-fn queue_rules_check(details: &[(RulesetSummary, RulesetDetail)], app_id: u64) -> SetupCheck {
-    let candidates: Vec<&(RulesetSummary, RulesetDetail)> = details
-        .iter()
-        .filter(|(summary, _)| summary.target == "branch" && summary.enforcement == "active")
-        .filter(|(summary, _)| ruleset_matches(summary, "mergespan/queue/probe"))
-        .collect();
-    if candidates.is_empty() {
-        return SetupCheck::new(
-            "queue_branch_rules",
-            "Candidate branch rules",
-            FAILED,
-            "No active branch ruleset targets mergespan/queue/**.",
-            "Create the documented candidate branch ruleset restricting creation, update and deletion to the MergeSpan App.",
-        );
-    }
-    let mut failures = Vec::new();
-    let mut restricted = false;
-    for (_, detail) in &candidates {
-        let kinds: BTreeSet<&str> = detail.rules.iter().map(|rule| rule.kind.as_str()).collect();
-        for required in ["creation", "update", "deletion"] {
-            if !kinds.contains(required) {
-                failures.push(format!("missing `{required}` rule"));
+fn queue_rules_check(
+    details: &[(RulesetSummary, RulesetDetail)],
+    gaps: &RulesetGaps,
+    app_id: u64,
+    default_branch: Option<&str>,
+) -> SetupCheck {
+    let mut gaps = *gaps;
+    let mut baseline = false;
+    let mut possible_baseline = false;
+    let mut whole_family = false;
+    let mut partial = false;
+    let mut blockers = Vec::new();
+    for (summary, detail) in details {
+        if summary.target != "branch" || summary.enforcement != "active" {
+            continue;
+        }
+        let coverage = fetched_queue_coverage(summary, detail, default_branch);
+        if coverage == QueueCoverage::None || detail.rules.is_empty() {
+            continue;
+        }
+        whole_family |= coverage == QueueCoverage::All;
+        partial |= coverage == QueueCoverage::Some;
+        let Some(actors) = &detail.bypass_actors else {
+            gaps.restricted = true;
+            continue;
+        };
+        let is_app = |actor: &BypassActor| {
+            actor.actor_type == "Integration" && actor.actor_id == Some(app_id)
+        };
+        let app_can_bypass = actors
+            .iter()
+            .any(|actor| is_app(actor) && actor.bypass_mode == "always");
+        if !app_can_bypass {
+            if coverage == QueueCoverage::Unknown
+                || actors
+                    .iter()
+                    .any(|actor| is_app(actor) && actor.bypass_mode.is_empty())
+            {
+                gaps.unknown = true;
+            } else {
+                blockers.push(summary.id.to_string());
+            }
+            continue;
+        }
+        if actors.iter().all(is_app)
+            && ["creation", "update", "deletion"]
+                .iter()
+                .all(|kind| detail.rules.iter().any(|rule| rule.kind == *kind))
+        {
+            match coverage {
+                QueueCoverage::All => baseline = true,
+                QueueCoverage::Unknown => possible_baseline = true,
+                _ => {}
             }
         }
-        match &detail.bypass_actors {
-            None => restricted = true,
-            Some(actors) => {
-                if actors.is_empty() {
-                    failures.push(
-                        "no App bypass, so MergeSpan cannot update its own candidate branch".into(),
-                    );
-                }
-                for bypass in actors {
-                    if bypass.actor_type != "Integration" || bypass.actor_id != Some(app_id) {
-                        failures.push("a human or non-MergeSpan bypass actor is present".into());
-                    }
-                }
-            }
-        }
     }
-    if !failures.is_empty() {
+    gaps.unknown |= !baseline && possible_baseline;
+    if !blockers.is_empty() {
         SetupCheck::new(
             "queue_branch_rules",
             "Candidate branch rules",
             FAILED,
-            format!("Candidate branch ruleset issues: {}.", failures.join("; ")),
-            "Keep only the MergeSpan App as a bypass and restrict creation, update and deletion of mergespan/queue/**.",
+            format!("Active rulesets {} restrict numeric candidate refs without an always bypass for the MergeSpan App.", blockers.join(", ")),
+            "Check every ruleset covering candidate refs, not just the `mergespan/queue/**` ruleset.",
         )
-    } else if restricted {
+    } else if let Some(status) = gaps.status() {
         SetupCheck::new(
             "queue_branch_rules",
             "Candidate branch rules",
-            RESTRICTED,
-            "The matching candidate ruleset omitted its bypass_actors list, so App-only restriction cannot be proven.",
-            "A repository administrator can confirm the bypass list. Do not grant MergeSpan Administration.",
+            status,
+            "An active branch ruleset could affect numeric candidate refs, but its rules, ref coverage or App bypass could not be verified.",
+            gaps.remediation(),
+        )
+    } else if !baseline {
+        SetupCheck::new(
+            "queue_branch_rules",
+            "Candidate branch rules",
+            FAILED,
+            if whole_family {
+                "No ruleset covering every numeric candidate ref restricts creation, update and deletion to the MergeSpan App alone."
+            } else if partial {
+                "An active branch ruleset does not cover every numeric mergespan/queue/<PR number> ref; its conditions are too narrow or exclude a candidate ref."
+            } else {
+                "No active branch ruleset covers numeric mergespan/queue/<PR number> refs."
+            },
+            "Use `refs/heads/mergespan/queue/**` to restrict creation, update and deletion to the MergeSpan App.",
         )
     } else {
         SetupCheck::new(
@@ -1218,7 +1299,9 @@ fn queue_rules_check(details: &[(RulesetSummary, RulesetDetail)], app_id: u64) -
 
 fn base_bypass_check(
     details: &[(RulesetSummary, RulesetDetail)],
+    gaps: &RulesetGaps,
     base: Option<&str>,
+    default_branch: Option<&str>,
     branch_rules: Option<&[Rule]>,
 ) -> SetupCheck {
     let Some(base) = base else {
@@ -1230,22 +1313,40 @@ fn base_bypass_check(
             "Fix the base configuration first.",
         );
     };
-    let matched: Vec<&RulesetDetail> = details
-        .iter()
-        .filter(|(summary, _)| summary.target == "branch" && ruleset_matches(summary, base))
-        .map(|(_, detail)| detail)
-        .collect();
+    let mut gaps = *gaps;
+    let mut matched = Vec::new();
+    for (summary, detail) in details {
+        if summary.target != "branch" || summary.enforcement != "active" {
+            continue;
+        }
+        match fetched_conditions(summary, detail)
+            .and_then(|conditions| conditions_match(conditions, base, default_branch))
+        {
+            Some(true) => matched.push(detail),
+            None => gaps.unknown = true,
+            Some(false) => {}
+        }
+    }
     if matched.is_empty() {
+        if let Some(status) = gaps.status() {
+            return SetupCheck::new(
+                "base_bypass",
+                "Base ruleset bypass list",
+                status,
+                "An active branch ruleset could not be read or its ref scope could not be resolved, so a base ruleset match and its bypass list cannot be ruled out.",
+                gaps.remediation(),
+            );
+        }
         return SetupCheck::new(
             "base_bypass",
             "Base ruleset bypass list",
-            UNKNOWN,
+            FAILED,
             if branch_rules.is_some_and(|rules| !rules.is_empty()) {
-                "Base branch rules are visible but no matching repository ruleset bypass list was found."
+                "Base branch rules are visible but no active repository ruleset matches the base branch, so its bypass list cannot be proven empty."
             } else {
-                "No matching base ruleset was returned, so a proven empty bypass list is unavailable."
+                "No active repository ruleset matches the base branch, so a proven empty bypass list is unavailable."
             },
-            "Ask a repository administrator to confirm whether an organization-level bypass exists.",
+            "Create or restore the documented base ruleset with no bypass actors.",
         );
     }
     let mut restricted = false;
@@ -1262,17 +1363,8 @@ fn base_bypass_check(
             }
         }
     }
-    if restricted && bypasses == 0 {
-        return SetupCheck::new(
-            "base_bypass",
-            "Base ruleset bypass list",
-            RESTRICTED,
-            "The matching base ruleset omitted bypass_actors, so a proven empty list is unavailable.",
-            "A repository administrator can confirm the bypass list without granting MergeSpan Administration.",
-        );
-    }
     if bypasses > 0 {
-        SetupCheck::new(
+        return SetupCheck::new(
             "base_bypass",
             "Base ruleset bypass list",
             FAILED,
@@ -1282,44 +1374,213 @@ fn base_bypass_check(
                 "An App bypass actor is present on the base branch ruleset."
             },
             "Remove every bypass actor from the base ruleset; the documented base policy has no bypass actors.",
-        )
-    } else {
-        SetupCheck::new(
+        );
+    }
+    if restricted {
+        return SetupCheck::new(
             "base_bypass",
             "Base ruleset bypass list",
-            PASSED,
-            "No bypass actor is present on the matching base ruleset.",
-            "No action needed.",
-        )
+            RESTRICTED,
+            "The matching base ruleset omitted bypass_actors, so a proven empty list is unavailable.",
+            "A repository administrator can confirm the bypass list without granting MergeSpan Administration.",
+        );
     }
-}
-fn ruleset_matches(summary: &RulesetSummary, branch: &str) -> bool {
-    let Some(conditions) = summary.conditions.as_ref() else {
-        return false;
-    };
-    let Some(ref_name) = conditions.ref_name.as_ref() else {
-        return false;
-    };
-    let full = format!("refs/heads/{branch}");
-    let included = ref_name
-        .include
-        .iter()
-        .any(|pattern| pattern_matches(pattern, &full));
-    let excluded = ref_name
-        .exclude
-        .iter()
-        .any(|pattern| pattern_matches(pattern, &full));
-    included && !excluded
+    if let Some(status) = gaps.status() {
+        return SetupCheck::new(
+            "base_bypass",
+            "Base ruleset bypass list",
+            status,
+            "The matching base ruleset has no bypass actors, but another active branch ruleset could not be read or matched conclusively.",
+            gaps.remediation(),
+        );
+    }
+    SetupCheck::new(
+        "base_bypass",
+        "Base ruleset bypass list",
+        PASSED,
+        "No bypass actor is present on the matching base ruleset.",
+        "No action needed.",
+    )
 }
 
-fn pattern_matches(pattern: &str, branch: &str) -> bool {
+fn fetched_conditions<'a>(
+    summary: &'a RulesetSummary,
+    detail: &'a RulesetDetail,
+) -> Option<&'a RulesetConditions> {
+    detail.conditions.as_ref().or(summary.conditions.as_ref())
+}
+
+fn fetched_queue_coverage(
+    summary: &RulesetSummary,
+    detail: &RulesetDetail,
+    default_branch: Option<&str>,
+) -> QueueCoverage {
+    fetched_conditions(summary, detail)
+        .map(|conditions| queue_coverage(conditions, default_branch))
+        .unwrap_or(QueueCoverage::Unknown)
+}
+
+fn queue_coverage(conditions: &RulesetConditions, default_branch: Option<&str>) -> QueueCoverage {
+    let Some(ref_name) = conditions.ref_name.as_ref() else {
+        return QueueCoverage::Unknown;
+    };
+    let included = patterns_queue_coverage(&ref_name.include, default_branch);
+    let excluded = patterns_queue_coverage(&ref_name.exclude, default_branch);
+    match included {
+        _ if excluded == QueueCoverage::All => QueueCoverage::None,
+        QueueCoverage::None => QueueCoverage::None,
+        QueueCoverage::Unknown => QueueCoverage::Unknown,
+        QueueCoverage::All => match excluded {
+            QueueCoverage::None => QueueCoverage::All,
+            QueueCoverage::Some => QueueCoverage::Some,
+            QueueCoverage::All => QueueCoverage::None,
+            QueueCoverage::Unknown => QueueCoverage::Unknown,
+        },
+        // A partial exclusion may remove every candidate in a partial include.
+        QueueCoverage::Some => match excluded {
+            QueueCoverage::None => QueueCoverage::Some,
+            _ => QueueCoverage::Unknown,
+        },
+    }
+}
+
+fn patterns_queue_coverage(patterns: &[String], default_branch: Option<&str>) -> QueueCoverage {
+    let mut partial = false;
+    let mut unknown = false;
+    for pattern in patterns {
+        match queue_pattern_coverage(pattern, default_branch) {
+            QueueCoverage::All => return QueueCoverage::All,
+            QueueCoverage::Some => partial = true,
+            QueueCoverage::Unknown => unknown = true,
+            QueueCoverage::None => {}
+        }
+    }
+    if unknown {
+        QueueCoverage::Unknown
+    } else if partial {
+        QueueCoverage::Some
+    } else {
+        QueueCoverage::None
+    }
+}
+
+fn queue_pattern_coverage(pattern: &str, default_branch: Option<&str>) -> QueueCoverage {
+    const HEADS: &str = "refs/heads/";
+    const QUEUE: &str = "mergespan/queue";
+
     if pattern == "~ALL" {
-        return true;
+        return QueueCoverage::All;
     }
+    if pattern == "~DEFAULT_BRANCH" {
+        return match default_branch {
+            None => QueueCoverage::Unknown,
+            Some(branch) if queue_number(branch).is_some() => QueueCoverage::Some,
+            Some(_) => QueueCoverage::None,
+        };
+    }
+    let Some(branch_pattern) = pattern.strip_prefix(HEADS) else {
+        return if pattern.starts_with("refs/tags/")
+            || (pattern.starts_with("refs/") && !has_glob(pattern))
+        {
+            QueueCoverage::None
+        } else {
+            QueueCoverage::Unknown
+        };
+    };
+
     if let Some(prefix) = pattern.strip_suffix("/**") {
-        return branch == prefix || branch.starts_with(&format!("{prefix}/"));
+        if has_glob(prefix) {
+            return QueueCoverage::Unknown;
+        }
+        // GitHub uses FNM_PATHNAME. A terminal `/**` only matches one
+        // component; it does not cross the slash before the PR number.
+        if prefix.strip_prefix(HEADS) == Some(QUEUE) {
+            return QueueCoverage::All;
+        }
+        return QueueCoverage::None;
     }
-    pattern == branch
+
+    if let Some(tail) = branch_pattern.strip_prefix("mergespan/queue/") {
+        if tail == "*" {
+            return QueueCoverage::All;
+        }
+        if is_digits(tail) {
+            return QueueCoverage::Some;
+        }
+        if has_glob(tail) {
+            return QueueCoverage::Unknown;
+        }
+        return QueueCoverage::None;
+    }
+    if branch_pattern == QUEUE {
+        return QueueCoverage::None;
+    }
+    if has_glob(branch_pattern) {
+        return QueueCoverage::Unknown;
+    }
+    QueueCoverage::None
+}
+
+fn queue_number(branch: &str) -> Option<&str> {
+    let number = branch.strip_prefix("mergespan/queue/")?;
+    is_digits(number).then_some(number)
+}
+
+fn is_digits(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn has_glob(value: &str) -> bool {
+    value.chars().any(|ch| matches!(ch, '*' | '?' | '[' | ']'))
+}
+
+fn conditions_match(
+    conditions: &RulesetConditions,
+    branch: &str,
+    default_branch: Option<&str>,
+) -> Option<bool> {
+    let ref_name = conditions.ref_name.as_ref()?;
+    let full = format!("refs/heads/{branch}");
+    let matches_any = |patterns: &[String]| {
+        let mut result = Some(false);
+        for pattern in patterns {
+            match pattern_matches(pattern, &full, default_branch) {
+                Some(true) => return Some(true),
+                None => result = None,
+                Some(false) => {}
+            }
+        }
+        result
+    };
+    match (
+        matches_any(&ref_name.include),
+        matches_any(&ref_name.exclude),
+    ) {
+        (Some(false), _) | (_, Some(true)) => Some(false),
+        (Some(true), Some(false)) => Some(true),
+        _ => None,
+    }
+}
+
+fn pattern_matches(pattern: &str, branch: &str, default_branch: Option<&str>) -> Option<bool> {
+    if pattern == "~ALL" {
+        return Some(true);
+    }
+    if pattern == "~DEFAULT_BRANCH" {
+        return default_branch.map(|default| branch == format!("refs/heads/{default}"));
+    }
+    if let Some(prefix) = pattern
+        .strip_suffix("/**")
+        .filter(|prefix| !has_glob(prefix))
+    {
+        return Some(
+            branch
+                .strip_prefix(prefix)
+                .and_then(|tail| tail.strip_prefix('/'))
+                .is_some_and(|tail| !tail.contains('/')),
+        );
+    }
+    (!has_glob(pattern)).then_some(pattern == branch)
 }
 
 fn rules_branch_path(repo: &Repo, branch: &str) -> String {
@@ -1404,13 +1665,25 @@ mod tests {
 
     #[test]
     fn ruleset_patterns_match_the_documented_scope() {
-        assert!(pattern_matches(
-            "refs/heads/mergespan/queue/**",
-            "refs/heads/mergespan/queue/17"
-        ));
-        assert!(pattern_matches("refs/heads/main", "refs/heads/main"));
-        assert!(!pattern_matches("refs/heads/main", "refs/heads/main-2"));
-        assert!(pattern_matches("~ALL", "refs/heads/anything"));
+        for (pattern, branch, default, expected) in [
+            (
+                "refs/heads/mergespan/queue/**",
+                "mergespan/queue/17",
+                None,
+                Some(true),
+            ),
+            ("refs/heads/main", "main", None, Some(true)),
+            ("refs/heads/main", "main-2", None, Some(false)),
+            ("~ALL", "anything", None, Some(true)),
+            ("~DEFAULT_BRANCH", "main", Some("main"), Some(true)),
+            ("~DEFAULT_BRANCH", "main", Some("trunk"), Some(false)),
+            ("~DEFAULT_BRANCH", "main", None, None),
+        ] {
+            assert_eq!(
+                pattern_matches(pattern, &format!("refs/heads/{branch}"), default),
+                expected
+            );
+        }
     }
 
     fn app(permissions: &[(&str, &str)], events: &[&str]) -> AppInfo {
@@ -1571,29 +1844,40 @@ mod tests {
         assert_eq!(base_rules_check(None, Some(false), 42).status, FAILED);
     }
 
+    fn ref_conditions(include: &[&str]) -> RulesetConditions {
+        ref_conditions_with_exclude(include, &[])
+    }
+
+    fn ref_conditions_with_exclude(include: &[&str], exclude: &[&str]) -> RulesetConditions {
+        RulesetConditions {
+            ref_name: Some(RefName {
+                include: include.iter().map(|pattern| (*pattern).into()).collect(),
+                exclude: exclude.iter().map(|pattern| (*pattern).into()).collect(),
+            }),
+        }
+    }
+
     #[test]
     fn queue_ruleset_needs_app_bypass_and_all_three_restrictions() {
         let summary = |include: &str| RulesetSummary {
             id: 1,
             target: "branch".into(),
             enforcement: "active".into(),
-            conditions: Some(RulesetConditions {
-                ref_name: Some(RefName {
-                    include: vec![include.into()],
-                    exclude: vec![],
-                }),
-            }),
+            conditions: Some(ref_conditions(&[include])),
         };
         let detail = |app_only: bool| RulesetDetail {
+            conditions: Some(ref_conditions(&["refs/heads/mergespan/queue/**"])),
             bypass_actors: Some(if app_only {
                 vec![BypassActor {
                     actor_id: Some(42),
                     actor_type: "Integration".into(),
+                    bypass_mode: "always".into(),
                 }]
             } else {
                 vec![BypassActor {
                     actor_id: Some(7),
                     actor_type: "User".into(),
+                    bypass_mode: "always".into(),
                 }]
             }),
             rules: ["creation", "update", "deletion"]
@@ -1605,17 +1889,116 @@ mod tests {
                 .collect(),
         };
         let good = vec![(summary("refs/heads/mergespan/queue/**"), detail(true))];
-        assert_eq!(queue_rules_check(&good, 42).status, PASSED);
+        assert_eq!(
+            queue_rules_check(&good, &RulesetGaps::default(), 42, None).status,
+            PASSED
+        );
         let human = vec![(summary("refs/heads/mergespan/queue/**"), detail(false))];
-        assert_eq!(queue_rules_check(&human, 42).status, FAILED);
-        let none = vec![(summary("refs/heads/main"), detail(true))];
-        assert_eq!(queue_rules_check(&none, 42).status, FAILED);
+        assert_eq!(
+            queue_rules_check(&human, &RulesetGaps::default(), 42, None).status,
+            FAILED
+        );
+        let mut nonmatching = detail(true);
+        nonmatching.conditions = Some(ref_conditions(&["refs/heads/main"]));
+        let none = vec![(summary("refs/heads/main"), nonmatching)];
+        assert_eq!(
+            queue_rules_check(&none, &RulesetGaps::default(), 42, None).status,
+            FAILED
+        );
         let mut omitted = detail(true);
         omitted.bypass_actors = None;
         assert_eq!(
-            queue_rules_check(&[(summary("refs/heads/mergespan/queue/**"), omitted)], 42).status,
+            queue_rules_check(
+                &[(summary("refs/heads/mergespan/queue/**"), omitted)],
+                &RulesetGaps::default(),
+                42,
+                None,
+            )
+            .status,
             RESTRICTED
         );
+        let mut inaccessible = RulesetGaps::default();
+        inaccessible.record_error(Some(403));
+        assert_eq!(
+            queue_rules_check(&none, &inaccessible, 42, None).status,
+            RESTRICTED,
+            "an unread active ruleset could still match, so no-match is not proven"
+        );
+    }
+
+    #[test]
+    fn queue_rules_require_numeric_candidate_coverage() {
+        let summary = |conditions: RulesetConditions| RulesetSummary {
+            id: 1,
+            target: "branch".into(),
+            enforcement: "active".into(),
+            conditions: Some(conditions),
+        };
+        let detail = |conditions: RulesetConditions, bypass_actors| RulesetDetail {
+            conditions: Some(conditions),
+            bypass_actors,
+            rules: ["creation", "update", "deletion"]
+                .iter()
+                .map(|kind| Rule {
+                    kind: (*kind).into(),
+                    parameters: Value::Null,
+                })
+                .collect(),
+        };
+        let app_bypass = || {
+            Some(vec![BypassActor {
+                actor_id: Some(5_961_926),
+                actor_type: "Integration".into(),
+                bypass_mode: "always".into(),
+            }])
+        };
+        let run = |conditions: RulesetConditions, bypass_actors| {
+            queue_rules_check(
+                &[(
+                    summary(conditions.clone()),
+                    detail(conditions, bypass_actors),
+                )],
+                &RulesetGaps::default(),
+                5_961_926,
+                Some("main"),
+            )
+        };
+
+        // The sandbox's actual candidate ruleset shape: canonical queue scope,
+        // creation/update/deletion, and only the MergeSpan App as bypass.
+        let canonical = ref_conditions(&["refs/heads/mergespan/queue/**"]);
+        assert_eq!(run(canonical.clone(), app_bypass()).status, PASSED);
+        assert_eq!(run(canonical.clone(), None).status, RESTRICTED);
+
+        // A literal probe ref is not a policy for mergespan/queue/<PR number>.
+        let probe = ref_conditions(&["refs/heads/mergespan/queue/probe"]);
+        let check = run(probe, app_bypass());
+        assert_eq!(check.status, FAILED);
+        assert!(check.detail.contains("numeric"), "{}", check.detail);
+
+        // An exact numeric ref covers only that PR, not every candidate.
+        let exact = ref_conditions(&["refs/heads/mergespan/queue/7"]);
+        assert_eq!(run(exact, app_bypass()).status, FAILED);
+
+        // An exclusion that intersects numeric PR refs breaks the full scope.
+        let excluded = ref_conditions_with_exclude(
+            &["refs/heads/mergespan/queue/**"],
+            &["refs/heads/mergespan/queue/7"],
+        );
+        let check = run(excluded, app_bypass());
+        assert_eq!(check.status, FAILED);
+        assert!(check.detail.contains("does not cover"), "{}", check.detail);
+
+        // Excluding a non-numeric literal does not intersect actual candidates.
+        let probe_excluded = ref_conditions_with_exclude(
+            &["refs/heads/mergespan/queue/**"],
+            &["refs/heads/mergespan/queue/probe"],
+        );
+        assert_eq!(run(probe_excluded, app_bypass()).status, PASSED);
+
+        // A pattern whose numeric coverage cannot be proven must not pass.
+        let wildcard = ref_conditions(&["refs/heads/mergespan/queue/1*"]);
+        assert_eq!(run(wildcard, app_bypass()).status, UNKNOWN);
     }
 
     #[test]
@@ -1624,50 +2007,761 @@ mod tests {
             id: 1,
             target: "branch".into(),
             enforcement: "active".into(),
-            conditions: Some(RulesetConditions {
-                ref_name: Some(RefName {
-                    include: vec!["refs/heads/main".into()],
-                    exclude: vec![],
-                }),
-            }),
+            conditions: Some(ref_conditions(&["refs/heads/main"])),
         };
-        let no_bypass = RulesetDetail {
+        let detail = |bypass_actors| RulesetDetail {
+            conditions: Some(ref_conditions(&["refs/heads/main"])),
+            bypass_actors,
+            rules: vec![],
+        };
+        assert_eq!(
+            base_bypass_check(
+                &[(summary.clone(), detail(Some(vec![])))],
+                &RulesetGaps::default(),
+                Some("main"),
+                None,
+                None,
+            )
+            .status,
+            PASSED
+        );
+        assert_eq!(
+            base_bypass_check(
+                &[(
+                    summary.clone(),
+                    detail(Some(vec![BypassActor {
+                        actor_id: Some(7),
+                        actor_type: "User".into(),
+                        bypass_mode: "always".into(),
+                    }]))
+                )],
+                &RulesetGaps::default(),
+                Some("main"),
+                None,
+                None,
+            )
+            .status,
+            FAILED
+        );
+        assert_eq!(
+            base_bypass_check(
+                &[(
+                    summary.clone(),
+                    detail(Some(vec![BypassActor {
+                        actor_id: Some(42),
+                        actor_type: "Integration".into(),
+                        bypass_mode: "always".into(),
+                    }]))
+                )],
+                &RulesetGaps::default(),
+                Some("main"),
+                None,
+                None,
+            )
+            .status,
+            FAILED
+        );
+        assert_eq!(
+            base_bypass_check(
+                &[(summary.clone(), detail(None))],
+                &RulesetGaps::default(),
+                Some("main"),
+                None,
+                None,
+            )
+            .status,
+            RESTRICTED
+        );
+        assert_eq!(
+            base_bypass_check(
+                &[(summary.clone(), detail(Some(vec![])))],
+                &RulesetGaps::default(),
+                Some("main"),
+                Some("main"),
+                None,
+            )
+            .status,
+            PASSED,
+            "~DEFAULT_BRANCH conditions match the repository default branch"
+        );
+        let default_only = RulesetSummary {
+            id: 2,
+            target: "branch".into(),
+            enforcement: "active".into(),
+            conditions: Some(ref_conditions(&["~DEFAULT_BRANCH"])),
+        };
+        let default_match_detail = RulesetDetail {
+            conditions: Some(ref_conditions(&["~DEFAULT_BRANCH"])),
             bypass_actors: Some(vec![]),
             rules: vec![],
         };
         assert_eq!(
-            base_bypass_check(&[(summary.clone(), no_bypass)], Some("main"), None).status,
+            base_bypass_check(
+                &[(default_only, default_match_detail)],
+                &RulesetGaps::default(),
+                Some("main"),
+                Some("main"),
+                None,
+            )
+            .status,
             PASSED
         );
-        let human = RulesetDetail {
-            bypass_actors: Some(vec![BypassActor {
-                actor_id: Some(7),
-                actor_type: "User".into(),
-            }]),
-            rules: vec![],
+    }
+
+    #[derive(Clone)]
+    struct RulesetTransport {
+        list_pages: Vec<Value>,
+        details: BTreeMap<u64, Value>,
+        detail_status: BTreeMap<u64, u16>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl mergespan_github::api::Transport for RulesetTransport {
+        async fn send(
+            &self,
+            request: mergespan_github::api::TransportRequest,
+        ) -> Result<mergespan_github::api::TransportResponse, mergespan_github::error::TransportError>
+        {
+            let url = request.url.clone();
+            let mut headers = Vec::new();
+            let body = if let Some(tail) = url.split("/rulesets/").nth(1) {
+                let id = tail
+                    .split('/')
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .expect("detail path id");
+                self.calls.lock().unwrap().push(format!("detail:{id}"));
+                match self.details.get(&id) {
+                    Some(body) => body.clone(),
+                    None => {
+                        return Ok(mergespan_github::api::TransportResponse {
+                            status: self.detail_status.get(&id).copied().unwrap_or(404),
+                            headers: Vec::new(),
+                            body: br#"{"message":"Not Found"}"#.to_vec(),
+                        });
+                    }
+                }
+            } else if url.contains("/rulesets?") {
+                let page = url
+                    .split(['?', '&'])
+                    .find_map(|part| part.strip_prefix("page="))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(1);
+                self.calls.lock().unwrap().push(format!("list:{page}"));
+                let body = self
+                    .list_pages
+                    .get(page.saturating_sub(1))
+                    .expect("list page")
+                    .clone();
+                if page < self.list_pages.len() {
+                    headers.push((
+                        "Link".into(),
+                        format!(
+                            "<https://api.github.com/repos/acme/demo/rulesets?includes_parents=true&per_page=100&page={}>; rel=\"next\"",
+                            page + 1
+                        ),
+                    ));
+                }
+                body
+            } else if url.ends_with("/app") {
+                serde_json::json!({
+                    "id": 42,
+                    "permissions": {
+                        "contents": "write",
+                        "pull_requests": "write",
+                        "issues": "write",
+                        "checks": "write",
+                        "actions": "write",
+                        "metadata": "read"
+                    },
+                    "events": ["push", "pull_request", "check_run", "check_suite", "workflow_run", "issue_comment"]
+                })
+            } else if url.contains("/app/installations/11/access_tokens") {
+                serde_json::json!({"token": "installation-token", "expires_at": "", "permissions": {}, "repository_selection": "selected"})
+            } else if url.ends_with("/repos/acme/demo") {
+                serde_json::json!({"default_branch": "main", "allow_squash_merge": true})
+            } else if url.contains("/contents/.github/mergespan.toml") {
+                serde_json::json!({
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": "YmFzZSA9ICJtYWluIgpxdWV1ZV9sYWJlbCA9ICJxdWV1ZSIKdXJnZW50X2xhYmVsID0gInVyZ2VudCIKcmVxdWlyZWRfY2hlY2tzID0gWyJ2ZXJpZnkgLyBmYXN0Il0KdGltZW91dF9taW51dGVzID0gNjAKc2FtZV9yZXBvX29ubHkgPSB0cnVlCg==",
+                    "sha": "file-sha",
+                    "path": ".github/mergespan.toml",
+                    "size": 1
+                })
+            } else if url.contains("/rules/branches/main") {
+                serde_json::json!([{
+                    "type": "pull_request",
+                    "parameters": {"allowed_merge_methods": ["squash"]}
+                }, {
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "required_status_checks": [{"context": "mergespan", "integration_id": 42}],
+                        "strict_required_status_checks_policy": false
+                    }
+                }])
+            } else if url.contains("/branches/main") {
+                serde_json::json!({"commit": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})
+            } else if url.contains("/commits/") && url.contains("/check-runs") {
+                serde_json::json!({
+                    "total_count": 1,
+                    "check_runs": [{
+                        "id": 1,
+                        "name": "verify / fast",
+                        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"id": 15368}
+                    }]
+                })
+            } else {
+                return Ok(mergespan_github::api::TransportResponse {
+                    status: 403,
+                    headers: Vec::new(),
+                    body: br#"{"message":"Forbidden"}"#.to_vec(),
+                });
+            };
+            Ok(mergespan_github::api::TransportResponse {
+                status: 200,
+                headers,
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+    }
+
+    fn run_ruleset_checks(
+        list_pages: Vec<Value>,
+        details: BTreeMap<u64, Value>,
+        detail_status: BTreeMap<u64, u16>,
+    ) -> (Vec<SetupCheck>, Vec<String>) {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let api = mergespan_github::api::GitHubApi::new(
+            RulesetTransport {
+                list_pages,
+                details,
+                detail_status,
+                calls: std::sync::Arc::clone(&calls),
+            },
+            FakeSigner,
+        );
+        let grant = super::super::gateway::RepoGrant {
+            user_id: 7,
+            installation_id: 11,
+            repository_id: 99,
+            repo: super::super::gateway::RepoRef::new("acme", "demo"),
+            permission: crate::dashboard::policy::Permission::Read,
         };
+        let context = SetupContext {
+            base: Some("main".into()),
+            required_checks: vec!["verify / fast".into()],
+            candidate_shas: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()],
+            checks: Vec::new(),
+        };
+        let checks = block_on(remote_checks(&api, 42, &grant, &context, 1_000));
+        let calls = calls.lock().unwrap().clone();
+        (checks, calls)
+    }
+
+    fn ruleset_list_entry(id: u64, source_type: &str, target: &str, enforcement: &str) -> Value {
+        serde_json::json!({
+            "id": id,
+            "name": format!("ruleset-{id}"),
+            "target": target,
+            "source_type": source_type,
+            "source": "acme/demo",
+            "enforcement": enforcement,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-02T00:00:00Z",
+            "node_id": format!("RRS_{id}"),
+            "_links": {
+                "self": {"href": format!("https://api.github.com/repos/acme/demo/rulesets/{id}")},
+                "html": {"href": format!("https://github.com/acme/demo/rules/{id}")}
+            }
+        })
+    }
+
+    fn ruleset_detail(
+        id: u64,
+        include: &[&str],
+        rule_types: &[&str],
+        bypass_actors: Option<Value>,
+    ) -> Value {
+        let rules: Vec<Value> = rule_types
+            .iter()
+            .map(|kind| serde_json::json!({"type": kind, "parameters": {}}))
+            .collect();
+        let mut detail = serde_json::json!({
+            "id": id,
+            "name": format!("ruleset-{id}"),
+            "target": "branch",
+            "source_type": "Repository",
+            "source": "acme/demo",
+            "enforcement": "active",
+            "conditions": {"ref_name": {"include": include, "exclude": []}},
+            "rules": rules
+        });
+        if let Some(bypass_actors) = bypass_actors {
+            detail["bypass_actors"] = bypass_actors;
+        }
+        detail
+    }
+
+    fn app_bypass(app_id: u64) -> Value {
+        serde_json::json!([{
+            "actor_id": app_id,
+            "actor_type": "Integration",
+            "bypass_mode": "always"
+        }])
+    }
+
+    fn check_status(checks: &[SetupCheck], id: &str) -> String {
+        checks
+            .iter()
+            .find(|check| check.id == id)
+            .expect("check")
+            .status
+            .clone()
+    }
+
+    #[test]
+    fn queue_baseline_does_not_hide_overlapping_restrictions() {
+        let list = vec![serde_json::json!([
+            ruleset_list_entry(1, "Repository", "branch", "active"),
+            ruleset_list_entry(2, "Organization", "branch", "active"),
+        ])];
+        let canonical = ruleset_detail(
+            1,
+            &["refs/heads/mergespan/queue/**"],
+            &["creation", "update", "deletion"],
+            Some(app_bypass(42)),
+        );
+        for (include, exclude, bypass, expected) in [
+            (
+                "refs/heads/mergespan/queue/**",
+                Some("refs/heads/mergespan/queue/18"),
+                Some(serde_json::json!([])),
+                FAILED,
+            ),
+            (
+                "refs/heads/mergespan/queue/17",
+                None,
+                Some(app_bypass(7)),
+                FAILED,
+            ),
+            (
+                "refs/heads/mergespan/queue/**",
+                None,
+                Some(app_bypass(42)),
+                PASSED,
+            ),
+            ("refs/heads/mergespan/queue/17", None, None, RESTRICTED),
+            (
+                "refs/heads/mergespan/queue/[1-9]*",
+                None,
+                Some(serde_json::json!([])),
+                UNKNOWN,
+            ),
+            ("refs/heads/mergespan/queue/[1-9]*", None, None, RESTRICTED),
+            ("refs/heads/**", None, None, PASSED),
+            ("refs/h*/**", None, Some(serde_json::json!([])), UNKNOWN),
+            (
+                "refs/heads/mergespan/queue/17",
+                None,
+                Some(serde_json::json!([{
+                    "actor_id": 42, "actor_type": "Integration", "bypass_mode": "pull_request"
+                }])),
+                FAILED,
+            ),
+            ("~DEFAULT_BRANCH", None, None, PASSED),
+        ] {
+            let mut extra = ruleset_detail(2, &[include], &["update"], bypass);
+            if let Some(exclude) = exclude {
+                extra["conditions"]["ref_name"]["exclude"] = serde_json::json!([exclude]);
+            }
+            let (checks, _) = run_ruleset_checks(
+                list.clone(),
+                BTreeMap::from([(1, canonical.clone()), (2, extra)]),
+                BTreeMap::new(),
+            );
+            assert_eq!(
+                check_status(&checks, "queue_branch_rules"),
+                expected,
+                "{include}, {exclude:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn base_bypass_needs_default_branch_metadata_only_for_relevant_tokens() {
+        let summary: RulesetSummary =
+            serde_json::from_value(ruleset_list_entry(1, "Repository", "branch", "active"))
+                .unwrap();
+        let detail = |include, exclude: Option<&str>| {
+            let mut detail = ruleset_detail(1, &[include], &[], Some(serde_json::json!([])));
+            if let Some(exclude) = exclude {
+                detail["conditions"]["ref_name"]["exclude"] = serde_json::json!([exclude]);
+            }
+            serde_json::from_value(detail).unwrap()
+        };
+        for (include, exclude, default, expected) in [
+            ("~DEFAULT_BRANCH", None, None, UNKNOWN),
+            ("~DEFAULT_BRANCH", None, Some("trunk"), FAILED),
+            ("~DEFAULT_BRANCH", None, Some("main"), PASSED),
+            ("refs/heads/trunk", Some("~DEFAULT_BRANCH"), None, FAILED),
+            ("refs/heads/main", Some("~DEFAULT_BRANCH"), None, UNKNOWN),
+            ("~DEFAULT_BRANCH", Some("refs/heads/main"), None, FAILED),
+        ] {
+            let check = base_bypass_check(
+                &[(summary.clone(), detail(include, exclude))],
+                &RulesetGaps::default(),
+                Some("main"),
+                default,
+                None,
+            );
+            assert_eq!(
+                check.status, expected,
+                "{include}, {exclude:?}, {default:?}"
+            );
+        }
         assert_eq!(
-            base_bypass_check(&[(summary.clone(), human)], Some("main"), None).status,
+            base_bypass_check(&[], &RulesetGaps::default(), Some("main"), None, None).status,
             FAILED
         );
-        let app_bypass = RulesetDetail {
-            bypass_actors: Some(vec![BypassActor {
-                actor_id: Some(42),
-                actor_type: "Integration".into(),
-            }]),
-            rules: vec![],
-        };
         assert_eq!(
-            base_bypass_check(&[(summary.clone(), app_bypass)], Some("main"), None).status,
-            FAILED
+            base_bypass_check(
+                &[
+                    (summary.clone(), detail("refs/heads/main", None)),
+                    (summary, detail("~DEFAULT_BRANCH", None))
+                ],
+                &RulesetGaps::default(),
+                Some("main"),
+                None,
+                None
+            )
+            .status,
+            UNKNOWN
         );
-        let omitted = RulesetDetail {
-            bypass_actors: None,
-            rules: vec![],
-        };
+    }
+
+    #[test]
+    fn ruleset_details_supply_conditions_for_list_without_them() {
+        let list = vec![serde_json::json!([
+            ruleset_list_entry(28_280_056, "Organization", "branch", "active"),
+            ruleset_list_entry(28_451_160, "Repository", "branch", "active")
+        ])];
+        let details = BTreeMap::from([
+            (
+                28_280_056,
+                ruleset_detail(
+                    28_280_056,
+                    &["~DEFAULT_BRANCH"],
+                    &[],
+                    Some(serde_json::json!([])),
+                ),
+            ),
+            (
+                28_451_160,
+                ruleset_detail(
+                    28_451_160,
+                    &["refs/heads/mergespan/queue/**"],
+                    &["creation", "update", "deletion"],
+                    Some(app_bypass(42)),
+                ),
+            ),
+        ]);
+        let (checks, calls) = run_ruleset_checks(list, details, BTreeMap::new());
+        assert_eq!(check_status(&checks, "queue_branch_rules"), PASSED);
+        assert_eq!(check_status(&checks, "base_bypass"), PASSED);
         assert_eq!(
-            base_bypass_check(&[(summary, omitted)], Some("main"), None).status,
-            RESTRICTED
+            calls
+                .iter()
+                .filter(|call| *call == "detail:28280056")
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| *call == "detail:28451160")
+                .count(),
+            1
+        );
+        assert_eq!(calls.iter().filter(|call| *call == "list:1").count(), 1);
+    }
+
+    #[test]
+    fn ruleset_details_are_only_fetched_for_active_branch_rulesets_once() {
+        let list = vec![serde_json::json!([
+            ruleset_list_entry(28_280_056, "Repository", "branch", "active"),
+            ruleset_list_entry(28_451_160, "Repository", "branch", "active"),
+            ruleset_list_entry(30_000_001, "Repository", "branch", "disabled"),
+            ruleset_list_entry(30_000_002, "Repository", "tag", "active")
+        ])];
+        let details = BTreeMap::from([
+            (
+                28_280_056,
+                ruleset_detail(
+                    28_280_056,
+                    &["refs/heads/main"],
+                    &[],
+                    Some(serde_json::json!([])),
+                ),
+            ),
+            (
+                28_451_160,
+                ruleset_detail(
+                    28_451_160,
+                    &["refs/heads/mergespan/queue/**"],
+                    &["creation", "update", "deletion"],
+                    Some(app_bypass(42)),
+                ),
+            ),
+            (
+                30_000_001,
+                ruleset_detail(
+                    30_000_001,
+                    &["refs/heads/main"],
+                    &[],
+                    Some(serde_json::json!([])),
+                ),
+            ),
+            (
+                30_000_002,
+                ruleset_detail(30_000_002, &["~ALL"], &[], Some(serde_json::json!([]))),
+            ),
+        ]);
+        let (checks, calls) = run_ruleset_checks(list, details, BTreeMap::new());
+        assert_eq!(check_status(&checks, "queue_branch_rules"), PASSED);
+        assert_eq!(check_status(&checks, "base_bypass"), PASSED);
+        assert!(!calls.iter().any(|call| call == "detail:30000001"));
+        assert!(!calls.iter().any(|call| call == "detail:30000002"));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| *call == "detail:28451160")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn inaccessible_ruleset_details_are_restricted_not_failed_or_passed() {
+        let list = vec![serde_json::json!([
+            ruleset_list_entry(28_280_056, "Repository", "branch", "active"),
+            ruleset_list_entry(28_451_160, "Repository", "branch", "active")
+        ])];
+        let details = BTreeMap::from([(
+            28_280_056,
+            ruleset_detail(
+                28_280_056,
+                &["~DEFAULT_BRANCH"],
+                &[],
+                Some(serde_json::json!([])),
+            ),
+        )]);
+        let (checks, _) = run_ruleset_checks(list, details, BTreeMap::from([(28_451_160, 403)]));
+        assert_eq!(check_status(&checks, "queue_branch_rules"), RESTRICTED);
+        assert_eq!(check_status(&checks, "base_bypass"), RESTRICTED);
+
+        let list = vec![serde_json::json!([
+            ruleset_list_entry(28_280_056, "Repository", "branch", "active"),
+            ruleset_list_entry(28_451_160, "Repository", "branch", "active")
+        ])];
+        let details = BTreeMap::from([(
+            28_280_056,
+            ruleset_detail(
+                28_280_056,
+                &["~DEFAULT_BRANCH"],
+                &[],
+                Some(serde_json::json!([])),
+            ),
+        )]);
+        let (checks, _) = run_ruleset_checks(list, details, BTreeMap::from([(28_451_160, 500)]));
+        assert_eq!(check_status(&checks, "queue_branch_rules"), UNKNOWN);
+        assert_eq!(check_status(&checks, "base_bypass"), UNKNOWN);
+    }
+
+    #[test]
+    fn omitted_bypass_is_restricted_while_explicit_empty_is_not() {
+        let list = vec![serde_json::json!([
+            ruleset_list_entry(28_280_056, "Repository", "branch", "active"),
+            ruleset_list_entry(28_451_160, "Repository", "branch", "active")
+        ])];
+        let candidate = ruleset_detail(
+            28_451_160,
+            &["refs/heads/mergespan/queue/**"],
+            &["creation", "update", "deletion"],
+            Some(app_bypass(42)),
+        );
+        let details = BTreeMap::from([
+            (
+                28_280_056,
+                ruleset_detail(28_280_056, &["~DEFAULT_BRANCH"], &[], None),
+            ),
+            (28_451_160, candidate),
+        ]);
+        let (checks, _) = run_ruleset_checks(list.clone(), details, BTreeMap::new());
+        assert_eq!(check_status(&checks, "queue_branch_rules"), PASSED);
+        assert_eq!(check_status(&checks, "base_bypass"), RESTRICTED);
+
+        let candidate_without_bypass = ruleset_detail(
+            28_451_160,
+            &["refs/heads/mergespan/queue/**"],
+            &["creation", "update", "deletion"],
+            None,
+        );
+        let details = BTreeMap::from([
+            (
+                28_280_056,
+                ruleset_detail(
+                    28_280_056,
+                    &["~DEFAULT_BRANCH"],
+                    &[],
+                    Some(serde_json::json!([])),
+                ),
+            ),
+            (28_451_160, candidate_without_bypass),
+        ]);
+        let (checks, _) = run_ruleset_checks(list.clone(), details, BTreeMap::new());
+        assert_eq!(check_status(&checks, "queue_branch_rules"), RESTRICTED);
+        assert_eq!(check_status(&checks, "base_bypass"), PASSED);
+    }
+
+    #[test]
+    fn ruleset_no_match_is_failed_only_without_partial_evidence() {
+        let list = vec![serde_json::json!([ruleset_list_entry(
+            28_280_056,
+            "Repository",
+            "branch",
+            "active"
+        )])];
+        let details = BTreeMap::from([(
+            28_280_056,
+            ruleset_detail(
+                28_280_056,
+                &["~DEFAULT_BRANCH"],
+                &[],
+                Some(serde_json::json!([])),
+            ),
+        )]);
+        let (checks, _) = run_ruleset_checks(list, details, BTreeMap::new());
+        assert_eq!(check_status(&checks, "queue_branch_rules"), FAILED);
+        assert_eq!(check_status(&checks, "base_bypass"), PASSED);
+        assert!(checks
+            .iter()
+            .find(|check| check.id == "queue_branch_rules")
+            .unwrap()
+            .detail
+            .contains("No active branch ruleset"));
+
+        let list = vec![serde_json::json!([ruleset_list_entry(
+            28_451_160,
+            "Repository",
+            "branch",
+            "active"
+        )])];
+        let (checks, _) =
+            run_ruleset_checks(list, BTreeMap::new(), BTreeMap::from([(28_451_160, 403)]));
+        assert_eq!(check_status(&checks, "queue_branch_rules"), RESTRICTED);
+        assert_ne!(check_status(&checks, "queue_branch_rules"), FAILED);
+    }
+
+    #[test]
+    fn base_no_match_is_failed_when_details_are_conclusive() {
+        let list = vec![serde_json::json!([ruleset_list_entry(
+            28_451_160,
+            "Repository",
+            "branch",
+            "active"
+        )])];
+        let details = BTreeMap::from([(
+            28_451_160,
+            ruleset_detail(
+                28_451_160,
+                &["refs/heads/mergespan/queue/**"],
+                &["creation", "update", "deletion"],
+                Some(app_bypass(42)),
+            ),
+        )]);
+        let (checks, calls) = run_ruleset_checks(list, details, BTreeMap::new());
+        assert_eq!(check_status(&checks, "queue_branch_rules"), PASSED);
+        assert_eq!(check_status(&checks, "base_bypass"), FAILED);
+        let base = checks
+            .iter()
+            .find(|check| check.id == "base_bypass")
+            .unwrap();
+        assert!(
+            base.detail.contains("active repository ruleset matches"),
+            "{}",
+            base.detail
+        );
+        assert!(calls.iter().any(|call| call == "detail:28451160"));
+    }
+
+    #[test]
+    fn ruleset_list_pagination_and_inherited_rulesets_are_used() {
+        let list_pages = vec![
+            serde_json::json!([ruleset_list_entry(
+                28_280_056,
+                "Organization",
+                "branch",
+                "active"
+            )]),
+            serde_json::json!([ruleset_list_entry(
+                28_451_160,
+                "Repository",
+                "branch",
+                "active"
+            )]),
+        ];
+        let details = BTreeMap::from([
+            (
+                28_280_056,
+                ruleset_detail(
+                    28_280_056,
+                    &["~DEFAULT_BRANCH"],
+                    &[],
+                    Some(serde_json::json!([])),
+                ),
+            ),
+            (
+                28_451_160,
+                ruleset_detail(
+                    28_451_160,
+                    &["refs/heads/mergespan/queue/**"],
+                    &["creation", "update", "deletion"],
+                    Some(app_bypass(42)),
+                ),
+            ),
+        ]);
+        let (checks, calls) = run_ruleset_checks(list_pages, details, BTreeMap::new());
+        assert_eq!(check_status(&checks, "queue_branch_rules"), PASSED);
+        assert_eq!(check_status(&checks, "base_bypass"), PASSED);
+        assert!(calls.iter().any(|call| call == "list:2"));
+    }
+
+    #[test]
+    fn ruleset_detail_without_conditions_is_unknown_not_green() {
+        let list = vec![serde_json::json!([ruleset_list_entry(
+            28_451_160,
+            "Repository",
+            "branch",
+            "active"
+        )])];
+        let mut detail = ruleset_detail(
+            28_451_160,
+            &["refs/heads/mergespan/queue/**"],
+            &["creation", "update", "deletion"],
+            Some(app_bypass(42)),
+        );
+        detail.as_object_mut().unwrap().remove("conditions");
+        let details = BTreeMap::from([(28_451_160, detail)]);
+        let (checks, _) = run_ruleset_checks(list, details, BTreeMap::new());
+        assert_eq!(check_status(&checks, "queue_branch_rules"), UNKNOWN);
+        assert_eq!(
+            check_status(&checks, "base_bypass"),
+            UNKNOWN,
+            "missing conditions are missing evidence, not a conclusive base no-match"
         );
     }
 

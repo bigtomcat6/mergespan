@@ -829,7 +829,7 @@ fn completed_histories_and_check_ids_leave_checkpoint_without_reusing_cursors() 
     let old_seq = queue.state.next_seq;
     let old_command = queue.state.core.next_command_id;
     let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
-    queue.apply_observation(pr_obs(1, "head1", "base1", old_seq));
+    queue.apply_observation(200, pr_obs(1, "head1", "base1", old_seq));
     assert!(
         queue.state.core.pull_requests.is_empty(),
         "stale labeled observation"
@@ -838,12 +838,12 @@ fn completed_histories_and_check_ids_leave_checkpoint_without_reusing_cursors() 
         let seq = queue.allocate_seq();
         let mut closed = pr_obs(number, "head", "base1", seq);
         closed.state = PrState::Closed;
-        queue.apply_observation(closed);
+        queue.apply_observation(200, closed);
     }
     assert!(queue.state.core.pull_requests.is_empty());
     assert!(queue.encode().unwrap().len() < 4_096);
     let seq = queue.allocate_seq();
-    queue.apply_observation(pr_obs(1, "head1", "base2", seq));
+    queue.apply_observation(200, pr_obs(1, "head1", "base2", seq));
     let (_, new_command) = next_command(&mut queue, 201);
     assert!(new_command.id > old_command);
     assert!(new_command.generation > merge.generation);
@@ -1471,7 +1471,7 @@ fn label_actions(queue: &Coordinator) -> Vec<(CommandId, &'static str, Vec<Strin
         .filter_map(|(id, entry)| match &entry.command.action {
             Action::AddLabel { label } => Some((*id, "add", vec![label.clone()])),
             Action::RemoveLabel { label } => Some((*id, "remove", vec![label.clone()])),
-            Action::AddLabels { labels } => Some((*id, "add", labels.clone())),
+            Action::AddLabels { labels, .. } => Some((*id, "add", labels.clone())),
             _ => None,
         })
         .collect()
@@ -1837,7 +1837,7 @@ fn unconfirmed_panel_label_audit_is_released_without_guessing_actor() {
     queue.take_events();
     let mut pr = pr_obs(2, "head2", "base1", queue.state.next_seq + 1);
     pr.labels = labels(&["queue", "urgent"]);
-    queue.apply_observation(pr);
+    queue.apply_observation(101, pr);
     assert!(queue
         .take_events()
         .iter()
@@ -2511,6 +2511,90 @@ fn manual_pause_and_freeze_hold_scheduling_without_touching_safety_pause() {
     assert!(matches!(unfrozen, PanelOutcome::Accepted(_)));
     let entry = frozen.state.outbox.get(&merge.id).unwrap();
     assert!(!frozen.merge_hold_barred(merge.id, entry));
+}
+
+#[test]
+fn manual_unpause_and_unfreeze_never_clear_a_seeded_safety_pause() {
+    let safety = mergespan_core::QueuePause {
+        reason: mergespan_core::PauseReason::CommandFailure,
+        pr: Some(4),
+        message: "a critical command failed".into(),
+        expected: None,
+        actual: None,
+    };
+    let mut queue = coordinator();
+    queue.state.core.paused = Some(safety.clone());
+
+    for (at, action, request) in [
+        (10, PanelAction::Unpause, "idle-unpause"),
+        (11, PanelAction::Unfreeze, "idle-unfreeze"),
+    ] {
+        assert_eq!(
+            queue.apply_panel_request(at, panel(action, None, Permission::Write, false, request)),
+            PanelOutcome::Rejected(PanelRejection::NotPaused)
+        );
+        assert_eq!(queue.state.core.paused.as_ref(), Some(&safety));
+    }
+
+    // Both independent manual holds may be set and released; neither release
+    // may touch the seeded fail-closed pause.
+    for (at, action, request) in [
+        (
+            20,
+            PanelAction::Pause {
+                reason: "maintenance".into(),
+            },
+            "hold",
+        ),
+        (
+            21,
+            PanelAction::Freeze {
+                reason: "no merges".into(),
+            },
+            "freeze",
+        ),
+    ] {
+        assert!(matches!(
+            queue.apply_panel_request(at, panel(action, None, Permission::Write, false, request)),
+            PanelOutcome::Accepted(_)
+        ));
+    }
+    assert_eq!(queue.state.core.paused.as_ref(), Some(&safety));
+    assert!(queue.state.core.manual_pause.is_some());
+    assert!(queue.state.core.freeze.is_some());
+
+    assert!(matches!(
+        queue.apply_panel_request(
+            22,
+            panel(
+                PanelAction::Unpause,
+                None,
+                Permission::Write,
+                false,
+                "release-hold"
+            )
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    assert_eq!(queue.state.core.paused.as_ref(), Some(&safety));
+    assert!(queue.state.core.manual_pause.is_none());
+    assert!(queue.state.core.freeze.is_some());
+
+    assert!(matches!(
+        queue.apply_panel_request(
+            23,
+            panel(
+                PanelAction::Unfreeze,
+                None,
+                Permission::Write,
+                false,
+                "release-freeze"
+            )
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    assert_eq!(queue.state.core.paused.as_ref(), Some(&safety));
+    assert!(queue.state.core.freeze.is_none());
 }
 
 #[test]
@@ -3603,7 +3687,7 @@ fn queue_only_supersession_keeps_the_untargeted_bundled_urgent_intent() {
             label: "queue".into(),
         },
     });
-    let Action::AddLabels { labels } = &queue.state.outbox[&bundled].command.action else {
+    let Action::AddLabels { labels, .. } = &queue.state.outbox[&bundled].command.action else {
         panic!("bundled add disappeared");
     };
     assert_eq!(labels, &["urgent".to_owned()]);
@@ -3616,7 +3700,7 @@ fn queue_only_supersession_keeps_the_untargeted_bundled_urgent_intent() {
             WorkResult::Command(Ok(CommandExecution::Retry("try later".into()))),
         )
         .unwrap();
-    let Action::AddLabels { labels } = &queue.state.outbox[&bundled].command.action else {
+    let Action::AddLabels { labels, .. } = &queue.state.outbox[&bundled].command.action else {
         panic!("bundled urgent intent was lost");
     };
     assert_eq!(labels, &["urgent".to_owned()]);
@@ -3761,6 +3845,7 @@ fn legacy_pending_label_without_command_id_cannot_steal_the_opposite_direction()
             issued_seq: None,
             superseded: false,
             comment_reply_owner: None,
+            panel_add: None,
         },
     );
     let work = queue.advance_outbox(failure_id, 5).unwrap();
@@ -5056,6 +5141,585 @@ fn lost_comment_delete_response_reconciles_then_attributes_the_parked_exit_once(
             assert_eq!(exit.shas.b.as_deref(), Some("head2"));
         }
     }
+}
+
+fn observe_authoritative(
+    coordinator: &mut Coordinator,
+    now: u64,
+    observation: PullRequestObservation,
+) {
+    coordinator.on_webhook_hint(
+        now,
+        WebhookHint::PullRequest {
+            number: observation.number,
+        },
+    );
+    let work = next_work(coordinator, now);
+    assert!(matches!(
+        work.op,
+        WorkOp::ObservePullRequest { number } if number == observation.number
+    ));
+    coordinator
+        .apply_work(
+            now,
+            work.key,
+            WorkResult::PullRequest(PullRequestFetch::Found(observation)),
+        )
+        .unwrap();
+}
+
+#[test]
+fn dashboard_add_rejects_known_ineligible_observations_without_label_writes() {
+    type Mutation = fn(&mut PullRequestObservation);
+    let cases: [(&str, Mutation, PanelRejection); 4] = [
+        (
+            "draft",
+            |observation| observation.draft = true,
+            PanelRejection::DraftPullRequest,
+        ),
+        (
+            "closed",
+            |observation| observation.state = PrState::Closed,
+            PanelRejection::PullRequestClosed,
+        ),
+        (
+            "off-base",
+            |observation| observation.base_ref = "release".into(),
+            PanelRejection::BaseMismatch,
+        ),
+        (
+            "fork",
+            |observation| observation.head_repo_full_name = "fork/demo".into(),
+            PanelRejection::ForkNotSupported,
+        ),
+    ];
+    for (name, mutate, expected) in cases {
+        let mut queue = coordinator();
+        let mut observation = pr_obs(7, "head7", "base7", 1);
+        mutate(&mut observation);
+        observe_authoritative(&mut queue, 100, observation);
+        let _ = queue.take_events();
+
+        let outcome = queue.apply_panel_request(
+            101,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(7),
+                Permission::Write,
+                false,
+                "add-known-ineligible",
+            ),
+        );
+        assert_eq!(
+            outcome,
+            PanelOutcome::Rejected(expected),
+            "{name} must reject before scheduling any label write"
+        );
+        assert!(
+            queue.state.outbox.values().all(|entry| !matches!(
+                entry.command.action,
+                Action::AddLabel { .. } | Action::AddLabels { .. }
+            )),
+            "{name} wrote a label command"
+        );
+        assert!(!queue.state.pending_panel.contains_key(&7));
+        assert!(queue.take_events().is_empty());
+    }
+}
+
+#[test]
+fn dashboard_add_rejects_a_fork_even_without_same_repo_only() {
+    for source in [
+        "required_checks=['ci']",
+        "required_checks=['ci']\nsame_repo_only=false",
+    ] {
+        let config = Config::from_toml(source).unwrap();
+        assert!(!config.same_repo_only);
+        let mut queue = Coordinator::new("o/r", config, Some("cfg1".into()));
+        queue.state.next_reconcile_at_ms = 9_000_000;
+        let mut observation = pr_obs(7, "head7", "base7", 1);
+        observation.head_repo_full_name = "fork/demo".into();
+        observe_authoritative(&mut queue, 100, observation);
+        let _ = queue.take_events();
+
+        assert_eq!(
+            queue.apply_panel_request(
+                101,
+                panel(
+                    PanelAction::Enqueue { urgent: false },
+                    Some(7),
+                    Permission::Write,
+                    false,
+                    "fork-add",
+                )
+            ),
+            PanelOutcome::Rejected(PanelRejection::ForkNotSupported)
+        );
+        assert!(queue.state.outbox.values().all(|entry| !matches!(
+            entry.command.action,
+            Action::AddLabel { .. } | Action::AddLabels { .. }
+        )));
+        assert!(!queue.state.pending_panel.contains_key(&7));
+    }
+}
+
+#[test]
+fn legacy_checkpoint_without_the_observation_cache_still_reads_tracked_flags() {
+    let mut queue = coordinator();
+    observe_pr(&mut queue, 100, 7, "head7", 1);
+    let mut legacy = serde_json::to_value(queue.state()).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("observed_pull_requests");
+    let mut queue = Coordinator::decode(&legacy.to_string()).unwrap();
+    assert!(queue.state.observed_pull_requests.is_empty());
+    queue.state.core.pull_requests.get_mut(&7).unwrap().draft = true;
+
+    assert_eq!(
+        queue.apply_panel_request(
+            101,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(7),
+                Permission::Write,
+                false,
+                "legacy-add",
+            )
+        ),
+        PanelOutcome::Rejected(PanelRejection::DraftPullRequest)
+    );
+    assert!(queue.state.outbox.values().all(|entry| !matches!(
+        entry.command.action,
+        Action::AddLabel { .. } | Action::AddLabels { .. }
+    )));
+}
+
+#[test]
+fn dashboard_add_observation_expiry_is_time_based_and_reopening_refreshes_it() {
+    let mut queue = coordinator();
+    let mut closed = pr_obs(7, "head7", "base7", 1);
+    closed.state = PrState::Closed;
+    observe_authoritative(&mut queue, 100, closed);
+    assert_eq!(
+        queue.apply_panel_request(
+            100 + OBSERVED_PULL_REQUEST_TTL_MS,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(7),
+                Permission::Write,
+                false,
+                "fresh-closed",
+            ),
+        ),
+        PanelOutcome::Rejected(PanelRejection::PullRequestClosed)
+    );
+    let _ = queue.take_events();
+    assert!(matches!(
+        queue.apply_panel_request(
+            101 + OBSERVED_PULL_REQUEST_TTL_MS,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(7),
+                Permission::Write,
+                false,
+                "expired-closed",
+            ),
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    assert!(queue.state.outbox.values().any(|entry| {
+        entry.panel_add.is_some() && matches!(entry.command.action, Action::AddLabels { .. })
+    }));
+
+    let mut queue = coordinator();
+    let mut closed = pr_obs(7, "head7", "base7", 1);
+    closed.state = PrState::Closed;
+    observe_authoritative(&mut queue, 100, closed);
+    let _ = queue.take_events();
+    observe_authoritative(&mut queue, 200, pr_obs(7, "head7", "base7", 3));
+    assert!(matches!(
+        queue.apply_panel_request(
+            201,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(7),
+                Permission::Write,
+                false,
+                "reopened",
+            ),
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+}
+
+#[test]
+fn old_observation_without_new_freshness_metadata_is_unknown() {
+    let mut queue = coordinator();
+    let mut closed = pr_obs(7, "head7", "base7", 1);
+    closed.state = PrState::Closed;
+    observe_authoritative(&mut queue, 100, closed);
+    let mut state = serde_json::to_value(queue.state()).unwrap();
+    state["observed_pull_requests"]["7"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observed_at_ms");
+    let mut queue = Coordinator::decode(&state.to_string()).unwrap();
+    let _ = queue.take_events();
+
+    assert!(matches!(
+        queue.apply_panel_request(
+            101,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(7),
+                Permission::Write,
+                false,
+                "old-observation",
+            ),
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    queue.sync_view_state(101);
+    assert!(!queue.state.observed_pull_requests.contains_key(&7));
+}
+
+#[test]
+fn dashboard_add_ignores_pruned_and_gone_evidence_but_rejects_genuine_closed() {
+    let mut queue = coordinator();
+    let mut closed = pr_obs(7, "head7", "base7", 1);
+    closed.state = PrState::Closed;
+    observe_authoritative(&mut queue, 100, closed);
+    assert_eq!(
+        queue.apply_panel_request(
+            101,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(7),
+                Permission::Write,
+                false,
+                "genuine-closed",
+            ),
+        ),
+        PanelOutcome::Rejected(PanelRejection::PullRequestClosed)
+    );
+
+    // A pruned/evicted cache entry is unknown, not closed.
+    queue.state.observed_pull_requests.clear();
+    let _ = queue.take_events();
+    assert!(matches!(
+        queue.apply_panel_request(
+            102,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(7),
+                Permission::Write,
+                false,
+                "pruned",
+            ),
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+
+    // A 404 Gone synthetic state is not authoritative closed evidence.
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 100);
+    queue.state.outbox.clear();
+    queue.on_webhook_hint(101, WebhookHint::PullRequest { number: 1 });
+    let work = next_work(&mut queue, 101);
+    queue
+        .apply_work(
+            101,
+            work.key,
+            WorkResult::PullRequest(PullRequestFetch::Gone),
+        )
+        .unwrap();
+    assert!(!queue.state.observed_pull_requests.contains_key(&1));
+    let _ = queue.take_events();
+    assert!(matches!(
+        queue.apply_panel_request(
+            102,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(1),
+                Permission::Write,
+                false,
+                "gone",
+            ),
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+}
+
+#[test]
+fn dashboard_add_accepts_an_unobserved_pull_request_for_async_validation() {
+    let mut queue = coordinator();
+    assert!(matches!(
+        queue.apply_panel_request(
+            100,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(7),
+                Permission::Write,
+                false,
+                "add-unknown",
+            )
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    assert_eq!(label_actions(&queue).len(), 1);
+}
+
+#[test]
+fn gone_evicts_admission_evidence_after_core_prunes_the_pull_request() {
+    let mut queue = coordinator();
+    let mut closed = pr_obs(7, "head7", "base7", 1);
+    closed.state = PrState::Closed;
+    observe_authoritative(&mut queue, 100, closed);
+    queue.state.core.pull_requests.remove(&7);
+    assert!(queue.state.observed_pull_requests.contains_key(&7));
+
+    queue.on_webhook_hint(101, WebhookHint::PullRequest { number: 7 });
+    let work = next_work(&mut queue, 101);
+    queue
+        .apply_work(
+            101,
+            work.key,
+            WorkResult::PullRequest(PullRequestFetch::Gone),
+        )
+        .unwrap();
+    assert!(!queue.state.observed_pull_requests.contains_key(&7));
+    assert!(!queue.state.core.pull_requests.contains_key(&7));
+    assert!(matches!(
+        queue.apply_panel_request(
+            102,
+            panel(
+                PanelAction::Enqueue { urgent: false },
+                Some(7),
+                Permission::Write,
+                false,
+                "pruned-gone"
+            ),
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+}
+
+#[test]
+fn dashboard_add_terminal_async_failure_records_one_bounded_panel_event() {
+    let mut queue = coordinator();
+    assert!(matches!(
+        queue.apply_panel_request(
+            100,
+            panel(
+                PanelAction::Enqueue { urgent: true },
+                Some(7),
+                Permission::Write,
+                false,
+                "add-fails-async",
+            )
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    let requested = queue.take_events();
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0].kind, EventKind::CommandRequested);
+
+    let (work, command) = next_command(&mut queue, 101);
+    assert!(matches!(
+        command.action,
+        Action::AddLabels {
+            ref labels,
+            panel_add: true,
+        } if labels == &["queue".to_owned(), "urgent".to_owned()]
+    ));
+    let raw_reason = format!("pull request is a draft\n{}", "x".repeat(400));
+    queue
+        .apply_work(
+            101,
+            work.key,
+            settle(CommandOutcome::Failed {
+                kind: mergespan_core::FailureKind::Other,
+                message: raw_reason,
+            }),
+        )
+        .unwrap();
+
+    let events = queue.take_events();
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == EventKind::CommandRequested
+                && matches!(
+                    &event.detail,
+                    EventDetail::CommandRequested { result, .. } if result == "failed"
+                )
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{events:?}");
+    let failure = failures[0];
+    assert_eq!(failure.source, EventSource::Panel);
+    assert_eq!(failure.actor.as_deref(), Some("alice"));
+    assert_eq!(failure.request_id.as_deref(), Some("add-fails-async"));
+    let EventDetail::CommandRequested {
+        command,
+        result,
+        reason,
+    } = &failure.detail
+    else {
+        unreachable!()
+    };
+    assert_eq!(command, "add_urgent");
+    assert_eq!(result, "failed");
+    let reason = reason.as_deref().expect("failure carries a reason");
+    assert!(reason.starts_with("pull request is a draft"));
+    assert!(reason.chars().count() <= 200, "{reason:?}");
+    assert!(!reason.contains('\n'));
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event.kind, EventKind::Enqueued | EventKind::Dequeued)),
+        "a failed Add must not emit a label lifecycle row: {events:?}"
+    );
+    assert!(!queue.state.pending_panel.contains_key(&7));
+
+    // The accepted request stays idempotent, but a replay schedules nothing.
+    let replay = queue.apply_panel_request(
+        102,
+        panel(
+            PanelAction::Enqueue { urgent: true },
+            Some(7),
+            Permission::Write,
+            false,
+            "add-fails-async",
+        ),
+    );
+    assert!(matches!(
+        replay,
+        PanelOutcome::Accepted(ref accepted) if accepted.duplicate
+    ));
+    assert!(queue.take_events().is_empty());
+    assert_eq!(add_label_commands(&queue), 0);
+}
+
+#[test]
+fn legacy_comment_bundle_keeps_comment_ownership_after_its_echo_expires() {
+    let mut queue = coordinator();
+    let mut observation = pr_obs(7, "head7", "base7", 1);
+    observation.labels.clear();
+    apply_comment(&mut queue, 100, 500, 7, "bob", "urgent", observation);
+    let now = 100 + PANEL_ECHO_TTL_MS + 1;
+    queue.sync_view_state(now);
+    assert!(queue.state.pending_panel.is_empty());
+
+    let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    let (work, command) = next_command(&mut queue, now);
+    assert!(matches!(command.action, Action::AddLabels { .. }));
+    assert!(queue.state.outbox[&command.id].panel_add.is_none());
+    queue
+        .apply_work(
+            now,
+            work.key,
+            settle(CommandOutcome::Failed {
+                kind: mergespan_core::FailureKind::Other,
+                message: "GitHub rejected label write".into(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply_comments(&queue).len(), 1);
+    assert!(queue
+        .take_events()
+        .iter()
+        .all(|event| event.source != EventSource::Panel));
+}
+
+#[test]
+fn panel_add_failure_audit_survives_echo_expiry_and_restart() {
+    let mut queue = coordinator();
+    assert!(matches!(
+        queue.apply_panel_request(
+            100,
+            panel(
+                PanelAction::Enqueue { urgent: true },
+                Some(7),
+                Permission::Write,
+                false,
+                "late-failure",
+            )
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    let (work, command) = next_command(&mut queue, 101);
+    assert!(matches!(
+        command.action,
+        Action::AddLabels {
+            ref labels,
+            panel_add: true,
+        } if labels == &["queue".to_owned(), "urgent".to_owned()]
+    ));
+    assert!(queue.state.outbox[&command.id].panel_add.is_some());
+
+    let expiry = 100 + PANEL_ECHO_TTL_MS + 1;
+    queue.sync_view_state(expiry);
+    assert!(queue.state.pending_panel.is_empty());
+    let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    assert!(queue.state.outbox[&command.id].panel_add.is_some());
+
+    queue
+        .apply_work(
+            expiry,
+            work.key,
+            settle(CommandOutcome::Failed {
+                kind: mergespan_core::FailureKind::Stale,
+                message: "pull request is a fork".into(),
+            }),
+        )
+        .unwrap();
+    let events = queue.take_events();
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == EventKind::CommandRequested
+                && matches!(
+                    &event.detail,
+                    EventDetail::CommandRequested { result, .. } if result == "failed"
+                )
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{events:?}");
+    let failure = failures[0];
+    assert_eq!(failure.source, EventSource::Panel);
+    assert_eq!(failure.actor.as_deref(), Some("alice"));
+    assert_eq!(failure.request_id.as_deref(), Some("late-failure"));
+    assert!(matches!(
+        &failure.detail,
+        EventDetail::CommandRequested {
+            command,
+            result,
+            reason: Some(reason),
+        } if command == "add_urgent"
+            && result == "failed"
+            && reason == "pull request is a fork"
+    ));
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event.kind, EventKind::Enqueued | EventKind::Dequeued)));
+    assert!(!queue.state.pending_panel.contains_key(&7));
+    assert!(queue.state.outbox.is_empty());
+
+    // A repeated platform settlement after the entry is gone cannot duplicate
+    // the audit row.
+    assert!(queue
+        .apply_work(
+            expiry + 1,
+            work.key,
+            settle(CommandOutcome::Failed {
+                kind: mergespan_core::FailureKind::Stale,
+                message: "pull request is a fork".into(),
+            }),
+        )
+        .is_err());
+    assert!(queue.take_events().is_empty());
 }
 
 #[test]

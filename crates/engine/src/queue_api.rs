@@ -944,10 +944,10 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     .await
             }
             Action::RemoveLabel { label } => self.remove_label(auth, command.pr, label).await,
-            Action::AddLabel { label } => self.add_labels(auth, command.pr, &[label]).await,
-            Action::AddLabels { labels } => {
+            Action::AddLabel { label } => self.add_labels(auth, command.pr, &[label], false).await,
+            Action::AddLabels { labels, panel_add } => {
                 let labels: Vec<_> = labels.iter().map(String::as_str).collect();
-                self.add_labels(auth, command.pr, &labels).await
+                self.add_labels(auth, command.pr, &labels, *panel_add).await
             }
             Action::PublishCheckRun {
                 name,
@@ -2370,13 +2370,15 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         auth: &Auth,
         pr: PrNumber,
         labels: &[&str],
+        panel_add: bool,
     ) -> Result<CommandExecution, QueueError> {
         if pr == 0 {
             return Err(QueueError::Invalid("pull request number is zero".into()));
         }
-        // Only the two labels MergeSpan owns may be written. This is a
-        // dashboard operation: it must drive the existing label state machine,
-        // never an arbitrary issue label.
+        // Only the two labels MergeSpan owns may be written. Dashboard Add and
+        // comment label intents share this prewrite; they drive the existing
+        // label state machine and must never write an arbitrary issue label.
+        // `panel_add` carries the dashboard-only fork restriction.
         if let Some(label) = labels
             .iter()
             .find(|&&label| label != self.config.queue_label && label != self.config.urgent_label)
@@ -2431,7 +2433,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 ),
             ));
         }
-        if self.config.same_repo_only {
+        if panel_add || self.config.same_repo_only {
             let base = pull
                 .base
                 .repo
@@ -3666,13 +3668,28 @@ mod tests {
     }
 
     fn label_session(transport: LabelTransport) -> QueueSession<LabelTransport, NeverSign> {
+        label_session_with_config(transport, "required_checks=['ci']\nsame_repo_only=true")
+    }
+
+    fn label_session_with_config(
+        transport: LabelTransport,
+        config: &str,
+    ) -> QueueSession<LabelTransport, NeverSign> {
         QueueSession::new(
             GitHubApi::new(transport, NeverSign),
             mergespan_github::model::Repo::new("acme", "demo").unwrap(),
             5,
-            Config::from_toml("required_checks=['ci']\nsame_repo_only=true").unwrap(),
+            Config::from_toml(config).unwrap(),
         )
         .unwrap()
+    }
+
+    fn fork_label_response() -> TransportResponse {
+        let mut fork = pull_response("open", false, "main", vec![]);
+        let mut body: serde_json::Value = serde_json::from_slice(&fork.body).unwrap();
+        body["head"]["repo"]["full_name"] = "someone/demo".into();
+        fork.body = serde_json::to_vec(&body).unwrap();
+        fork
     }
 
     fn pull_response(state: &str, draft: bool, base: &str, labels: Vec<&str>) -> TransportResponse {
@@ -3711,7 +3728,7 @@ mod tests {
             vec![],
         )]));
         assert!(matches!(
-            run_ready(closed.add_labels(&auth, 7, &["queue"])).unwrap(),
+            run_ready(closed.add_labels(&auth, 7, &["queue"], false)).unwrap(),
             CommandExecution::Settle(CommandOutcome::Failed {
                 kind: FailureKind::Stale,
                 ..
@@ -3725,7 +3742,7 @@ mod tests {
             headers: vec![],
         }]));
         assert!(matches!(
-            run_ready(missing.add_labels(&auth, 7, &["queue"])).unwrap(),
+            run_ready(missing.add_labels(&auth, 7, &["queue"], false)).unwrap(),
             CommandExecution::Settle(CommandOutcome::Failed {
                 kind: FailureKind::Stale,
                 ..
@@ -3740,7 +3757,7 @@ mod tests {
             vec![],
         )]));
         assert!(matches!(
-            run_ready(draft.add_labels(&auth, 7, &["queue"])).unwrap(),
+            run_ready(draft.add_labels(&auth, 7, &["queue"], false)).unwrap(),
             CommandExecution::Settle(CommandOutcome::Failed {
                 kind: FailureKind::Stale,
                 ..
@@ -3755,7 +3772,7 @@ mod tests {
             vec![],
         )]));
         assert!(matches!(
-            run_ready(off_base.add_labels(&auth, 7, &["queue"])).unwrap(),
+            run_ready(off_base.add_labels(&auth, 7, &["queue"], false)).unwrap(),
             CommandExecution::Settle(CommandOutcome::Failed {
                 kind: FailureKind::Stale,
                 ..
@@ -3770,7 +3787,7 @@ mod tests {
             vec!["queue"],
         )]));
         assert_eq!(
-            run_ready(existing.add_labels(&auth, 7, &["queue"])).unwrap(),
+            run_ready(existing.add_labels(&auth, 7, &["queue"], false)).unwrap(),
             CommandExecution::Settle(CommandOutcome::Completed)
         );
         assert_eq!(
@@ -3784,13 +3801,171 @@ mod tests {
             empty_response(201),
         ]));
         assert_eq!(
-            run_ready(valid.add_labels(&auth, 7, &["queue"])).unwrap(),
+            run_ready(valid.add_labels(&auth, 7, &["queue"], false)).unwrap(),
             CommandExecution::Settle(CommandOutcome::Completed)
         );
         let requests = valid.api.transport().requests.borrow();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].method, Method::Get);
         assert_eq!(requests[1].method, Method::Post);
+    }
+
+    #[test]
+    fn dashboard_panel_add_rejects_a_fork_even_without_same_repo_only() {
+        let auth = Auth::installation_token("test-only");
+        for config in [
+            "required_checks=['ci']",
+            "required_checks=['ci']\nsame_repo_only=false",
+        ] {
+            let panel = Command {
+                id: 1,
+                pr: 7,
+                generation: 0,
+                action: Action::AddLabels {
+                    labels: vec!["queue".into()],
+                    panel_add: true,
+                },
+            };
+            let session =
+                label_session_with_config(LabelTransport::new(vec![fork_label_response()]), config);
+            let mut context = SessionContext::default();
+            session.record_intent(&panel, &mut context).unwrap();
+            let outcome = run_ready(session.execute(&auth, &panel, 1, &mut context)).unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    CommandExecution::Settle(CommandOutcome::Failed {
+                        kind: FailureKind::Stale,
+                        ref message,
+                    }) if message.contains("fork")
+                ),
+                "{config}: {outcome:?}"
+            );
+            let requests = session.api.transport().requests.borrow();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, Method::Get);
+
+            // Comment/other bundled label intents keep their existing
+            // configuration-driven behaviour.
+            let generic = Command {
+                id: 2,
+                pr: 7,
+                generation: 0,
+                action: Action::AddLabels {
+                    labels: vec!["queue".into()],
+                    panel_add: false,
+                },
+            };
+            let session = label_session_with_config(
+                LabelTransport::new(vec![fork_label_response(), empty_response(201)]),
+                config,
+            );
+            let mut context = SessionContext::default();
+            session.record_intent(&generic, &mut context).unwrap();
+            let outcome = run_ready(session.execute(&auth, &generic, 2, &mut context)).unwrap();
+            assert_eq!(outcome, CommandExecution::Settle(CommandOutcome::Completed));
+            let requests = session.api.transport().requests.borrow();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].method, Method::Post);
+        }
+    }
+
+    #[test]
+    fn legacy_panel_add_checkpoint_recovers_without_posting_to_a_fork() {
+        use crate::coordinator::{Coordinator, WorkOp, WorkResult, PANEL_ECHO_TTL_MS};
+        use crate::panel::{PanelAction, PanelOutcome, PanelRequest, Permission};
+        use mergespan_core::{EventDetail, EventKind, EventSource};
+
+        let config = "required_checks=['ci']\nsame_repo_only=false";
+        for (linked, expired, sending) in [
+            (true, false, false),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            let mut queue = Coordinator::new("o/r", Config::from_toml(config).unwrap(), None);
+            assert!(matches!(
+                queue.apply_panel_request(
+                    100,
+                    PanelRequest {
+                        request_id: "legacy-add".into(),
+                        action: PanelAction::Enqueue { urgent: true },
+                        pr: Some(7),
+                        actor: "alice".into(),
+                        permission: Permission::Write,
+                        acknowledged: false,
+                    }
+                ),
+                PanelOutcome::Accepted(_)
+            ));
+            let id = queue.state().outbox.keys().next().unwrap().to_string();
+            if sending {
+                assert!(!queue.on_alarm(101).unwrap().recovery);
+            }
+            let mut old = serde_json::to_value(queue.state()).unwrap();
+            old["outbox"][&id]["command"]["action"]["action"] = "add_labels".into();
+            old["outbox"][&id]
+                .as_object_mut()
+                .unwrap()
+                .remove("panel_add");
+            if expired {
+                old["pending_panel"] = serde_json::json!({});
+            } else if !linked {
+                let mut pending = old["pending_panel"]["7"]["urgent"].take();
+                pending.as_object_mut().unwrap().remove("command_id");
+                pending.as_object_mut().unwrap().remove("generation");
+                old["pending_panel"]["7"] = pending;
+            }
+
+            let mut queue = Coordinator::decode(&old.to_string()).unwrap();
+            let now = 100 + PANEL_ECHO_TTL_MS + 1;
+            let work = queue.on_alarm(now).unwrap();
+            assert_eq!(work.recovery, sending);
+            let WorkOp::Command(command) = work.op else {
+                panic!("expected label work")
+            };
+            assert_eq!(command.id.to_string(), id);
+            let session = label_session_with_config(
+                LabelTransport::new(vec![fork_label_response(), empty_response(201)]),
+                config,
+            );
+            // A second restart after the echo's timeout must not lose attribution.
+            let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+            assert!(queue.state().pending_panel.is_empty());
+            let outcome = run_ready(session.execute(
+                &Auth::installation_token("test-only"),
+                &command,
+                work.seq,
+                queue.session_mut(),
+            ))
+            .unwrap();
+            assert!(
+                matches!(&outcome, CommandExecution::Settle(CommandOutcome::Failed { kind: FailureKind::Stale, message }) if message.contains("fork"))
+            );
+            let requests = session.api.transport().requests.borrow();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, Method::Get);
+            queue
+                .apply_work(now, work.key, WorkResult::Command(Ok(outcome)))
+                .unwrap();
+            let events = queue.take_events();
+            if expired {
+                assert!(
+                    events.is_empty(),
+                    "an unlinked historical request is not proof: {events:?}"
+                );
+            } else {
+                assert_eq!(events.len(), 1, "{events:?}");
+                assert_eq!(events[0].kind, EventKind::CommandRequested);
+                assert_eq!(events[0].source, EventSource::Panel);
+                assert_eq!(events[0].actor.as_deref(), Some("alice"));
+                assert_eq!(events[0].request_id.as_deref(), Some("legacy-add"));
+                assert!(
+                    matches!(&events[0].detail, EventDetail::CommandRequested { command, result, .. }
+                    if command == "add_urgent" && result == "failed")
+                );
+            }
+            assert!(queue.state().outbox.is_empty());
+        }
     }
 
     #[test]
@@ -3823,6 +3998,7 @@ mod tests {
             generation: 0,
             action: Action::AddLabels {
                 labels: vec!["queue".into(), "urgent".into()],
+                panel_add: false,
             },
         };
         let execute = |responses: Vec<TransportResponse>| {
@@ -3902,6 +4078,9 @@ mod tests {
         externally_merged: bool,
         fail_next_pull: std::cell::Cell<bool>,
         unreadable_merge_commit: bool,
+        stale_pr: bool,
+        stale_base: bool,
+        requests: std::cell::RefCell<Vec<(Method, String)>>,
     }
 
     impl Transport for MergeFixture {
@@ -3910,6 +4089,9 @@ mod tests {
             request: TransportRequest,
         ) -> Result<TransportResponse, TransportError> {
             let url = request.url.split('?').next().unwrap();
+            self.requests
+                .borrow_mut()
+                .push((request.method, url.to_owned()));
             let a = "a".repeat(40);
             let b = "b".repeat(40);
             let c = "c".repeat(40);
@@ -3977,13 +4159,23 @@ mod tests {
                 let base = self
                     .merged_base
                     .filter(|_| self.externally_merged || self.sent.get() > 0);
+                let head = if self.stale_pr {
+                    "9".repeat(40)
+                } else {
+                    b.clone()
+                };
                 serde_json::json!({"number": 7, "state": if base.is_some() { "closed" } else { "open" },
                     "merged": base.is_some(), "merge_commit_sha": base.map(|_| &merge),
                     "mergeable": self.mergeable,
-                    "labels": [{"name": "queue"}], "head": {"sha": b, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
+                    "labels": [{"name": "queue"}], "head": {"sha": head, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
                     "base": {"sha": a, "ref": base.unwrap_or("main"), "repo": {"id": 1, "full_name": "acme/demo"}}})
             } else if url.ends_with("/branches/main") {
-                serde_json::json!({"name": "main", "commit": {"sha": a}})
+                let main = if self.stale_base {
+                    "f".repeat(40)
+                } else {
+                    a.clone()
+                };
+                serde_json::json!({"name": "main", "commit": {"sha": main}})
             } else if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
                 serde_json::json!({"name": "mergespan/queue/7", "commit": {"sha": c}})
             } else if url.ends_with("/actions/runs") {
@@ -4080,6 +4272,217 @@ mod tests {
         (session, command, context)
     }
 
+    /// Drive the real coordinator to an eligible ready candidate, freeze it,
+    /// then unfreeze it. Returns the exact merge command the coordinator issues
+    /// after the release.
+    fn ready_merge_after_unfreeze() -> (crate::coordinator::Coordinator, Command) {
+        use crate::coordinator::{Coordinator, PullRequestFetch, WebhookHint, WorkOp, WorkResult};
+        use crate::panel::{PanelAction, PanelOutcome, PanelRequest, Permission};
+
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let mut queue = Coordinator::new("acme/demo", config, Some("f".repeat(40)));
+        let (a, b, c, tree) = (
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            "d".repeat(40),
+        );
+        let mut observation = PullRequestObservation {
+            number: 7,
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".into(),
+            base_repo_full_name: "acme/demo".into(),
+            head_repo_full_name: "acme/demo".into(),
+            head_sha: b.clone(),
+            base_sha: a.clone(),
+            labels: BTreeSet::from(["queue".to_owned()]),
+            head_actor: HeadActor::External,
+            seq: 1,
+        };
+        queue.on_webhook_hint(300, WebhookHint::PullRequest { number: 7 });
+        let work = queue.on_alarm(300).expect("hint work");
+        assert!(matches!(work.op, WorkOp::ObservePullRequest { number: 7 }));
+        queue
+            .apply_work(
+                300,
+                work.key,
+                WorkResult::PullRequest(PullRequestFetch::Found(observation.clone())),
+            )
+            .unwrap();
+
+        let merge = loop {
+            let work = queue.on_alarm(300).expect("candidate work");
+            let WorkOp::Command(command) = &work.op else {
+                panic!("unexpected work after unfreeze setup: {work:?}");
+            };
+            match &command.action {
+                Action::CreateCandidate { .. } => {
+                    queue
+                        .apply_work(
+                            300,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Settle(
+                                CommandOutcome::CandidateCreated {
+                                    base_sha: a.clone(),
+                                    candidate_sha: c.clone(),
+                                    candidate_tree_sha: tree.clone(),
+                                },
+                            ))),
+                        )
+                        .unwrap();
+                }
+                Action::PublishCheckRun { .. } => {
+                    queue
+                        .apply_work(
+                            300,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Settle(
+                                CommandOutcome::Completed,
+                            ))),
+                        )
+                        .unwrap();
+                }
+                Action::VerifyCandidateChecks { candidate_sha } => {
+                    let checks = vec![CheckObservation {
+                        name: "build".into(),
+                        head_sha: candidate_sha.clone(),
+                        source: CheckSource::GitHubActions,
+                        started_at_ms: 0,
+                        status: CoreCheckStatus::Completed {
+                            conclusion: CoreConclusion::Success,
+                        },
+                        details_url: None,
+                    }];
+                    queue
+                        .apply_work(
+                            300,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Event(
+                                Event::ChecksObserved(ChecksObservation {
+                                    pr: 7,
+                                    generation: command.generation,
+                                    candidate_sha: candidate_sha.clone(),
+                                    checks,
+                                    seq: work.seq,
+                                }),
+                            ))),
+                        )
+                        .unwrap();
+                }
+                Action::VerifyMergeReadiness {
+                    head_sha,
+                    base_sha,
+                    candidate_sha,
+                    ..
+                } => {
+                    observation.seq = work.seq;
+                    observation.head_sha = head_sha.clone();
+                    observation.base_sha = base_sha.clone();
+                    queue
+                        .apply_work(
+                            300,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Event(
+                                Event::MergeReadinessObserved(MergeReadinessObservation {
+                                    request_id: command.id,
+                                    pr: 7,
+                                    generation: command.generation,
+                                    pull_request: observation.clone(),
+                                    base_sha: base_sha.clone(),
+                                    candidate_ref_sha: candidate_sha.clone(),
+                                    candidate_tree_sha: tree.clone(),
+                                }),
+                            ))),
+                        )
+                        .unwrap();
+                }
+                Action::MergePullRequest { .. } => break command.clone(),
+                other => panic!("unexpected command before merge: {other:?}"),
+            }
+        };
+
+        let freeze = queue.apply_panel_request(
+            301,
+            PanelRequest {
+                request_id: "freeze".into(),
+                action: PanelAction::Freeze {
+                    reason: "maintenance".into(),
+                },
+                pr: None,
+                actor: "alice".into(),
+                permission: Permission::Write,
+                acknowledged: false,
+            },
+        );
+        assert!(matches!(freeze, PanelOutcome::Accepted(_)));
+        assert!(queue.state().core.merge_hold());
+        let unfreeze = queue.apply_panel_request(
+            302,
+            PanelRequest {
+                request_id: "unfreeze".into(),
+                action: PanelAction::Unfreeze,
+                pr: None,
+                actor: "alice".into(),
+                permission: Permission::Write,
+                acknowledged: false,
+            },
+        );
+        assert!(matches!(unfreeze, PanelOutcome::Accepted(_)));
+        assert!(!queue.state().core.merge_hold());
+
+        let work = queue.on_alarm(302).expect("merge after unfreeze");
+        let WorkOp::Command(command) = work.op else {
+            panic!("expected the released merge command");
+        };
+        assert_eq!(command.id, merge.id);
+        (queue, command)
+    }
+
+    fn merge_session(
+        command: &Command,
+        fixture: MergeFixture,
+    ) -> (QueueSession<MergeFixture, NeverSign>, SessionContext) {
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(fixture, NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let Action::MergePullRequest {
+            branch,
+            head_sha,
+            base_sha,
+            candidate_sha,
+            candidate_tree_sha,
+            ..
+        } = &command.action
+        else {
+            panic!("expected a merge command");
+        };
+        let mut context = SessionContext::default();
+        context.branches.insert(
+            branch.clone(),
+            BranchIntent {
+                pr: command.pr,
+                generation: command.generation,
+                base_sha: base_sha.clone(),
+                head_sha: head_sha.clone(),
+                candidate_sha: Some(candidate_sha.clone()),
+                candidate_tree_sha: Some(candidate_tree_sha.clone()),
+            },
+        );
+        context
+            .check_runs
+            .insert(check_external_id(5, command.pr, head_sha), 99);
+        session.record_intent(command, &mut context).unwrap();
+        (session, context)
+    }
+
     #[test]
     fn queued_or_unbound_latest_attempt_cannot_reuse_same_suite_green() {
         for queued in [true, false] {
@@ -4149,6 +4552,141 @@ mod tests {
             outcome,
             CommandExecution::Settle(CommandOutcome::PostMergeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn unfrozen_ready_candidate_reads_fresh_pr_and_base_before_merge() {
+        set_test_now(Some(302));
+        let (_queue, command) = ready_merge_after_unfreeze();
+        let auth = Auth::installation_token("test-only");
+
+        // A healthy release still starts with fresh PR and base reads before
+        // the PUT. This is the path a frozen ready candidate takes.
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                ..Default::default()
+            },
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
+            ),
+            "{outcome:?}"
+        );
+        let transport = session.api.transport();
+        assert_eq!(transport.sent.get(), 1);
+        let requests = transport.requests.borrow();
+        let pull = requests
+            .iter()
+            .position(|(method, url)| *method == Method::Get && url.ends_with("/pulls/7"))
+            .expect("fresh pull request read");
+        let base = requests
+            .iter()
+            .position(|(method, url)| *method == Method::Get && url.ends_with("/branches/main"))
+            .expect("fresh base read");
+        let put = requests
+            .iter()
+            .position(|(method, url)| *method == Method::Put && url.ends_with("/pulls/7/merge"))
+            .expect("guarded squash");
+        assert!(
+            pull < put,
+            "the PR must be read before any merge: {requests:?}"
+        );
+        assert!(
+            base < put,
+            "the base must be read before any merge: {requests:?}"
+        );
+        drop(requests);
+
+        // A stale PR observed after the release fails closed without a PUT.
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                stale_pr: true,
+                ..Default::default()
+            },
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            2,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::Failed {
+                    kind: FailureKind::Stale,
+                    ref message,
+                }) if message.contains("head changed")
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(session.api.transport().sent.get(), 0);
+        assert!(session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .all(|(method, _)| *method != Method::Put));
+
+        // A moved base is likewise detected by the fresh base read.
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                stale_base: true,
+                ..Default::default()
+            },
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            3,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::Failed {
+                    kind: FailureKind::Stale,
+                    ref message,
+                }) if message.contains("moved")
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(session.api.transport().sent.get(), 0);
+        let requests = session.api.transport().requests.borrow();
+        assert!(requests
+            .iter()
+            .any(|(method, url)| *method == Method::Get && url.ends_with("/pulls/7")));
+        assert!(requests
+            .iter()
+            .any(|(method, url)| *method == Method::Get && url.ends_with("/branches/main")));
+        assert!(requests.iter().all(|(method, _)| *method != Method::Put));
+        drop(requests);
+        set_test_now(None);
     }
 
     #[test]
