@@ -395,32 +395,31 @@ where
     pub async fn run_slice<C: Connector>(&self, connector: &C) -> Result<(), G::Error> {
         let time_ms =
             platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
-        let snapshot = self
-            .gate
-            .exclusive(async || {
-                let Some((_, snapshot)) = self.load()? else {
-                    return Ok(None::<Snapshot>);
-                };
-                if snapshot.retry_at > time_ms {
-                    self.alarm.arm(snapshot.retry_at, false).await?;
-                    return Ok(None::<Snapshot>);
-                }
-                if snapshot
-                    .coordinator
-                    .as_ref()
-                    .is_some_and(crate::coordinator::CoordinatorState::is_hard_blocked)
-                {
-                    // A plain fail-closed block sleeps until an operator
-                    // resume. A block that is waiting for the exact App gate
-                    // revocation must keep running that one command.
-                    return Ok(None::<Snapshot>);
-                }
-                self.alarm
-                    .arm(time_ms.saturating_add(BACKSTOP_MS), false)
-                    .await?;
-                Ok(Some(snapshot))
-            })
-            .await?;
+        let snapshot =
+            self.gate
+                .exclusive(async || {
+                    let Some((_, snapshot)) = self.load()? else {
+                        return Ok(None::<Snapshot>);
+                    };
+                    if snapshot.retry_at > time_ms {
+                        self.alarm.arm(snapshot.retry_at, false).await?;
+                        return Ok(None::<Snapshot>);
+                    }
+                    if snapshot.coordinator.as_ref().is_some_and(|state| {
+                        state.is_hard_blocked() && !state.has_blocked_feedback()
+                    }) {
+                        // A plain fail-closed block sleeps until an operator
+                        // resume. A block that is waiting for the exact App gate
+                        // revocation or one append-only command reply must keep
+                        // running only that command.
+                        return Ok(None::<Snapshot>);
+                    }
+                    self.alarm
+                        .arm(time_ms.saturating_add(BACKSTOP_MS), false)
+                        .await?;
+                    Ok(Some(snapshot))
+                })
+                .await?;
         let Some(snapshot) = snapshot else {
             return Ok(());
         };
@@ -580,7 +579,28 @@ where
                 latest.merge_squash_result_context(command, context);
                 executed = latest;
             } else if latest.next_seq != work.seq {
-                return Err(G::Error::from_static("stale work checkpoint"));
+                // A label write has no response state of its own. A dashboard
+                // request may have advanced the cursor while its request was in
+                // flight; keep that newer state and settle the exact attempt so
+                // a superseded add cannot be replayed after the newer intent.
+                let label_write = matches!(
+                    command.action,
+                    Action::AddLabel { .. } | Action::AddLabels { .. } | Action::RemoveLabel { .. }
+                );
+                let still_in_flight = latest.outbox.get(&command.id).is_some_and(|entry| {
+                    matches!(
+                        entry.phase,
+                        crate::coordinator::OutboxPhase::Sending
+                            | crate::coordinator::OutboxPhase::Recovering
+                            | crate::coordinator::OutboxPhase::Ambiguous
+                            | crate::coordinator::OutboxPhase::Reading
+                    )
+                });
+                if !label_write || !still_in_flight {
+                    return Err(G::Error::from_static("stale work checkpoint"));
+                }
+                executed = Coordinator::from_state(latest)
+                    .map_err(|_| G::Error::from_static("invalid coordinator state"))?;
             }
         } else if latest.next_seq != work.seq {
             return Err(G::Error::from_static("stale work checkpoint"));
@@ -616,6 +636,26 @@ where
                 };
                 let mut coordinator = Coordinator::from_state(state)
                     .map_err(|_| G::Error::from_static("invalid coordinator state"))?;
+                if let Some(pr) = request.pr.filter(|_| matches!(
+                    request.action,
+                    crate::panel::PanelAction::Enqueue { .. }
+                        | crate::panel::PanelAction::Urgent
+                        | crate::panel::PanelAction::Dequeue
+                )) {
+                    // Compare admission under this lock, not wall clock or
+                    // permission-read completion time. This fold is persisted
+                    // only when the dashboard request is newly accepted.
+                    let received_at_ms = platform::now_ms().unwrap_or(now_ms);
+                    latest.pending.retain(|signal| {
+                        if let Signal::Comment(command) = signal {
+                            if command.number == pr {
+                                coordinator.on_webhook_hint(received_at_ms, crate::coordinator::WebhookHint::Comment(command.clone()));
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                }
                 let outcome = coordinator.apply_panel_request(now_ms, request);
                 if matches!(&outcome, crate::panel::PanelOutcome::Accepted(accepted) if !accepted.duplicate) {
                     // The label command and the audit event are durable before
@@ -959,6 +999,147 @@ mod tests {
     }
 
     #[test]
+    fn comment_label_intents_follow_durable_panel_admission_across_backoff() {
+        use crate::coordinator::{AppIdentity, CommentWork, PullRequestFetch};
+        use mergespan_core::{PrState, PullRequestObservation};
+
+        for (buffered, panel_first, permission, comment_allowed) in [
+            (false, false, Permission::Write, true),
+            (true, false, Permission::Write, true),
+            (false, true, Permission::Write, true),
+            (false, false, Permission::Read, true),
+            (false, true, Permission::Write, false),
+        ] {
+            let store = seeded_store();
+            let durable = Durable {
+                store: &store,
+                gate: &Gate,
+                alarm: &AlarmTarget,
+            };
+            let (revision, mut snapshot) = durable.load().unwrap().unwrap();
+            let mut queue = Coordinator::from_state(snapshot.coordinator.take().unwrap()).unwrap();
+            let mut observation = PullRequestObservation {
+                number: 42,
+                state: PrState::Open,
+                draft: false,
+                base_ref: "main".into(),
+                base_repo_full_name: "acme/demo".into(),
+                head_repo_full_name: "acme/demo".into(),
+                head_sha: "head".into(),
+                base_sha: "base".into(),
+                labels: [queue.state().config.queue_label.clone()].into(),
+                head_actor: mergespan_core::HeadActor::External,
+                seq: 1,
+            };
+            queue.on_webhook_hint(1, WebhookHint::PullRequest { number: 42 });
+            queue
+                .apply_work(
+                    1,
+                    WorkKey::Hint(42),
+                    WorkResult::PullRequest(PullRequestFetch::Found(observation.clone())),
+                )
+                .unwrap();
+            snapshot.coordinator = Some(queue.state().clone());
+            durable.checkpoint(revision, &snapshot, 1).unwrap();
+
+            let mut hint = comment_hint("old-urgent");
+            let HintData::IssueComment { command, .. } = &mut hint.data else {
+                unreachable!()
+            };
+            *command = "urgent".into();
+            let admit_comment = || {
+                assert_eq!(
+                    futures_lite_block_on(durable.accept_hint(
+                        snapshot.identity.clone(),
+                        &hint,
+                        10,
+                    )),
+                    Ok(AcceptOutcome::Accepted)
+                );
+            };
+            if !panel_first {
+                admit_comment();
+            }
+            let comment = WorkKey::Comment(99123);
+            let retry_at = if !panel_first && !buffered {
+                let (revision, mut snapshot) = durable.load().unwrap().unwrap();
+                let mut queue =
+                    Coordinator::from_state(snapshot.coordinator.take().unwrap()).unwrap();
+                snapshot.apply_signals(&mut queue, 10);
+                queue
+                    .apply_work(
+                        10,
+                        comment,
+                        WorkResult::Comment(Ok(CommentWork::PermissionUnavailable)),
+                    )
+                    .unwrap();
+                let retry_at = queue.state().pending_comments[&99123].next_attempt_at_ms;
+                assert!(retry_at > 10);
+                snapshot.coordinator = Some(queue.state().clone());
+                durable.checkpoint(revision, &snapshot, 10).unwrap();
+                retry_at
+            } else {
+                10_000
+            };
+            let mut request = panel("dequeue");
+            request.action = PanelAction::Dequeue;
+            request.pr = Some(42);
+            request.permission = permission;
+            let outcome = futures_lite_block_on(durable.panel(10, request)).unwrap();
+            assert_eq!(
+                matches!(outcome, PanelOutcome::Accepted(_)),
+                permission == Permission::Write
+            );
+            if panel_first {
+                admit_comment();
+            }
+
+            // Reload the SQLite checkpoint and cross the permission backoff.
+            let (_, mut snapshot) = durable.load().unwrap().unwrap();
+            let mut queue = Coordinator::from_state(snapshot.coordinator.take().unwrap()).unwrap();
+            snapshot.apply_signals(&mut queue, retry_at);
+            observation.seq = queue.state().next_seq + 1;
+            queue
+                .apply_work(
+                    retry_at,
+                    comment,
+                    WorkResult::Comment(Ok(CommentWork::Read {
+                        app: AppIdentity {
+                            id: 1,
+                            slug: "mergespan".into(),
+                            login: "mergespan[bot]".into(),
+                        },
+                        permission: comment_allowed,
+                        pull: Box::new(PullRequestFetch::Found(observation)),
+                    })),
+                )
+                .unwrap();
+            let add = comment_allowed && (panel_first || permission == Permission::Read);
+            let actions = queue
+                .state()
+                .outbox
+                .values()
+                .map(|entry| &entry.command.action)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actions
+                    .iter()
+                    .filter(|action| matches!(action, Action::AddLabels { .. }))
+                    .count(),
+                usize::from(add),
+                "{buffered:?} {panel_first:?} {permission:?}"
+            );
+            assert_eq!(
+                actions
+                    .iter()
+                    .filter(|action| matches!(action, Action::RemoveLabel { .. }))
+                    .count(),
+                if add { 0 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
     fn comment_capacity_rejects_before_the_durable_receipt() {
         use crate::coordinator::CommentCommand;
         let store = seeded_store();
@@ -999,6 +1180,7 @@ mod tests {
                     next_attempt_at_ms: 1,
                     in_flight: false,
                     last_error: None,
+                    superseded_labels: Default::default(),
                 },
             );
         }
@@ -1278,6 +1460,96 @@ mod tests {
                 result: "ignored".into(),
             })
             .unwrap();
+    }
+
+    #[test]
+    fn stale_label_result_settles_without_discarding_newer_panel_state() {
+        use crate::coordinator::{OutboxEntry, OutboxPhase, PANEL_COMMAND_ID_BASE};
+        let mut state = Coordinator::new("acme/demo", config(), Some("cfg1".into()))
+            .state()
+            .clone();
+        let add_id = PANEL_COMMAND_ID_BASE + 1;
+        let delete_id = add_id + 1;
+        let add = mergespan_core::Command {
+            id: add_id,
+            pr: 7,
+            generation: 0,
+            action: Action::AddLabel {
+                label: "queue".into(),
+            },
+        };
+        let delete = mergespan_core::Command {
+            id: delete_id,
+            pr: 7,
+            generation: 0,
+            action: Action::RemoveLabel {
+                label: "queue".into(),
+            },
+        };
+        state.outbox.insert(
+            add_id,
+            OutboxEntry {
+                command: add.clone(),
+                phase: OutboxPhase::Sending,
+                attempts: 1,
+                next_attempt_at_ms: 2,
+                last_attempt_at_ms: Some(1),
+                last_error: None,
+                issued_seq: None,
+                superseded: false,
+                comment_reply_owner: None,
+            },
+        );
+        state.outbox.insert(
+            delete_id,
+            OutboxEntry {
+                command: delete,
+                phase: OutboxPhase::Ready,
+                attempts: 0,
+                next_attempt_at_ms: 3,
+                last_attempt_at_ms: None,
+                last_error: None,
+                issued_seq: None,
+                superseded: false,
+                comment_reply_owner: None,
+            },
+        );
+        state.next_seq = 9;
+        let mut latest = state.clone();
+        latest.next_seq = 10;
+        let executed = Coordinator::from_state(state).unwrap();
+        let work = Work {
+            key: WorkKey::Command(add_id),
+            seq: 9,
+            op: WorkOp::Command(add.clone()),
+            recovery: false,
+            backstop_at_ms: 0,
+        };
+        let mut settled = Durable::<Connection, Gate, AlarmTarget>::settle_work(
+            latest,
+            executed,
+            &work,
+            WorkResult::Command(Ok(crate::queue_api::CommandExecution::Settle(
+                mergespan_core::CommandOutcome::Completed,
+            ))),
+            20,
+            5,
+        )
+        .unwrap();
+        assert!(!settled.state().outbox.contains_key(&add_id));
+        assert!(
+            settled.state().outbox.contains_key(&delete_id),
+            "the newer intent must survive the stale result"
+        );
+        let next = settled.on_alarm(21).unwrap();
+        assert!(matches!(
+            next.key,
+            WorkKey::Command(id) if id == delete_id
+        ));
+        let WorkOp::Command(command) = &next.op else {
+            panic!("expected command work");
+        };
+        assert!(matches!(command.action, Action::RemoveLabel { .. }));
     }
 
     /// Minimal block-on for futures that never await a real reactor.

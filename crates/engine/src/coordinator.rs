@@ -236,6 +236,10 @@ pub struct CoordinatorState {
     /// produce a second label-sourced event.
     #[serde(default, deserialize_with = "deserialize_panel_labels")]
     pub pending_panel: BTreeMap<PrNumber, BTreeMap<String, PanelPending>>,
+    /// Canonical queue exits inherited by manual DELETEs, independent of the
+    /// echo's lifetime. Retain only for the current tracked generation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    recorded_exits: BTreeMap<PrNumber, Generation>,
     /// The active PR's panel DELETE failed definitively; its CommandFailure
     /// pause must fence squash until the operator resumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +293,9 @@ pub struct PendingComment {
     pub in_flight: bool,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Labels already covered by a newer authorized dashboard admission.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) superseded_labels: BTreeSet<String>,
 }
 
 impl CoordinatorState {
@@ -299,6 +306,16 @@ impl CoordinatorState {
         self.blocked
             .as_ref()
             .is_some_and(|blocked| blocked.gate_revocation.is_none())
+    }
+
+    /// A hard block still permits one append-only command-reply attempt. It
+    /// cannot touch labels, refs or merge state.
+    pub fn has_blocked_feedback(&self) -> bool {
+        self.is_hard_blocked()
+            && self
+                .outbox
+                .values()
+                .any(|entry| !entry.superseded && is_blocked_feedback(&entry.command.action))
     }
 }
 
@@ -335,6 +352,15 @@ pub struct OutboxEntry {
     /// discard refusal or final-settlement evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued_seq: Option<Seq>,
+    /// A newer label intent replaced this command while its previous send may
+    /// already have been handed to GitHub. The entry stays only long enough to
+    /// accept/settle that attempt; it is never replayed on top of the newer
+    /// intent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superseded: bool,
+    /// The trigger to answer on terminal failure, even after echo cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) comment_reply_owner: Option<(u64, String)>,
 }
 
 impl OutboxEntry {
@@ -347,6 +373,8 @@ impl OutboxEntry {
             last_attempt_at_ms: None,
             last_error: None,
             issued_seq: None,
+            superseded: false,
+            comment_reply_owner: None,
         }
     }
 }
@@ -489,6 +517,15 @@ pub struct PanelPending {
     pub action: String,
     pub actor: String,
     pub permission: String,
+    /// Durable outbox command that owns this pending label change, when known.
+    /// Older checkpoints omit it; those entries remain readable and simply
+    /// cannot attribute a later terminal failure to one exact command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<CommandId>,
+    /// Queue generation this intent belongs to. Older checkpoints omit it and
+    /// fall back to the current record generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<Generation>,
     /// Label whose presence or absence confirms the echo.
     pub label: String,
     pub expect_present: bool,
@@ -510,6 +547,16 @@ pub struct PanelPending {
     /// producing duplicates.
     #[serde(default)]
     pub lifecycle_emitted: bool,
+}
+
+impl PanelPending {
+    fn comment_reply_owner(&self) -> Option<(u64, String)> {
+        if self.permission != "comment" {
+            return None;
+        }
+        let id = self.request_id.strip_prefix("comment:")?.parse().ok()?;
+        Some((id, self.actor.clone()))
+    }
 }
 
 fn default_true() -> bool {
@@ -804,6 +851,7 @@ impl Coordinator {
                 next_panel_id: PANEL_COMMAND_ID_BASE,
                 panel_requests: BTreeMap::new(),
                 pending_panel: BTreeMap::new(),
+                recorded_exits: BTreeMap::new(),
                 failed_panel_dequeue: None,
                 pr_info: BTreeMap::new(),
                 queue_since: BTreeMap::new(),
@@ -867,6 +915,18 @@ impl Coordinator {
             .max(state.core.pruned_observations_through.unwrap_or_default());
         state.next_read_id = state.next_read_id.max(SYNTHETIC_COMMAND_ID_BASE);
         state.next_panel_id = state.next_panel_id.max(PANEL_COMMAND_ID_BASE);
+
+        // Older checkpoints only recorded a reply owner in the echo record.
+        // Restore it only when the exact outbox command is known.
+        for (pr, labels) in &state.pending_panel {
+            for pending in labels.values() {
+                if let Some(entry) = pending.command_id.and_then(|id| state.outbox.get_mut(&id)) {
+                    if entry.command.pr == *pr && entry.comment_reply_owner.is_none() {
+                        entry.comment_reply_owner = pending.comment_reply_owner();
+                    }
+                }
+            }
+        }
 
         // Older checkpoints have no typed DELETE failure marker. Core's
         // unlabel failure only leaves the same candidate active on panel work.
@@ -1229,6 +1289,7 @@ impl Coordinator {
                 next_attempt_at_ms: now_ms,
                 in_flight: false,
                 last_error: None,
+                superseded_labels: BTreeSet::new(),
             },
         );
     }
@@ -1404,9 +1465,10 @@ impl Coordinator {
         let labels = std::iter::once(self.state.config.queue_label.clone())
             .chain(urgent.then(|| self.state.config.urgent_label.clone()))
             .collect::<Vec<_>>();
-        self.panel_command(
+        let command_generation = generation.unwrap_or_default();
+        let command_id = self.panel_command(
             pr,
-            generation.unwrap_or_default(),
+            command_generation,
             Action::AddLabels {
                 labels: labels.clone(),
             },
@@ -1419,6 +1481,8 @@ impl Coordinator {
                     action: "enqueue".to_owned(),
                     actor: request.actor.clone(),
                     permission: request.permission.as_str().to_owned(),
+                    command_id: Some(command_id),
+                    generation: Some(command_generation),
                     label,
                     expect_present: true,
                     requested_at_ms: now_ms,
@@ -1521,7 +1585,7 @@ impl Coordinator {
         }
         let generation = record.generation;
         let label = self.state.config.urgent_label.clone();
-        self.panel_command(
+        let command_id = self.panel_command(
             pr,
             generation,
             Action::AddLabel {
@@ -1533,6 +1597,7 @@ impl Coordinator {
             generation,
             Action::Comment {
                 body: crate::panel::operator_comment(PanelAction::Urgent, &request.actor),
+                reply_to: None,
             },
         );
         self.record_panel_label(
@@ -1542,6 +1607,8 @@ impl Coordinator {
                 action: PanelAction::Urgent.as_str().to_owned(),
                 actor: request.actor.clone(),
                 permission: request.permission.as_str().to_owned(),
+                command_id: Some(command_id),
+                generation: Some(generation),
                 label,
                 expect_present: true,
                 requested_at_ms: now_ms,
@@ -1591,8 +1658,21 @@ impl Coordinator {
             return PanelOutcome::rejected(PanelRejection::NotQueued);
         }
         let generation = record.generation;
-        let label = self.state.config.queue_label.clone();
-        if record.unlabel_pending.is_none() {
+        // A core automatic unlabel is emitted together with the canonical
+        // dequeued row. Replacing that command must still delete both labels
+        // but cannot publish the same exit again.
+        let exit_already_recorded = self.dequeue_exit_recorded(pr, generation);
+        // A dequeue always asks GitHub to remove both owned labels, whatever
+        // this PR's last observation showed. DELETE of an absent label is
+        // idempotent, while a stale observation must not leave `urgent`
+        // behind. The queue-label command owns the core's unlabel bookkeeping
+        // only when no older in-flight DELETE still owns it.
+        let labels = [
+            self.state.config.queue_label.clone(),
+            self.state.config.urgent_label.clone(),
+        ];
+        for label in labels {
+            let is_queue = label == self.state.config.queue_label;
             let command_id = self.panel_command(
                 pr,
                 generation,
@@ -1600,12 +1680,11 @@ impl Coordinator {
                     label: label.clone(),
                 },
             );
-            self.state
-                .core
-                .pull_requests
-                .get_mut(&pr)
-                .unwrap()
-                .unlabel_pending = Some(command_id);
+            if is_queue && !self.unlabel_pending_is_live(pr) {
+                if let Some(record) = self.state.core.pull_requests.get_mut(&pr) {
+                    record.unlabel_pending = Some(command_id);
+                }
+            }
             self.record_panel_label(
                 pr,
                 PanelPending {
@@ -1613,13 +1692,15 @@ impl Coordinator {
                     action: PanelAction::Dequeue.as_str().to_owned(),
                     actor: request.actor.clone(),
                     permission: request.permission.as_str().to_owned(),
+                    command_id: Some(command_id),
+                    generation: Some(generation),
                     label,
                     expect_present: false,
                     requested_at_ms: now_ms,
                     removed_by_app: false,
                     awaiting_actor: None,
                     suppress: false,
-                    lifecycle_emitted: false,
+                    lifecycle_emitted: is_queue && exit_already_recorded,
                 },
             );
         }
@@ -1628,6 +1709,7 @@ impl Coordinator {
             generation,
             Action::Comment {
                 body: crate::panel::operator_comment(PanelAction::Dequeue, &request.actor),
+                reply_to: None,
             },
         );
         self.record_panel(request, now_ms, "accepted");
@@ -1674,6 +1756,23 @@ impl Coordinator {
     }
 
     fn record_panel_label(&mut self, pr: PrNumber, pending: PanelPending) {
+        if pending.permission != "comment" {
+            for comment in self.state.pending_comments.values_mut() {
+                if comment.command.number == pr {
+                    comment.superseded_labels.insert(pending.label.clone());
+                }
+            }
+        } else if let Some(entry) = pending
+            .command_id
+            .and_then(|id| self.state.outbox.get_mut(&id))
+        {
+            entry.comment_reply_owner = pending.comment_reply_owner();
+        }
+        if !pending.expect_present && pending.lifecycle_emitted {
+            if let Some(generation) = pending.generation {
+                self.state.recorded_exits.insert(pr, generation);
+            }
+        }
         let labels = self.state.pending_panel.entry(pr).or_default();
         if let Some(previous) = labels.insert(pending.label.clone(), pending) {
             // A different request cannot inherit proof or a parked transition.
@@ -1681,8 +1780,32 @@ impl Coordinator {
         }
     }
 
-    fn confirm_label_removal(&mut self, pr: PrNumber, label: &str) {
-        let generation = self
+    fn dequeue_exit_recorded(&self, pr: PrNumber, generation: Generation) -> bool {
+        self.state.recorded_exits.get(&pr) == Some(&generation)
+            || self
+                .state
+                .core
+                .pull_requests
+                .get(&pr)
+                .is_some_and(|record| {
+                    record
+                        .unlabel_pending
+                        .is_some_and(|id| id < PANEL_COMMAND_ID_BASE)
+                })
+            || self
+                .state
+                .pending_panel
+                .get(&pr)
+                .and_then(|labels| labels.get(&self.state.config.queue_label))
+                .is_some_and(|pending| {
+                    !pending.expect_present
+                        && pending.lifecycle_emitted
+                        && pending.generation == Some(generation)
+                })
+    }
+
+    fn confirm_label_removal(&mut self, pr: PrNumber, label: &str, id: CommandId) {
+        let current_generation = self
             .state
             .core
             .pull_requests
@@ -1694,13 +1817,14 @@ impl Coordinator {
             .pending_panel
             .get_mut(&pr)
             .and_then(|labels| labels.get_mut(label))
-            .filter(|pending| !pending.expect_present)
+            .filter(|pending| !pending.expect_present && pending.command_id == Some(id))
         else {
             return;
         };
         pending.removed_by_app = true;
         if label == self.state.config.queue_label && !pending.lifecycle_emitted {
             let observed = pending.awaiting_actor.take();
+            let generation = pending.generation.unwrap_or(current_generation);
             self.pending_events.push(Self::dequeue_event(
                 pr,
                 generation,
@@ -1708,6 +1832,9 @@ impl Coordinator {
                 observed.as_ref(),
             ));
             pending.lifecycle_emitted = true;
+            if generation == current_generation && generation != 0 {
+                self.state.recorded_exits.insert(pr, generation);
+            }
         }
     }
 
@@ -2067,16 +2194,32 @@ impl Coordinator {
     /// that may lead to a GitHub call.
     pub fn on_alarm(&mut self, now_ms: u64) -> Option<Work> {
         if self.state.blocked.is_some() {
-            // A fail-closed block normally stops the queue. The single
-            // exception is an operator resume whose exact App gate revocation
-            // must still run; nothing else may execute until it is confirmed.
-            let revocation = self
+            // A fail-closed block normally stops the queue. The only
+            // exceptions are the operator's exact App gate revocation and a
+            // comment-scoped feedback reply. The latter is append-only: it
+            // cannot mutate queue or label state while the queue is blocked.
+            if let Some(revocation) = self
                 .state
                 .blocked
                 .as_ref()
                 .and_then(|blocked| blocked.gate_revocation.as_ref())
-                .map(|revocation| revocation.revocation_command_id)?;
-            return self.advance_outbox(revocation, now_ms);
+                .map(|revocation| revocation.revocation_command_id)
+            {
+                return self.advance_outbox(revocation, now_ms);
+            }
+            let replies: Vec<CommandId> = self
+                .state
+                .outbox
+                .iter()
+                .filter(|(_, entry)| is_blocked_feedback(&entry.command.action))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in replies {
+                if let Some(work) = self.advance_outbox(id, now_ms) {
+                    return Some(work);
+                }
+            }
+            return None;
         }
         // Revoke and reconcile a skipped PUT before a timer or hint can
         // discard its attempt, even if the gate has already been revoked.
@@ -2120,16 +2263,28 @@ impl Coordinator {
 
     /// Earliest instant at which [`Self::on_alarm`] should run again.
     ///
-    /// `None` while fail-closed blocked: only an operator resume or a new
-    /// deployment should wake the queue.
+    /// `None` while a hard block has neither an operator gate revocation nor
+    /// one append-only comment feedback reply to finish.
     pub fn next_alarm_at_ms(&self, now_ms: u64) -> Option<u64> {
         if let Some(blocked) = &self.state.blocked {
-            // A pending operator-resume gate revocation is the only thing
-            // allowed to wake a blocked queue.
-            return blocked
-                .gate_revocation
-                .as_ref()
-                .map(|revocation| revocation.next_attempt_at_ms.max(now_ms));
+            // A pending operator-resume gate revocation and comment-scoped
+            // feedback may still wake a blocked queue. Nothing else may.
+            if let Some(revocation) = &blocked.gate_revocation {
+                return Some(revocation.next_attempt_at_ms.max(now_ms));
+            }
+            let mut next = None;
+            for entry in self.state.outbox.values() {
+                if !is_blocked_feedback(&entry.command.action) {
+                    continue;
+                }
+                let at = match entry.phase {
+                    OutboxPhase::Ready | OutboxPhase::Ambiguous => entry.next_attempt_at_ms,
+                    OutboxPhase::Sending | OutboxPhase::Recovering | OutboxPhase::Reading => now_ms,
+                    OutboxPhase::Blocked => continue,
+                };
+                next = Some(next.map_or(at, |current: u64| current.min(at)));
+            }
+            return next.map(|at| at.max(now_ms));
         }
         if let Some(id) = self.unsent_squash_recovery() {
             let entry = self.state.outbox.get(&id)?;
@@ -2163,7 +2318,22 @@ impl Coordinator {
             next = Some(next.map_or(at, |current| current.min(at)));
         }
 
-        for pending in self.state.pending_comments.values() {
+        let mut oldest_comment: BTreeMap<PrNumber, (u64, u64)> = BTreeMap::new();
+        for (id, pending) in &self.state.pending_comments {
+            let key = (pending.received_at_ms, *id);
+            oldest_comment
+                .entry(pending.command.number)
+                .and_modify(|current| {
+                    if key < *current {
+                        *current = key;
+                    }
+                })
+                .or_insert(key);
+        }
+        for (id, pending) in &self.state.pending_comments {
+            if oldest_comment.get(&pending.command.number) != Some(&(pending.received_at_ms, *id)) {
+                continue;
+            }
             let at = if pending.in_flight {
                 now_ms
             } else {
@@ -2277,6 +2447,14 @@ impl Coordinator {
 
     fn advance_outbox(&mut self, id: CommandId, now_ms: u64) -> Option<Work> {
         let entry = self.state.outbox.get(&id)?.clone();
+        if entry.superseded {
+            // Never replay an old conflicting label write on top of the newer
+            // intent. A handed-off attempt that still returns is settled by
+            // apply_command_work; this path is only a crash/abandoned replay.
+            self.state.outbox.remove(&id);
+            self.clear_unlabel_owner(entry.command.pr, id);
+            return None;
+        }
         if !self.command_is_relevant(&entry.command) {
             self.state.outbox.remove(&id);
             return None;
@@ -2370,12 +2548,34 @@ impl Coordinator {
     // -----------------------------------------------------------------------
 
     fn next_comment_work(&mut self, now_ms: u64) -> Option<Work> {
-        let id = self
+        // Verification can back off on permission/PR reads, but a newer
+        // command for the same PR must not be authorized first and then be
+        // clobbered by the older one. Only the chronologically oldest pending
+        // command per PR is eligible; different PRs remain independent.
+        let mut oldest: BTreeMap<PrNumber, (u64, u64)> = BTreeMap::new();
+        for (id, pending) in &self.state.pending_comments {
+            let key = (pending.received_at_ms, *id);
+            oldest
+                .entry(pending.command.number)
+                .and_modify(|current| {
+                    if key < *current {
+                        *current = key;
+                    }
+                })
+                .or_insert(key);
+        }
+        let mut due: Vec<(u64, u64)> = self
             .state
             .pending_comments
             .iter()
-            .find(|(_, pending)| pending.in_flight || now_ms >= pending.next_attempt_at_ms)
-            .map(|(id, _)| *id)?;
+            .filter(|(id, pending)| {
+                oldest.get(&pending.command.number) == Some(&(pending.received_at_ms, **id))
+                    && (pending.in_flight || now_ms >= pending.next_attempt_at_ms)
+            })
+            .map(|(id, pending)| (pending.received_at_ms, *id))
+            .collect();
+        due.sort_unstable();
+        let id = due.first().map(|(_, id)| *id)?;
         let seq = self.allocate_seq();
         if let Some(pending) = self.state.pending_comments.get_mut(&id) {
             pending.in_flight = true;
@@ -2788,6 +2988,14 @@ impl Coordinator {
         let Some(entry) = self.state.outbox.get(&id).cloned() else {
             return Err(ApplyError::UnknownWork);
         };
+        if entry.superseded {
+            // The attempt may have reached GitHub, but the newer intent owns
+            // the final state. Settle the old entry without replaying it or
+            // letting its failure block the queue.
+            self.state.outbox.remove(&id);
+            self.clear_unlabel_owner(entry.command.pr, id);
+            return Ok(());
+        }
         if matches!(entry.phase, OutboxPhase::Ready | OutboxPhase::Blocked) {
             return Err(ApplyError::StaleWork);
         }
@@ -2833,15 +3041,8 @@ impl Coordinator {
                 Ok(CommandExecution::Settle(CommandOutcome::RevalidateChecks))
             }
             Ok(CommandExecution::LabelRemoved) => {
-                let Action::RemoveLabel { label } = &entry.command.action else {
+                if !matches!(entry.command.action, Action::RemoveLabel { .. }) {
                     return Err(ApplyError::ResultMismatch);
-                };
-                if id >= PANEL_COMMAND_ID_BASE {
-                    // The DELETE response is the write confirmation, not the
-                    // POST intent. Emit the canonical exit once here; a later
-                    // verified echo or authoritative reread must not add a
-                    // second lifecycle row.
-                    self.confirm_label_removal(entry.command.pr, label);
                 }
                 Ok(CommandExecution::Settle(CommandOutcome::Completed))
             }
@@ -2854,9 +3055,26 @@ impl Coordinator {
                 self.state.outbox.remove(&id);
                 if id >= PANEL_COMMAND_ID_BASE
                     && matches!(entry.command.action, Action::RemoveLabel { .. })
-                    && matches!(settlement, CommandOutcome::Failed { .. })
                 {
-                    self.state.failed_panel_dequeue = Some(entry.command.pr);
+                    match &settlement {
+                        CommandOutcome::Completed => {
+                            let Action::RemoveLabel { label } = &entry.command.action else {
+                                unreachable!("matched remove label")
+                            };
+                            // A 200 DELETE and a 404 for an absent label are
+                            // both confirmation. Emit the canonical exit once
+                            // here; a later verified echo or authoritative
+                            // reread must not add a second lifecycle row.
+                            self.confirm_label_removal(entry.command.pr, label, id);
+                        }
+                        CommandOutcome::Failed { .. } => {
+                            self.state.failed_panel_dequeue = Some(entry.command.pr);
+                        }
+                        _ => {}
+                    }
+                }
+                if let CommandOutcome::Failed { message, .. } = &settlement {
+                    self.comment_label_failure(&entry, message);
                 }
                 if matches!(entry.command.action, Action::RemoveLabel { .. })
                     && settlement == CommandOutcome::Completed
@@ -3246,25 +3464,32 @@ impl Coordinator {
                 }
                 let queue_label = self.state.config.queue_label.clone();
                 let urgent_label = self.state.config.urgent_label.clone();
-                if !read.labels.contains(&queue_label) {
-                    self.panel_command(
-                        pr,
-                        generation,
-                        Action::AddLabel {
-                            label: queue_label.clone(),
-                        },
-                    );
-                    self.comment_pending_label(&pending, &queue_label, true);
+                let labels: Vec<_> = std::iter::once(queue_label)
+                    .chain((command == "urgent").then_some(urgent_label))
+                    .filter(|label| !pending.superseded_labels.contains(label))
+                    .collect();
+                if labels.is_empty() {
+                    self.comment_requested_event(&pending, generation, "superseded", None);
+                    self.state.pending_comments.remove(&comment_id);
+                    return Ok(());
                 }
-                if command == "urgent" && !read.labels.contains(&urgent_label) {
-                    self.panel_command(
-                        pr,
-                        generation,
-                        Action::AddLabel {
-                            label: urgent_label.clone(),
-                        },
+                // The observation is authoritative for eligibility, not for
+                // label idempotence: always persist the intent and let the
+                // write read the current labels immediately before POSTing.
+                let action = if command == "urgent" {
+                    Action::AddLabels {
+                        labels: labels.clone(),
+                    }
+                } else {
+                    Action::AddLabel {
+                        label: labels[0].clone(),
+                    }
+                };
+                let command_id = self.panel_command(pr, generation, action);
+                for label in labels {
+                    self.comment_pending_label(
+                        &pending, &label, true, command_id, generation, false,
                     );
-                    self.comment_pending_label(&pending, &urgent_label, true);
                 }
                 self.comment_succeeded(now_ms, &pending, generation, None);
             }
@@ -3282,7 +3507,7 @@ impl Coordinator {
                     self.state.pending_comments.remove(&comment_id);
                     return Ok(());
                 }
-                let Some(read) = observation.as_ref() else {
+                if observation.is_none() {
                     self.comment_rejected(
                         now_ms,
                         &pending,
@@ -3291,38 +3516,43 @@ impl Coordinator {
                     );
                     self.state.pending_comments.remove(&comment_id);
                     return Ok(());
-                };
+                }
                 let queue_label = self.state.config.queue_label.clone();
                 let urgent_label = self.state.config.urgent_label.clone();
-                if read.labels.contains(&queue_label)
-                    && self
-                        .state
-                        .core
-                        .pull_requests
-                        .get(&pr)
-                        .is_some_and(|record| record.unlabel_pending.is_none())
-                {
-                    let id = self.panel_command(
-                        pr,
-                        generation,
-                        Action::RemoveLabel {
-                            label: queue_label.clone(),
-                        },
-                    );
-                    self.comment_pending_label(&pending, &queue_label, false);
-                    if let Some(record) = self.state.core.pull_requests.get_mut(&pr) {
-                        record.unlabel_pending = Some(id);
-                    }
+                let labels: Vec<_> = [queue_label.clone(), urgent_label]
+                    .into_iter()
+                    .filter(|label| !pending.superseded_labels.contains(label))
+                    .collect();
+                if labels.is_empty() {
+                    self.comment_requested_event(&pending, generation, "superseded", None);
+                    self.state.pending_comments.remove(&comment_id);
+                    return Ok(());
                 }
-                if read.labels.contains(&urgent_label) {
-                    self.panel_command(
+                let exit_already_recorded = self.dequeue_exit_recorded(pr, generation);
+                // Delete each label not superseded by a later admission,
+                // regardless of the observed labels or a pending auto DELETE.
+                for label in labels {
+                    let is_queue = label == queue_label;
+                    let command_id = self.panel_command(
                         pr,
                         generation,
                         Action::RemoveLabel {
-                            label: urgent_label.clone(),
+                            label: label.clone(),
                         },
                     );
-                    self.comment_pending_label(&pending, &urgent_label, false);
+                    self.comment_pending_label(
+                        &pending,
+                        &label,
+                        false,
+                        command_id,
+                        generation,
+                        is_queue && exit_already_recorded,
+                    );
+                    if is_queue && !self.unlabel_pending_is_live(pr) {
+                        if let Some(record) = self.state.core.pull_requests.get_mut(&pr) {
+                            record.unlabel_pending = Some(command_id);
+                        }
+                    }
                 }
                 self.comment_succeeded(now_ms, &pending, generation, None);
             }
@@ -3356,13 +3586,7 @@ impl Coordinator {
         let reason = sanitize_comment_reason(reason);
         self.comment_requested_event(pending, generation, "failed", Some(reason));
         if let Some(body) = feedback {
-            self.panel_command(
-                pending.command.number,
-                generation,
-                Action::Comment {
-                    body: body.to_owned(),
-                },
-            );
+            self.comment_reply_command(pending, generation, body);
         }
         self.state.pending_comments.remove(&comment_id);
     }
@@ -3421,13 +3645,7 @@ impl Coordinator {
     ) {
         self.comment_requested_event(pending, generation, "accepted", None);
         if let Some(reply) = reply {
-            self.panel_command(
-                pending.command.number,
-                generation,
-                Action::Comment {
-                    body: reply.to_owned(),
-                },
-            );
+            self.comment_reply_command(pending, generation, reply);
         }
         self.panel_command(
             pending.command.number,
@@ -3444,6 +3662,9 @@ impl Coordinator {
         pending: &PendingComment,
         label: &str,
         expect_present: bool,
+        command_id: CommandId,
+        generation: Generation,
+        lifecycle_emitted: bool,
     ) {
         self.record_panel_label(
             pending.command.number,
@@ -3452,14 +3673,96 @@ impl Coordinator {
                 action: pending.command.command.clone(),
                 actor: pending.command.login.clone(),
                 permission: "comment".to_owned(),
+                command_id: Some(command_id),
+                generation: Some(generation),
                 label: label.to_owned(),
                 expect_present,
                 requested_at_ms: pending.received_at_ms,
                 removed_by_app: false,
                 awaiting_actor: None,
                 suppress: false,
-                lifecycle_emitted: false,
+                lifecycle_emitted,
             },
+        );
+    }
+
+    /// Queue a reply that starts with the verified triggering login and whose
+    /// marker includes the triggering comment id.
+    fn comment_reply_command(
+        &mut self,
+        pending: &PendingComment,
+        generation: Generation,
+        body: &str,
+    ) {
+        self.schedule_comment_reply(
+            pending.command.number,
+            generation,
+            &pending.command.login,
+            pending.command.comment_id,
+            body,
+        );
+    }
+
+    fn schedule_comment_reply(
+        &mut self,
+        pr: PrNumber,
+        generation: Generation,
+        login: &str,
+        comment_id: u64,
+        body: &str,
+    ) {
+        self.panel_command(
+            pr,
+            generation,
+            Action::Comment {
+                body: format!("@{login} {body}"),
+                reply_to: Some(comment_id),
+            },
+        );
+    }
+
+    /// A label command owned by a comment failed terminally. Remove its
+    /// pending echo record and answer the triggering comment once with the
+    /// sanitized reason. Panel-owned commands keep their existing audit path.
+    fn comment_label_failure(&mut self, entry: &OutboxEntry, reason: &str) {
+        let Command { id, pr, action, .. } = &entry.command;
+        let Some(mut labels) = label_intent_labels(action) else {
+            return;
+        };
+        for label in &labels {
+            self.drop_pending_label_command(*pr, label, *id);
+        }
+        let Some((comment_id, login)) = &entry.comment_reply_owner else {
+            return;
+        };
+        if let Some(current) = self.state.outbox.get_mut(id) {
+            current.comment_reply_owner = None;
+        }
+        let generation = self
+            .state
+            .core
+            .pull_requests
+            .get(pr)
+            .map(|record| record.generation)
+            .unwrap_or_default();
+        let reason = sanitize_comment_reason(reason);
+        let reason = if reason.is_empty() {
+            "GitHub did not confirm the label change.".to_owned()
+        } else {
+            reason
+        };
+        labels.sort_unstable();
+        let labels = labels
+            .iter()
+            .map(|label| format!("`{label}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.schedule_comment_reply(
+            *pr,
+            generation,
+            login,
+            *comment_id,
+            &format!("MergeSpan could not update label {labels}: {reason}"),
         );
     }
 
@@ -3472,11 +3775,7 @@ impl Coordinator {
     ) {
         let reason = sanitize_comment_reason(reason);
         self.comment_requested_event(pending, generation, "rejected", Some(reason.clone()));
-        self.panel_command(
-            pending.command.number,
-            generation,
-            Action::Comment { body: reason },
-        );
+        self.comment_reply_command(pending, generation, &reason);
     }
 
     // -----------------------------------------------------------------------
@@ -3484,6 +3783,11 @@ impl Coordinator {
     // -----------------------------------------------------------------------
 
     fn retry_command(&mut self, now_ms: u64, id: CommandId, entry: &OutboxEntry, message: String) {
+        if entry.superseded {
+            self.state.outbox.remove(&id);
+            self.clear_unlabel_owner(entry.command.pr, id);
+            return;
+        }
         match action_class(&entry.command.action) {
             ActionClass::Read => {
                 // Reads are safe and the core timeout is the fail-closed bound.
@@ -3497,6 +3801,7 @@ impl Coordinator {
             ActionClass::Display => {
                 if entry.attempts >= MAX_ATTEMPTS {
                     self.state.outbox.remove(&id);
+                    self.comment_label_failure(entry, &message);
                 } else if let Some(current) = self.state.outbox.get_mut(&id) {
                     current.phase = OutboxPhase::Ready;
                     current.next_attempt_at_ms =
@@ -3538,6 +3843,7 @@ impl Coordinator {
                     }
                 }
                 if entry.attempts >= MAX_ATTEMPTS && !recovering_known_result {
+                    self.comment_label_failure(entry, &message);
                     self.block(now_ms, id, &entry.command, message);
                 } else if let Some(current) = self.state.outbox.get_mut(&id) {
                     current.phase = if current.phase == OutboxPhase::Reading {
@@ -3553,6 +3859,11 @@ impl Coordinator {
     }
 
     fn handle_blocked(&mut self, now_ms: u64, id: CommandId, entry: &OutboxEntry, message: String) {
+        if entry.superseded {
+            self.state.outbox.remove(&id);
+            self.clear_unlabel_owner(entry.command.pr, id);
+            return;
+        }
         match action_class(&entry.command.action) {
             ActionClass::Read => {
                 // A fresh candidate commonly has no complete Actions suite.
@@ -3566,8 +3877,12 @@ impl Coordinator {
             }
             ActionClass::Display => {
                 self.state.outbox.remove(&id);
+                self.comment_label_failure(entry, &message);
             }
-            ActionClass::CriticalMutation => self.block(now_ms, id, &entry.command, message),
+            ActionClass::CriticalMutation => {
+                self.comment_label_failure(entry, &message);
+                self.block(now_ms, id, &entry.command, message)
+            }
         }
     }
 
@@ -3766,13 +4081,14 @@ impl Coordinator {
                                         && event.source == EventSource::Label
                                 })
                             });
-                            let generation = self
+                            let current_generation = self
                                 .state
                                 .core
                                 .pull_requests
                                 .get(&pr)
                                 .map(|record| record.generation)
                                 .unwrap_or_default();
+                            let generation = pending.generation.unwrap_or(current_generation);
                             self.pending_events
                                 .push(Self::dequeue_event(pr, generation, pending, observed));
                         }
@@ -3942,6 +4258,7 @@ impl Coordinator {
     }
 
     fn enqueue(&mut self, command: Command) {
+        self.supersede_label_intents(&command);
         // A newer display state supersedes an older check-run command so an
         // old validating check cannot overwrite a newer success/failure.
         if matches!(&command.action, Action::PublishCheckRun { .. }) {
@@ -3964,6 +4281,103 @@ impl Coordinator {
             .outbox
             .entry(command.id)
             .or_insert_with(|| OutboxEntry::ready(command));
+    }
+
+    /// A new label intent for one PR supersedes older conflicting intents.
+    /// Unsent/ambiguous commands are removed. A command whose send may already
+    /// have been handed to GitHub is kept only to accept/settle that attempt,
+    /// marked `superseded` so it is never replayed on top of the newer intent.
+    /// A bundled add with only a partial overlap keeps its untargeted labels.
+    fn supersede_label_intents(&mut self, command: &Command) {
+        let Some(new_labels) = label_intent_labels(&command.action) else {
+            return;
+        };
+        let new_labels: BTreeSet<&str> = new_labels.iter().map(String::as_str).collect();
+        let candidates: Vec<(CommandId, OutboxEntry)> = self
+            .state
+            .outbox
+            .iter()
+            .filter(|(id, entry)| {
+                **id != command.id
+                    && entry.command.pr == command.pr
+                    && label_intent_labels(&entry.command.action).is_some()
+            })
+            .map(|(id, entry)| (*id, entry.clone()))
+            .collect();
+        for (id, mut entry) in candidates {
+            let Some(old_labels) = label_intent_labels(&entry.command.action) else {
+                continue;
+            };
+            let overlap: Vec<String> = old_labels
+                .iter()
+                .filter(|label| new_labels.contains(label.as_str()))
+                .cloned()
+                .collect();
+            if overlap.is_empty() {
+                continue;
+            }
+            if overlap.len() == old_labels.len() {
+                if matches!(
+                    entry.phase,
+                    OutboxPhase::Ready | OutboxPhase::Ambiguous | OutboxPhase::Blocked
+                ) {
+                    self.state.outbox.remove(&id);
+                } else {
+                    // Sending/Recovering: the POST may already have landed.
+                    // Keep the exact attempt for settlement, but fence replay.
+                    entry.superseded = true;
+                    self.state.outbox.insert(id, entry);
+                }
+            } else if let Action::AddLabels { labels } = &mut entry.command.action {
+                // A bundled add keeps the labels this intent did not replace.
+                // Its already-issued POST may still contain the old label, so
+                // the newer intent must settle after it, but any retry now
+                // carries only the remaining (untargeted) labels.
+                labels.retain(|label| !new_labels.contains(label.as_str()));
+                self.state.outbox.insert(id, entry);
+            } else {
+                continue;
+            }
+            self.clear_unlabel_owner(command.pr, id);
+            for label in overlap {
+                self.drop_pending_label_command(command.pr, &label, id);
+            }
+        }
+    }
+
+    fn clear_unlabel_owner(&mut self, pr: PrNumber, command_id: CommandId) {
+        if let Some(record) = self.state.core.pull_requests.get_mut(&pr) {
+            if record.unlabel_pending == Some(command_id) {
+                record.unlabel_pending = None;
+            }
+        }
+    }
+
+    fn drop_pending_label_command(&mut self, pr: PrNumber, label: &str, command_id: CommandId) {
+        let Some(labels) = self.state.pending_panel.get_mut(&pr) else {
+            return;
+        };
+        let owned = labels
+            .get(label)
+            .is_some_and(|pending| pending.command_id == Some(command_id));
+        if !owned {
+            return;
+        }
+        if let Some(pending) = labels.remove(label) {
+            self.pending_events.extend(pending.awaiting_actor);
+        }
+        if labels.is_empty() {
+            self.state.pending_panel.remove(&pr);
+        }
+    }
+
+    fn unlabel_pending_is_live(&self, pr: PrNumber) -> bool {
+        self.state
+            .core
+            .pull_requests
+            .get(&pr)
+            .and_then(|record| record.unlabel_pending)
+            .is_some_and(|id| self.state.outbox.contains_key(&id))
     }
 
     fn prune_outbox(&mut self) {
@@ -4007,6 +4421,13 @@ impl Coordinator {
         if state.core.pull_requests.len() < before {
             state.core.pruned_observations_through = Some(state.next_seq);
         }
+        state.recorded_exits.retain(|pr, generation| {
+            state
+                .core
+                .pull_requests
+                .get(pr)
+                .is_some_and(|record| record.generation == *generation)
+        });
 
         let mut check_heads: BTreeSet<_> = state
             .core
@@ -4107,6 +4528,12 @@ impl Coordinator {
                 .is_some_and(|cleanup| cleanup.pr == command.pr),
             Action::RemoveLabel { label } => {
                 label == &self.state.config.urgent_label
+                    || command.id >= PANEL_COMMAND_ID_BASE
+                    || self
+                        .state
+                        .outbox
+                        .get(&command.id)
+                        .is_some_and(|entry| entry.superseded)
                     || self
                         .state
                         .core
@@ -4269,6 +4696,16 @@ enum ActionClass {
     Read,
 }
 
+fn is_blocked_feedback(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Comment {
+            reply_to: Some(_),
+            ..
+        }
+    )
+}
+
 fn action_class(action: &Action) -> ActionClass {
     match action {
         Action::CreateCandidate { .. }
@@ -4283,6 +4720,14 @@ fn action_class(action: &Action) -> ActionClass {
         Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. } => {
             ActionClass::Read
         }
+    }
+}
+
+fn label_intent_labels(action: &Action) -> Option<Vec<String>> {
+    match action {
+        Action::AddLabel { label } | Action::RemoveLabel { label } => Some(vec![label.clone()]),
+        Action::AddLabels { labels } => Some(labels.clone()),
+        _ => None,
     }
 }
 

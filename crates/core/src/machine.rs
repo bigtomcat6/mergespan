@@ -671,7 +671,14 @@ impl Reducer {
     }
 
     fn emit_comment(&mut self, pr: PrNumber, generation: u64, body: String) {
-        self.emit(pr, generation, Action::Comment { body });
+        self.emit(
+            pr,
+            generation,
+            Action::Comment {
+                body,
+                reply_to: None,
+            },
+        );
     }
 
     fn pause(

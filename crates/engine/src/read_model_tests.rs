@@ -235,6 +235,8 @@ fn diagnostics_list_outbox_and_counts() {
             next_attempt_at_ms: 2_000,
             last_attempt_at_ms: Some(1_500),
             last_error: Some("transport".into()),
+            superseded: false,
+            comment_reply_owner: None,
         },
     );
     state.last_reconcile_ms = Some(900);

@@ -90,6 +90,12 @@ pub enum Action {
     },
     Comment {
         body: String,
+        /// Triggering issue-comment id when this is a reply to a verified
+        /// command. The marker uses it so an identical reply to a different
+        /// command still sends. Older persisted commands omit it and keep the
+        /// automatic-notification marker semantics.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<u64>,
     },
     /// Add one reaction to an issue comment. Used to acknowledge a successful
     /// comment command; recovery checks the existing reaction before posting.

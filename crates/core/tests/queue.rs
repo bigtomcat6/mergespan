@@ -478,7 +478,7 @@ fn candidate_created_from_wrong_base_fails_closed() {
         }
     );
     let body = match &comment_commands(&commands)[0].action {
-        Action::Comment { body } => body,
+        Action::Comment { body, .. } => body,
         _ => unreachable!(),
     };
     assert!(body.contains("did not match the exact base commit"));
@@ -586,7 +586,7 @@ fn check_failure_dequeues_comments_with_link_and_waits_for_acks() {
 
     let comments = comment_commands(&commands);
     assert_eq!(comments.len(), 1);
-    let Action::Comment { body } = &comments[0].action else {
+    let Action::Comment { body, .. } = &comments[0].action else {
         unreachable!()
     };
     assert!(body.contains("required check `ci` failed"));
@@ -644,7 +644,7 @@ fn timeout_dequeues_and_removes_label() {
     assert_eq!(cleanup_commands(&commands).len(), 1);
     assert_eq!(remove_label_command(&commands).generation, 1);
     let body = match &comment_commands(&commands)[0].action {
-        Action::Comment { body } => body,
+        Action::Comment { body, .. } => body,
         _ => unreachable!(),
     };
     assert!(body.contains("timed out after 60 minutes"));
@@ -678,7 +678,7 @@ fn merge_conflict_dequeues_without_auto_retry() {
         }
     );
     let body = match &comment_commands(&commands)[0].action {
-        Action::Comment { body } => body,
+        Action::Comment { body, .. } => body,
         _ => unreachable!(),
     };
     assert!(body.contains("conflicts with the base branch"));
@@ -712,7 +712,7 @@ fn squash_conflict_details_reach_summary_and_comment() {
     );
     assert!(harness.state.active.is_none());
     let body = match &comment_commands(&commands)[0].action {
-        Action::Comment { body } => body,
+        Action::Comment { body, .. } => body,
         _ => unreachable!(),
     };
     assert!(body.contains("GitHub refused"));
@@ -748,7 +748,7 @@ fn exhausted_squash_refusal_keeps_refusal_wording() {
     );
     assert!(harness.state.active.is_none());
     let body = match &comment_commands(&commands)[0].action {
-        Action::Comment { body } => body,
+        Action::Comment { body, .. } => body,
         _ => unreachable!(),
     };
     assert!(body.contains("squash refused: Required status check is expected"));
@@ -859,7 +859,7 @@ fn timeout_keeps_confirmed_refusal_during_revalidation_and_merge_preflight() {
         )));
         assert!(commands.iter().any(|command| matches!(
             &command.action,
-            Action::Comment { body } if body.contains(REFUSAL)
+            Action::Comment { body, .. } if body.contains(REFUSAL)
         )));
         assert_eq!(
             remove_label_command(&commands).generation,
@@ -895,7 +895,7 @@ fn squash_refused_after_deadline_dequeues_with_saved_refusal() {
             .any(|summary| summary == "squash refused: Required status check is expected")
     );
     let body = match &comment_commands(&commands)[0].action {
-        Action::Comment { body } => body,
+        Action::Comment { body, .. } => body,
         _ => unreachable!(),
     };
     assert!(body.contains("squash refused: Required status check is expected"));
@@ -1161,7 +1161,7 @@ fn head_mismatch_with_unknown_actor_is_external_and_dequeues() {
         }
     );
     let body = match &comment_commands(&commands)[0].action {
-        Action::Comment { body } => body,
+        Action::Comment { body, .. } => body,
         _ => unreachable!(),
     };
     assert!(body.contains("new commits were pushed by someone other than MergeSpan"));
@@ -1183,7 +1183,7 @@ fn queued_head_change_by_unknown_actor_dequeues_without_touching_active() {
     assert_eq!(cleanup_commands(&commands).len(), 0);
     assert_eq!(remove_label_command(&commands).generation, 2);
     let body = match &comment_commands(&commands)[0].action {
-        Action::Comment { body } => body,
+        Action::Comment { body, .. } => body,
         _ => unreachable!(),
     };
     assert!(body.contains("new commits were pushed by someone other than MergeSpan"));
@@ -1220,7 +1220,7 @@ fn post_merge_mismatch_pauses_and_fails_closed() {
     assert_eq!(pause.reason, mergespan_core::PauseReason::PostMergeMismatch);
     assert_eq!(pause.pr, Some(70));
     let body = match &comment_commands(&commands)[0].action {
-        Action::Comment { body } => body,
+        Action::Comment { body, .. } => body,
         _ => unreachable!(),
     };
     assert!(body.contains("post-merge verification failed"));

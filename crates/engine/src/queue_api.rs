@@ -939,7 +939,9 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 )
                 .await
             }
-            Action::Comment { body } => self.comment(auth, command, body, context).await,
+            Action::Comment { body, reply_to } => {
+                self.comment(auth, command, body, *reply_to, context).await
+            }
             Action::React {
                 comment_id,
                 content,
@@ -2568,11 +2570,18 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         auth: &Auth,
         command: &Command,
         body: &str,
+        reply_to: Option<u64>,
         _context: &mut SessionContext,
     ) -> Result<CommandExecution, QueueError> {
-        let marked = marked_comment(self.app_id, command.pr, body);
+        if reply_to == Some(0) {
+            return Err(QueueError::Invalid("reply comment id is zero".into()));
+        }
+        let marker = match reply_to {
+            Some(comment_id) => comment_reply_marker(self.app_id, command.pr, comment_id, body),
+            None => comment_marker(self.app_id, command.pr, body),
+        };
+        let marked = marked_comment(body, &marker);
         IssueCommentRequest::new(marked.clone())?;
-        let marker = comment_marker(self.app_id, command.pr, body);
 
         let request = ApiRequest::get(format!(
             "/repos/{}/{}/issues/{}/comments",
@@ -3212,7 +3221,7 @@ pub fn check_external_id(app_id: u64, pr: PrNumber, head_sha: &str) -> String {
     format!("mergespan:{app_id}:{pr}:{head_sha}")
 }
 
-/// Deterministic invisible marker for a comment body.
+/// Deterministic invisible marker for an automatic notification body.
 pub fn comment_marker(app_id: u64, pr: PrNumber, body: &str) -> String {
     format!(
         "<!-- mergespan:{app_id}:{pr}:{:016x} -->",
@@ -3220,9 +3229,21 @@ pub fn comment_marker(app_id: u64, pr: PrNumber, body: &str) -> String {
     )
 }
 
-fn marked_comment(app_id: u64, pr: PrNumber, body: &str) -> String {
-    let marker = comment_marker(app_id, pr, body);
-    if body.contains(&marker) {
+/// Deterministic invisible marker for a reply to one issue comment.
+///
+/// The trigger comment id is part of the marker so two identical replies to
+/// different commands both send, while a retry or redelivery of the same
+/// command finds its reply and does not post again. Automatic notifications
+/// keep [`comment_marker`] semantics.
+pub fn comment_reply_marker(app_id: u64, pr: PrNumber, comment_id: u64, body: &str) -> String {
+    format!(
+        "<!-- mergespan:{app_id}:{pr}:reply:{comment_id}:{:016x} -->",
+        fnv1a64(body.as_bytes())
+    )
+}
+
+fn marked_comment(body: &str, marker: &str) -> String {
+    if body.contains(marker) {
         body.to_owned()
     } else {
         format!("{body}\n\n{marker}")
@@ -3735,6 +3756,27 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].method, Method::Get);
         assert_eq!(requests[1].method, Method::Post);
+    }
+
+    #[test]
+    fn removing_a_missing_label_is_idempotent_and_a_real_delete_is_reported() {
+        let auth = Auth::installation_token("test-only");
+        let missing = label_session(LabelTransport::new(vec![empty_response(404)]));
+        assert_eq!(
+            run_ready(missing.remove_label(&auth, 7, "queue")).unwrap(),
+            CommandExecution::Settle(CommandOutcome::Completed)
+        );
+        assert_eq!(missing.api.transport().requests.borrow().len(), 1);
+        assert_eq!(
+            missing.api.transport().requests.borrow()[0].method,
+            Method::Delete
+        );
+
+        let present = label_session(LabelTransport::new(vec![empty_response(200)]));
+        assert_eq!(
+            run_ready(present.remove_label(&auth, 7, "urgent")).unwrap(),
+            CommandExecution::LabelRemoved
+        );
     }
 
     #[test]
@@ -4361,9 +4403,97 @@ mod tests {
         assert_eq!(first, comment_marker(9, 4, "check failed"));
         assert_ne!(first, comment_marker(9, 4, "check timed out"));
         assert_ne!(first, comment_marker(9, 5, "check failed"));
-        let marked = marked_comment(9, 4, "check failed");
+        let marked = marked_comment("check failed", &first);
         assert!(marked.ends_with(&first));
-        assert_eq!(marked, marked_comment(9, 4, "check failed"));
+        assert_eq!(marked, marked_comment("check failed", &first));
+    }
+
+    #[test]
+    fn command_reply_markers_include_the_trigger_comment_not_only_the_body() {
+        let body = "@alice Commands: queue, urgent, dequeue, refresh, help.";
+        let first = comment_reply_marker(9, 4, 11, body);
+        assert_eq!(first, comment_reply_marker(9, 4, 11, body));
+        assert_ne!(first, comment_reply_marker(9, 4, 12, body));
+        assert_ne!(first, comment_marker(9, 4, body));
+        let marked = marked_comment(body, &first);
+        assert!(marked.starts_with(body));
+        assert!(marked.ends_with(&first));
+    }
+
+    #[test]
+    fn identical_command_replies_to_different_comments_both_send() {
+        let auth = Auth::installation_token("test-only");
+        let body = "@alice Commands: queue, urgent, dequeue, refresh, help.";
+        let execute = |comment_id: u64, responses: Vec<TransportResponse>| {
+            let session = label_session(LabelTransport::new(responses));
+            let command = Command {
+                id: 1,
+                pr: 7,
+                generation: 0,
+                action: Action::Comment {
+                    body: body.into(),
+                    reply_to: Some(comment_id),
+                },
+            };
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap()
+        };
+        let first_marker = comment_reply_marker(5, 7, 11, body);
+        let existing = serde_json::json!([{
+            "id": 100,
+            "body": format!("an earlier reply\n\n{first_marker}")
+        }]);
+        let mut deduped = empty_response(200);
+        deduped.body = serde_json::to_vec(&existing).unwrap();
+        assert_eq!(
+            execute(11, vec![deduped]),
+            CommandExecution::Settle(CommandOutcome::Completed)
+        );
+
+        // The same body for comment 12 has a different marker, so the old
+        // comment-11 reply must not suppress it.
+        let mut listed = empty_response(200);
+        listed.body = serde_json::to_vec(&existing).unwrap();
+        let posted = serde_json::json!({"id": 101, "body": body});
+        let mut created = empty_response(201);
+        created.body = serde_json::to_vec(&posted).unwrap();
+        assert_eq!(
+            execute(12, vec![listed, created]),
+            CommandExecution::Settle(CommandOutcome::Completed)
+        );
+
+        // Core notifications use the body-only marker and are unaffected.
+        assert_ne!(first_marker, comment_marker(5, 7, body));
+    }
+
+    #[test]
+    fn comment_permission_accepts_only_write_maintain_and_admin() {
+        let auth = Auth::installation_token("test-only");
+        let permission = |status: u16, value: &str, user_id: u64| {
+            let session = label_session(LabelTransport::new(vec![TransportResponse {
+                status,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "permission": value,
+                    "user": {"id": user_id}
+                }))
+                .unwrap(),
+                headers: vec![],
+            }]));
+            run_ready(session.comment_permission(&auth, "alice", 9001)).unwrap()
+        };
+        for allowed in ["write", "maintain", "admin"] {
+            assert!(permission(200, allowed, 9001), "{allowed} must be accepted");
+        }
+        for denied in ["read", "none", "triage", "unknown", ""] {
+            assert!(!permission(200, denied, 9001), "{denied} must be denied");
+        }
+        assert!(!permission(200, "write", 9002));
+        assert!(!permission(404, "write", 9001));
+        let missing_user = label_session(LabelTransport::new(vec![TransportResponse {
+            status: 200,
+            body: serde_json::to_vec(&serde_json::json!({"permission": "admin"})).unwrap(),
+            headers: vec![],
+        }]));
+        assert!(!run_ready(missing_user.comment_permission(&auth, "alice", 9001)).unwrap());
     }
 
     #[test]

@@ -1244,6 +1244,7 @@ fn stale_generation_and_wrong_phase_commands_are_pruned() {
         generation: 0,
         action: Action::Comment {
             body: "failure from an older generation".into(),
+            reply_to: None,
         },
     };
     coordinator.enqueue(stale_check.clone());
@@ -1416,6 +1417,80 @@ fn add_label_commands(coordinator: &Coordinator) -> usize {
         .values()
         .filter(|entry| matches!(entry.command.action, Action::AddLabel { .. }))
         .count()
+}
+
+fn apply_comment(
+    queue: &mut Coordinator,
+    now: u64,
+    comment_id: u64,
+    number: PrNumber,
+    login: &str,
+    command: &str,
+    observation: PullRequestObservation,
+) {
+    queue.state.pending_comments.insert(
+        comment_id,
+        PendingComment {
+            command: CommentCommand {
+                comment_id,
+                number,
+                login: login.into(),
+                user_id: 9001,
+                mention: "mergespan".into(),
+                command: command.into(),
+            },
+            received_at_ms: 1,
+            attempts: 0,
+            next_attempt_at_ms: 1,
+            in_flight: false,
+            last_error: None,
+            superseded_labels: Default::default(),
+        },
+    );
+    queue
+        .apply_work(
+            now,
+            WorkKey::Comment(comment_id),
+            WorkResult::Comment(Ok(CommentWork::Read {
+                app: AppIdentity {
+                    id: 12345,
+                    slug: "mergespan".into(),
+                    login: "mergespan[bot]".into(),
+                },
+                permission: true,
+                pull: Box::new(PullRequestFetch::Found(observation)),
+            })),
+        )
+        .unwrap();
+}
+
+fn label_actions(queue: &Coordinator) -> Vec<(CommandId, &'static str, Vec<String>)> {
+    queue
+        .state
+        .outbox
+        .iter()
+        .filter_map(|(id, entry)| match &entry.command.action {
+            Action::AddLabel { label } => Some((*id, "add", vec![label.clone()])),
+            Action::RemoveLabel { label } => Some((*id, "remove", vec![label.clone()])),
+            Action::AddLabels { labels } => Some((*id, "add", labels.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn reply_comments(queue: &Coordinator) -> Vec<(u64, String)> {
+    queue
+        .state
+        .outbox
+        .values()
+        .filter_map(|entry| match &entry.command.action {
+            Action::Comment {
+                body,
+                reply_to: Some(comment_id),
+            } => Some((*comment_id, body.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -1615,7 +1690,8 @@ fn panel_dequeue_is_an_intent_until_a_verified_echo_proves_removal() {
         .pull_requests
         .get(&2)
         .is_some_and(|record| record.queue.is_none()));
-    assert!(!coordinator.state.pending_panel.contains_key(&2));
+    assert!(!coordinator.state.pending_panel[&2].contains_key("queue"));
+    assert!(!coordinator.state.pending_panel[&2]["urgent"].expect_present);
 }
 
 fn label_hint(
@@ -1687,14 +1763,14 @@ fn unrelated_label_and_reconcile_cannot_duplicate_or_confirm_panel_urgent() {
             .is_some());
 
         // A second pending label on the same PR must not replace the first.
-        if queue.state.core.queue.contains(&2)
+        let dequeued = queue.state.core.queue.contains(&2)
             || queue
                 .state
                 .core
                 .active
                 .as_ref()
-                .is_some_and(|active| active.pr == 2)
-        {
+                .is_some_and(|active| active.pr == 2);
+        if dequeued {
             assert!(matches!(
                 queue.apply_panel_request(
                     103,
@@ -1713,7 +1789,13 @@ fn unrelated_label_and_reconcile_cannot_duplicate_or_confirm_panel_urgent() {
         let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
         pr.seq = queue.state.next_seq + 1;
         label_hint(&mut queue, &pr, "urgent", true, "mergespan[bot]");
-        assert_eq!(queue.app_echo_candidate(&pr), Some("mergespan[bot]"));
+        if dequeued {
+            // The later dequeue replaced the urgent add with an urgent
+            // removal, so this echo cannot confirm the old add request.
+            assert_eq!(queue.app_echo_candidate(&pr), None);
+        } else {
+            assert_eq!(queue.app_echo_candidate(&pr), Some("mergespan[bot]"));
+        }
         queue
             .apply_work(
                 104,
@@ -1724,7 +1806,12 @@ fn unrelated_label_and_reconcile_cannot_duplicate_or_confirm_panel_urgent() {
                 )),
             )
             .unwrap();
-        assert!(queue.state.panel_requests["urgent"].confirmed);
+        if dequeued {
+            assert!(!queue.state.panel_requests["urgent"].confirmed);
+            assert!(!queue.state.pending_panel[&2]["urgent"].expect_present);
+        } else {
+            assert!(queue.state.panel_requests["urgent"].confirmed);
+        }
         assert!(queue
             .take_events()
             .iter()
@@ -1873,7 +1960,24 @@ fn dequeue_before_gate_fences_squash_and_successful_removal_schedules_authoritat
         1,
         "the DELETE response emits the canonical exit once"
     );
-    let (work, command) = next_command(&mut queue, 204);
+    let (work, command) = loop {
+        let (work, command) = next_command(&mut queue, 204);
+        match command.action {
+            // The urgent DELETE is scheduled too, even though the panel only
+            // needs the queue lifecycle row.
+            Action::RemoveLabel { .. } => {
+                queue
+                    .apply_work(
+                        204,
+                        work.key,
+                        WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+                    )
+                    .unwrap();
+            }
+            Action::Comment { .. } => break (work, command),
+            other => panic!("unexpected command after dequeue: {other:?}"),
+        }
+    };
     assert!(matches!(command.action, Action::Comment { .. }));
     queue
         .apply_work(204, work.key, settle(CommandOutcome::Completed))
@@ -2430,6 +2534,7 @@ fn comment_queue_command_adds_label_reacts_and_audits_the_commenter() {
             next_attempt_at_ms: 1,
             in_flight: false,
             last_error: None,
+            superseded_labels: Default::default(),
         },
     );
     let observation = PullRequestObservation {
@@ -2502,6 +2607,7 @@ fn comment_permission_denial_replies_once_without_a_reaction() {
             next_attempt_at_ms: 1,
             in_flight: false,
             last_error: None,
+            superseded_labels: Default::default(),
         },
     );
     coordinator
@@ -2530,13 +2636,18 @@ fn comment_permission_denial_replies_once_without_a_reaction() {
         .outbox
         .values()
         .filter_map(|entry| match &entry.command.action {
-            Action::Comment { body } => Some(body.clone()),
+            Action::Comment {
+                body,
+                reply_to: Some(comment_id),
+            } => Some((*comment_id, body.clone())),
             _ => None,
         })
         .collect();
     assert_eq!(comments.len(), 1);
-    assert!(comments[0].contains("write permission"), "{comments:?}");
-    assert!(!comments[0].contains('\n'));
+    assert_eq!(comments[0].0, 78, "the marker carries the trigger");
+    assert!(comments[0].1.starts_with("@mallory "), "{comments:?}");
+    assert!(comments[0].1.contains("write permission"), "{comments:?}");
+    assert!(!comments[0].1.contains('\n'));
 }
 
 #[test]
@@ -2558,6 +2669,7 @@ fn comment_enqueue_of_a_draft_rejects_with_one_line_reason() {
             next_attempt_at_ms: 1,
             in_flight: false,
             last_error: None,
+            superseded_labels: Default::default(),
         },
     );
     let mut observation = PullRequestObservation {
@@ -2591,13 +2703,18 @@ fn comment_enqueue_of_a_draft_rejects_with_one_line_reason() {
         .outbox
         .values()
         .filter_map(|entry| match &entry.command.action {
-            Action::Comment { body } => Some(body.clone()),
+            Action::Comment {
+                body,
+                reply_to: Some(comment_id),
+            } => Some((*comment_id, body.clone())),
             _ => None,
         })
         .collect();
     assert_eq!(comments.len(), 1);
-    assert!(comments[0].contains("draft"), "{comments:?}");
-    assert!(!comments[0].contains('\n'));
+    assert_eq!(comments[0].0, 79, "the marker carries the trigger");
+    assert!(comments[0].1.starts_with("@alice "), "{comments:?}");
+    assert!(comments[0].1.contains("draft"), "{comments:?}");
+    assert!(!comments[0].1.contains('\n'));
     let rejected = coordinator
         .take_events()
         .into_iter()
@@ -2608,6 +2725,1248 @@ fn comment_enqueue_of_a_draft_rejects_with_one_line_reason() {
         EventDetail::CommandRequested { ref result, ref reason, .. }
             if result == "rejected" && reason.as_deref().is_some_and(|reason| reason.contains("draft"))
     ));
+}
+
+#[test]
+fn urgent_then_dequeue_with_stale_labels_schedules_both_removals_and_survives_restart() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 101, 5, "alice", "urgent", stale.clone());
+    assert_eq!(
+        label_actions(&queue)
+            .into_iter()
+            .filter(|(_, kind, _)| *kind == "add")
+            .count(),
+        1,
+        "urgent must schedule its bundled add intent"
+    );
+
+    stale.seq = 4;
+    apply_comment(&mut queue, 5, 102, 5, "alice", "dequeue", stale);
+    let actions = label_actions(&queue);
+    assert_eq!(
+        actions.iter().filter(|(_, kind, _)| *kind == "add").count(),
+        0,
+        "the later dequeue supersedes the stale urgent add"
+    );
+    let removes: Vec<_> = actions
+        .iter()
+        .filter(|(_, kind, _)| *kind == "remove")
+        .map(|(_, _, labels)| labels.clone())
+        .collect();
+    assert_eq!(
+        removes.len(),
+        2,
+        "both labels are always deleted: {actions:?}"
+    );
+    assert!(removes.iter().flatten().any(|label| label == "queue"));
+    assert!(removes.iter().flatten().any(|label| label == "urgent"));
+
+    let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    let ids: Vec<CommandId> = label_actions(&queue)
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    for id in ids {
+        let work = queue.advance_outbox(id, 6).expect("removal work");
+        queue
+            .apply_work(
+                7,
+                work.key,
+                WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+            )
+            .unwrap();
+    }
+    let events = queue.take_events();
+    let dequeued: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == EventKind::Dequeued)
+        .collect();
+    assert_eq!(dequeued.len(), 1, "one canonical dequeue lifecycle");
+    assert_eq!(dequeued[0].source, EventSource::Comment);
+    assert_eq!(dequeued[0].actor.as_deref(), Some("alice"));
+    assert_eq!(dequeued[0].request_id.as_deref(), Some("comment:102"));
+    assert!(reply_comments(&queue).is_empty());
+    assert!(
+        label_actions(&queue)
+            .iter()
+            .all(|(_, kind, _)| *kind == "remove"),
+        "no old add may run after the dequeue"
+    );
+}
+
+#[test]
+fn comment_enqueue_does_not_trust_stale_present_labels() {
+    let mut queue = coordinator();
+    let observation = pr_obs(5, "head5", "base1", 3);
+    assert!(observation.has_label("queue"));
+    apply_comment(&mut queue, 4, 201, 5, "alice", "queue", observation.clone());
+    assert!(
+        label_actions(&queue)
+            .iter()
+            .any(|(_, kind, labels)| *kind == "add" && labels == &["queue".to_owned()]),
+        "a stale present label cannot suppress the queue intent"
+    );
+
+    let mut both = observation;
+    both.labels.insert("urgent".into());
+    both.seq = 5;
+    apply_comment(&mut queue, 6, 202, 5, "alice", "urgent", both);
+    let adds: Vec<_> = label_actions(&queue)
+        .into_iter()
+        .filter(|(_, kind, _)| *kind == "add")
+        .collect();
+    assert_eq!(adds.len(), 1, "the newer urgent intent is the only add");
+    assert_eq!(
+        adds[0].2,
+        vec!["queue".to_owned(), "urgent".to_owned()],
+        "urgent always bundles both labels"
+    );
+}
+
+#[test]
+fn comment_intents_verify_in_received_order_across_permission_backoff() {
+    let mut queue = coordinator();
+    for (id, received, next, command) in [(801, 1, 100, "queue"), (802, 2, 1, "dequeue")] {
+        queue.state.pending_comments.insert(
+            id,
+            PendingComment {
+                command: CommentCommand {
+                    comment_id: id,
+                    number: 5,
+                    login: "alice".into(),
+                    user_id: 9001,
+                    mention: "mergespan".into(),
+                    command: command.into(),
+                },
+                received_at_ms: received,
+                attempts: 0,
+                next_attempt_at_ms: next,
+                in_flight: false,
+                last_error: None,
+                superseded_labels: Default::default(),
+            },
+        );
+    }
+    let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    assert!(
+        queue.next_comment_work(2).is_none(),
+        "the newer due command cannot pass the older backoff"
+    );
+    assert_eq!(
+        queue.next_alarm_at_ms(2),
+        Some(100),
+        "the alarm must wait for the oldest command, not spin on the newer one"
+    );
+    assert_eq!(queue.state.pending_comments.len(), 2);
+
+    let older = queue.next_comment_work(100).expect("older comment");
+    assert_eq!(older.key, WorkKey::Comment(801));
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    queue
+        .apply_work(
+            100,
+            older.key,
+            WorkResult::Comment(Ok(CommentWork::Read {
+                app: AppIdentity {
+                    id: 12345,
+                    slug: "mergespan".into(),
+                    login: "mergespan[bot]".into(),
+                },
+                permission: true,
+                pull: Box::new(PullRequestFetch::Found(stale)),
+            })),
+        )
+        .unwrap();
+    assert!(label_actions(&queue)
+        .iter()
+        .any(|(_, kind, labels)| *kind == "add" && labels == &["queue".to_owned()]));
+
+    let newer = queue.next_comment_work(101).expect("newer comment");
+    assert_eq!(newer.key, WorkKey::Comment(802));
+    let mut stale = pr_obs(5, "head5", "base1", 4);
+    stale.labels.clear();
+    queue
+        .apply_work(
+            101,
+            newer.key,
+            WorkResult::Comment(Ok(CommentWork::Read {
+                app: AppIdentity {
+                    id: 12345,
+                    slug: "mergespan".into(),
+                    login: "mergespan[bot]".into(),
+                },
+                permission: true,
+                pull: Box::new(PullRequestFetch::Found(stale)),
+            })),
+        )
+        .unwrap();
+    let actions = label_actions(&queue);
+    assert!(actions.iter().all(|(_, kind, _)| *kind == "remove"));
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|(_, kind, labels)| {
+                *kind == "remove" && labels.iter().any(|label| label == "queue")
+            })
+            .count(),
+        1
+    );
+    assert!(actions.iter().any(|(_, kind, labels)| {
+        *kind == "remove" && labels.iter().any(|label| label == "urgent")
+    }));
+}
+
+#[test]
+fn pending_automatic_queue_unlabel_does_not_hide_dequeue_urgent_removal() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 100);
+    observe_pr(&mut queue, 100, 1, "head1", 2);
+    let generation = queue.state.core.pull_requests[&1].generation;
+    queue
+        .state
+        .core
+        .pull_requests
+        .get_mut(&1)
+        .unwrap()
+        .labels
+        .insert("urgent".into());
+    let automatic = 700;
+    queue
+        .state
+        .core
+        .pull_requests
+        .get_mut(&1)
+        .unwrap()
+        .unlabel_pending = Some(automatic);
+    queue.enqueue(Command {
+        id: automatic,
+        pr: 1,
+        generation,
+        action: Action::RemoveLabel {
+            label: "queue".into(),
+        },
+    });
+    let automatic_entry = queue.state.outbox.get_mut(&automatic).unwrap();
+    automatic_entry.phase = OutboxPhase::Ambiguous;
+    automatic_entry.attempts = 3;
+    automatic_entry.next_attempt_at_ms = 10_000;
+    automatic_entry.last_error = Some("DELETE transient".into());
+    assert!(queue.state.outbox.contains_key(&automatic));
+
+    let mut stale = pr_obs(1, "head1", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 101, 201, 1, "alice", "dequeue", stale);
+
+    let actions = label_actions(&queue);
+    assert!(!queue.state.outbox.contains_key(&automatic));
+    assert!(actions.iter().any(|(_, kind, labels)| {
+        *kind == "remove" && labels.iter().any(|label| label == "queue")
+    }));
+    assert!(
+        actions.iter().any(|(_, kind, labels)| {
+            *kind == "remove" && labels.iter().any(|label| label == "urgent")
+        }),
+        "a pending automatic unlabel cannot skip urgent removal: {actions:?}"
+    );
+    assert!(queue.state.core.pull_requests[&1].unlabel_pending.is_some());
+    let ids: Vec<CommandId> = actions.into_iter().map(|(id, _, _)| id).collect();
+    for id in ids {
+        let work = queue
+            .advance_outbox(id, 10_001)
+            .expect("dequeue removal past the stale auto retry");
+        queue
+            .apply_work(
+                10_002,
+                work.key,
+                WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+            )
+            .unwrap();
+    }
+    assert!(label_actions(&queue).is_empty());
+    assert!(queue.state.pending_comments.is_empty());
+}
+
+#[test]
+fn dequeue_then_queue_keeps_the_newer_add_last_after_a_selected_remove() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 301, 5, "alice", "dequeue", stale.clone());
+    let queue_remove = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, labels)| *kind == "remove" && labels == &["queue".to_owned()])
+        .map(|(id, _, _)| id)
+        .expect("queue remove");
+    let selected = queue
+        .advance_outbox(queue_remove, 5)
+        .expect("select remove");
+
+    stale.seq = 6;
+    apply_comment(&mut queue, 6, 302, 5, "alice", "queue", stale);
+    assert!(queue.state.outbox.contains_key(&queue_remove));
+    assert_eq!(
+        queue.state.outbox[&queue_remove].phase,
+        OutboxPhase::Sending,
+        "a selected remove is allowed to settle first"
+    );
+    assert!(label_actions(&queue).iter().any(|(_, kind, labels)| {
+        *kind == "add" && labels.iter().any(|label| label == "queue")
+    }));
+
+    queue
+        .apply_work(
+            7,
+            selected.key,
+            WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+        )
+        .unwrap();
+    let (work, command) = loop {
+        let (work, command) = next_command(&mut queue, 8);
+        match &command.action {
+            Action::RemoveLabel { .. } => queue
+                .apply_work(
+                    9,
+                    work.key,
+                    WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+                )
+                .unwrap(),
+            Action::React { .. } => queue
+                .apply_work(9, work.key, settle(CommandOutcome::Completed))
+                .unwrap(),
+            Action::AddLabel { label } if label == "queue" => break (work, command),
+            other => panic!("later label intent was not last: {other:?}"),
+        }
+    };
+    assert!(matches!(&command.action, Action::AddLabel { label } if label == "queue"));
+    queue
+        .apply_work(11, work.key, settle(CommandOutcome::Completed))
+        .unwrap();
+    assert!(!label_actions(&queue)
+        .iter()
+        .any(|(_, kind, labels)| *kind == "remove" && labels.iter().any(|label| label == "queue")));
+}
+
+#[test]
+fn selected_add_settles_before_a_later_dequeue_removal() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 451, 5, "alice", "queue", stale.clone());
+    let add = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, _)| *kind == "add")
+        .map(|(id, _, _)| id)
+        .expect("add label");
+    let selected = queue.advance_outbox(add, 5).expect("select add");
+    assert_eq!(queue.state.outbox[&add].phase, OutboxPhase::Sending);
+
+    stale.seq = 6;
+    apply_comment(&mut queue, 6, 452, 5, "alice", "dequeue", stale);
+    assert!(queue.state.outbox.contains_key(&add));
+    assert!(label_actions(&queue).iter().any(|(_, kind, labels)| {
+        *kind == "remove" && labels.iter().any(|label| label == "queue")
+    }));
+
+    queue
+        .apply_work(7, selected.key, settle(CommandOutcome::Completed))
+        .unwrap();
+    loop {
+        let (work, command) = next_command(&mut queue, 8);
+        match &command.action {
+            Action::RemoveLabel { .. } => queue
+                .apply_work(
+                    9,
+                    work.key,
+                    WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+                )
+                .unwrap(),
+            Action::React { .. } => queue
+                .apply_work(9, work.key, settle(CommandOutcome::Completed))
+                .unwrap(),
+            other => panic!("dequeue removal was not last: {other:?}"),
+        }
+        if !label_actions(&queue)
+            .iter()
+            .any(|(_, kind, _)| *kind == "remove")
+        {
+            break;
+        }
+    }
+    assert!(label_actions(&queue).is_empty());
+}
+
+#[test]
+fn selected_add_is_fenced_before_a_newer_panel_dequeue_replay() {
+    let mut queue = coordinator();
+    queue.state.core.pull_requests.insert(
+        2,
+        mergespan_core::TrackedPullRequest {
+            number: 2,
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".into(),
+            base_repo_full_name: "o/r".into(),
+            head_repo_full_name: "o/r".into(),
+            head_sha: "head2".into(),
+            base_sha: "base1".into(),
+            labels: labels(&["queue"]),
+            last_seq: 2,
+            generation: 1,
+            queue: Some(mergespan_core::QueuedPullRequest {
+                urgent: false,
+                interrupted: false,
+            }),
+            unlabel_pending: None,
+            last_check: None,
+        },
+    );
+    queue.state.core.queue.push(2);
+    queue.state.core.manual_pause = Some(mergespan_core::ManualHold {
+        reason: "test hold".into(),
+        actor: "test".into(),
+        at_ms: 1,
+    });
+    apply_comment(
+        &mut queue,
+        4,
+        451,
+        2,
+        "alice",
+        "queue",
+        pr_obs(2, "head2", "base1", 3),
+    );
+    let add = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, _)| *kind == "add")
+        .map(|(id, _, _)| id)
+        .expect("add label");
+    let selected = queue.advance_outbox(add, 5).expect("select add");
+    assert_eq!(queue.state.outbox[&add].phase, OutboxPhase::Sending);
+
+    assert!(matches!(
+        queue.apply_panel_request(
+            6,
+            panel(
+                PanelAction::Dequeue,
+                Some(2),
+                Permission::Write,
+                false,
+                "newer-dequeue",
+            ),
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    assert!(queue.state.outbox[&add].superseded);
+
+    // Simulate a stale in-flight result being discarded, then wake past every
+    // old retry deadline. The fenced add must not replay over the deletes.
+    loop {
+        let (work, command) = next_command(&mut queue, 1_000);
+        match &command.action {
+            Action::RemoveLabel { .. } => queue
+                .apply_work(
+                    1_001,
+                    work.key,
+                    WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+                )
+                .unwrap(),
+            Action::React { .. } | Action::PublishCheckRun { .. } => queue
+                .apply_work(1_001, work.key, settle(CommandOutcome::Completed))
+                .unwrap(),
+            other => panic!("superseded add replayed: {other:?}"),
+        }
+        if !label_actions(&queue)
+            .iter()
+            .any(|(_, kind, _)| *kind == "remove")
+        {
+            break;
+        }
+    }
+    assert!(!queue.state.outbox.contains_key(&add));
+    assert!(label_actions(&queue).is_empty());
+    let _ = selected;
+}
+
+#[test]
+fn old_add_retry_in_backoff_is_superseded_by_a_later_dequeue() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 401, 5, "alice", "queue", stale.clone());
+    let add = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, _)| *kind == "add")
+        .map(|(id, _, _)| id)
+        .expect("add label");
+    let work = queue.advance_outbox(add, 5).expect("issue add");
+    queue
+        .apply_work(
+            6,
+            work.key,
+            WorkResult::Command(Ok(CommandExecution::Retry("try later".into()))),
+        )
+        .unwrap();
+    assert_eq!(queue.state.outbox[&add].phase, OutboxPhase::Ready);
+    let add_retry_at = queue.state.outbox[&add].next_attempt_at_ms;
+    assert!(add_retry_at > 6);
+
+    stale.seq = 7;
+    apply_comment(&mut queue, 7, 402, 5, "alice", "dequeue", stale);
+    assert!(!queue.state.outbox.contains_key(&add));
+    let actions = label_actions(&queue);
+    assert!(actions.iter().all(|(_, kind, _)| *kind == "remove"));
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|(_, kind, labels)| {
+                *kind == "remove" && labels.iter().any(|label| label == "queue")
+            })
+            .count(),
+        1
+    );
+    assert!(actions.iter().any(|(_, kind, labels)| {
+        *kind == "remove" && labels.iter().any(|label| label == "urgent")
+    }));
+
+    // Past the old retry deadline the superseded add still must not replay.
+    loop {
+        let (work, command) = next_command(&mut queue, add_retry_at + 1);
+        match &command.action {
+            Action::RemoveLabel { .. } => queue
+                .apply_work(
+                    add_retry_at + 2,
+                    work.key,
+                    WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+                )
+                .unwrap(),
+            Action::React { .. } => queue
+                .apply_work(
+                    add_retry_at + 2,
+                    work.key,
+                    settle(CommandOutcome::Completed),
+                )
+                .unwrap(),
+            other => panic!("superseded add replayed: {other:?}"),
+        }
+        if !label_actions(&queue)
+            .iter()
+            .any(|(_, kind, _)| *kind == "remove")
+        {
+            break;
+        }
+    }
+    assert!(label_actions(&queue).is_empty());
+}
+
+#[test]
+fn queue_only_supersession_keeps_the_untargeted_bundled_urgent_intent() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 705, 5, "alice", "urgent", stale);
+    let bundled = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, _)| *kind == "add")
+        .map(|(id, _, _)| id)
+        .expect("bundled add");
+    let old_work = queue.advance_outbox(bundled, 5).expect("issue bundled");
+    assert_eq!(queue.state.outbox[&bundled].phase, OutboxPhase::Sending);
+
+    queue.state.core.pull_requests.insert(
+        5,
+        mergespan_core::TrackedPullRequest {
+            number: 5,
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".into(),
+            base_repo_full_name: "o/r".into(),
+            head_repo_full_name: "o/r".into(),
+            head_sha: "head5".into(),
+            base_sha: "base1".into(),
+            labels: labels(&["queue", "urgent"]),
+            last_seq: 5,
+            generation: 0,
+            queue: Some(mergespan_core::QueuedPullRequest {
+                urgent: true,
+                interrupted: false,
+            }),
+            unlabel_pending: Some(800),
+            last_check: None,
+        },
+    );
+    queue.enqueue(Command {
+        id: 800,
+        pr: 5,
+        generation: 0,
+        action: Action::RemoveLabel {
+            label: "queue".into(),
+        },
+    });
+    let Action::AddLabels { labels } = &queue.state.outbox[&bundled].command.action else {
+        panic!("bundled add disappeared");
+    };
+    assert_eq!(labels, &["urgent".to_owned()]);
+    assert!(queue.state.outbox.contains_key(&800));
+
+    queue
+        .apply_work(
+            6,
+            old_work.key,
+            WorkResult::Command(Ok(CommandExecution::Retry("try later".into()))),
+        )
+        .unwrap();
+    let Action::AddLabels { labels } = &queue.state.outbox[&bundled].command.action else {
+        panic!("bundled urgent intent was lost");
+    };
+    assert_eq!(labels, &["urgent".to_owned()]);
+}
+
+#[test]
+fn label_supersession_is_scoped_to_the_same_pull_request() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 701, 5, "alice", "queue", stale.clone());
+    let mut other = pr_obs(6, "head6", "base1", 5);
+    other.labels.clear();
+    apply_comment(&mut queue, 6, 702, 6, "bob", "queue", other);
+    let other_add = queue
+        .state
+        .outbox
+        .iter()
+        .find_map(|(id, entry)| {
+            (entry.command.pr == 6
+                && matches!(&entry.command.action, Action::AddLabel { label } if label == "queue"))
+            .then_some(*id)
+        })
+        .expect("PR 6 add");
+
+    stale.seq = 7;
+    apply_comment(&mut queue, 7, 703, 5, "alice", "dequeue", stale);
+    assert!(
+        queue.state.outbox.contains_key(&other_add),
+        "scoped supersession cannot cancel another pull request"
+    );
+    assert!(queue
+        .state
+        .outbox
+        .values()
+        .any(|entry| entry.command.pr == 5
+            && matches!(entry.command.action, Action::RemoveLabel { .. })));
+}
+
+#[test]
+fn legacy_pending_panel_and_comment_action_still_decode() {
+    let pending: PanelPending = serde_json::from_value(serde_json::json!({
+        "request_id": "comment:9",
+        "action": "queue",
+        "actor": "alice",
+        "permission": "comment",
+        "label": "queue",
+        "expect_present": true,
+        "requested_at_ms": 1,
+        "removed_by_app": false,
+        "suppress": true,
+        "lifecycle_emitted": false
+    }))
+    .unwrap();
+    assert_eq!(pending.command_id, None);
+    let command: Command = serde_json::from_value(serde_json::json!({
+        "id": 900,
+        "pr": 5,
+        "generation": 1,
+        "action": {"action": "comment", "body": "an old notification"}
+    }))
+    .unwrap();
+    assert!(matches!(command.action, Action::Comment { .. }));
+}
+
+#[test]
+fn legacy_pending_label_without_command_id_is_not_consumed_on_terminal_failure() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 504, 5, "alice", "dequeue", stale);
+    let mut state = serde_json::to_value(queue.state()).unwrap();
+    for labels in state["pending_panel"].as_object_mut().unwrap().values_mut() {
+        for pending in labels.as_object_mut().unwrap().values_mut() {
+            pending.as_object_mut().unwrap().remove("command_id");
+        }
+    }
+    for entry in state["outbox"].as_object_mut().unwrap().values_mut() {
+        entry.as_object_mut().unwrap().remove("comment_reply_owner");
+    }
+    // This owner may belong to a newer identical dequeue whose write already
+    // settled. Same label and direction do not prove ownership of the failure.
+    state["pending_panel"]["5"]["queue"]["request_id"] = "comment:505".into();
+    state["pending_panel"]["5"]["queue"]["actor"] = "bob".into();
+    let mut queue = Coordinator::decode(&state.to_string()).unwrap();
+    let queue_remove = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, labels)| *kind == "remove" && labels == &["queue".to_owned()])
+        .map(|(id, _, _)| id)
+        .expect("queue remove");
+    let work = queue.advance_outbox(queue_remove, 5).unwrap();
+    queue
+        .apply_work(
+            6,
+            work.key,
+            settle(CommandOutcome::Failed {
+                kind: mergespan_core::FailureKind::Other,
+                message: "DELETE returned 403".into(),
+            }),
+        )
+        .unwrap();
+    assert!(reply_comments(&queue).is_empty());
+    assert_eq!(
+        queue.state.pending_panel[&5]["queue"].request_id,
+        "comment:505"
+    );
+}
+
+#[test]
+fn legacy_pending_label_without_command_id_cannot_steal_the_opposite_direction() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 503, 5, "alice", "queue", stale);
+    let mut state = serde_json::to_value(queue.state()).unwrap();
+    for labels in state["pending_panel"].as_object_mut().unwrap().values_mut() {
+        for pending in labels.as_object_mut().unwrap().values_mut() {
+            pending.as_object_mut().unwrap().remove("command_id");
+        }
+    }
+    for entry in state["outbox"].as_object_mut().unwrap().values_mut() {
+        entry.as_object_mut().unwrap().remove("comment_reply_owner");
+    }
+    let mut queue = Coordinator::decode(&state.to_string()).unwrap();
+    let failure_id = PANEL_COMMAND_ID_BASE + 9_999;
+    queue.state.outbox.insert(
+        failure_id,
+        OutboxEntry {
+            command: Command {
+                id: failure_id,
+                pr: 5,
+                generation: 0,
+                action: Action::RemoveLabel {
+                    label: "queue".into(),
+                },
+            },
+            phase: OutboxPhase::Ready,
+            attempts: 0,
+            next_attempt_at_ms: 0,
+            last_attempt_at_ms: None,
+            last_error: None,
+            issued_seq: None,
+            superseded: false,
+            comment_reply_owner: None,
+        },
+    );
+    let work = queue.advance_outbox(failure_id, 5).unwrap();
+    queue
+        .apply_work(
+            6,
+            work.key,
+            settle(CommandOutcome::Failed {
+                kind: mergespan_core::FailureKind::Other,
+                message: "DELETE returned 403".into(),
+            }),
+        )
+        .unwrap();
+    assert!(
+        reply_comments(&queue).is_empty(),
+        "legacy attribution must not steal an add pending for a remove failure"
+    );
+    assert!(queue.state.pending_panel[&5]["queue"].expect_present);
+}
+
+#[test]
+fn terminal_comment_label_failure_replies_with_the_trigger_comment_identity() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 501, 5, "alice", "dequeue", stale);
+    // A checkpoint with exact command IDs but no separate outbox owner can
+    // still restore the trigger.
+    let mut state = serde_json::to_value(queue.state()).unwrap();
+    for entry in state["outbox"].as_object_mut().unwrap().values_mut() {
+        entry.as_object_mut().unwrap().remove("comment_reply_owner");
+    }
+    let mut queue = Coordinator::decode(&state.to_string()).unwrap();
+    let queue_remove = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, labels)| *kind == "remove" && labels == &["queue".to_owned()])
+        .map(|(id, _, _)| id)
+        .expect("queue remove");
+    let work = queue.advance_outbox(queue_remove, 5).unwrap();
+    queue
+        .apply_work(
+            6,
+            work.key,
+            settle(CommandOutcome::Failed {
+                kind: mergespan_core::FailureKind::Other,
+                message: "DELETE returned 403".into(),
+            }),
+        )
+        .unwrap();
+    let replies = reply_comments(&queue);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0].0, 501);
+    assert!(replies[0].1.starts_with("@alice "), "{replies:?}");
+    assert!(replies[0].1.contains("403"), "{replies:?}");
+    assert!(!replies[0].1.contains('\n'));
+    assert_eq!(
+        queue
+            .state
+            .outbox
+            .values()
+            .filter(|entry| matches!(entry.command.action, Action::React { .. }))
+            .count(),
+        1,
+        "+1 acknowledged scheduling only; the failure is a later reply"
+    );
+}
+
+#[test]
+fn blocked_label_failure_dispatches_only_its_scoped_feedback_reply() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 651, 5, "alice", "dequeue", stale);
+    let queue_remove = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, labels)| *kind == "remove" && labels == &["queue".to_owned()])
+        .map(|(id, _, _)| id)
+        .expect("queue remove");
+    let mut now = 10;
+    for _ in 0..MAX_ATTEMPTS {
+        let work = queue
+            .advance_outbox(queue_remove, now)
+            .expect("issue failing delete");
+        queue
+            .apply_work(
+                now,
+                work.key,
+                WorkResult::Command(Ok(CommandExecution::Retry("DELETE timed out".into()))),
+            )
+            .unwrap();
+        now = queue
+            .state
+            .outbox
+            .get(&queue_remove)
+            .map(|entry| entry.next_attempt_at_ms.max(now + 1))
+            .unwrap_or(now + 1);
+    }
+    assert!(queue.is_blocked());
+    assert_eq!(reply_comments(&queue).len(), 1);
+    assert!(
+        queue.next_alarm_at_ms(now).is_some(),
+        "the scoped feedback reply must be wakeable while blocked"
+    );
+    let (work, command) = next_command(&mut queue, now);
+    assert!(matches!(
+        command.action,
+        Action::Comment {
+            reply_to: Some(651),
+            ..
+        }
+    ));
+    queue
+        .apply_work(now, work.key, settle(CommandOutcome::Completed))
+        .unwrap();
+    assert!(queue.is_blocked(), "feedback must not release the block");
+    assert!(reply_comments(&queue).is_empty());
+    assert_eq!(queue.next_alarm_at_ms(now + 1), None);
+    assert!(queue.on_alarm(now + 2).is_none());
+    assert!(label_actions(&queue).iter().any(|(_, kind, labels)| {
+        *kind == "remove" && labels.iter().any(|label| label == "urgent")
+    }));
+}
+
+#[test]
+fn command_help_reply_mentions_the_triggering_login_and_carries_the_comment_id() {
+    let mut queue = coordinator();
+    let observation = pr_obs(5, "head5", "base1", 3);
+    apply_comment(&mut queue, 4, 601, 5, "alice", "help", observation);
+    let replies = reply_comments(&queue);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, 601);
+    assert!(replies[0].1.starts_with("@alice "), "{replies:?}");
+    assert!(replies[0]
+        .1
+        .contains("Commands: queue, urgent, dequeue, refresh, help."));
+    assert!(!replies[0].1.contains('\n'));
+}
+
+#[test]
+fn terminal_comment_add_failure_replies_with_the_trigger_comment_identity() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 602, 5, "alice", "queue", stale);
+    let add = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, _)| *kind == "add")
+        .map(|(id, _, _)| id)
+        .expect("add label");
+    let work = queue.advance_outbox(add, 5).unwrap();
+    queue
+        .apply_work(
+            6,
+            work.key,
+            settle(CommandOutcome::Failed {
+                kind: mergespan_core::FailureKind::Other,
+                message: "label POST denied".into(),
+            }),
+        )
+        .unwrap();
+    let replies = reply_comments(&queue);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0].0, 602);
+    assert!(replies[0].1.starts_with("@alice "), "{replies:?}");
+    assert!(replies[0].1.contains("queue"), "{replies:?}");
+    assert!(replies[0].1.contains("label POST denied"), "{replies:?}");
+}
+
+#[test]
+fn terminal_urgent_add_failure_replies_once_for_the_bundled_labels() {
+    let mut queue = coordinator();
+    let mut stale = pr_obs(5, "head5", "base1", 3);
+    stale.labels.clear();
+    apply_comment(&mut queue, 4, 603, 5, "alice", "urgent", stale);
+    let add = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, _)| *kind == "add")
+        .map(|(id, _, _)| id)
+        .expect("add labels");
+    let work = queue.advance_outbox(add, 5).unwrap();
+    queue
+        .apply_work(
+            6,
+            work.key,
+            settle(CommandOutcome::Failed {
+                kind: mergespan_core::FailureKind::Other,
+                message: "bundled label POST denied".into(),
+            }),
+        )
+        .unwrap();
+    let replies = reply_comments(&queue);
+    assert_eq!(replies.len(), 1, "one comment gets one failure reply");
+    assert_eq!(replies[0].0, 603);
+    assert!(replies[0].1.starts_with("@alice "), "{replies:?}");
+    assert!(replies[0].1.contains("queue"), "{replies:?}");
+    assert!(replies[0].1.contains("urgent"), "{replies:?}");
+    assert!(replies[0].1.contains("bundled label POST denied"));
+}
+
+#[test]
+fn dequeue_404_is_confirmation_and_emits_only_one_panel_lifecycle() {
+    let mut queue = coordinator();
+    queue.state.core.pull_requests.insert(
+        2,
+        mergespan_core::TrackedPullRequest {
+            number: 2,
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".into(),
+            base_repo_full_name: "o/r".into(),
+            head_repo_full_name: "o/r".into(),
+            head_sha: "head2".into(),
+            base_sha: "base1".into(),
+            labels: BTreeSet::new(),
+            last_seq: 2,
+            generation: 1,
+            queue: Some(mergespan_core::QueuedPullRequest {
+                urgent: false,
+                interrupted: false,
+            }),
+            unlabel_pending: None,
+            last_check: None,
+        },
+    );
+    queue.state.core.queue.push(2);
+    queue.state.core.manual_pause = Some(mergespan_core::ManualHold {
+        reason: "test hold".into(),
+        actor: "test".into(),
+        at_ms: 1,
+    });
+    assert!(matches!(
+        queue.apply_panel_request(
+            101,
+            panel(
+                PanelAction::Dequeue,
+                Some(2),
+                Permission::Write,
+                false,
+                "panel-dequeue-404",
+            ),
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    let queue_remove = label_actions(&queue)
+        .into_iter()
+        .find(|(_, kind, labels)| *kind == "remove" && labels == &["queue".to_owned()])
+        .map(|(id, _, _)| id)
+        .expect("queue remove");
+    let work = queue.advance_outbox(queue_remove, 102).unwrap();
+    queue
+        .apply_work(103, work.key, settle(CommandOutcome::Completed))
+        .unwrap();
+    let events = queue.take_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::Dequeued)
+            .count(),
+        1,
+        "a 404 DELETE already confirms the label is absent"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.kind == EventKind::Dequeued)
+            .unwrap()
+            .source,
+        EventSource::Panel
+    );
+}
+
+#[test]
+fn panel_dequeue_always_deletes_both_labels_and_emits_one_lifecycle() {
+    let mut queue = coordinator();
+    queue.state.core.pull_requests.insert(
+        2,
+        mergespan_core::TrackedPullRequest {
+            number: 2,
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".into(),
+            base_repo_full_name: "o/r".into(),
+            head_repo_full_name: "o/r".into(),
+            head_sha: "head2".into(),
+            base_sha: "base1".into(),
+            labels: BTreeSet::new(),
+            last_seq: 2,
+            generation: 1,
+            queue: Some(mergespan_core::QueuedPullRequest {
+                urgent: false,
+                interrupted: false,
+            }),
+            unlabel_pending: None,
+            last_check: None,
+        },
+    );
+    queue.state.core.queue.push(2);
+    queue.state.core.manual_pause = Some(mergespan_core::ManualHold {
+        reason: "test hold".into(),
+        actor: "test".into(),
+        at_ms: 1,
+    });
+    assert!(matches!(
+        queue.apply_panel_request(
+            101,
+            panel(
+                PanelAction::Dequeue,
+                Some(2),
+                Permission::Write,
+                false,
+                "panel-dequeue-both",
+            ),
+        ),
+        PanelOutcome::Accepted(_)
+    ));
+    let actions = label_actions(&queue);
+    assert_eq!(actions.len(), 2, "{actions:?}");
+    assert!(actions.iter().all(|(_, kind, _)| *kind == "remove"));
+    assert_eq!(queue.state.pending_panel[&2].len(), 2);
+    assert_eq!(queue.state.pending_panel[&2]["queue"].actor, "alice");
+    assert_eq!(queue.state.pending_panel[&2]["urgent"].actor, "alice");
+    assert!(!queue.state.pending_panel[&2]["queue"].expect_present);
+    assert!(!queue.state.pending_panel[&2]["urgent"].expect_present);
+
+    let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    // A later queue generation cannot rewrite the provenance of an intent
+    // that was already accepted for the old generation.
+    queue
+        .state
+        .core
+        .pull_requests
+        .get_mut(&2)
+        .unwrap()
+        .generation = 99;
+    let ids: Vec<CommandId> = label_actions(&queue)
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    for id in ids {
+        let work = queue.advance_outbox(id, 102).expect("panel removal");
+        queue
+            .apply_work(
+                103,
+                work.key,
+                WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+            )
+            .unwrap();
+    }
+    let events = queue.take_events();
+    let dequeued: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == EventKind::Dequeued)
+        .collect();
+    assert_eq!(dequeued.len(), 1);
+    assert_eq!(dequeued[0].source, EventSource::Panel);
+    assert_eq!(dequeued[0].actor.as_deref(), Some("alice"));
+    assert_eq!(dequeued[0].generation, Some(1));
+}
+
+fn replace_auto_unlabel_with_comment(queue: &mut Coordinator) {
+    queue.state.core.pull_requests.insert(
+        2,
+        mergespan_core::TrackedPullRequest {
+            number: 2,
+            state: PrState::Open,
+            draft: false,
+            base_ref: "main".into(),
+            base_repo_full_name: "o/r".into(),
+            head_repo_full_name: "o/r".into(),
+            head_sha: "head2".into(),
+            base_sha: "base1".into(),
+            labels: labels(&["queue", "urgent"]),
+            last_seq: 2,
+            generation: 4,
+            queue: None,
+            unlabel_pending: Some(700),
+            last_check: None,
+        },
+    );
+    queue.enqueue(Command {
+        id: 700,
+        pr: 2,
+        generation: 4,
+        action: Action::RemoveLabel {
+            label: "queue".into(),
+        },
+    });
+    let mut observation = pr_obs(2, "head2", "base1", 5);
+    observation.labels = labels(&["queue", "urgent"]);
+    apply_comment(queue, 6, 901, 2, "alice", "dequeue", observation);
+    assert!(!queue.state.outbox.contains_key(&700));
+    assert_eq!(
+        queue.state.pending_panel[&2]["queue"].generation,
+        Some(4),
+        "the replacement keeps the queue generation"
+    );
+    assert!(queue.state.pending_panel[&2]["queue"].lifecycle_emitted);
+    queue.take_events();
+}
+
+#[test]
+fn repeated_replacement_of_auto_unlabel_does_not_emit_a_second_dequeued_lifecycle() {
+    let mut queue = coordinator();
+    replace_auto_unlabel_with_comment(&mut queue);
+    let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    let mut observation = pr_obs(2, "head2", "base1", 7);
+    observation.labels = labels(&["queue", "urgent"]);
+    apply_comment(&mut queue, 8, 902, 2, "bob", "dequeue", observation);
+    assert!(queue.take_events().iter().any(|event| {
+        event.kind == EventKind::CommandRequested
+            && event.request_id.as_deref() == Some("comment:902")
+    }));
+    let ids: Vec<CommandId> = label_actions(&queue)
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        let work = queue.advance_outbox(id, 9).expect("label delete");
+        queue
+            .apply_work(
+                10,
+                work.key,
+                WorkResult::Command(Ok(CommandExecution::LabelRemoved)),
+            )
+            .unwrap();
+    }
+    let events = queue.take_events();
+    assert!(
+        events.iter().all(|event| event.kind != EventKind::Dequeued),
+        "the auto exit already published the canonical dequeued row"
+    );
+    assert!(!queue.state.core.pull_requests[&2].has_label("queue"));
+    assert!(queue
+        .state
+        .core
+        .pull_requests
+        .get(&2)
+        .is_some_and(|record| record.unlabel_pending.is_none()));
+}
+
+#[test]
+fn auto_exit_observation_cannot_steal_the_comment_delete_failure_reply() {
+    for verified_echo in [false, true] {
+        let mut queue = coordinator();
+        replace_auto_unlabel_with_comment(&mut queue);
+        let remove = queue.state.core.pull_requests[&2].unlabel_pending.unwrap();
+        let work = queue.advance_outbox(remove, 7).unwrap();
+        queue
+            .apply_work(
+                8,
+                work.key,
+                WorkResult::Command(Ok(CommandExecution::Retry("response lost".into()))),
+            )
+            .unwrap();
+        let at = if verified_echo {
+            10
+        } else {
+            PANEL_ECHO_TTL_MS + 10
+        };
+        let mut observation = pr_obs(2, "head2", "base1", queue.state.next_seq + 1);
+        let fetch = if verified_echo {
+            observation.labels.clear();
+            label_hint(&mut queue, &observation, "queue", false, "mergespan[bot]");
+            PullRequestFetch::FoundFromApp(observation, "mergespan[bot]".into())
+        } else {
+            queue.on_webhook_hint(at, WebhookHint::PullRequest { number: 2 });
+            PullRequestFetch::Found(observation)
+        };
+        queue
+            .apply_work(at, WorkKey::Hint(2), WorkResult::PullRequest(fetch))
+            .unwrap();
+        assert!(queue
+            .take_events()
+            .iter()
+            .all(|e| e.kind != EventKind::Dequeued));
+        assert!(
+            queue
+                .state
+                .pending_panel
+                .get(&2)
+                .is_none_or(|pending| !pending.contains_key("queue")),
+            "queue echo audit has finished"
+        );
+
+        let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+        let retry_at = queue.state.outbox[&remove].next_attempt_at_ms.max(at + 1);
+        let work = queue.advance_outbox(remove, retry_at).unwrap();
+        queue
+            .apply_work(
+                retry_at + 1,
+                work.key,
+                settle(CommandOutcome::Failed {
+                    kind: mergespan_core::FailureKind::Other,
+                    message: "DELETE returned 403".into(),
+                }),
+            )
+            .unwrap();
+        let replies = reply_comments(&queue);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0].0, 901);
+        assert!(replies[0].1.starts_with("@alice "));
+        assert!(replies[0].1.contains("403"));
+    }
 }
 
 #[test]
@@ -2947,6 +4306,7 @@ fn unverified_app_identity_failure_ends_with_only_internal_audit() {
             next_attempt_at_ms: 1,
             in_flight: true,
             last_error: Some("read failed".into()),
+            superseded_labels: Default::default(),
         },
     );
     queue
@@ -2975,7 +4335,7 @@ fn unverified_app_identity_failure_ends_with_only_internal_audit() {
         .outbox
         .values()
         .filter_map(|entry| match &entry.command.action {
-            Action::Comment { body } => Some(body.clone()),
+            Action::Comment { body, .. } => Some(body.clone()),
             _ => None,
         })
         .collect();
@@ -3015,6 +4375,8 @@ fn verified_echo_publishes_a_parked_non_suppressed_lifecycle_once() {
                 action: "queue".into(),
                 actor: "alice".into(),
                 permission: "comment".into(),
+                command_id: None,
+                generation: None,
                 label: "queue".into(),
                 expect_present: true,
                 requested_at_ms: 1,
@@ -3099,6 +4461,7 @@ fn dequeue_write_confirmation_emits_one_canonical_lifecycle_for_panel_and_commen
                     next_attempt_at_ms: 1,
                     in_flight: false,
                     last_error: None,
+                    superseded_labels: Default::default(),
                 },
             );
             let mut observation = pr_obs(2, "head2", "base1", 3);
