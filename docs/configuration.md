@@ -54,9 +54,9 @@ same_repo_only = true
 | File is not valid UTF-8 | `Invalid("mergespan.toml is not valid UTF-8")` | `load_config_at` |
 | File parse error (above) | propagated from `Config::from_toml` | `load_config_at` |
 
-The console setup check `repository_config` reports a fixed diagnostic rather than the parser's full error text (`crates/engine/src/dashboard/setup.rs:515-525`, `837-864`):
+The console setup check `repository_config` reports a fixed diagnostic rather than the parser's full error text:
 
-- missing file: `.github/mergespan.toml on the base branch cannot be used: the file is missing on the base branch.`
+- confirmed missing file: setup is **Not enabled**; add the file to the base branch and recheck.
 - invalid or incomplete file: `.github/mergespan.toml on the base branch cannot be used: configuration is missing fields or is invalid.`
 - parser default left unchanged: ``same_repo_only is false on base `main`; MergeSpan requires true.``
 

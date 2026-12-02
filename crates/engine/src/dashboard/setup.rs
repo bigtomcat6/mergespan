@@ -30,6 +30,7 @@ pub const PASSED: &str = "passed";
 pub const FAILED: &str = "failed";
 pub const UNKNOWN: &str = "unknown";
 pub const RESTRICTED: &str = "restricted";
+pub const NOT_ENABLED: &str = "not_enabled";
 
 /// One setup check row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,8 +81,8 @@ pub struct SetupView {
     pub checked_at_ms: u64,
     /// True when the answer came from the short-lived service cache.
     pub cached: bool,
-    /// `passed`, `failed` or `unknown`. `restricted` checks make the summary
-    /// unknown, never passed.
+    /// `not_enabled` for confirmed missing base config; otherwise `failed`,
+    /// `unknown`, `restricted`, or `passed` in that order of precedence.
     pub summary: String,
     pub checks: Vec<SetupCheck>,
 }
@@ -110,21 +111,34 @@ pub fn unavailable_remote() -> Vec<SetupCheck> {
     ]
 }
 
-/// Combine remote and local checks. Failed wins, then unknown/restricted.
+/// Combine setup evidence, omitting unrelated checks when setup hasn't started.
 pub fn combine(
     checked_at_ms: u64,
     cached: bool,
     mut remote: Vec<SetupCheck>,
     local: Vec<SetupCheck>,
 ) -> SetupView {
+    if let Some(config) = remote
+        .iter()
+        .find(|check| check.id == "repository_config" && check.status == NOT_ENABLED)
+    {
+        return SetupView {
+            checked_at_ms,
+            cached,
+            summary: NOT_ENABLED.into(),
+            checks: vec![config.clone()],
+        };
+    }
     remote.extend(local);
     let summary = if remote.iter().any(|check| check.status == FAILED) {
         FAILED
     } else if remote
         .iter()
-        .any(|check| matches!(check.status.as_str(), UNKNOWN | RESTRICTED))
+        .any(|check| !matches!(check.status.as_str(), PASSED | RESTRICTED))
     {
         UNKNOWN
+    } else if remote.iter().any(|check| check.status == RESTRICTED) {
+        RESTRICTED
     } else {
         PASSED
     };
@@ -518,11 +532,15 @@ where
             .await
         {
             Ok(bytes) => Some(ConfigOutcome::parse(&bytes)),
-            Err(error) if error.status() == Some(404) => Some(ConfigOutcome {
-                valid: false,
-                config: fallback_config(),
-                reason: "the file is missing on the base branch",
-            }),
+            Err(error) if error.is_not_found() && repo_body.is_some() => {
+                return vec![SetupCheck::new(
+                    "repository_config",
+                    "Base configuration",
+                    NOT_ENABLED,
+                    ".github/mergespan.toml was not found on the base branch.",
+                    "Add .github/mergespan.toml to the base branch following the MergeSpan Quick Start, then recheck setup.",
+                )];
+            }
             Err(_) => None,
         },
         None => None,
@@ -1618,22 +1636,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summary_prefers_failure_then_unknown_then_pass() {
-        let pass = SetupCheck::new("a", "A", PASSED, "", "");
-        let unknown = SetupCheck::new("b", "B", UNKNOWN, "", "");
-        let failed = SetupCheck::new("c", "C", FAILED, "", "");
-        assert_eq!(
-            combine(1, false, vec![pass.clone()], vec![]).summary,
-            PASSED
-        );
-        assert_eq!(
-            combine(1, false, vec![pass.clone(), unknown.clone()], vec![]).summary,
-            UNKNOWN
-        );
-        assert_eq!(
-            combine(1, false, vec![pass, unknown, failed], vec![]).summary,
-            FAILED
-        );
+    fn summary_prefers_failure_then_unknown_then_restricted_then_pass() {
+        for (remote, local, expected) in [
+            ("passed", "passed", "passed"),
+            ("passed", "restricted", "restricted"),
+            ("restricted", "restricted", "restricted"),
+            ("restricted", "unknown", "unknown"),
+            ("unknown", "failed", "failed"),
+            ("restricted", "failed", "failed"),
+        ] {
+            let remote = SetupCheck::new("remote", "Remote", remote, "", "");
+            let local = SetupCheck::new("local", "Local", local, "", "");
+            assert_eq!(
+                combine(1, false, vec![remote], vec![local]).summary,
+                expected
+            );
+        }
     }
 
     #[test]
@@ -2765,8 +2783,13 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
     struct FakeTransport {
         inherited_rule_on_next_page: bool,
+        metadata_status: Option<u16>,
+        config_status: Option<u16>,
+        config_content: Option<&'static str>,
+        ruleset_status: Option<u16>,
     }
 
     impl mergespan_github::api::Transport for FakeTransport {
@@ -2776,6 +2799,22 @@ mod tests {
         ) -> Result<mergespan_github::api::TransportResponse, mergespan_github::error::TransportError>
         {
             let url = request.url.clone();
+            let status = if url.ends_with("/repos/acme/demo") {
+                self.metadata_status
+            } else if url.contains("/contents/.github/mergespan.toml") {
+                self.config_status
+            } else if url.contains("/repos/acme/demo/rulesets?") {
+                self.ruleset_status
+            } else {
+                None
+            };
+            if let Some(status) = status {
+                return Ok(mergespan_github::api::TransportResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: br#"{"message":"Repository evidence unavailable"}"#.to_vec(),
+                });
+            }
             let mut headers = Vec::new();
             let body = if url.ends_with("/app") {
                 serde_json::json!({
@@ -2798,7 +2837,7 @@ mod tests {
                 serde_json::json!({
                     "type": "file",
                     "encoding": "base64",
-                    "content": "YmFzZSA9ICJtYWluIgpxdWV1ZV9sYWJlbCA9ICJxdWV1ZSIKdXJnZW50X2xhYmVsID0gInVyZ2VudCIKcmVxdWlyZWRfY2hlY2tzID0gWyJ2ZXJpZnkgLyBmYXN0Il0KdGltZW91dF9taW51dGVzID0gNjAKc2FtZV9yZXBvX29ubHkgPSB0cnVlCg==",
+                    "content": self.config_content.unwrap_or("YmFzZSA9ICJtYWluIgpxdWV1ZV9sYWJlbCA9ICJxdWV1ZSIKdXJnZW50X2xhYmVsID0gInVyZ2VudCIKcmVxdWlyZWRfY2hlY2tzID0gWyJ2ZXJpZnkgLyBmYXN0Il0KdGltZW91dF9taW51dGVzID0gNjAKc2FtZV9yZXBvX29ubHkgPSB0cnVlCg=="),
                     "sha": "file-sha",
                     "path": ".github/mergespan.toml",
                     "size": 1
@@ -2882,16 +2921,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn remote_checks_use_existing_credentials_and_never_false_green() {
-        let api = |inherited_rule_on_next_page| {
-            mergespan_github::api::GitHubApi::new(
-                FakeTransport {
-                    inherited_rule_on_next_page,
-                },
-                FakeSigner,
-            )
-        };
+    fn run_setup_checks(transport: FakeTransport) -> Vec<SetupCheck> {
+        let api = mergespan_github::api::GitHubApi::new(transport, FakeSigner);
         let grant = super::super::gateway::RepoGrant {
             user_id: 7,
             installation_id: 11,
@@ -2905,7 +2936,88 @@ mod tests {
             candidate_shas: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()],
             checks: Vec::new(),
         };
-        let checks = block_on(remote_checks(&api(false), 42, &grant, &context, 1_000));
+        block_on(remote_checks(&api, 42, &grant, &context, 1_000))
+    }
+
+    #[test]
+    fn only_confirmed_base_config_404_marks_repository_not_enabled() {
+        for (transport, expected_config, expected_summary) in [
+            (
+                FakeTransport {
+                    config_status: Some(404),
+                    ..Default::default()
+                },
+                "not_enabled",
+                "not_enabled",
+            ),
+            (
+                FakeTransport {
+                    metadata_status: Some(404),
+                    config_status: Some(404),
+                    ..Default::default()
+                },
+                "unknown",
+                "unknown",
+            ),
+            (
+                FakeTransport {
+                    config_status: Some(403),
+                    ..Default::default()
+                },
+                "unknown",
+                "unknown",
+            ),
+            (
+                FakeTransport {
+                    config_status: Some(500),
+                    ..Default::default()
+                },
+                "unknown",
+                "unknown",
+            ),
+            (
+                FakeTransport {
+                    config_content: Some("bm90IHRvbWwK"),
+                    ..Default::default()
+                },
+                "failed",
+                "failed",
+            ),
+            (
+                FakeTransport {
+                    ruleset_status: Some(404),
+                    ..Default::default()
+                },
+                "passed",
+                "restricted",
+            ),
+        ] {
+            let checks = run_setup_checks(transport);
+            assert_eq!(check_status(&checks, "repository_config"), expected_config);
+            let local_status = if expected_summary == "not_enabled" {
+                FAILED
+            } else {
+                PASSED
+            };
+            let local =
+                SetupCheck::new("config_loaded", "Queue configuration", local_status, "", "");
+            let view = combine(1, false, checks, vec![local]);
+            assert_eq!(view.summary, expected_summary);
+            if expected_summary == "not_enabled" {
+                assert_eq!(view.checks.len(), 1);
+                assert_eq!(view.checks[0].id, "repository_config");
+                assert!(view.checks[0]
+                    .remediation
+                    .contains(".github/mergespan.toml"));
+            } else {
+                assert!(view.checks.iter().any(|check| check.id == "config_loaded"));
+            }
+        }
+    }
+
+    #[test]
+    fn remote_checks_use_existing_credentials_and_never_false_green() {
+        let checks = run_setup_checks(FakeTransport::default());
         let by_id = |id: &str| checks.iter().find(|check| check.id == id).unwrap();
         assert_eq!(by_id("app_permissions").status, PASSED);
         assert_eq!(by_id("app_events").status, PASSED);
@@ -2919,7 +3031,10 @@ mod tests {
             assert!(!check.detail.contains("installation-token"));
             assert!(!check.remediation.contains("Bearer"));
         }
-        let checks = block_on(remote_checks(&api(true), 42, &grant, &context, 1_000));
+        let checks = run_setup_checks(FakeTransport {
+            inherited_rule_on_next_page: true,
+            ..Default::default()
+        });
         let base = checks
             .iter()
             .find(|check| check.id == "base_rules")

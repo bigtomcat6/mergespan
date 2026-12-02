@@ -26,16 +26,18 @@ Do not wait for a first webhook. A new installation with no deliveries is a supp
 
 Open the console, sign in, and open the repository page. The setup evidence is on the repository's **Diagnostics** page (also reachable from the setup banner).
 
-Before `.github/mergespan.toml` exists, expect:
+If `.github/mergespan.toml` is confirmed missing on the base branch, the repository selector shows **Not enabled**. The setup panel shows the same status and instructions instead of the full checklist. Follow step 3 to enable MergeSpan.
+
+For other setup results, Diagnostics shows the full checklist. Before setup is complete, you may see:
 
 - `app_permissions` and `app_events`: **passed** when the App matches [GitHub App](github-app.md).
-- `repository_config`: **failed** with `.github/mergespan.toml on the base branch cannot be used: the file is missing on the base branch.` (or `configuration is missing fields or is invalid.` for a bad file).
+- `repository_config`: **failed** if the file exists but is invalid, or **unknown** if the console cannot confirm the base branch or read the file.
 - `config_loaded`: **unknown** because no durable coordinator snapshot exists yet.
 - `delivery_health`: **unknown** with zero delivery attempts. This is not a failure and does not block initialization.
 - `base_rules`: **failed** until the ruleset in step 3 is applied.
 - `base_bypass` and `queue_branch_rules`: may be **restricted** because MergeSpan does not request Administration read; confirm those rules manually. A restricted result is not a failed setup.
 
-The setup summary is failed if any check failed, otherwise unknown while evidence is missing or restricted. A fully green summary is not expected before the first candidate.
+The summary is **Failed** if any check failed, **Unknown** while evidence is missing, or **Restricted** if all readable checks passed but some need repository administrator confirmation. A fully green summary is not expected before the first candidate.
 
 ## 3. Add the configuration, candidate CI, labels, and rulesets
 

@@ -69,7 +69,7 @@ The setup page runs a series of checks against the App, repository, and configur
 | --- | --- | --- |
 | `app_permissions` | `GET /app` permissions vs documented set | Restore documented permissions manually; do not add Administration. |
 | `app_events` | `GET /app` event subscriptions vs required set | Add missing subscriptions in App settings. |
-| `repository_config` | `.github/mergespan.toml` at base commit | Fix TOML; ensure `same_repo_only = true`. |
+| `repository_config` | `.github/mergespan.toml` on the base branch | Add the file if missing; fix invalid TOML and ensure `same_repo_only = true`. |
 | `required_checks_observed` | Recent candidate and base check runs | Confirm CI reports the exact check names listed in config. |
 | `base_rules` | Branch protection / ruleset on base | Require squash only; add `mergespan` as required check; disable strict up-to-date. |
 | `config_loaded` | Durable snapshot | Reconcile if no snapshot exists. |
@@ -78,9 +78,9 @@ The setup page runs a series of checks against the App, repository, and configur
 | `safety_pause` | Coordinator pause reason | Read pause reason and expected/actual evidence; resolve it. Safety pause is not a manual control. |
 | `stuck_candidate` | Active candidate timeout | Inspect candidate SHA and checks; let timeout dequeue or reconcile after fixing the underlying failure. |
 
-Setup checks are read-only and never mutate state. `repository_config` reports a fixed diagnostic: a missing file is `.github/mergespan.toml on the base branch cannot be used: the file is missing on the base branch.`, an unparseable file is `.github/mergespan.toml on the base branch cannot be used: configuration is missing fields or is invalid.`, and an omitted `same_repo_only` is reported with its parsed value and required `true`. `config_loaded` passes only after a Reconcile creates a durable coordinator snapshot.
+Setup checks are read-only and never mutate state. When the repository is readable and its base `.github/mergespan.toml` returns 404, the setup panel shows **Not enabled** and [setup instructions](quick-start.md) instead of unrelated checks. The repository selector marks only repositories confirmed this way by a setup read in the current console session. Other read failures do not mean the file is absent. Unparseable TOML and a false `same_repo_only` are failures; `config_loaded` passes only after a Reconcile creates a durable coordinator snapshot.
 
-A zero-delivery repository is supported: `delivery_health` is UNKNOWN with no attempts, not failed. `required_checks_observed` is UNKNOWN until GitHub has recent candidate or base check-run evidence, and bypass-list checks may be RESTRICTED without Administration read. No first webhook is required; use Reconcile.
+A zero-delivery repository is supported: `delivery_health` is UNKNOWN with no attempts, not failed. `required_checks_observed` is UNKNOWN until GitHub has recent candidate or base check-run evidence, and bypass-list checks may be RESTRICTED without Administration read. The summary is failed if any check failed, otherwise unknown if any evidence is missing, otherwise restricted if any check needs administrator confirmation, and passed only when all checks pass. No first webhook is required; use Reconcile.
 
 ## Manual controls
 
