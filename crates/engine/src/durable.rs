@@ -901,7 +901,7 @@ where
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::coordinator::WebhookHint;
+    use crate::coordinator::{ConfigSource, WebhookHint};
     use crate::hint::{HintData, HintEnvelope};
     use crate::orchestration::{Budget, Budgeted, Connector};
     use crate::panel::{
@@ -1179,6 +1179,322 @@ mod tests {
 
     fn partial_store(identity: Identity) -> SqlStore<Connection> {
         store_with_snapshot(Snapshot::new(identity))
+    }
+
+    #[derive(Default)]
+    struct ConfigFixture {
+        file_on_main: Cell<bool>,
+        ready_label: bool,
+        fail_rules_once: Cell<bool>,
+        extra_rule: Cell<bool>,
+        green_ci: Cell<bool>,
+        branch: Cell<Option<char>>,
+        rules_reads: Cell<usize>,
+        scans: Cell<usize>,
+        green_gates: Cell<usize>,
+        puts: Cell<usize>,
+    }
+
+    #[derive(Clone)]
+    struct ConfigTransport(Rc<ConfigFixture>);
+
+    impl Connector for ConfigTransport {
+        type Error = ();
+        type Transport = Self;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self, SliceSigner>, ()> {
+            Ok(GitHubApi::new(self.clone(), SliceSigner))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            0
+        }
+    }
+
+    impl std::ops::Deref for ConfigTransport {
+        type Target = ConfigFixture;
+
+        fn deref(&self) -> &ConfigFixture {
+            &self.0
+        }
+    }
+
+    impl Transport for ConfigTransport {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            use mergespan_github::api::Method;
+            use serde_json::json;
+            let (a, b, c, d, e) = (
+                "a".repeat(40),
+                "b".repeat(40),
+                "c".repeat(40),
+                "d".repeat(40),
+                "e".repeat(40),
+            );
+            let url = request.url.split('?').next().unwrap();
+            let pull = |number, label| {
+                json!({
+                    "number": number, "state": "open", "labels": [{"name": label}],
+                    "head": {"sha": b, "ref": "topic", "repo": {"id": 123, "full_name": "acme/demo"}},
+                    "base": {"sha": a, "ref": "main", "repo": {"id": 123, "full_name": "acme/demo"}}
+                })
+            };
+            let (status, body) = if url.ends_with("/access_tokens") {
+                (
+                    201,
+                    json!({"token": "synthetic-token", "expires_at": "2099-01-01T00:00:00Z"}),
+                )
+            } else if url.ends_with("/branches/main") && !url.contains("/rules/") {
+                (
+                    200,
+                    json!({"name": "main", "commit": {"sha": if self.file_on_main.get() { &e } else { &a }}}),
+                )
+            } else if url.ends_with("/contents/.github/mergespan.toml") {
+                if request.url.ends_with(&e) {
+                    let content = if self.ready_label {
+                        "cmVxdWlyZWRfY2hlY2tzPVsnY2knXQpzYW1lX3JlcG9fb25seT10cnVlCnF1ZXVlX2xhYmVsPSdyZWFkeScK"
+                    } else {
+                        "cmVxdWlyZWRfY2hlY2tzPVsnY2knXQpzYW1lX3JlcG9fb25seT10cnVlCg=="
+                    };
+                    (
+                        200,
+                        json!({"type": "file", "encoding": "base64", "content": content,
+                        "path": ".github/mergespan.toml", "sha": d, "size": 42}),
+                    )
+                } else {
+                    assert!(
+                        request.url.ends_with(&a),
+                        "config must be read at the exact base"
+                    );
+                    (404, json!({}))
+                }
+            } else if url.ends_with(&format!("/git/trees/{a}")) {
+                (200, json!({"sha": a, "truncated": false, "tree": []}))
+            } else if url.ends_with("/rules/branches/main") {
+                self.rules_reads.set(self.rules_reads.get() + 1);
+                if self.fail_rules_once.replace(false) {
+                    (503, json!({}))
+                } else {
+                    let checks = if self.extra_rule.get() {
+                        vec!["ci", "lint"]
+                    } else {
+                        vec!["ci"]
+                    };
+                    (
+                        200,
+                        json!([{"type": "required_status_checks", "parameters": {
+                            "required_status_checks": checks.iter().map(|name| json!({"context": name, "integration_id": 15368})).collect::<Vec<_>>(),
+                            "strict_required_status_checks_policy": false
+                        }}]),
+                    )
+                }
+            } else if url.ends_with("/pulls") {
+                self.scans.set(self.scans.get() + 1);
+                if self.ready_label {
+                    (200, json!([pull(7, "queue"), pull(8, "ready")]))
+                } else if self.file_on_main.get() {
+                    (503, json!({}))
+                } else {
+                    (200, json!([pull(7, "queue")]))
+                }
+            } else if url.ends_with("/pulls/7") {
+                (200, pull(7, "queue"))
+            } else if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
+                match self.branch.get() {
+                    Some(sha) => (
+                        200,
+                        json!({"name": "mergespan/queue/7", "commit": {"sha": sha.to_string().repeat(40)}}),
+                    ),
+                    None => (404, json!({})),
+                }
+            } else if url.ends_with("/git/refs") {
+                assert_eq!(request.method, Method::Post);
+                self.branch.set(Some('a'));
+                (
+                    201,
+                    json!({"ref": "refs/heads/mergespan/queue/7", "object": {"sha": a}}),
+                )
+            } else if url.ends_with("/merges") {
+                assert_eq!(self.branch.replace(Some('c')), Some('a'));
+                (201, json!({"sha": c}))
+            } else if url.ends_with(&format!("/git/commits/{c}")) {
+                (
+                    200,
+                    json!({"sha": c, "tree": {"sha": d}, "parents": [{"sha": a}, {"sha": b}]}),
+                )
+            } else if url.ends_with("/actions/runs") {
+                if self.green_ci.get() {
+                    (
+                        200,
+                        json!({"total_count": 1, "workflow_runs": [{"id": 10, "workflow_id": 100,
+                        "check_suite_id": 20, "head_sha": c, "head_branch": "mergespan/queue/7",
+                        "event": "push", "status": "completed", "conclusion": "success", "run_attempt": 1}]}),
+                    )
+                } else {
+                    (200, json!({"total_count": 0, "workflow_runs": []}))
+                }
+            } else if url.ends_with("/actions/runs/10/attempts/1/jobs") {
+                (
+                    200,
+                    json!({"total_count": 1, "jobs": [{"name": "ci", "run_id": 10, "run_attempt": 1,
+                    "head_sha": c, "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/3"}]}),
+                )
+            } else if url.ends_with(&format!("/commits/{c}/check-runs")) {
+                (
+                    200,
+                    json!({"total_count": 1, "check_runs": [{"id": 3, "name": "ci", "head_sha": c,
+                    "app": {"id": 15368}, "check_suite": {"id": 20}, "status": "completed", "conclusion": "success"}]}),
+                )
+            } else if url.ends_with(&format!("/commits/{b}/check-runs")) {
+                (200, json!({"total_count": 0, "check_runs": []}))
+            } else if url.ends_with("/check-runs") || url.ends_with("/check-runs/99") {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body.unwrap()).unwrap();
+                if body["conclusion"] == "success" {
+                    self.green_gates.set(self.green_gates.get() + 1);
+                }
+                (
+                    200,
+                    json!({"id": 99, "name": "mergespan", "head_sha": b, "status": body["status"]}),
+                )
+            } else if url.ends_with("/pulls/7/merge") {
+                assert_eq!(request.method, Method::Put);
+                self.puts.set(self.puts.get() + 1);
+                (200, json!({"merged": true, "sha": e, "message": "merged"}))
+            } else {
+                panic!("unexpected request {:?} {}", request.method, request.url);
+            };
+            Ok(json_response(status, body))
+        }
+    }
+
+    fn config_store(source: ConfigSource) -> SqlStore<Connection> {
+        let mut snapshot = Snapshot::new(identity());
+        let queue =
+            Coordinator::new_with_source("acme/demo", config(), Some("a".repeat(40)), source);
+        snapshot.coordinator = Some(queue.state().clone());
+        store_with_snapshot(snapshot)
+    }
+
+    fn config_slice(
+        store: &SqlStore<Connection>,
+        fixture: &Rc<ConfigFixture>,
+        now: u64,
+    ) -> crate::coordinator::CoordinatorState {
+        let durable = Durable {
+            store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        };
+        platform::set_test_now(Some(now));
+        let result = futures_lite_block_on(durable.run_slice(&ConfigTransport(fixture.clone())));
+        platform::set_test_now(None);
+        result.unwrap();
+        durable.load().unwrap().unwrap().1.coordinator.unwrap()
+    }
+
+    #[test]
+    fn config_file_label_adoption_survives_list_settlement_and_restart() {
+        let store = config_store(ConfigSource::Inferred);
+        let fixture = Rc::new(ConfigFixture {
+            file_on_main: Cell::new(true),
+            ready_label: true,
+            ..Default::default()
+        });
+        let updated = config_slice(&store, &fixture, 1_000);
+        assert_eq!(updated.config_source, ConfigSource::File);
+        assert_eq!(updated.config.queue_label, "ready");
+        let listed = config_slice(&store, &fixture, 2_000);
+        assert_eq!(fixture.scans.get(), 1);
+        assert!(!listed.core.pull_requests.contains_key(&7));
+        assert_eq!(listed.core.active.unwrap().pr, 8);
+    }
+
+    #[test]
+    fn config_drift_during_create_settles_stale_and_applies_the_deferred_reload() {
+        let store = config_store(ConfigSource::File);
+        let fixture = Rc::new(ConfigFixture::default());
+        let listed = config_slice(&store, &fixture, 1_000);
+        assert_eq!(listed.core.active.unwrap().pr, 7);
+        fixture.extra_rule.set(true);
+        let settled = config_slice(&store, &fixture, 2_000);
+        assert!(
+            settled.blocked.is_none(),
+            "ordinary drift must not hard-block the queue: {:?}",
+            settled.blocked
+        );
+        assert!(settled.core.active.is_none());
+        assert!(settled.pending_config.is_none());
+        assert_eq!(settled.config.required_checks, ["ci", "lint"]);
+        assert_eq!(settled.config_source, ConfigSource::Inferred);
+        assert!(fixture.branch.get().is_none());
+    }
+
+    #[test]
+    fn config_drift_after_inferred_candidate_creation_never_opens_the_gate_after_restart() {
+        let store = config_store(ConfigSource::File);
+        let fixture = Rc::new(ConfigFixture {
+            fail_rules_once: Cell::new(true),
+            ..Default::default()
+        });
+        config_slice(&store, &fixture, 1_000);
+        let attempted = config_slice(&store, &fixture, 2_000);
+        assert_eq!(
+            fixture.rules_reads.get(),
+            1,
+            "blocked: {:?}",
+            attempted.blocked
+        );
+        assert!(
+            fixture.branch.get().is_none(),
+            "the transient rules read must precede ref creation"
+        );
+        for now in [3_000, 13_000, 14_000, 15_000] {
+            config_slice(&store, &fixture, now);
+        }
+        assert_eq!(
+            fixture.branch.get(),
+            Some('c'),
+            "the inferred candidate must really be built"
+        );
+        fixture.file_on_main.set(true);
+        let scans_before = fixture.scans.get();
+        config_slice(&store, &fixture, 61_000); // Due Actions poll still sees pending CI.
+        let during_validation = config_slice(&store, &fixture, 62_000);
+        // The periodic scan reaches GitHub, but the temporary base has an
+        // equal-valued file and the PR list returns 503 before observing any PR.
+        assert!(fixture.scans.get() > scans_before);
+        assert_eq!(
+            during_validation
+                .core
+                .active
+                .as_ref()
+                .unwrap()
+                .candidate_sha
+                .as_deref(),
+            Some("c".repeat(40).as_str())
+        );
+        fixture.file_on_main.set(false);
+        fixture.extra_rule.set(true);
+        fixture.green_ci.set(true);
+        let reads_before = fixture.rules_reads.get();
+        for now in [91_000, 92_000, 93_000] {
+            config_slice(&store, &fixture, now);
+        }
+        assert_eq!(fixture.green_gates.get(), 0);
+        assert_eq!(fixture.puts.get(), 0);
+        assert!(
+            fixture.rules_reads.get() > reads_before,
+            "the squash preflight must have refreshed the rules"
+        );
+        assert_eq!(during_validation.config_source, ConfigSource::Inferred);
     }
 
     fn hint() -> HintEnvelope {

@@ -47,6 +47,22 @@ impl Config {
         Ok(config)
     }
 
+    /// Build the configuration inferred from an absent repository file.
+    ///
+    /// Only the required checks come from GitHub branch rules; every other
+    /// value uses the documented non-file defaults. The caller must still
+    /// validate the result before installing it.
+    pub fn inferred(base: impl Into<String>, required_checks: Vec<String>) -> Self {
+        Self {
+            base: base.into(),
+            queue_label: default_queue_label(),
+            urgent_label: default_urgent_label(),
+            required_checks,
+            timeout_minutes: default_timeout_minutes(),
+            same_repo_only: true,
+        }
+    }
+
     /// Reject configurations that would silently merge without checks or with
     /// ambiguous labels.
     pub fn validate(&self) -> Result<(), ConfigError> {

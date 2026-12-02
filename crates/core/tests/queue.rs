@@ -344,6 +344,19 @@ fn config_applies_documented_defaults() {
 }
 
 #[test]
+fn inferred_config_uses_safe_defaults_and_requires_checks() {
+    let inferred = Config::inferred("release", vec!["ci".into()]);
+    assert_eq!(inferred.base, "release");
+    assert_eq!(inferred.queue_label, "queue");
+    assert_eq!(inferred.urgent_label, "urgent");
+    assert_eq!(inferred.required_checks, vec!["ci"]);
+    assert_eq!(inferred.timeout_minutes, 60);
+    assert!(inferred.same_repo_only);
+    assert!(inferred.validate().is_ok());
+    assert!(Config::inferred("main", Vec::new()).validate().is_err());
+}
+
+#[test]
 fn config_rejects_unsafe_or_unknown_settings() {
     assert!(Config::from_toml("required_checks = []").is_err());
     assert!(

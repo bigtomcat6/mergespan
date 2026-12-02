@@ -97,11 +97,14 @@
 //! # Configuration
 //!
 //! The platform reads `.github/mergespan.toml` at the exact base commit and
-//! calls [`Coordinator::on_config`]. A change while a candidate is active is
-//! deferred; the old configuration stays effective (and the platform must keep
-//! the matching [`crate::queue_api::QueueSession`]) until the candidate ends.
-//! Then [`Coordinator::apply_pending_config`] returns the configuration to
-//! install and the platform rebuilds its session before the next alarm work.
+//! calls [`Coordinator::on_config`]. When the file is confirmed absent, the
+//! platform may call [`Coordinator::on_config_with_source`] with a configuration
+//! inferred from the base branch's effective rules. A change while a candidate
+//! is active is deferred; the old configuration stays effective (and the
+//! platform must keep the matching [`crate::queue_api::QueueSession`]) until the
+//! candidate ends. Then [`Coordinator::apply_pending_config`] returns the
+//! configuration to install and the platform rebuilds its session before the
+//! next alarm work.
 
 use mergespan_core::EventSource;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -195,6 +198,12 @@ pub struct CoordinatorState {
     /// Exact commit the configuration was read from, when known.
     #[serde(default)]
     pub config_sha: Option<Sha>,
+    /// Where the effective configuration came from. The value never changes
+    /// how configuration is parsed; it records whether a missing file is being
+    /// inferred from live branch rules and therefore needs a refresh at the
+    /// final merge gate.
+    #[serde(default)]
+    pub config_source: ConfigSource,
     /// Update seen while a candidate was active.
     #[serde(default)]
     pub pending_config: Option<PendingConfig>,
@@ -354,11 +363,24 @@ impl CoordinatorState {
     }
 }
 
+/// Where the effective repository configuration came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigSource {
+    /// `.github/mergespan.toml` was present at the exact base commit.
+    #[default]
+    File,
+    /// The file was absent and the required checks came from live branch rules.
+    Inferred,
+}
+
 /// Configuration update deferred until the active candidate ends.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingConfig {
     pub config: Config,
     pub config_sha: Option<Sha>,
+    #[serde(default)]
+    pub config_source: ConfigSource,
     pub requested_at_ms: u64,
 }
 
@@ -832,6 +854,12 @@ pub enum WorkResult {
     Command(Result<CommandExecution, String>),
     PullRequest(PullRequestFetch),
     Queue(Result<Vec<PullRequestObservation>, String>),
+    /// The idle scan discovered a new policy; list again using that policy.
+    QueueConfig {
+        config: Config,
+        base_sha: Sha,
+        source: ConfigSource,
+    },
     Comment(Result<CommentWork, String>),
 }
 
@@ -949,6 +977,17 @@ impl Coordinator {
     /// [`Config::from_toml`]; `config_sha` is the exact base commit it was read
     /// from. The first alarm performs a discovery reconciliation.
     pub fn new(repo: impl Into<String>, config: Config, config_sha: Option<Sha>) -> Self {
+        Self::new_with_source(repo, config, config_sha, ConfigSource::File)
+    }
+
+    /// Create a coordinator and remember whether the configuration came from
+    /// the repository file or from inferred branch rules.
+    pub fn new_with_source(
+        repo: impl Into<String>,
+        config: Config,
+        config_sha: Option<Sha>,
+        config_source: ConfigSource,
+    ) -> Self {
         let repo = repo.into();
         let core = State::new(config.clone());
         Self {
@@ -957,6 +996,7 @@ impl Coordinator {
                 repo,
                 config,
                 config_sha,
+                config_source,
                 pending_config: None,
                 active_environment: None,
                 core,
@@ -1539,12 +1579,26 @@ impl Coordinator {
         );
     }
 
-    /// Offer a freshly read configuration.
+    /// Offer a freshly read configuration file.
     pub fn on_config(
         &mut self,
         now_ms: u64,
         config: Config,
         source_sha: Option<Sha>,
+    ) -> Result<ConfigUpdate, StateError> {
+        self.on_config_with_source(now_ms, config, source_sha, ConfigSource::File)
+    }
+
+    /// Offer a freshly derived configuration and its source.
+    ///
+    /// Equal values need no invalidation, but still record whether this policy
+    /// came from a file or live rules and which commit was read.
+    pub fn on_config_with_source(
+        &mut self,
+        now_ms: u64,
+        config: Config,
+        source_sha: Option<Sha>,
+        config_source: ConfigSource,
     ) -> Result<ConfigUpdate, StateError> {
         config
             .validate()
@@ -1552,6 +1606,7 @@ impl Coordinator {
 
         if config == self.state.config {
             self.state.config_sha = source_sha;
+            self.state.config_source = config_source;
             self.state.pending_config = None;
             return Ok(ConfigUpdate::Applied);
         }
@@ -1560,12 +1615,13 @@ impl Coordinator {
             self.state.pending_config = Some(PendingConfig {
                 config,
                 config_sha: source_sha,
+                config_source,
                 requested_at_ms: now_ms,
             });
             return Ok(ConfigUpdate::Deferred);
         }
 
-        self.install_config(now_ms, config, source_sha);
+        self.install_config(now_ms, config, source_sha, config_source);
         Ok(ConfigUpdate::Applied)
     }
 
@@ -1577,7 +1633,12 @@ impl Coordinator {
             return None;
         }
         let pending = self.state.pending_config.take()?;
-        self.install_config(now_ms, pending.config, pending.config_sha);
+        self.install_config(
+            now_ms,
+            pending.config,
+            pending.config_sha,
+            pending.config_source,
+        );
         Some(AppliedConfig {
             config: self.state.config.clone(),
             config_sha: self.state.config_sha.clone(),
@@ -3636,21 +3697,36 @@ impl Coordinator {
             _ => return Err(ApplyError::StaleWork),
         }
 
-        let WorkResult::Queue(outcome) = result else {
-            return Err(ApplyError::ResultMismatch);
-        };
-        match outcome {
-            Ok(observations) => {
+        match result {
+            WorkResult::QueueConfig {
+                config,
+                base_sha,
+                source,
+            } => {
+                if self.state.core.active.is_some()
+                    || !config.same_repo_only
+                    || config.base != self.state.config.base
+                {
+                    return Err(ApplyError::StaleWork);
+                }
+                self.on_config_with_source(now_ms, config, Some(base_sha), source)
+                    .map_err(|_| ApplyError::ResultMismatch)?;
+                self.state.reconcile = None;
+                self.state.next_reconcile_at_ms = now_ms;
+                Ok(())
+            }
+            WorkResult::Queue(Ok(observations)) => {
                 self.finish_list(now_ms, observations);
                 Ok(())
             }
-            Err(_) => {
+            WorkResult::Queue(Err(_)) => {
                 self.state.reconcile = None;
                 self.state.reconcile_attempts = self.state.reconcile_attempts.saturating_add(1);
                 self.state.next_reconcile_at_ms =
                     now_ms.saturating_add(backoff_ms(self.state.reconcile_attempts));
                 Ok(())
             }
+            _ => Err(ApplyError::ResultMismatch),
         }
     }
 
@@ -5138,10 +5214,17 @@ impl Coordinator {
         })
     }
 
-    fn install_config(&mut self, now_ms: u64, config: Config, source_sha: Option<Sha>) {
+    fn install_config(
+        &mut self,
+        now_ms: u64,
+        config: Config,
+        source_sha: Option<Sha>,
+        config_source: ConfigSource,
+    ) {
         let changed = config != self.state.config;
         self.state.config = config.clone();
         self.state.config_sha = source_sha;
+        self.state.config_source = config_source;
         self.state.core.config = config;
         self.state.pending_config = None;
         if changed {

@@ -36,7 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::coordinator::SYNTHETIC_COMMAND_ID_BASE;
+use crate::coordinator::{ConfigSource, SYNTHETIC_COMMAND_ID_BASE};
 use mergespan_core::{
     candidate_branch, Action, BaseCheckFailure, CheckConclusion as CoreConclusion,
     CheckObservation, CheckSource, CheckState, CheckStatus as CoreCheckStatus, ChecksObservation,
@@ -49,7 +49,7 @@ use mergespan_github::api::{
 };
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::{
-    evaluate_required_checks, plan_check_run_upsert, RequiredCheckState,
+    evaluate_required_checks, infer_required_checks, plan_check_run_upsert, RequiredCheckState,
 };
 use mergespan_github::endpoints;
 use mergespan_github::error::{Error as GitHubError, SignerError, TransportError};
@@ -80,6 +80,9 @@ pub enum QueueError {
     Config(ConfigError),
     /// `.github/mergespan.toml` does not exist at the requested commit.
     ConfigMissing,
+    /// The file is absent and the branch rules cannot supply a safe
+    /// configuration. The reason is safe to show to an operator.
+    ConfigInference(String),
     /// The configuration targets a different base branch than this session.
     ConfigMismatch { declared: String, expected: String },
     /// A command or persisted context value is not usable.
@@ -96,6 +99,11 @@ impl fmt::Display for QueueError {
             Self::ConfigMissing => {
                 formatter.write_str(".github/mergespan.toml is missing at the requested commit")
             }
+            Self::ConfigInference(message) => write!(
+                formatter,
+                ".github/mergespan.toml is absent and the configuration could not be inferred: \
+                 {message}"
+            ),
             Self::ConfigMismatch { declared, expected } => write!(
                 formatter,
                 "mergespan.toml targets `{declared}` but this queue is for `{expected}`"
@@ -310,6 +318,8 @@ pub struct RepositoryBootstrap {
     pub repo: mergespan_github::model::Repo,
     /// Validated configuration read at `base_sha`.
     pub config: Config,
+    /// Whether `config` came from the file or from inferred branch rules.
+    pub config_source: ConfigSource,
     /// Base branch name.
     pub base_ref: String,
     /// Exact base commit the configuration was read from.
@@ -325,15 +335,27 @@ pub struct QueueSession<T, S> {
     repo: mergespan_github::model::Repo,
     app_id: u64,
     config: Config,
+    config_source: ConfigSource,
 }
 
 impl<T, S> QueueSession<T, S> {
-    /// Create a session from an already loaded configuration.
+    /// Create a session from an already loaded configuration file.
     pub fn new(
         api: GitHubApi<T, S>,
         repo: mergespan_github::model::Repo,
         app_id: u64,
         config: Config,
+    ) -> Result<Self, QueueError> {
+        Self::new_with_source(api, repo, app_id, config, ConfigSource::File)
+    }
+
+    /// Create a session and remember whether the configuration was inferred.
+    pub fn new_with_source(
+        api: GitHubApi<T, S>,
+        repo: mergespan_github::model::Repo,
+        app_id: u64,
+        config: Config,
+        config_source: ConfigSource,
     ) -> Result<Self, QueueError> {
         if app_id == 0 {
             return Err(QueueError::Invalid("GitHub App ID is zero".into()));
@@ -344,7 +366,13 @@ impl<T, S> QueueSession<T, S> {
             repo,
             app_id,
             config,
+            config_source,
         })
+    }
+
+    /// Where this session's effective configuration came from.
+    pub fn config_source(&self) -> ConfigSource {
+        self.config_source
     }
 
     /// Repository handle.
@@ -481,12 +509,14 @@ impl<T, S> QueueSession<T, S> {
 }
 
 impl<T: Transport, S: Signer> QueueSession<T, S> {
-    /// Load `owner/name`, the exact current base commit A and the
+    /// Load `owner/name`, the exact current base commit A and the effective
     /// configuration at that exact commit.
     ///
-    /// The configuration is read with `?ref=<A>`, never from a branch name or
-    /// the pull request head. A missing configuration is reported as
-    /// [`QueueError::ConfigMissing`]; it is not treated as an empty default.
+    /// The configuration file is read with `?ref=<A>`, never from a branch
+    /// name or the pull request head. Only a confirmed file absence at A
+    /// triggers inference from the branch's effective rules. Any other read
+    /// failure, invalid file, or unusable rules response stays a hard failure;
+    /// no empty default is ever manufactured.
     pub async fn load(
         api: GitHubApi<T, S>,
         full_name: &str,
@@ -500,7 +530,8 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             .ok_or_else(|| {
                 QueueError::Invalid(format!("base branch `{base_ref}` does not exist"))
             })?;
-        let config = load_config_at(&api, &repo, &base_sha, auth).await?;
+        let (config, config_source) =
+            load_effective_config_at(&api, &repo, base_ref, &base_sha, auth).await?;
         if config.base != base_ref {
             return Err(QueueError::ConfigMismatch {
                 declared: config.base.clone(),
@@ -510,16 +541,34 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         let bootstrap = RepositoryBootstrap {
             repo: repo.clone(),
             config: config.clone(),
+            config_source,
             base_ref: base_ref.to_owned(),
             base_sha,
         };
-        let session = Self::new(api, repo, app_id, config)?;
+        let session = Self::new_with_source(api, repo, app_id, config, config_source)?;
         Ok((session, bootstrap))
     }
 
     /// Read `.github/mergespan.toml` at an exact commit.
+    ///
+    /// This deliberately does not infer. Callers that must compare the
+    /// effective configuration use [`Self::load_effective_config`].
     pub async fn load_config(&self, auth: &Auth, commit: &str) -> Result<Config, QueueError> {
         load_config_at(&self.api, &self.repo, commit, auth).await
+    }
+
+    /// Derive the effective configuration at an exact base commit.
+    ///
+    /// A file at `commit` always wins. Only a confirmed absence falls through
+    /// to the branch's effective rules; those rules are read from `base_ref`
+    /// because GitHub does not expose them at a historical commit.
+    pub async fn load_effective_config(
+        &self,
+        auth: &Auth,
+        base_ref: &str,
+        commit: &str,
+    ) -> Result<(Config, ConfigSource), QueueError> {
+        load_effective_config_at(&self.api, &self.repo, base_ref, commit, auth).await
     }
 
     /// Current head of the configured base branch.
@@ -531,10 +580,12 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             })
     }
 
-    /// Current base head and the configuration read at that exact commit.
+    /// Current base head and the effective configuration at that exact commit.
     pub async fn load_main_bundle(&self, auth: &Auth) -> Result<(Sha, Config), QueueError> {
         let base_sha = self.load_main(auth).await?;
-        let config = self.load_config(auth, &base_sha).await?;
+        let (config, _) = self
+            .load_effective_config(auth, &self.config.base, &base_sha)
+            .await?;
         Ok((base_sha, config))
     }
 
@@ -867,6 +918,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             repo: self.repo.clone(),
             app_id: self.app_id,
             config: self.config.clone(),
+            config_source: self.config_source,
         };
         let result = run(&session).await;
         emit_command_result(command, &result, secret, seq, http.into_inner());
@@ -1072,14 +1124,22 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             return Ok(settle_failed(kind, message));
         }
 
-        // The configuration that names required checks must be the one at the
-        // exact candidate base commit, not whatever a branch points at now.
-        match self.load_config(auth, base_sha).await {
-            Ok(config) if config == self.config => {}
+        // The effective configuration must be the one at the exact candidate
+        // base commit. A file at that commit wins; only its confirmed absence
+        // falls through to the branch's live rules. Re-deriving here also
+        // detects a rules-only change because that endpoint is not SHA-pinned.
+        match self.load_effective_config(auth, base_ref, base_sha).await {
+            Ok((config, _)) if config == self.config => {}
+            Ok((config, _)) if config.same_repo_only && config.base == base_ref => {
+                return Ok(settle_failed(
+                    FailureKind::Stale,
+                    "Baseline configuration changed".into(),
+                ));
+            }
             Ok(_) => {
                 return Ok(CommandExecution::Blocked(
-                    "mergespan.toml at the candidate base differs from the loaded configuration; \
-                     reload the queue before creating another candidate"
+                    "the effective configuration at the candidate base differs from the loaded \
+                     configuration; reload the queue before creating another candidate"
                         .into(),
                 ));
             }
@@ -1087,6 +1147,12 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 return Ok(CommandExecution::Blocked(
                     ".github/mergespan.toml is missing at the candidate base commit".into(),
                 ));
+            }
+            Err(QueueError::ConfigInference(reason)) => {
+                return Ok(CommandExecution::Blocked(format!(
+                    "the effective configuration could not be inferred at the candidate base: \
+                     {reason}"
+                )));
             }
             Err(error) if is_transient_queue(&error) => {
                 return Ok(CommandExecution::Retry(error.to_string()));
@@ -1752,6 +1818,28 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 check.name == *name && matches!(check.status, CoreCheckStatus::Completed { conclusion: CoreConclusion::Success }))))
         {
             return Ok(CommandExecution::Settle(CommandOutcome::RevalidateChecks));
+        }
+        // The persisted source describes the queue, not this candidate's
+        // authorization. Resolve the policy at its exact base before green.
+        match self
+            .load_effective_config(auth, &self.config.base, base_sha)
+            .await
+        {
+            Ok((config, _)) if config == self.config => {}
+            Ok(_) => {
+                return Ok(settle_failed(
+                    FailureKind::Stale,
+                    "Baseline configuration changed".into(),
+                ));
+            }
+            Err(error) if is_transient_queue(&error) => {
+                return Ok(CommandExecution::Retry(error.to_string()));
+            }
+            Err(error) => {
+                return Ok(CommandExecution::Blocked(format!(
+                    "the effective configuration could not be refreshed before the merge gate: {error}"
+                )));
+            }
         }
         // Green is only ever a PATCH of a known ID, so restart can revoke the
         // exact check even when the PATCH response never arrives.
@@ -3585,6 +3673,93 @@ async fn load_config_at<T: Transport, S: Signer>(
     Ok(Config::from_toml(&source)?)
 }
 
+/// Resolve the configuration that actually governs `commit`.
+///
+/// The file is authoritative whenever it exists. Branch rules are consulted
+/// only after a confirmed 404 for the exact commit. Inference failures are
+/// reported as [`QueueError::ConfigInference`]; they never become an empty or
+/// guessed configuration.
+async fn load_effective_config_at<T: Transport, S: Signer>(
+    api: &GitHubApi<T, S>,
+    repo: &mergespan_github::model::Repo,
+    base_ref: &str,
+    commit: &str,
+    auth: &Auth,
+) -> Result<(Config, ConfigSource), QueueError> {
+    match load_config_at(api, repo, commit, auth).await {
+        Ok(config) => Ok((config, ConfigSource::File)),
+        Err(QueueError::ConfigMissing) => {
+            // The contents route's 404 alone is ambiguous: the commit may be
+            // unresolved or invisible. Walk the exact commit's trees before
+            // treating the file as absent.
+            match api
+                .prove_path_absent_at_commit(repo, commit, &[".github", "mergespan.toml"], auth)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(QueueError::ConfigInference(
+                        "the configuration path exists but is not a regular file".into(),
+                    ));
+                }
+                Err(error)
+                    if is_transient(&error)
+                        && !matches!(
+                            error,
+                            GitHubError::Incomplete(_)
+                                | GitHubError::Serialization(_)
+                                | GitHubError::UnexpectedResponse(_)
+                        ) =>
+                {
+                    return Err(error.into());
+                }
+                Err(error) => {
+                    return Err(QueueError::ConfigInference(format!(
+                        "the exact commit tree did not prove the file absent: {}",
+                        github_status_reason(&error)
+                    )));
+                }
+            }
+            let rules = match api.list_branch_rules(repo, base_ref, auth).await {
+                Ok(rules) => rules,
+                // Infrastructure failures keep their normal retry/backoff
+                // classification. A malformed or incomplete response is a
+                // permanent inference failure rather than an endless retry.
+                Err(error)
+                    if is_transient(&error)
+                        && !matches!(
+                            error,
+                            GitHubError::Incomplete(_)
+                                | GitHubError::Serialization(_)
+                                | GitHubError::UnexpectedResponse(_)
+                        ) =>
+                {
+                    return Err(error.into());
+                }
+                Err(error) => {
+                    return Err(QueueError::ConfigInference(format!(
+                        "branch rules could not be read: {}",
+                        github_status_reason(&error)
+                    )));
+                }
+            };
+            let required_checks = infer_required_checks(&rules, CHECK_NAME)
+                .map_err(|error| QueueError::ConfigInference(error.to_string()))?;
+            let config = Config::inferred(base_ref, required_checks);
+            config.validate()?;
+            Ok((config, ConfigSource::Inferred))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn github_status_reason(error: &GitHubError) -> String {
+    match error.status() {
+        Some(status) => format!("HTTP {status}"),
+        None => error.to_string(),
+    }
+}
+
 async fn fetch_pull_request<T: Transport, S: Signer>(
     api: &GitHubApi<T, S>,
     repo: &mergespan_github::model::Repo,
@@ -3662,11 +3837,12 @@ fn is_commit_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn is_transient_queue(error: &QueueError) -> bool {
+pub(crate) fn is_transient_queue(error: &QueueError) -> bool {
     match error {
         QueueError::GitHub(error) => is_transient(error),
         QueueError::Config(_)
         | QueueError::ConfigMissing
+        | QueueError::ConfigInference(_)
         | QueueError::ConfigMismatch { .. }
         | QueueError::Invalid(_)
         | QueueError::Ambiguous(_) => false,
@@ -4197,6 +4373,11 @@ mod tests {
         unreadable_merge_commit: bool,
         stale_pr: bool,
         stale_base: bool,
+        /// Serve the file as absent so the preflight falls through to rules.
+        config_absent: bool,
+        /// Required contexts returned for `main`; `None` defaults to `build`.
+        inferred_checks: Option<Vec<&'static str>>,
+        rules_status: Option<u16>,
         requests: std::cell::RefCell<Vec<(Method, String)>>,
     }
 
@@ -4209,6 +4390,71 @@ mod tests {
             self.requests
                 .borrow_mut()
                 .push((request.method, url.to_owned()));
+            if url.ends_with("/contents/.github/mergespan.toml") && self.config_absent {
+                return Ok(TransportResponse {
+                    status: 404,
+                    body: br#"{"message":"Not Found"}"#.to_vec(),
+                    headers: vec![],
+                });
+            }
+            let github_tree = "9".repeat(40);
+            let base_tree = "a".repeat(40);
+            if url.ends_with(&format!("/git/trees/{base_tree}")) {
+                return Ok(TransportResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "sha": base_tree,
+                        "truncated": false,
+                        "tree": [{
+                            "path": ".github",
+                            "mode": "040000",
+                            "type": "tree",
+                            "sha": github_tree
+                        }]
+                    }))
+                    .unwrap(),
+                    headers: vec![],
+                });
+            }
+            if url.ends_with(&format!("/git/trees/{github_tree}")) {
+                return Ok(TransportResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "sha": github_tree,
+                        "truncated": false,
+                        "tree": []
+                    }))
+                    .unwrap(),
+                    headers: vec![],
+                });
+            }
+            if url.ends_with("/rules/branches/main") {
+                return Ok(TransportResponse {
+                    status: self.rules_status.unwrap_or(200),
+                    body: serde_json::to_vec(&if self.rules_status.is_some() {
+                        serde_json::json!({"message":"rules unavailable"})
+                    } else {
+                        serde_json::json!([{
+                            "type": "required_status_checks",
+                            "parameters": {
+                                "required_status_checks": self
+                                    .inferred_checks
+                                    .clone()
+                                    .unwrap_or_else(|| vec!["build"])
+                                    .into_iter()
+                                    .map(|name| serde_json::json!({
+                                        "context": name,
+                                        "integration_id": GITHUB_ACTIONS_APP_ID
+                                    }))
+                                    .collect::<Vec<_>>(),
+                                "strict_required_status_checks_policy": false
+                            }
+                        }])
+                    })
+                    .unwrap(),
+                    headers: vec![],
+                });
+            }
             let a = "a".repeat(40);
             let b = "b".repeat(40);
             let c = "c".repeat(40);
@@ -4264,6 +4510,15 @@ mod tests {
                     return Err(TransportError::new("revocation response lost"));
                 }
                 serde_json::json!({"id": 99, "name": "mergespan", "status": "completed", "head_sha": b})
+            } else if url.ends_with("/contents/.github/mergespan.toml") {
+                serde_json::json!({
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": "cmVxdWlyZWRfY2hlY2tzID0gWydidWlsZCddCnNhbWVfcmVwb19vbmx5ID0gdHJ1ZQo=",
+                    "sha": "f".repeat(40),
+                    "path": ".github/mergespan.toml",
+                    "size": 51
+                })
             } else if url.ends_with("/pulls/7") {
                 if self.fail_next_pull.replace(false) {
                     return Err(TransportError::new("read lost"));
@@ -4563,11 +4818,21 @@ mod tests {
     ) -> (QueueSession<MergeFixture, NeverSign>, SessionContext) {
         let config =
             Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
-        let session = QueueSession::new(
+        merge_session_with_source(command, fixture, config, ConfigSource::File)
+    }
+
+    fn merge_session_with_source(
+        command: &Command,
+        fixture: MergeFixture,
+        config: Config,
+        config_source: ConfigSource,
+    ) -> (QueueSession<MergeFixture, NeverSign>, SessionContext) {
+        let session = QueueSession::new_with_source(
             GitHubApi::new(fixture, NeverSign),
             mergespan_github::model::Repo::new("acme", "demo").unwrap(),
             5,
             config,
+            config_source,
         )
         .unwrap();
         let Action::MergePullRequest {
@@ -4645,6 +4910,157 @@ mod tests {
             outcome,
             CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
         ));
+    }
+
+    #[test]
+    fn inferred_candidate_merges_only_after_all_inferred_actions_checks_pass() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (_queue, command) = ready_merge_after_unfreeze();
+
+        let (session, mut context) = merge_session_with_source(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                config_absent: true,
+                inferred_checks: Some(vec!["build"]),
+                ..Default::default()
+            },
+            Config::inferred("main", vec!["build".into()]),
+            ConfigSource::Inferred,
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
+            ),
+            "{outcome:?} {:?}",
+            session.api.transport().requests.borrow()
+        );
+
+        let (session, mut context) = merge_session_with_source(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                optional_failure: true,
+                config_absent: true,
+                inferred_checks: Some(vec!["build", "lint"]),
+                ..Default::default()
+            },
+            Config::inferred("main", vec!["build".into(), "lint".into()]),
+            ConfigSource::Inferred,
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert_eq!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::RevalidateChecks),
+            "a failing inferred Actions check must not authorize the squash"
+        );
+        assert_eq!(session.api.transport().sent.get(), 0);
+    }
+
+    #[test]
+    fn squash_refresh_blocks_a_check_configured_after_validation_even_with_a_stale_file_source() {
+        let auth = Auth::installation_token("test-only");
+        let (_queue, command) = ready_merge_after_unfreeze();
+        let (session, mut context) = merge_session_with_source(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                config_absent: true,
+                inferred_checks: Some(vec!["build", "lint"]),
+                ..Default::default()
+            },
+            Config::inferred("main", vec!["build".into()]),
+            ConfigSource::File,
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::Failed {
+                kind: FailureKind::Stale,
+                ..
+            })
+        ));
+        assert_eq!(session.api.transport().sent.get(), 0);
+        assert!(
+            !session
+                .api
+                .transport()
+                .gate_writes
+                .borrow()
+                .iter()
+                .any(|conclusion| conclusion == "success"),
+            "the green gate must not be published after a live rules change"
+        );
+    }
+
+    #[test]
+    fn inferred_refresh_accepts_a_file_with_the_same_values() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (_queue, command) = ready_merge_after_unfreeze();
+        let (session, mut context) = merge_session_with_source(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                config_absent: false,
+                ..Default::default()
+            },
+            Config::inferred("main", vec!["build".into()]),
+            ConfigSource::Inferred,
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
+            ),
+            "{outcome:?}"
+        );
+        assert!(session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .any(|(method, url)| *method == Method::Get
+                && url.ends_with("/contents/.github/mergespan.toml")));
     }
 
     #[test]
@@ -6200,6 +6616,214 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum TreeProof {
+        #[default]
+        Absent,
+        Present,
+        Unreadable,
+        Malformed,
+        Truncated,
+        NonDirectory,
+    }
+
+    struct ConfigDriftTransport {
+        file: std::cell::RefCell<Option<&'static str>>,
+        rules: std::cell::RefCell<Vec<&'static str>>,
+        calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        proof: TreeProof,
+    }
+
+    impl Transport for ConfigDriftTransport {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            let url = request.url.split('?').next().unwrap();
+            self.calls.borrow_mut().push(url.to_owned());
+            let a = "a".repeat(40);
+            let b = "b".repeat(40);
+            let (status, body) = if url.ends_with("/pulls/7") {
+                (
+                    200,
+                    serde_json::json!({
+                        "number": 7, "state": "open", "draft": false, "merged": false,
+                        "labels": [{"name": "queue"}],
+                        "head": {"sha": b, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
+                        "base": {"sha": a, "ref": "main", "repo": {"id": 1, "full_name": "acme/demo"}}
+                    }),
+                )
+            } else if url.ends_with("/contents/.github/mergespan.toml") {
+                match *self.file.borrow() {
+                    Some(content) => (
+                        200,
+                        serde_json::json!({
+                            "type": "file",
+                            "encoding": "base64",
+                            "content": content,
+                            "sha": "f".repeat(40),
+                            "path": ".github/mergespan.toml",
+                            "size": 51
+                        }),
+                    ),
+                    None => (404, serde_json::json!({"message": "Not Found"})),
+                }
+            } else if url.contains("/git/trees/") {
+                let requested = url.rsplit('/').next().unwrap();
+                let github_tree = "c".repeat(40);
+                if self.proof == TreeProof::Unreadable {
+                    (404, serde_json::json!({"message": "Not Found"}))
+                } else if requested == a {
+                    if self.proof == TreeProof::Malformed {
+                        (200, serde_json::json!({"sha": a}))
+                    } else if self.proof == TreeProof::Truncated {
+                        (
+                            200,
+                            serde_json::json!({"sha": a, "truncated": true, "tree": []}),
+                        )
+                    } else if self.proof == TreeProof::NonDirectory {
+                        (
+                            200,
+                            serde_json::json!({
+                                "sha": a,
+                                "truncated": false,
+                                "tree": [{
+                                    "path": ".github",
+                                    "mode": "100644",
+                                    "type": "blob",
+                                    "sha": "d".repeat(40)
+                                }]
+                            }),
+                        )
+                    } else {
+                        (
+                            200,
+                            serde_json::json!({
+                                "sha": a,
+                                "truncated": false,
+                                "tree": [{
+                                    "path": ".github",
+                                    "mode": "040000",
+                                    "type": "tree",
+                                    "sha": github_tree
+                                }]
+                            }),
+                        )
+                    }
+                } else if requested == github_tree {
+                    let tree = if self.proof == TreeProof::Present {
+                        vec![serde_json::json!({
+                            "path": "mergespan.toml",
+                            "mode": "100644",
+                            "type": "blob",
+                            "sha": "e".repeat(40)
+                        })]
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        200,
+                        serde_json::json!({
+                            "sha": github_tree,
+                            "truncated": false,
+                            "tree": tree
+                        }),
+                    )
+                } else {
+                    (404, serde_json::json!({"message": "Not Found"}))
+                }
+            } else if url.ends_with("/rules/branches/main") {
+                (
+                    200,
+                    serde_json::json!([{
+                        "type": "required_status_checks",
+                        "parameters": {
+                            "required_status_checks": self.rules.borrow().iter().map(|name| {
+                                serde_json::json!({
+                                    "context": name,
+                                    "integration_id": GITHUB_ACTIONS_APP_ID
+                                })
+                            }).collect::<Vec<_>>(),
+                            "strict_required_status_checks_policy": false
+                        }
+                    }]),
+                )
+            } else if url.ends_with("/branches/main") {
+                (
+                    200,
+                    serde_json::json!({"name": "main", "commit": {"sha": a}}),
+                )
+            } else if url.contains("/branches/mergespan%2Fqueue%2F7") {
+                (
+                    500,
+                    serde_json::json!({"message": "stop after config preflight"}),
+                )
+            } else {
+                panic!("unexpected request {url}");
+            };
+            Ok(TransportResponse {
+                status,
+                headers: vec![],
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+    }
+
+    const BUILD_CONFIG_BASE64: &str =
+        "cmVxdWlyZWRfY2hlY2tzID0gWydidWlsZCddCnNhbWVfcmVwb19vbmx5ID0gdHJ1ZQo=";
+    const LINT_CONFIG_BASE64: &str =
+        "cmVxdWlyZWRfY2hlY2tzID0gWydsaW50J10Kc2FtZV9yZXBvX29ubHkgPSB0cnVlCg==";
+    const INVALID_CONFIG_BASE64: &str = "cmVxdWlyZWRfY2hlY2tzID0gW10=";
+
+    fn drift_fixture() -> (
+        QueueSession<ConfigDriftTransport, NeverSign>,
+        Command,
+        SessionContext,
+    ) {
+        let session = QueueSession::new_with_source(
+            GitHubApi::new(
+                ConfigDriftTransport {
+                    file: std::cell::RefCell::new(None),
+                    rules: std::cell::RefCell::new(vec!["build"]),
+                    calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                    proof: TreeProof::Absent,
+                },
+                NeverSign,
+            ),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            Config::inferred("main", vec!["build".into()]),
+            ConfigSource::Inferred,
+        )
+        .unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let branch = candidate_branch(7);
+        let command = Command {
+            id: 4,
+            pr: 7,
+            generation: 2,
+            action: Action::CreateCandidate {
+                branch: branch.clone(),
+                base_ref: "main".into(),
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+            },
+        };
+        let mut context = SessionContext::default();
+        context.branches.insert(
+            branch,
+            BranchIntent {
+                pr: 7,
+                generation: 2,
+                base_sha: a,
+                head_sha: b,
+                candidate_sha: None,
+                candidate_tree_sha: None,
+            },
+        );
+        (session, command, context)
+    }
+
     fn create_fixture(
         merge_status: u16,
         merge_message: &'static str,
@@ -6251,6 +6875,253 @@ mod tests {
         );
         session.record_intent(&command, &mut context).unwrap();
         (session, command, context)
+    }
+
+    #[test]
+    fn absent_file_loads_defaults_and_checks_from_branch_rules() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, bootstrap) = run_ready(QueueSession::load(
+            GitHubApi::new(
+                ConfigDriftTransport {
+                    file: std::cell::RefCell::new(None),
+                    rules: std::cell::RefCell::new(vec!["build", "lint"]),
+                    calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                    proof: TreeProof::Absent,
+                },
+                NeverSign,
+            ),
+            "acme/demo",
+            5,
+            "main",
+            &auth,
+        ))
+        .unwrap();
+        assert_eq!(bootstrap.config_source, ConfigSource::Inferred);
+        assert_eq!(bootstrap.config.base, "main");
+        assert_eq!(bootstrap.config.queue_label, "queue");
+        assert_eq!(bootstrap.config.urgent_label, "urgent");
+        assert_eq!(bootstrap.config.timeout_minutes, 60);
+        assert!(bootstrap.config.same_repo_only);
+        assert_eq!(
+            bootstrap.config.required_checks,
+            vec!["build".to_string(), "lint".to_string()]
+        );
+        assert_eq!(session.config(), &bootstrap.config);
+        assert!(session
+            .api
+            .transport()
+            .calls
+            .borrow()
+            .iter()
+            .any(|url| url.ends_with("/rules/branches/main")));
+    }
+
+    #[test]
+    fn absent_file_without_useful_rules_fails_closed_at_load() {
+        let auth = Auth::installation_token("opaque!secret");
+        for rules in [vec![], vec!["mergespan"]] {
+            let result = run_ready(QueueSession::load(
+                GitHubApi::new(
+                    ConfigDriftTransport {
+                        file: std::cell::RefCell::new(None),
+                        rules: std::cell::RefCell::new(rules),
+                        calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                        proof: TreeProof::Absent,
+                    },
+                    NeverSign,
+                ),
+                "acme/demo",
+                5,
+                "main",
+                &auth,
+            ));
+            assert!(matches!(result, Err(QueueError::ConfigInference(_))));
+        }
+    }
+
+    #[test]
+    fn a_contents_404_without_tree_proof_never_infers() {
+        let auth = Auth::installation_token("opaque!secret");
+        for proof in [
+            TreeProof::Unreadable,
+            TreeProof::Malformed,
+            TreeProof::Truncated,
+            TreeProof::NonDirectory,
+            TreeProof::Present,
+        ] {
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let result = run_ready(QueueSession::load(
+                GitHubApi::new(
+                    ConfigDriftTransport {
+                        file: std::cell::RefCell::new(None),
+                        rules: std::cell::RefCell::new(vec!["build"]),
+                        calls: std::rc::Rc::clone(&calls),
+                        proof,
+                    },
+                    NeverSign,
+                ),
+                "acme/demo",
+                5,
+                "main",
+                &auth,
+            ));
+            assert!(
+                matches!(result, Err(QueueError::ConfigInference(_))),
+                "{proof:?}: an unproven contents 404 must not infer"
+            );
+            assert!(
+                !calls.borrow().iter().any(|url| url.contains("/rules/")),
+                "{proof:?}: rules must not be read without proof of absence"
+            );
+        }
+    }
+
+    #[test]
+    fn an_existing_file_wins_and_an_invalid_file_never_falls_back() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (_, bootstrap) = run_ready(QueueSession::load(
+            GitHubApi::new(
+                ConfigDriftTransport {
+                    file: std::cell::RefCell::new(Some(LINT_CONFIG_BASE64)),
+                    rules: std::cell::RefCell::new(vec![]),
+                    calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                    proof: TreeProof::Absent,
+                },
+                NeverSign,
+            ),
+            "acme/demo",
+            5,
+            "main",
+            &auth,
+        ))
+        .unwrap();
+        assert_eq!(bootstrap.config_source, ConfigSource::File);
+        assert_eq!(bootstrap.config.required_checks, vec!["lint".to_string()]);
+
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let transport = ConfigDriftTransport {
+            file: std::cell::RefCell::new(Some(INVALID_CONFIG_BASE64)),
+            rules: std::cell::RefCell::new(vec!["build"]),
+            calls: std::rc::Rc::clone(&calls),
+            proof: TreeProof::Absent,
+        };
+        let result = run_ready(QueueSession::load(
+            GitHubApi::new(transport, NeverSign),
+            "acme/demo",
+            5,
+            "main",
+            &auth,
+        ));
+        assert!(matches!(result, Err(QueueError::Config(_))));
+        assert!(
+            !calls.borrow().iter().any(|url| url.contains("/rules/")),
+            "an invalid existing file must be a hard stop, not an inference fallback"
+        );
+    }
+
+    #[test]
+    fn candidate_start_rederives_inferred_rules_and_retires_on_same_sha_drift() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, command, mut context) = drift_fixture();
+        *session.api.transport().rules.borrow_mut() = vec!["build", "lint"];
+        let Action::CreateCandidate {
+            branch,
+            base_ref,
+            base_sha,
+            head_sha,
+        } = &command.action
+        else {
+            panic!("create command");
+        };
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &command,
+            branch,
+            base_ref,
+            base_sha,
+            head_sha,
+            &mut context,
+        ))
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::Failed {
+                kind: FailureKind::Stale,
+                ..
+            })
+        ));
+        assert!(!session
+            .api
+            .transport()
+            .calls
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/branches/mergespan%2Fqueue%2F7")));
+    }
+
+    #[test]
+    fn candidate_start_file_appearance_wins_without_a_value_change() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, command, mut context) = drift_fixture();
+        *session.api.transport().file.borrow_mut() = Some(BUILD_CONFIG_BASE64);
+        let Action::CreateCandidate {
+            branch,
+            base_ref,
+            base_sha,
+            head_sha,
+        } = &command.action
+        else {
+            panic!("create command");
+        };
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &command,
+            branch,
+            base_ref,
+            base_sha,
+            head_sha,
+            &mut context,
+        ));
+        assert!(
+            session
+                .api
+                .transport()
+                .calls
+                .borrow()
+                .iter()
+                .any(|url| url.contains("/branches/mergespan%2Fqueue%2F7")),
+            "an identical file takes effect without invalidating the candidate"
+        );
+        assert!(outcome.is_err(), "the fixture stops after config preflight");
+
+        let (session, command, mut context) = drift_fixture();
+        *session.api.transport().file.borrow_mut() = Some(LINT_CONFIG_BASE64);
+        let Action::CreateCandidate {
+            branch,
+            base_ref,
+            base_sha,
+            head_sha,
+        } = &command.action
+        else {
+            panic!("create command");
+        };
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &command,
+            branch,
+            base_ref,
+            base_sha,
+            head_sha,
+            &mut context,
+        ))
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::Failed {
+                kind: FailureKind::Stale,
+                ..
+            })
+        ));
     }
 
     #[test]

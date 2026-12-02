@@ -16,6 +16,19 @@ pub const GITHUB_ACTIONS_APP_ID: u64 = 15368;
 /// The repository configuration path described in the v0.1 plan.
 pub const MERGESPAN_CONFIG_PATH: &str = ".github/mergespan.toml";
 
+/// One effective rule from `GET /repos/{owner}/{repo}/rules/branches/{branch}`.
+///
+/// The endpoint returns the rules that apply to the branch after layering every
+/// active ruleset. `parameters` stays untyped per rule kind; callers parse only
+/// the fields their rule type owns so an unknown rule kind is inert.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct BranchRule {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub parameters: serde_json::Value,
+}
+
 /// A repository owner/name pair used to build REST paths.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Repo {
@@ -198,10 +211,8 @@ pub struct GitTree {
     #[serde(default)]
     pub url: Option<String>,
     /// True when the response was truncated by GitHub.
-    #[serde(default)]
     pub truncated: bool,
     /// Entries in the tree.
-    #[serde(default)]
     pub tree: Vec<GitTreeEntry>,
 }
 

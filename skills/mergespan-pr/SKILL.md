@@ -1,6 +1,6 @@
 ---
 name: mergespan-pr
-description: Step-by-step workflow for an agent to land its own pull request through the MergeSpan merge queue — prepare the branch, open the pull request, wait for its CI, add the queue label, then watch until MergeSpan merges it or handle why it was removed. Use instead of gh pr merge or auto-merge in any repository whose base branch has .github/mergespan.toml.
+description: Step-by-step workflow for an agent to land its own pull request through the MergeSpan merge queue — prepare the branch, open the pull request, wait for its CI, add the queue label, then watch until MergeSpan merges it or handle why it was removed. Use instead of gh pr merge or auto-merge in any repository whose base branch has .github/mergespan.toml, or whose pull request shows a mergespan check, a mergespan[bot] comment or a queue label.
 license: 0BSD
 ---
 
@@ -20,13 +20,19 @@ line you followed.
 
 ```sh
 git fetch origin
+git rev-parse --verify origin/<base>
 git show origin/<base>:.github/mergespan.toml
 ```
 
-If the file is missing, stop using this skill and follow the repository's
-normal process. Otherwise note `queue_label`, `urgent_label`,
-`required_checks` and `timeout_minutes`. The steps below assume the labels
-`queue` and `urgent`.
+- `git fetch origin` is the first gate. If it fails, stop: the base ref was never fetched locally. Treat the failure as unknown; do not infer anything about a config file.
+- If `git rev-parse --verify origin/<base>` fails, learn the base from `gh repo view --json defaultBranchRef` or `gh pr view <number>`, fetch that ref, and retry. A missing ref is not file absence.
+- `git show origin/<base>:.github/mergespan.toml`
+  - `fatal: path '.github/mergespan.toml' does not exist in 'origin/<base>'` after the ref resolved means the file is confirmed absent. That is the normal fileless setup, not proof that MergeSpan is off.
+  - Any other failure (network, permissions) is unknown; report it instead of guessing.
+
+File confirmed absent: treat MergeSpan as possibly enabled only when there is other evidence — a `mergespan` check, a `mergespan[bot]` comment, or the console Diagnostics setup row. A bare `queue` label alone does not prove installation, because other tools use the same label; when ambiguous, check setup or ask the user before treating the queue as enabled. The inferred defaults are base `main`, `queue`/`urgent`, 60 minutes, `same_repo_only = true`, and the exact required checks come from the active rulesets on `main`.
+
+File present: MergeSpan is in use. Read `queue_label`, `urgent_label`, `required_checks` and `timeout_minutes`. The steps below assume `queue` and `urgent`; if your file changes them, use those names instead. If the file is invalid, report it: MergeSpan stops rather than guessing, and you should not queue around it.
 
 ## 2. Do not merge it yourself
 
@@ -77,8 +83,9 @@ Queued or Validating state, or a 👍 on your comment. If nothing appears:
 1. Confirm the label is on the pull request and the pull request is open,
    ready, targets the base and comes from this repository.
 2. Comment `@mergespan refresh` once.
-3. Still nothing: report to the user. The App may not be installed on this
-   repository. Do not fall back to merging the pull request yourself.
+3. Still nothing: report to the user. The App may not be installed, or the
+   console Diagnostics may show an inferred-configuration failure. Do not fall
+   back to merging the pull request yourself.
 
 ## 6. Watch until it is merged
 

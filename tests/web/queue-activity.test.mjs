@@ -152,6 +152,9 @@ const { renderHome } = await import(
 const { renderEvents } = await import(
   pathToFileURL(join(root, "web/js/views/events.js")).href
 );
+const { renderSetup } = await import(
+  pathToFileURL(join(root, "web/js/views/stats.js")).href
+);
 
 const now = Date.UTC(2026, 11, 2, 12, 0, 0);
 const eventId = "evt-42";
@@ -520,6 +523,115 @@ test("queue tab links are explicit and preserve the rest of the URL for modified
     });
   } finally {
     window.location = previous;
+  }
+});
+
+test("passed setup keeps only the repository configuration evidence visible", () => {
+  setLocale("en");
+  const detail =
+    "Configuration inferred from active ruleset main protection: required checks verify / fast, verify / integration.";
+  const passedNode = renderSetup({
+    setup: {
+      summary: "passed",
+      cached: false,
+      checks: [
+        {
+          id: "app_permissions",
+          label: "App permissions",
+          status: "passed",
+          detail: "unrelated app evidence",
+          remediation: "",
+        },
+        {
+          id: "repository_config",
+          label: "Base configuration",
+          status: "passed",
+          detail,
+          remediation: "",
+        },
+        {
+          id: "config_loaded",
+          label: "Configuration loaded by the queue",
+          status: "passed",
+          detail: "unrelated loaded evidence",
+          remediation: "",
+        },
+      ],
+    },
+    onRecheck: noop,
+  });
+  const passed = passedNode.textContent;
+  assert.match(passed, /All setup checks passed\./);
+  assert.match(passed, /Configuration inferred from active ruleset/);
+  assert.match(passed, /verify \/ fast/);
+  assert.doesNotMatch(passed, /unrelated app evidence|unrelated loaded evidence/);
+  assert.doesNotMatch(passed, /App permissions|Configuration loaded by the queue/);
+  const rowIds = [];
+  const visit = (node) => {
+    const id = node.getAttribute?.("data-check");
+    if (id) rowIds.push(id);
+    node.childNodes.forEach(visit);
+  };
+  visit(passedNode);
+  assert.deepEqual(rowIds, ["repository_config"]);
+
+  const legacyNode = renderSetup({
+    setup: {
+      summary: "passed",
+      checks: [
+        {
+          id: "app_permissions",
+          label: "App permissions",
+          status: "passed",
+          detail: "legacy evidence",
+          remediation: "",
+        },
+      ],
+    },
+    onRecheck: noop,
+  });
+  const legacy = legacyNode.textContent;
+  assert.match(legacy, /All setup checks passed\./);
+  assert.doesNotMatch(legacy, /legacy evidence|App permissions/);
+  const legacyRowIds = [];
+  const visitLegacy = (node) => {
+    const id = node.getAttribute?.("data-check");
+    if (id) legacyRowIds.push(id);
+    node.childNodes.forEach(visitLegacy);
+  };
+  visitLegacy(legacyNode);
+  assert.deepEqual(legacyRowIds, []);
+  setLocale("en");
+});
+
+test("not-enabled guidance points at base rules instead of a required config file", () => {
+  setLocale("en");
+  const setup = {
+    summary: "not_enabled",
+    checks: [
+      {
+        id: "repository_config",
+        label: "Base configuration",
+        status: "not_enabled",
+        detail: ".github/mergespan.toml was not found on the base branch.",
+        remediation:
+          "Add .github/mergespan.toml to the base branch following the MergeSpan Quick Start, then recheck setup.",
+      },
+    ],
+  };
+  try {
+    const english = renderSetup({ setup, onRecheck: noop }).textContent;
+    assert.match(english, /Check the base branch rules and required checks/);
+    assert.match(english, /Quick Start/);
+    assert.doesNotMatch(english, /\.github\/mergespan\.toml/);
+
+    setLocale("zh-CN");
+    const chinese = renderSetup({ setup, onRecheck: noop }).textContent;
+    assert.match(chinese, /基础分支规则/);
+    assert.match(chinese, /快速入门/);
+    assert.doesNotMatch(chinese, /\.github\/mergespan\.toml/);
+  } finally {
+    setLocale("en");
   }
 });
 

@@ -17,11 +17,11 @@ use crate::error::{
     ApiError, ApiErrorKind, Error, TransportError, sanitize_message, sanitize_message_with_secret,
 };
 use crate::model::{
-    CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage, CreateInstallationTokenRequest,
-    FileContent, GITHUB_ACTIONS_APP_ID, GitCommit, InstallationToken, MergeBranchRequest,
-    MergeCommitResponse, MergeOutcome, MergePullRequest, MergePullResult, PullRequest, Repo,
-    SquashExpectation, SquashReconciliation, WorkflowJob, WorkflowJobsPage, WorkflowRun,
-    WorkflowRunQuery, WorkflowRunsPage,
+    BranchRule, CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage,
+    CreateInstallationTokenRequest, FileContent, GITHUB_ACTIONS_APP_ID, GitCommit, GitTree,
+    InstallationToken, MergeBranchRequest, MergeCommitResponse, MergeOutcome, MergePullRequest,
+    MergePullResult, PullRequest, Repo, SquashExpectation, SquashReconciliation, WorkflowJob,
+    WorkflowJobsPage, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
 };
 use crate::validate::{is_git_sha, validate_ref_path};
 
@@ -350,6 +350,17 @@ impl PageInfo {
     /// parameters, and links that do not advance. A partial page sequence is
     /// never silently accepted.
     pub fn from_headers(headers: &[(String, String)], current_page: u32) -> Result<Self, Error> {
+        Self::from_headers_for_path(headers, current_page, "")
+    }
+
+    /// Parse pagination links and require `next`/`last` targets to stay on the
+    /// same request path. Unused relations such as `prev` and `first` are
+    /// ignored before page-number validation.
+    fn from_headers_for_path(
+        headers: &[(String, String)],
+        current_page: u32,
+        request_path: &str,
+    ) -> Result<Self, Error> {
         let mut link_values = String::new();
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("link") {
@@ -362,7 +373,7 @@ impl PageInfo {
         if link_values.is_empty() {
             return Ok(Self::default());
         }
-        parse_link_header(&link_values, current_page)
+        parse_link_header(&link_values, current_page, request_path)
     }
 }
 
@@ -457,6 +468,7 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         auth: &Auth,
     ) -> Result<ApiResponse<R>, Error> {
         let page = request.page().unwrap_or(1);
+        let path = request.path().to_owned();
         let raw = self.send_raw(request, auth).await?;
         if raw.body.is_empty() {
             return Err(Error::UnexpectedResponse(
@@ -465,7 +477,7 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         }
         let body: R = serde_json::from_slice(&raw.body)
             .map_err(|error| Error::Serialization(error.to_string()))?;
-        let page = PageInfo::from_headers(&raw.headers, page)?;
+        let page = PageInfo::from_headers_for_path(&raw.headers, page, &path)?;
         Ok(ApiResponse {
             status: raw.status,
             body,
@@ -977,6 +989,106 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         file.decoded_bytes()
     }
 
+    /// List the effective branch rules for one branch, following every page.
+    ///
+    /// Required-check inference reads these rules; the paginated caller refuses
+    /// partial lists instead of guessing a truncated policy.
+    pub async fn list_branch_rules(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        auth: &Auth,
+    ) -> Result<Vec<BranchRule>, Error> {
+        let request = endpoints::rules_for_branch(repo, branch)?;
+        self.paginate::<Vec<BranchRule>, _, _>(request, auth, MAX_PAGINATION_PAGES, |page| page)
+            .await
+    }
+
+    /// Prove a repository path is absent from the exact commit's tree.
+    ///
+    /// A contents 404 alone is ambiguous: the commit may be unresolved or not
+    /// visible. This walks non-recursive Git trees from the commit, one exact
+    /// path segment at a time. `Ok(true)` means the final path is conclusively
+    /// absent. `Ok(false)` means the path exists (including as a directory).
+    /// Truncated, ambiguous, unreadable, or non-directory intermediate trees
+    /// return an error instead of guessing absence.
+    pub async fn prove_path_absent_at_commit(
+        &self,
+        repo: &Repo,
+        commit: &str,
+        path: &[&str],
+        auth: &Auth,
+    ) -> Result<bool, Error> {
+        if !is_git_sha(commit) {
+            return Err(Error::InvalidRequest(
+                "commit is not a git object id".into(),
+            ));
+        }
+        if path.is_empty()
+            || path.iter().any(|segment| {
+                segment.is_empty() || matches!(*segment, "." | "..") || segment.contains('/')
+            })
+        {
+            return Err(Error::InvalidRequest(
+                "tree path segments must be non-empty names".into(),
+            ));
+        }
+
+        let mut tree_sha = commit.to_owned();
+        for (index, segment) in path.iter().enumerate() {
+            let tree = self
+                .send::<GitTree>(endpoints::get_git_tree(repo, &tree_sha, false)?, auth)
+                .await?
+                .body;
+            if tree.sha != tree_sha {
+                return Err(Error::UnexpectedResponse(
+                    "GitHub returned a different tree than requested".into(),
+                ));
+            }
+            if tree.truncated {
+                return Err(Error::Incomplete(
+                    "git tree was truncated; absence is unproven".into(),
+                ));
+            }
+            let mut names = std::collections::BTreeSet::new();
+            for entry in &tree.tree {
+                if entry.path.is_empty()
+                    || matches!(entry.path.as_str(), "." | "..")
+                    || entry.path.contains(['/', '\0'])
+                    || !is_git_sha(&entry.sha)
+                    || !matches!(
+                        (entry.object_type.as_str(), entry.mode.as_str()),
+                        ("tree", "040000")
+                            | ("blob", "100644" | "100755" | "120000")
+                            | ("commit", "160000")
+                    )
+                {
+                    return Err(Error::UnexpectedResponse(
+                        "invalid non-recursive tree entry".into(),
+                    ));
+                }
+                if !names.insert(entry.path.as_str()) {
+                    return Err(Error::Ambiguous("tree contains duplicate entries".into()));
+                }
+            }
+            let Some(entry) = tree.tree.iter().find(|entry| entry.path == *segment) else {
+                return Ok(true);
+            };
+            if index + 1 == path.len() {
+                return Ok(false);
+            }
+            if entry.object_type != "tree" {
+                return Err(Error::UnexpectedResponse(format!(
+                    "tree path component `{segment}` is not a directory"
+                )));
+            }
+            tree_sha = entry.sha.clone();
+        }
+        Err(Error::UnexpectedResponse(
+            "tree path proof ended without a result".into(),
+        ))
+    }
+
     async fn send_raw(&self, request: ApiRequest, auth: &Auth) -> Result<RawResponse, Error> {
         auth.validate()?;
         let url = request.url()?;
@@ -1114,7 +1226,11 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
-fn parse_link_header(value: &str, current_page: u32) -> Result<PageInfo, Error> {
+fn parse_link_header(
+    value: &str,
+    current_page: u32,
+    request_path: &str,
+) -> Result<PageInfo, Error> {
     let mut next = None;
     let mut last = None;
 
@@ -1141,33 +1257,55 @@ fn parse_link_header(value: &str, current_page: u32) -> Result<PageInfo, Error> 
                 rels.extend(value.split_ascii_whitespace());
             }
         }
-        if rels.is_empty() {
+        let wants_next = rels.iter().any(|rel| rel.eq_ignore_ascii_case("next"));
+        let wants_last = rels.iter().any(|rel| rel.eq_ignore_ascii_case("last"));
+        if !wants_next && !wants_last {
+            // Real Link headers include prev/first with lower page numbers.
+            // Unused relations must not fail the forward-page checks.
             continue;
         }
 
-        let page = page_from_link_url(target, current_page)?;
-        for rel in rels {
-            if rel.eq_ignore_ascii_case("next") {
-                if next.replace(page).is_some() {
-                    return Err(Error::Incomplete("multiple next links".into()));
-                }
-            } else if rel.eq_ignore_ascii_case("last") {
-                last = Some(page);
-            }
+        let page = page_from_link_url(target, current_page, request_path)?;
+        if wants_next && next.replace(page).is_some() {
+            return Err(Error::Incomplete("multiple next links".into()));
+        }
+        if wants_last {
+            last = Some(page);
         }
     }
 
     Ok(PageInfo { next, last })
 }
 
-fn page_from_link_url(url: &str, current_page: u32) -> Result<u32, Error> {
+fn page_from_link_url(url: &str, current_page: u32, request_path: &str) -> Result<u32, Error> {
     let rest = url
         .strip_prefix("https://api.github.com/")
         .ok_or_else(|| Error::Incomplete("pagination link is not an api.github.com URL".into()))?;
     if rest.contains('#') {
         return Err(Error::Incomplete("pagination link has a fragment".into()));
     }
-    let query = rest.split_once('?').map(|(_, query)| query).unwrap_or("");
+    let (path, query) = rest
+        .split_once('?')
+        .map_or((rest, ""), |(path, query)| (path, query));
+    // GitHub may canonicalize the repository prefix. Only the page is used;
+    // pagination still sends the original request with its original filters.
+    if !request_path.is_empty()
+        && request_path.strip_prefix('/') != Some(path)
+        && !matches!(
+            (
+                request_path.strip_prefix("/repos/").and_then(|path| path.splitn(3, '/').nth(2)),
+                path.strip_prefix("repositories/").and_then(|path| path.split_once('/')),
+            ),
+            (Some(expected), Some((id, suffix)))
+                if id.parse::<u64>().is_ok_and(|id| id > 0)
+                    && id.bytes().all(|byte| byte.is_ascii_digit())
+                    && expected == suffix
+        )
+    {
+        return Err(Error::Incomplete(
+            "pagination link changed the request path".into(),
+        ));
+    }
     let mut page = None;
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -1469,6 +1607,38 @@ mod tests {
                 .unwrap()
                 .with_header("Authorization", "x")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn link_header_ignores_prev_and_first_and_checks_the_next_route() {
+        let page = PageInfo::from_headers_for_path(
+            &[(
+                "Link".into(),
+                "<https://api.github.com/repos/o/r/pulls?page=1>; rel=\"prev\", \
+                 <https://api.github.com/repos/o/r/pulls?page=3>; rel=\"next\", \
+                 <https://api.github.com/repos/o/r/pulls?page=5>; rel=\"last\", \
+                 <https://api.github.com/repos/o/r/pulls?page=1>; rel=\"first\""
+                    .into(),
+            )],
+            2,
+            "/repos/o/r/pulls",
+        )
+        .unwrap();
+        assert_eq!(page.next, Some(3));
+        assert_eq!(page.last, Some(5));
+
+        assert!(
+            PageInfo::from_headers_for_path(
+                &[(
+                    "Link".into(),
+                    "<https://api.github.com/repos/o/r/issues?page=3>; rel=\"next\"".into()
+                )],
+                2,
+                "/repos/o/r/pulls"
+            )
+            .is_err(),
+            "a next link on a different route must fail closed"
         );
     }
 

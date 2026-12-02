@@ -66,6 +66,21 @@ pub fn get_branch(repo: &crate::model::Repo, branch: &str) -> Result<ApiRequest,
     ApiRequest::get(path)
 }
 
+/// `GET /repos/{owner}/{repo}/rules/branches/{branch}`.
+///
+/// The effective rules endpoint layers every active ruleset for the branch.
+/// GitHub treats the branch as one path parameter, like the branches route.
+pub fn rules_for_branch(repo: &crate::model::Repo, branch: &str) -> Result<ApiRequest, Error> {
+    crate::validate::validate_ref_path(branch)
+        .map_err(|message| Error::InvalidRequest(message.to_owned()))?;
+    let path = format!(
+        "{}/rules/branches/{}",
+        repo_path(repo)?,
+        encode_path_component(branch)?
+    );
+    ApiRequest::get(path)?.with_query("per_page", "100")
+}
+
 /// `GET /repos/{owner}/{repo}/git/ref/{ref}` after removing `refs/`.
 pub fn get_git_ref(repo: &crate::model::Repo, full_ref: &str) -> Result<ApiRequest, Error> {
     let path = format!(
@@ -415,6 +430,16 @@ mod tests {
         assert_eq!(
             git_ref.url().unwrap(),
             "https://api.github.com/repos/acme/demo/git/ref/heads/mergespan/queue/42"
+        );
+    }
+
+    #[test]
+    fn effective_rules_endpoint_keeps_the_branch_as_one_path_parameter() {
+        let repo = crate::model::Repo::new("acme", "demo").unwrap();
+        let request = rules_for_branch(&repo, "release/next").unwrap();
+        assert_eq!(
+            request.url().unwrap(),
+            "https://api.github.com/repos/acme/demo/rules/branches/release%2Fnext?per_page=100"
         );
     }
 

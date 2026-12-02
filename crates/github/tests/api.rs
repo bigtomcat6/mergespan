@@ -101,7 +101,7 @@ fn open_pull_requests_follow_next_pages() {
     let mut first = first;
     first.headers.push((
         "link".into(),
-        "<https://api.github.com/repos/acme/demo/pulls?state=open&base=main&page=2>; rel=\"next\", <https://api.github.com/repos/acme/demo/pulls?state=open&base=main&page=2>; rel=\"last\"".into(),
+        "<https://api.github.com/repositories/93446099/pulls?state=closed&base=other&page=2>; rel=\"next\", <https://api.github.com/repositories/93446099/pulls?state=closed&base=other&page=2>; rel=\"last\"".into(),
     ));
     let second = json_response(200, json!([pr_json(2, C, &["queue"]), pr_json(3, C, &[])]));
 
@@ -120,6 +120,44 @@ fn open_pull_requests_follow_next_pages() {
     assert!(requests[0].url.contains("state=open"));
     assert!(requests[0].url.contains("base=main"));
     assert!(!requests[0].url.contains("labels="));
+    assert!(
+        requests[1]
+            .url
+            .starts_with("https://api.github.com/repos/acme/demo/pulls?")
+    );
+    assert!(requests[1].url.contains("page=2"));
+    assert!(requests[1].url.contains("state=open"));
+    assert!(requests[1].url.contains("base=main"));
+}
+
+#[test]
+fn branch_rules_follow_canonical_repository_links() {
+    let mut first = json_response(200, json!([{"type": "deletion"}]));
+    first.headers.push((
+        "link".into(),
+        "<https://api.github.com/repositories/93446099/rules/branches/main?per_page=100&page=2>; rel=\"next\", \
+         <https://api.github.com/repositories/93446099/rules/branches/main?per_page=100&page=2>; rel=\"last\""
+            .into(),
+    ));
+    let mut second = json_response(200, json!([{"type": "non_fast_forward"}]));
+    second.headers.push((
+        "link".into(),
+        "<https://api.github.com/repositories/93446099/rules/branches/main?per_page=100&page=1>; rel=\"prev\", \
+         <https://api.github.com/repositories/93446099/rules/branches/main?per_page=100&page=1>; rel=\"first\""
+            .into(),
+    ));
+
+    let transport = MockTransport::with_responses(vec![first, second]);
+    let api = client(transport.clone());
+    let rules = block_on(api.list_branch_rules(&repo(), "main", &installation_auth())).unwrap();
+    assert_eq!(rules.len(), 2);
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .url
+            .starts_with("https://api.github.com/repos/acme/demo/rules/branches/main?")
+    );
     assert!(requests[1].url.contains("page=2"));
 }
 
@@ -129,6 +167,9 @@ fn pagination_fails_closed_on_foreign_or_non_advancing_links() {
         "<https://evil.example/repos/acme/demo/pulls?page=2>; rel=\"next\"",
         "<https://api.github.com/repos/acme/demo/pulls?page=1>; rel=\"next\"",
         "<https://api.github.com/repos/acme/demo/pulls?page=2&page=3>; rel=\"next\"",
+        "<https://api.github.com/repos/acme/other/pulls?page=2>; rel=\"next\"",
+        "<https://api.github.com/repositories/demo/pulls?page=2>; rel=\"next\"",
+        "<https://api.github.com/repositories/93446099/issues?page=2>; rel=\"next\"",
     ] {
         let mut response = json_response(200, json!([pr_json(1, B, &[])]));
         response.headers.push(("link".into(), link.into()));
@@ -414,7 +455,7 @@ fn actions_check_runs_are_paginated_and_total_checked() {
     );
     first.headers.push((
         "link".into(),
-        "<https://api.github.com/repos/acme/demo/commits/cccccccccccccccccccccccccccccccccccccccc/check-runs?page=2>; rel=\"next\"".into(),
+        "<https://api.github.com/repositories/93446099/commits/cccccccccccccccccccccccccccccccccccccccc/check-runs?page=2>; rel=\"next\"".into(),
     ));
     let second = json_response(
         200,
@@ -551,6 +592,156 @@ fn cancel_and_delete_use_exact_ids_and_accept_empty_bodies() {
     )]);
     let api = client(transport);
     block_on(api.delete_branch_ref(&repo(), "mergespan/queue/42", &installation_auth())).unwrap();
+}
+
+#[test]
+fn tree_proof_only_reports_absence_from_the_exact_commit_tree() {
+    let github_tree = "1".repeat(40);
+    let root = json_response(
+        200,
+        json!({
+            "sha": A,
+            "truncated": false,
+            "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": github_tree}]
+        }),
+    );
+    let empty_github = json_response(
+        200,
+        json!({"sha": github_tree, "truncated": false, "tree": []}),
+    );
+    let transport = MockTransport::with_responses(vec![root, empty_github]);
+    let api = client(transport.clone());
+    assert!(
+        block_on(api.prove_path_absent_at_commit(
+            &repo(),
+            A,
+            &[".github", "mergespan.toml"],
+            &installation_auth()
+        ))
+        .unwrap()
+    );
+    let requests = transport.requests();
+    assert_eq!(
+        requests[0].url,
+        format!("https://api.github.com/repos/acme/demo/git/trees/{A}")
+    );
+    assert_eq!(
+        requests[1].url,
+        format!("https://api.github.com/repos/acme/demo/git/trees/{github_tree}")
+    );
+
+    let root = json_response(
+        200,
+        json!({
+            "sha": A,
+            "truncated": false,
+            "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": github_tree}]
+        }),
+    );
+    let present = json_response(
+        200,
+        json!({
+            "sha": github_tree,
+            "truncated": false,
+            "tree": [{
+                "path": "mergespan.toml",
+                "mode": "100644",
+                "type": "blob",
+                "sha": "2".repeat(40)
+            }]
+        }),
+    );
+    let api = client(MockTransport::with_responses(vec![root, present]));
+    assert!(
+        !block_on(api.prove_path_absent_at_commit(
+            &repo(),
+            A,
+            &[".github", "mergespan.toml"],
+            &installation_auth()
+        ))
+        .unwrap()
+    );
+
+    let api = client(MockTransport::with_responses(vec![json_response(
+        200,
+        json!({"sha": A, "truncated": true, "tree": []}),
+    )]));
+    assert!(matches!(
+        block_on(api.prove_path_absent_at_commit(
+            &repo(),
+            A,
+            &[".github", "mergespan.toml"],
+            &installation_auth()
+        )),
+        Err(Error::Incomplete(_))
+    ));
+
+    let api = client(MockTransport::with_responses(vec![json_response(
+        404,
+        json!({"message": "Not Found"}),
+    )]));
+    assert!(matches!(
+        block_on(api.prove_path_absent_at_commit(
+            &repo(),
+            A,
+            &[".github", "mergespan.toml"],
+            &installation_auth()
+        )),
+        Err(Error::Api(error)) if error.is_not_found()
+    ));
+
+    let api = client(MockTransport::with_responses(vec![json_response(
+        200,
+        json!({
+            "sha": A,
+            "truncated": false,
+            "tree": [{
+                "path": ".github",
+                "mode": "100644",
+                "type": "blob",
+                "sha": "3".repeat(40)
+            }]
+        }),
+    )]));
+    assert!(matches!(
+        block_on(api.prove_path_absent_at_commit(
+            &repo(),
+            A,
+            &[".github", "mergespan.toml"],
+            &installation_auth()
+        )),
+        Err(Error::UnexpectedResponse(_))
+    ));
+}
+
+#[test]
+fn malformed_non_recursive_trees_cannot_prove_absence() {
+    for tree in [
+        json!({"sha": A}),
+        json!({"sha": A, "tree": []}),
+        json!({"sha": A, "truncated": false}),
+        json!({"sha": A, "truncated": false, "tree": [
+            {"path": ".github/mergespan.toml", "mode": "100644", "type": "blob", "sha": B}
+        ]}),
+        json!({"sha": A, "truncated": false, "tree": [
+            {"path": "other", "mode": "100644", "type": "tree", "sha": B}
+        ]}),
+    ] {
+        let api = client(MockTransport::with_responses(vec![json_response(
+            200,
+            tree.clone(),
+        )]));
+        assert!(
+            block_on(api.prove_path_absent_at_commit(
+                &repo(),
+                A,
+                &[".github", "mergespan.toml"],
+                &installation_auth()
+            ))
+            .is_err(),
+            "malformed tree proved absence: {tree}"
+        );
+    }
 }
 
 #[test]

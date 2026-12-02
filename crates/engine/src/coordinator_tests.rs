@@ -1471,6 +1471,35 @@ fn config_change_is_deferred_until_candidate_ends() {
 }
 
 #[test]
+fn equal_config_values_still_record_a_source_transition() {
+    let mut coordinator =
+        Coordinator::new_with_source("o/r", config(), Some("cfg1".into()), ConfigSource::Inferred);
+    assert_eq!(coordinator.state().config_source, ConfigSource::Inferred);
+
+    assert_eq!(
+        coordinator
+            .on_config_with_source(1_000, config(), Some("cfg2".into()), ConfigSource::File)
+            .unwrap(),
+        ConfigUpdate::Applied
+    );
+    assert_eq!(coordinator.state().config_source, ConfigSource::File);
+    assert_eq!(coordinator.state().config_sha.as_deref(), Some("cfg2"));
+    assert!(coordinator.state().pending_config.is_none());
+
+    assert_eq!(
+        coordinator
+            .on_config_with_source(1_001, config(), Some("cfg2".into()), ConfigSource::Inferred)
+            .unwrap(),
+        ConfigUpdate::Applied
+    );
+    assert_eq!(
+        coordinator.state().config_source,
+        ConfigSource::Inferred,
+        "a later inferred source must be recorded even when values are equal"
+    );
+}
+
+#[test]
 fn timeout_failure_queues_cleanup_before_another_candidate() {
     let mut coordinator = coordinator();
     boot_queued_pr(&mut coordinator, 1_200);

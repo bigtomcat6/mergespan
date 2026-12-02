@@ -18,20 +18,29 @@ the reference it relies on.
 
 ## Is MergeSpan enabled here?
 
+Installing the App enables MergeSpan; `.github/mergespan.toml` is an optional override, not the on switch.
+
 ```sh
 git fetch origin
-git show origin/main:.github/mergespan.toml   # use the repository's base branch
+git rev-parse --verify origin/main   # use the repository's base branch
+git show origin/main:.github/mergespan.toml
 ```
 
-- The file exists: MergeSpan is in use. Read `queue_label`, `urgent_label`,
-  `required_checks`, `timeout_minutes` and `same_repo_only`. The rest of this
-  skill assumes the usual labels `queue` and `urgent`.
-- The file is missing: MergeSpan is not in use. Follow the repository's normal
-  merge process.
+- `git fetch origin` fails: unknown. Do not conclude anything about the file; report the fetch failure and retry.
+- `git rev-parse --verify origin/<base>` fails: the local ref is missing, not the file. Resolve the base with `gh repo view --json defaultBranchRef` or `gh pr view <number>`, fetch it, and retry.
+- `git show` reports `path '.github/mergespan.toml' does not exist in 'origin/<base>'` after the ref resolved: the file is confirmed absent. This is a supported **fileless** setup, not proof that MergeSpan is off.
+- The file exists: an explicit configuration wins. Read `queue_label`, `urgent_label`, `required_checks`, `timeout_minutes` and `same_repo_only`. If it is invalid, MergeSpan halts instead of falling back; report it.
+- Any other read failure is unknown, not absence.
+
+For a fileless setup, the defaults are base `main`, labels `queue` and `urgent`, a 60-minute timeout, and `same_repo_only = true`. Required checks are the exact required status check contexts from the active branch rulesets on `main`, excluding MergeSpan's own `mergespan` gate. Unbound contexts and contexts bound to GitHub Actions are expected to be Actions check runs on the candidate; a check bound to another App makes inference fail closed. That inference reads rulesets only, never classic branch protection, and requests no new permission. Confirm the result in the console Diagnostics setup row when you can.
+
+A bare `queue` label does not prove MergeSpan is installed: other tools use that label. Treat the queue as enabled only with a `mergespan` check, a `mergespan[bot]` comment, a console setup row, or an explicit config file. If those are absent or the evidence is ambiguous, ask the user or follow the repository's normal process; do not merge the pull request yourself.
 
 The App answers to `@<app-slug>`. For the hosted MergeSpan App that is
 `@mergespan`; its comments come from `mergespan[bot]`. A self-hosted deployment
 may use another slug: use the login of its `[bot]` account without `[bot]`.
+The rest of this skill says `queue` and `urgent`; use the configured names when
+an explicit file changes them.
 
 ## Who can use it
 
@@ -57,6 +66,10 @@ Ways to put it in:
 
 A labelled pull request that is not eligible (draft, fork, wrong base) is not
 queued. It joins the queue on its own once the reason is fixed.
+
+Never run `gh pr merge`, with or without `--auto`, on a MergeSpan-enabled
+repository: it bypasses candidate verification. Wait for MergeSpan to merge
+the pull request.
 
 ## Comment commands
 

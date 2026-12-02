@@ -24,13 +24,14 @@ use mergespan_github::model::{CreateInstallationTokenRequest, Repo};
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{
-    Coordinator, CoordinatorState, PanelRecord, PullRequestFetch, Signal, WebhookHint, Work,
-    WorkOp, WorkResult,
+    ConfigSource, Coordinator, CoordinatorState, PanelRecord, PullRequestFetch, Signal,
+    WebhookHint, Work, WorkOp, WorkResult,
 };
 use crate::hint::HintEnvelope;
 use crate::platform;
 use crate::queue_api::{
-    CommandExecution, CommentPermission, QueueError, QueueSession, SessionContext, SquashCheckpoint,
+    is_transient_queue, CommandExecution, CommentPermission, QueueError, QueueSession,
+    SessionContext, SquashCheckpoint,
 };
 
 /// Hard ceiling on GitHub calls in one alarm slice. One coordinator work item
@@ -338,16 +339,26 @@ pub async fn connect<C: Connector>(
     let (session, coordinator) = if let Some(state) = &snapshot.coordinator {
         let repo = Repo::from_full_name(&snapshot.identity.repo)
             .map_err(|_| ConnectError::InvalidRepository)?;
-        let session = QueueSession::new(api, repo, app_id, state.config.clone())
-            .map_err(|_| ConnectError::InvalidStoredConfig)?;
+        let session = QueueSession::new_with_source(
+            api,
+            repo,
+            app_id,
+            state.config.clone(),
+            state.config_source,
+        )
+        .map_err(|_| ConnectError::InvalidStoredConfig)?;
         (session, None)
     } else {
         let (session, base) =
             QueueSession::load(api, &snapshot.identity.repo, app_id, DEFAULT_BASE, &auth)
                 .await
                 .map_err(|_| ConnectError::BaseConfigurationUnavailable)?;
-        let coordinator =
-            Coordinator::new(&snapshot.identity.repo, base.config, Some(base.base_sha));
+        let coordinator = Coordinator::new_with_source(
+            &snapshot.identity.repo,
+            base.config,
+            Some(base.base_sha),
+            base.config_source,
+        );
         (session, Some(coordinator))
     };
     if !session.config().same_repo_only {
@@ -420,26 +431,56 @@ pub async fn execute<T: Transport, S: Signer>(
                                         Event::PullRequestObserved(pr),
                                     ));
                                 }
-                                if session.load_config(auth, base_sha).await.is_ok_and(
-                                    |new_config| {
-                                        new_config != *config
-                                            && new_config.same_repo_only
-                                            && new_config.base == *base_ref
-                                            && platform::now_ms().is_some_and(|time| {
-                                                coordinator
-                                                    .on_config(
-                                                        time,
-                                                        new_config,
-                                                        Some(base_sha.clone()),
-                                                    )
-                                                    .is_ok()
-                                            })
-                                    },
-                                ) {
-                                    return Ok(CommandExecution::Settle(CommandOutcome::Failed {
-                                        kind: FailureKind::Stale,
-                                        message: "Baseline configuration changed".into(),
-                                    }));
+                                let (new_config, new_source) = match session
+                                    .load_effective_config(auth, base_ref, base_sha)
+                                    .await
+                                {
+                                    Ok(pair) => pair,
+                                    Err(error) if is_transient_queue(&error) => {
+                                        return Ok(CommandExecution::Retry(error.to_string()));
+                                    }
+                                    Err(error) => {
+                                        return Ok(CommandExecution::Blocked(format!(
+                                            "the effective configuration could not be read before \
+                                             starting a candidate: {error}"
+                                        )));
+                                    }
+                                };
+                                let values_changed = new_config != *config;
+                                let source_changed = new_source != session.config_source();
+                                if (values_changed || source_changed)
+                                    && new_config.same_repo_only
+                                    && new_config.base == *base_ref
+                                {
+                                    let Some(time) = platform::now_ms() else {
+                                        return Ok(CommandExecution::Retry(
+                                            "Clock unavailable".into(),
+                                        ));
+                                    };
+                                    coordinator
+                                        .on_config_with_source(
+                                            time,
+                                            new_config,
+                                            Some(base_sha.clone()),
+                                            new_source,
+                                        )
+                                        .map_err(|error| error.to_string())?;
+                                    // A Creating candidate defers the update until
+                                    // this stale settlement retires its generation.
+                                    if values_changed {
+                                        return Ok(CommandExecution::Settle(
+                                            CommandOutcome::Failed {
+                                                kind: FailureKind::Stale,
+                                                message: "Baseline configuration changed".into(),
+                                            },
+                                        ));
+                                    }
+                                } else if values_changed || source_changed {
+                                    return Ok(CommandExecution::Blocked(
+                                        "the effective configuration changed incompatibly before \
+                                         starting a candidate"
+                                            .into(),
+                                    ));
                                 }
                             }
                             Err(QueueError::GitHub(error)) if error.is_not_found() => {
@@ -626,32 +667,73 @@ pub async fn execute<T: Transport, S: Signer>(
                 _ => PullRequestFetch::Failed("PR observation unavailable".into()),
             },
         ),
-        WorkOp::ObserveQueue => WorkResult::Queue({
-            match session
-                .observe_pull_requests_detailed(
-                    auth,
-                    Some(&session.config().queue_label),
-                    work.seq,
-                    HeadActor::Unknown,
-                )
-                .await
+        WorkOp::ObserveQueue => {
+            // Refresh an inferred configuration before the idle label scan so
+            // an explicit file appearing at `main` can switch the queue label
+            // and adopt labels that an older inferred label would have missed.
+            if session.config_source() == ConfigSource::Inferred
+                && coordinator.state().core.active.is_none()
             {
-                Ok(reads) => {
-                    if let Some(time) = platform::now_ms() {
-                        for read in &reads {
-                            coordinator.note_pull_request_info(
-                                time,
-                                read.observation.number,
-                                read.title.clone(),
-                                read.author.clone(),
-                            );
-                        }
+                let base_ref = session.config().base.clone();
+                let base_sha = match session.load_main(auth).await {
+                    Ok(sha) => sha,
+                    Err(_) => {
+                        return WorkResult::Queue(Err(
+                            "inferred base branch could not be read".into()
+                        ))
                     }
-                    Ok(reads.into_iter().map(|read| read.observation).collect())
+                };
+                let (new_config, new_source) = match session
+                    .load_effective_config(auth, &base_ref, &base_sha)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        return WorkResult::Queue(Err(
+                            "inferred configuration could not be refreshed".into(),
+                        ));
+                    }
+                };
+                if !new_config.same_repo_only || new_config.base != base_ref {
+                    return WorkResult::Queue(Err(
+                        "inferred configuration changed incompatibly".into()
+                    ));
                 }
-                Err(_) => Err("queue observation unavailable".into()),
+                if new_config != *session.config() || new_source != session.config_source() {
+                    return WorkResult::QueueConfig {
+                        config: new_config,
+                        base_sha,
+                        source: new_source,
+                    };
+                }
             }
-        }),
+            WorkResult::Queue(
+                match session
+                    .observe_pull_requests_detailed(
+                        auth,
+                        Some(&session.config().queue_label),
+                        work.seq,
+                        HeadActor::Unknown,
+                    )
+                    .await
+                {
+                    Ok(reads) => {
+                        if let Some(time) = platform::now_ms() {
+                            for read in &reads {
+                                coordinator.note_pull_request_info(
+                                    time,
+                                    read.observation.number,
+                                    read.title.clone(),
+                                    read.author.clone(),
+                                );
+                            }
+                        }
+                        Ok(reads.into_iter().map(|read| read.observation).collect())
+                    }
+                    Err(_) => Err("queue observation unavailable".into()),
+                },
+            )
+        }
     }
 }
 
@@ -663,12 +745,14 @@ mod tests {
         COMMENT_DENIAL_CACHE_MS, MAX_ATTEMPTS,
     };
     use crate::platform::set_test_now;
-    use mergespan_core::{Action, Config, EventDetail, EventKind, EventSource};
+    use mergespan_core::{
+        candidate_branch, Action, Command, Config, EventDetail, EventKind, EventSource,
+    };
     use mergespan_github::api::{GitHubApi, TransportRequest, TransportResponse};
     use mergespan_github::auth::{Auth, Signer};
     use mergespan_github::error::{SignerError, TransportError};
     use mergespan_github::model::Repo;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1193,6 +1277,163 @@ mod tests {
         assert!(replies[0].1.contains("could not verify"), "{replies:?}");
         assert!(!log.urls().iter().any(|url| url.contains("/pulls/")));
         assert!(!log.urls().iter().any(|url| url.contains("/branches/")));
+    }
+
+    struct ConfigStartTransport {
+        calls: std::rc::Rc<RefCell<Vec<String>>>,
+        rules_calls: std::rc::Rc<Cell<u32>>,
+        rules_fail_first: bool,
+    }
+
+    impl Transport for ConfigStartTransport {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            let url = request.url.clone();
+            self.calls.borrow_mut().push(url.clone());
+            let a = "a".repeat(40);
+            let b = "b".repeat(40);
+            let github_tree = "1".repeat(40);
+            let body = if url.ends_with("/pulls/7") {
+                json(
+                    200,
+                    serde_json::json!({
+                        "number": 7, "state": "open", "draft": false, "merged": false,
+                        "labels": [{"name": "queue"}],
+                        "head": {"sha": b, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
+                        "base": {"sha": a, "ref": "main", "repo": {"id": 1, "full_name": "acme/demo"}}
+                    }),
+                )
+            } else if url.ends_with("/branches/main") {
+                json(
+                    200,
+                    serde_json::json!({"name": "main", "commit": {"sha": a}}),
+                )
+            } else if url.contains("/contents/.github/mergespan.toml") {
+                json(404, serde_json::json!({"message": "Not Found"}))
+            } else if url.ends_with(&format!("/git/trees/{a}")) {
+                json(
+                    200,
+                    serde_json::json!({
+                        "sha": a, "truncated": false,
+                        "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": github_tree}]
+                    }),
+                )
+            } else if url.ends_with(&format!("/git/trees/{github_tree}")) {
+                json(
+                    200,
+                    serde_json::json!({"sha": github_tree, "truncated": false, "tree": []}),
+                )
+            } else if url.contains("/rules/branches/main") {
+                let call = self.rules_calls.get();
+                self.rules_calls.set(call + 1);
+                if self.rules_fail_first && call == 0 {
+                    json(503, serde_json::json!({"message": "rules unavailable"}))
+                } else {
+                    json(
+                        200,
+                        serde_json::json!([{
+                            "type": "required_status_checks",
+                            "parameters": {
+                                "required_status_checks": [{"context": "ci", "integration_id": 15368}],
+                                "strict_required_status_checks_policy": false
+                            }
+                        }]),
+                    )
+                }
+            } else if url.contains("/branches/mergespan%2Fqueue%2F7") {
+                json(500, serde_json::json!({"message": "stop after prebuild"}))
+            } else {
+                panic!("unexpected request {url}");
+            };
+            Ok(body)
+        }
+    }
+
+    fn create_work(branch: &str) -> Work {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        Work {
+            key: WorkKey::Command(4),
+            seq: 4,
+            op: WorkOp::Command(Command {
+                id: 4,
+                pr: 7,
+                generation: 1,
+                action: Action::CreateCandidate {
+                    branch: branch.into(),
+                    base_ref: "main".into(),
+                    base_sha: a,
+                    head_sha: b,
+                },
+            }),
+            recovery: false,
+            backstop_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn a_transient_candidate_config_read_retries_before_the_candidate_can_start() {
+        let now = 1_000;
+        set_test_now(Some(now));
+        let calls = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let rules_calls = std::rc::Rc::new(Cell::new(0));
+        let transport = ConfigStartTransport {
+            calls: std::rc::Rc::clone(&calls),
+            rules_calls: std::rc::Rc::clone(&rules_calls),
+            rules_fail_first: true,
+        };
+        let session = crate::queue_api::QueueSession::new(
+            GitHubApi::new(transport, TestSign),
+            Repo::new("acme", "demo").unwrap(),
+            12345,
+            config(),
+        )
+        .unwrap();
+        let mut coordinator = Coordinator::new("acme/demo", config(), Some("a".repeat(40)));
+        let auth = Auth::installation_token("test-only");
+        let work = create_work(&candidate_branch(7));
+
+        let first = run_ready(execute(
+            &session,
+            &auth,
+            &mut coordinator,
+            &work,
+            false,
+            async |_, _| true,
+        ));
+        assert!(
+            matches!(first, WorkResult::Command(Ok(CommandExecution::Retry(_)))),
+            "{first:?}"
+        );
+        assert_eq!(rules_calls.get(), 1);
+        assert_eq!(coordinator.state().config_source, ConfigSource::File);
+        assert!(!calls
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/branches/mergespan%2Fqueue%2F7")));
+
+        let second = run_ready(execute(
+            &session,
+            &auth,
+            &mut coordinator,
+            &work,
+            false,
+            async |_, _| true,
+        ));
+        assert!(
+            matches!(second, WorkResult::Command(Err(_))),
+            "the fixture stops after candidate intent lookup: {second:?}"
+        );
+        assert_eq!(
+            coordinator.state().config_source,
+            ConfigSource::Inferred,
+            "the recovered candidate start must persist the inferred source"
+        );
+        assert_eq!(
+            coordinator.state().config_sha.as_deref(),
+            Some("a".repeat(40).as_str())
+        );
     }
 
     #[test]

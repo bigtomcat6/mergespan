@@ -59,19 +59,21 @@ pub use api::{
 };
 pub use auth::{AppJwtClaims, Auth, SecretString, Signer, create_app_jwt};
 pub use checks::{
-    GITHUB_ACTIONS_APP_ID, RequiredCheckOutcome, RequiredCheckState, RequiredChecksReport,
-    evaluate_required_checks, plan_check_run_upsert, reconcile_check_run_id,
+    GITHUB_ACTIONS_APP_ID, RequiredCheckOutcome, RequiredCheckState, RequiredChecksInferenceError,
+    RequiredChecksReport, evaluate_required_checks, infer_required_checks, plan_check_run_upsert,
+    reconcile_check_run_id,
 };
 pub use error::{ApiError, ApiErrorKind, Error, SignerError, TransportError, WebhookError};
 pub use model::{
-    Branch, BranchCommit, CheckApp, CheckConclusion, CheckRun, CheckRunIdentity, CheckRunOutput,
-    CheckRunOutputSummary, CheckRunQuery, CheckRunUpsert, CheckRunsAll, CheckRunsPage, CheckStatus,
-    CheckSuiteRef, CreateCheckRun, CreateInstallationTokenRequest, CreateRefRequest, FileContent,
-    GitCommit, GitObjectRef, GitPerson, GitRef, GitShaRef, GitTree, GitTreeEntry, IssueComment,
-    IssueCommentRequest, Label, MERGESPAN_CONFIG_PATH, MergeBranchRequest, MergeCommitDetails,
-    MergeCommitResponse, MergeMethod, MergeOutcome, MergePullRequest, MergePullResult,
-    PermissionLevel, PullRequest, PullRequestBranch, Repo, RepositorySummary, SquashExpectation,
-    SquashReconciliation, UpdateCheckRun, User, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
+    Branch, BranchCommit, BranchRule, CheckApp, CheckConclusion, CheckRun, CheckRunIdentity,
+    CheckRunOutput, CheckRunOutputSummary, CheckRunQuery, CheckRunUpsert, CheckRunsAll,
+    CheckRunsPage, CheckStatus, CheckSuiteRef, CreateCheckRun, CreateInstallationTokenRequest,
+    CreateRefRequest, FileContent, GitCommit, GitObjectRef, GitPerson, GitRef, GitShaRef, GitTree,
+    GitTreeEntry, IssueComment, IssueCommentRequest, Label, MERGESPAN_CONFIG_PATH,
+    MergeBranchRequest, MergeCommitDetails, MergeCommitResponse, MergeMethod, MergeOutcome,
+    MergePullRequest, MergePullResult, PermissionLevel, PullRequest, PullRequestBranch, Repo,
+    RepositorySummary, SquashExpectation, SquashReconciliation, UpdateCheckRun, User, WorkflowRun,
+    WorkflowRunQuery, WorkflowRunsPage,
 };
 pub use webhook::{
     CheckRunHint, CheckSuiteHint, HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256, PingHint,

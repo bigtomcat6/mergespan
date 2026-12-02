@@ -4,6 +4,8 @@
 
 MergeSpan is a GitHub App merge queue for one repository and one base branch. It builds a candidate commit from the current base plus the pull request, runs the repository's required checks on that exact candidate SHA, and squash-merges only when the candidate is green and the base has not moved.
 
+Configuration is optional. MergeSpan reads `.github/mergespan.toml` from the base commit when it exists; without the file, it infers base `main`, the `queue`/`urgent` labels, a 60-minute timeout, `same_repo_only = true`, and the required candidate checks from the active rulesets on `main`. An invalid file stops initialization instead of falling back. Installing the App on the repository is the enable/cutover action.
+
 Self-hosted only. There is no hosted service and no install button.
 
 ## Why a queue
@@ -38,23 +40,28 @@ One active candidate per repository. No batching, no parallel speculative checks
 
 ## Quick start
 
-1. Add `.github/mergespan.toml` to the base branch:
+1. Prepare the base branch before installing the App:
+   - Add the verification workflow that runs on `push` to `mergespan/queue/**` and skips the branch-creation push; its jobs are the required candidate checks.
+   - Create the `queue` and `urgent` labels (or the labels you will configure).
+   - Add a base ruleset requiring a pull request, the `mergespan` check scoped to the MergeSpan App, and every candidate check by its exact name; leave strict up-to-date off and use no bypass actors. Restrict `mergespan/queue/**` to the MergeSpan App.
+   - Optionally add `.github/mergespan.toml` to override the inferred defaults:
 
-   ```toml
-   base = "main"
-   queue_label = "queue"
-   urgent_label = "urgent"
-   required_checks = ["ci"]
-   timeout_minutes = 60
-   same_repo_only = true
-   ```
+     ```toml
+     base = "main"
+     queue_label = "queue"
+     urgent_label = "urgent"
+     required_checks = ["ci"]
+     timeout_minutes = 60
+     same_repo_only = true
+     ```
 
-2. Configure branch protection: require a pull request, squash only, required check `mergespan` from the MergeSpan App, strict off, no bypass actors. Restrict `mergespan/queue/**` to the MergeSpan App.
-3. Install the App and deploy a runtime (Workers or native systemd/Docker).
+     Without the file, the active base ruleset is the source of `required_checks`: MergeSpan takes the exact required status check contexts, excluding its own `mergespan` gate. Rulesets are required for this inference; classic branch protection is not read.
+2. Deploy a runtime (Workers or native systemd/Docker) and install the App on the repository only when ready. **Installation enables MergeSpan.** If another queue is active, stop it and clear its labels first; do not install early to stage the App.
+3. Open the console and click **Reconcile**. Setup reports whether the effective configuration is explicit or inferred, its source, and the required checks, or a failure with remediation. A confirmed missing file is a supported fileless setup, not "Not enabled".
 4. Open a non-draft PR, wait for its own CI, then add the `queue` label or comment `@mergespan queue`.
 5. Watch the `mergespan` check until it succeeds.
 
-A freshly installed App can be initialized without waiting for the first webhook: open the console and click **Reconcile**. It reads `.github/mergespan.toml` from the current base commit and scans queue-labeled pull requests.
+A freshly installed App can be initialized without waiting for the first webhook: open the console and click **Reconcile**. It reads the explicit configuration or infers it from the base rulesets at the current base commit, then scans queue-labeled pull requests.
 
 Full steps: [Quick Start](docs/quick-start.md).
 

@@ -14,14 +14,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mergespan_core::Config;
+use mergespan_core::{config::DEFAULT_BASE, Config, CHECK_NAME};
 use mergespan_github::api::{ApiRequest, GitHubApi, Transport, MAX_PAGINATION_PAGES};
 use mergespan_github::auth::{Auth, Signer};
-use mergespan_github::model::{CreateInstallationTokenRequest, Repo};
+use mergespan_github::checks::infer_required_checks;
+use mergespan_github::model::{BranchRule, CreateInstallationTokenRequest, Repo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::coordinator::CoordinatorState;
+use crate::coordinator::{ConfigSource, CoordinatorState};
 use crate::read_model::RepoStateView;
 use crate::store::{SqlExecutor, SqlStore, SqlValue, StoreError};
 
@@ -236,7 +237,18 @@ pub fn local_checks(
 ) -> Vec<SetupCheck> {
     let mut checks = Vec::new();
 
-    let (config_status, config_detail) = match snapshot {
+    let (config_status, config_detail, config_remediation) = match snapshot {
+        Some(state) if state.config_source == ConfigSource::Inferred => (
+            PASSED,
+            format!(
+                "Inferred configuration (no .github/mergespan.toml at the base commit): base `{}`, \
+                 {} required check(s) from active branch rules, same_repo_only={}.",
+                state.config.base,
+                state.config.required_checks.len(),
+                state.config.same_repo_only
+            ),
+            "Add .github/mergespan.toml to pin these values. An existing file always wins.",
+        ),
         Some(state) => (
             PASSED,
             format!(
@@ -245,10 +257,12 @@ pub fn local_checks(
                 state.config.required_checks.len(),
                 state.config.same_repo_only
             ),
+            "No action needed.",
         ),
         None => (
             UNKNOWN,
             "No durable snapshot exists yet; the effective configuration is unknown.".to_owned(),
+            "Reconcile once so the effective base configuration is read by MergeSpan.",
         ),
     };
     checks.push(SetupCheck::new(
@@ -256,7 +270,7 @@ pub fn local_checks(
         "Configuration loaded by the queue",
         config_status,
         config_detail,
-        "Reconcile once so the base commit's .github/mergespan.toml is read by MergeSpan.",
+        config_remediation,
     ));
 
     checks.push(SetupCheck::new(
@@ -519,33 +533,142 @@ where
         .ok()
         .map(|response| response.body);
 
-    // Prefer the branch the durable queue actually loaded (the base branch).
-    // The repository default branch is only a fallback before the first read.
-    let config_ref = context.base.as_deref().or_else(|| {
-        repo_body
-            .as_ref()
-            .and_then(|body| body.default_branch.as_deref())
-    });
-    let remote_config = match config_ref {
-        Some(branch) => match api
-            .get_file_bytes(&repo, ".github/mergespan.toml", Some(branch), &auth)
+    // The queue always bootstraps from `main` in v0.1. Read the exact branch
+    // head and use that commit for the file lookup, never a mutable branch
+    // name or the repository's default branch.
+    let base_branch = context.base.as_deref().unwrap_or(DEFAULT_BASE);
+    let base_head = match ApiRequest::get(branch_path(&repo, base_branch)) {
+        Ok(request) => match api.send::<BranchInfo>(request, &auth).await {
+            Ok(response) => Ok(response.body.commit.map(|commit| commit.sha)),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) => Err(error.status()),
+        },
+        Err(_) => Err(None),
+    };
+    let (base_sha, base_failure) = match base_head {
+        Ok(Some(sha)) => (Some(sha), None),
+        Ok(None) => {
+            let default_branch = repo_body
+                .as_ref()
+                .and_then(|body| body.default_branch.as_deref());
+            let detail = match default_branch {
+                Some(default) if default != base_branch => format!(
+                    "MergeSpan v0.1 bootstraps from base `{base_branch}`, but that branch does not \
+                     exist; the repository default branch is `{default}`."
+                ),
+                _ => format!("Base branch `{base_branch}` does not exist."),
+            };
+            (
+                None,
+                Some(SetupCheck::new(
+                    "repository_config",
+                    "Base configuration",
+                    FAILED,
+                    detail,
+                    "Create the `main` base branch with .github/mergespan.toml or active rules; v0.1 does not retarget the boot base.",
+                )),
+            )
+        }
+        Err(status) => (
+            None,
+            Some(SetupCheck::new(
+                "repository_config",
+                "Base configuration",
+                UNKNOWN,
+                match status {
+                    Some(status) => {
+                        format!("Base branch `{base_branch}` could not be read (HTTP {status}).")
+                    }
+                    None => format!("Base branch `{base_branch}` could not be read."),
+                },
+                "Confirm the repository is accessible to the App, then recheck.",
+            )),
+        ),
+    };
+
+    // A missing file is no longer "not enabled": a contents 404 must first be
+    // proven against the exact commit's tree, then the branch's effective rules
+    // are used to infer the documented defaults and actual required checks.
+    let mut inferred_rules: Option<Vec<Rule>> = None;
+    let mut inference_failure: Option<String> = None;
+    let mut absence_unknown: Option<String> = None;
+    let remote_config = match base_sha.as_deref() {
+        Some(commit) => match api
+            .get_file_bytes(&repo, ".github/mergespan.toml", Some(commit), &auth)
             .await
         {
             Ok(bytes) => Some(ConfigOutcome::parse(&bytes)),
             Err(error) if error.is_not_found() && repo_body.is_some() => {
-                return vec![SetupCheck::new(
-                    "repository_config",
-                    "Base configuration",
-                    NOT_ENABLED,
-                    ".github/mergespan.toml was not found on the base branch.",
-                    "Add .github/mergespan.toml to the base branch following the MergeSpan Quick Start, then recheck setup.",
-                )];
+                match api
+                    .prove_path_absent_at_commit(
+                        &repo,
+                        commit,
+                        &[".github", "mergespan.toml"],
+                        &auth,
+                    )
+                    .await
+                {
+                    Ok(true) => match fetch_effective_rules(api, &repo, &auth, base_branch).await {
+                        Ok(rules) => {
+                            let inferred = infer_required_checks(&rules, CHECK_NAME);
+                            inferred_rules = Some(rules);
+                            match inferred {
+                                Ok(required_checks) => {
+                                    Some(ConfigOutcome::inferred(base_branch, required_checks))
+                                }
+                                Err(error) => {
+                                    inference_failure = Some(error.to_string());
+                                    None
+                                }
+                            }
+                        }
+                        Err(status) => {
+                            inference_failure = Some(match status {
+                                Some(status) => {
+                                    format!("branch rules could not be read (HTTP {status})")
+                                }
+                                None => "branch rules could not be read".into(),
+                            });
+                            None
+                        }
+                    },
+                    Ok(false) => {
+                        inference_failure =
+                            Some("the configuration path exists but is not a regular file".into());
+                        None
+                    }
+                    Err(error)
+                        if error.is_not_found() || error.status().is_some_and(|s| s >= 500) =>
+                    {
+                        absence_unknown = Some(match error.status() {
+                            Some(status) => {
+                                format!("the exact commit tree could not be read (HTTP {status})")
+                            }
+                            None => "the exact commit tree could not be read".into(),
+                        });
+                        None
+                    }
+                    Err(error) => {
+                        inference_failure = Some(format!(
+                            "the exact commit tree could not prove the file absent: {error}"
+                        ));
+                        None
+                    }
+                }
             }
             Err(_) => None,
         },
         None => None,
     };
-    checks.push(config_check(remote_config.as_ref()));
+    if let Some(check) = base_failure {
+        checks.push(check);
+    } else if let Some(reason) = absence_unknown {
+        checks.push(absence_unproven_check(base_branch, &reason));
+    } else if let Some(reason) = inference_failure {
+        checks.push(inference_failed_check(&reason));
+    } else {
+        checks.push(config_check(remote_config.as_ref()));
+    }
 
     let required_checks = remote_config
         .as_ref()
@@ -557,7 +680,7 @@ where
         .as_ref()
         .filter(|config| config.valid)
         .map(|config| config.config.base.clone())
-        .or_else(|| context.base.clone());
+        .or_else(|| Some(base_branch.to_owned()));
 
     checks.push(
         required_checks_check(
@@ -572,13 +695,8 @@ where
     );
 
     let branch_rules = match base.as_deref() {
-        Some(base) => match ApiRequest::get(rules_branch_path(&repo, base)) {
-            Ok(request) => api
-                .paginate(request, &auth, MAX_PAGINATION_PAGES, |page: Vec<Rule>| page)
-                .await
-                .ok(),
-            Err(_) => None,
-        },
+        Some(base) if base == base_branch && inferred_rules.is_some() => inferred_rules,
+        Some(base) => fetch_effective_rules(api, &repo, &auth, base).await.ok(),
         None => None,
     };
     checks.push(base_rules_check(
@@ -813,6 +931,7 @@ fn app_events(app: Option<&AppInfo>) -> SetupCheck {
 #[derive(Clone, Debug)]
 struct ConfigOutcome {
     valid: bool,
+    inferred: bool,
     config: Config,
     reason: &'static str,
 }
@@ -822,6 +941,7 @@ impl ConfigOutcome {
         let Ok(source) = std::str::from_utf8(bytes) else {
             return Self {
                 valid: false,
+                inferred: false,
                 config: fallback_config(),
                 reason: "configuration is not UTF-8",
             };
@@ -829,14 +949,25 @@ impl ConfigOutcome {
         match Config::from_toml(source) {
             Ok(config) => Self {
                 valid: true,
+                inferred: false,
                 config,
                 reason: "",
             },
             Err(_) => Self {
                 valid: false,
+                inferred: false,
                 config: fallback_config(),
                 reason: "configuration is missing fields or is invalid",
             },
+        }
+    }
+
+    fn inferred(branch: &str, required_checks: Vec<String>) -> Self {
+        Self {
+            valid: true,
+            inferred: true,
+            config: Config::inferred(branch, required_checks),
+            reason: "",
         }
     }
 }
@@ -859,7 +990,7 @@ fn config_check(config: Option<&ConfigOutcome>) -> SetupCheck {
             "Base configuration",
             UNKNOWN,
             "The base branch or .github/mergespan.toml could not be read; configuration is unknown.",
-            "Confirm the repository is accessible to the App and the file exists on the base branch.",
+            "Confirm the repository is accessible to the App and a base branch is known. A confirmed file absence is inferred from branch rules.",
         ),
         Some(config) if !config.valid => SetupCheck::new(
             "repository_config",
@@ -881,6 +1012,19 @@ fn config_check(config: Option<&ConfigOutcome>) -> SetupCheck {
             ),
             "Set same_repo_only = true in .github/mergespan.toml on the base branch.",
         ),
+        Some(config) if config.inferred => SetupCheck::new(
+            "repository_config",
+            "Base configuration",
+            PASSED,
+            format!(
+                ".github/mergespan.toml is absent; inferred base `{}` from active branch rules \
+                 (rulesets applying to the base branch) with {} required check(s): {}.",
+                config.config.base,
+                config.config.required_checks.len(),
+                config.config.required_checks.join(", ")
+            ),
+            "Optional: add .github/mergespan.toml to pin these values. An existing file always wins.",
+        ),
         Some(config) => SetupCheck::new(
             "repository_config",
             "Base configuration",
@@ -893,6 +1037,34 @@ fn config_check(config: Option<&ConfigOutcome>) -> SetupCheck {
             "No action needed.",
         ),
     }
+}
+
+fn absence_unproven_check(base_branch: &str, reason: &str) -> SetupCheck {
+    SetupCheck::new(
+        "repository_config",
+        "Base configuration",
+        UNKNOWN,
+        format!(
+            ".github/mergespan.toml was not found at the exact `{base_branch}` commit, but its \
+             absence could not be proven: {reason}"
+        ),
+        "Confirm the base commit is accessible to the App and retry. MergeSpan does not infer \
+         from an unconfirmed absence.",
+    )
+}
+
+fn inference_failed_check(reason: &str) -> SetupCheck {
+    SetupCheck::new(
+        "repository_config",
+        "Base configuration",
+        FAILED,
+        format!(
+            ".github/mergespan.toml is absent and the effective configuration could not be \
+             inferred from the base branch's GitHub rules: {reason}."
+        ),
+        "Add an active branch ruleset requiring at least one GitHub Actions check for the base \
+         branch, or add a valid .github/mergespan.toml with required_checks.",
+    )
 }
 
 async fn required_checks_check<T, S>(
@@ -1004,13 +1176,7 @@ struct BranchCommit {
     sha: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct Rule {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    parameters: Value,
-}
+type Rule = BranchRule;
 
 #[derive(Clone, Debug, Deserialize)]
 struct RulesetSummary {
@@ -1150,26 +1316,41 @@ fn base_rules_check(rules: Option<&[Rule]>, squash: Option<bool>, app_id: u64) -
         if !has_pull_request {
             missing.push("require a pull request");
         }
-        let status = rules
+        // Rulesets layer: every applicable required_status_checks rule
+        // contributes. Reading only the first would miss MergeSpan's gate or a
+        // strict policy added by another active ruleset.
+        let mut has_mergespan = false;
+        let mut foreign_mergespan = false;
+        let mut strict = false;
+        for rule in rules
             .iter()
-            .find(|rule| rule.kind == "required_status_checks")
-            .and_then(|rule| rule.parameters.get("required_status_checks"))
-            .and_then(Value::as_array);
-        let has_mergespan = status.is_some_and(|checks| {
-            checks.iter().any(|check| {
-                check.get("context").and_then(Value::as_str) == Some("mergespan")
-                    && check.get("integration_id").and_then(Value::as_u64) == Some(app_id)
-            })
-        });
-        if !has_mergespan {
+            .filter(|rule| rule.kind == "required_status_checks")
+        {
+            if let Some(checks) = rule
+                .parameters
+                .get("required_status_checks")
+                .and_then(Value::as_array)
+            {
+                for check in checks {
+                    if check.get("context").and_then(Value::as_str) != Some("mergespan") {
+                        continue;
+                    }
+                    if check.get("integration_id").and_then(Value::as_u64) == Some(app_id) {
+                        has_mergespan = true;
+                    } else {
+                        foreign_mergespan = true;
+                    }
+                }
+            }
+            strict |= rule
+                .parameters
+                .get("strict_required_status_checks_policy")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        }
+        if !has_mergespan || foreign_mergespan {
             missing.push("require status check `mergespan` from this App");
         }
-        let strict = rules
-            .iter()
-            .find(|rule| rule.kind == "required_status_checks")
-            .and_then(|rule| rule.parameters.get("strict_required_status_checks_policy"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         if strict {
             missing.push("turn off strict required up-to-date");
         }
@@ -1601,6 +1782,22 @@ fn pattern_matches(pattern: &str, branch: &str, default_branch: Option<&str>) ->
     (!has_glob(pattern)).then_some(pattern == branch)
 }
 
+async fn fetch_effective_rules<T, S>(
+    api: &GitHubApi<T, S>,
+    repo: &Repo,
+    auth: &Auth,
+    branch: &str,
+) -> Result<Vec<Rule>, Option<u16>>
+where
+    T: Transport,
+    S: Signer,
+{
+    let request = ApiRequest::get(rules_branch_path(repo, branch)).map_err(|_| None)?;
+    api.paginate(request, auth, MAX_PAGINATION_PAGES, |page: Vec<Rule>| page)
+        .await
+        .map_err(|error| error.status())
+}
+
 fn rules_branch_path(repo: &Repo, branch: &str) -> String {
     format!(
         "/repos/{}/{}/rules/branches/{}",
@@ -1815,6 +2012,88 @@ mod tests {
             "a synthetic merge_methods rule must not prove the pull_request rule"
         );
         assert_eq!(base_rules_check(None, Some(true), 42).status, UNKNOWN);
+    }
+
+    #[test]
+    fn base_rules_read_every_layered_required_status_checks_rule() {
+        let rule = |kind: &str, parameters: Value| Rule {
+            kind: kind.into(),
+            parameters,
+        };
+        let pull = rule(
+            "pull_request",
+            serde_json::json!({"allowed_merge_methods": ["squash"]}),
+        );
+        let gate_only = rule(
+            "required_status_checks",
+            serde_json::json!({
+                "required_status_checks": [{"context": "mergespan", "integration_id": 42}],
+                "strict_required_status_checks_policy": false
+            }),
+        );
+        let other_strict = rule(
+            "required_status_checks",
+            serde_json::json!({
+                "required_status_checks": [{"context": "ci", "integration_id": 15368}],
+                "strict_required_status_checks_policy": true
+            }),
+        );
+        let check = base_rules_check(Some(&[pull, gate_only, other_strict]), Some(true), 42);
+        assert_eq!(check.status, FAILED);
+        assert!(check.detail.contains("strict"), "{}", check.detail);
+
+        let gate_in_second_rule = rule(
+            "required_status_checks",
+            serde_json::json!({
+                "required_status_checks": [{"context": "mergespan", "integration_id": 42}]
+            }),
+        );
+        let first_without_gate = rule(
+            "required_status_checks",
+            serde_json::json!({
+                "required_status_checks": [{"context": "ci", "integration_id": 15368}]
+            }),
+        );
+        assert_eq!(
+            base_rules_check(
+                Some(&[
+                    rule(
+                        "pull_request",
+                        serde_json::json!({"allowed_merge_methods": ["squash"]})
+                    ),
+                    first_without_gate,
+                    gate_in_second_rule.clone()
+                ]),
+                Some(true),
+                42
+            )
+            .status,
+            PASSED
+        );
+
+        let foreign_gate = rule(
+            "required_status_checks",
+            serde_json::json!({
+                "required_status_checks": [{"context": "mergespan", "integration_id": 7}]
+            }),
+        );
+        assert_eq!(
+            base_rules_check(
+                Some(&[
+                    rule(
+                        "pull_request",
+                        serde_json::json!({"allowed_merge_methods": ["squash"]})
+                    ),
+                    gate_in_second_rule.clone(),
+                    foreign_gate
+                ]),
+                Some(true),
+                42
+            )
+            .status,
+            FAILED,
+            "every layered mergespan context must belong to this App"
+        );
     }
 
     #[test]
@@ -2790,6 +3069,16 @@ mod tests {
         config_status: Option<u16>,
         config_content: Option<&'static str>,
         ruleset_status: Option<u16>,
+        rules_branch_status: Option<u16>,
+        inferred_check: Option<&'static str>,
+        inferred_integration: Option<u64>,
+        inferred_check_on_next_page: bool,
+        default_branch: Option<&'static str>,
+        branch_status: Option<u16>,
+        tree_status: Option<u16>,
+        tree_truncated: bool,
+        tree_has_config: bool,
+        calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     }
 
     impl mergespan_github::api::Transport for FakeTransport {
@@ -2799,12 +3088,17 @@ mod tests {
         ) -> Result<mergespan_github::api::TransportResponse, mergespan_github::error::TransportError>
         {
             let url = request.url.clone();
+            self.calls.borrow_mut().push(url.clone());
             let status = if url.ends_with("/repos/acme/demo") {
                 self.metadata_status
             } else if url.contains("/contents/.github/mergespan.toml") {
                 self.config_status
             } else if url.contains("/repos/acme/demo/rulesets?") {
                 self.ruleset_status
+            } else if url.contains("/rules/branches/main") {
+                self.rules_branch_status
+            } else if url.contains("/branches/main") {
+                self.branch_status
             } else {
                 None
             };
@@ -2813,6 +3107,50 @@ mod tests {
                     status,
                     headers: Vec::new(),
                     body: br#"{"message":"Repository evidence unavailable"}"#.to_vec(),
+                });
+            }
+            if url.contains("/git/trees/") {
+                let requested = url.rsplit('/').next().unwrap();
+                let a = "a".repeat(40);
+                let github_tree = "b".repeat(40);
+                let body = if requested == a {
+                    if self.tree_truncated {
+                        serde_json::json!({"sha": a, "truncated": true, "tree": []})
+                    } else {
+                        serde_json::json!({
+                            "sha": a,
+                            "truncated": false,
+                            "tree": [{
+                                "path": ".github",
+                                "mode": "040000",
+                                "type": "tree",
+                                "sha": github_tree
+                            }]
+                        })
+                    }
+                } else if requested == github_tree {
+                    let tree = if self.tree_has_config {
+                        vec![serde_json::json!({
+                            "path": "mergespan.toml",
+                            "mode": "100644",
+                            "type": "blob",
+                            "sha": "c".repeat(40)
+                        })]
+                    } else {
+                        Vec::new()
+                    };
+                    serde_json::json!({"sha": github_tree, "truncated": false, "tree": tree})
+                } else {
+                    return Ok(mergespan_github::api::TransportResponse {
+                        status: 404,
+                        headers: Vec::new(),
+                        body: br#"{"message":"Not Found"}"#.to_vec(),
+                    });
+                };
+                return Ok(mergespan_github::api::TransportResponse {
+                    status: self.tree_status.unwrap_or(200),
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&body).unwrap(),
                 });
             }
             let mut headers = Vec::new();
@@ -2832,7 +3170,10 @@ mod tests {
             } else if url.contains("/app/installations/11/access_tokens") {
                 serde_json::json!({"token": "installation-token", "expires_at": "", "permissions": {}, "repository_selection": "selected"})
             } else if url.ends_with("/repos/acme/demo") {
-                serde_json::json!({"default_branch": "main", "allow_squash_merge": true})
+                serde_json::json!({
+                    "default_branch": self.default_branch.unwrap_or("main"),
+                    "allow_squash_merge": true
+                })
             } else if url.contains("/contents/.github/mergespan.toml") {
                 serde_json::json!({
                     "type": "file",
@@ -2843,10 +3184,23 @@ mod tests {
                     "size": 1
                 })
             } else if url.contains("/rules/branches/main") && url.contains("page=2") {
-                serde_json::json!([{
-                    "type": "pull_request",
-                    "parameters": {"allowed_merge_methods": ["merge"]}
-                }])
+                if self.inferred_check_on_next_page {
+                    serde_json::json!([{
+                        "type": "required_status_checks",
+                        "parameters": {
+                            "required_status_checks": [{
+                                "context": self.inferred_check.unwrap_or("verify / fast"),
+                                "integration_id": self.inferred_integration.unwrap_or(15368)
+                            }],
+                            "strict_required_status_checks_policy": false
+                        }
+                    }])
+                } else {
+                    serde_json::json!([{
+                        "type": "pull_request",
+                        "parameters": {"allowed_merge_methods": ["merge"]}
+                    }])
+                }
             } else if url.contains("/rules/branches/main") {
                 if self.inherited_rule_on_next_page {
                     headers.push((
@@ -2854,13 +3208,23 @@ mod tests {
                         "<https://api.github.com/repos/acme/demo/rules/branches/main?page=2>; rel=\"next\"".into(),
                     ));
                 }
+                let mut required = vec![serde_json::json!({
+                    "context": "mergespan",
+                    "integration_id": 42
+                })];
+                if let Some(name) = self.inferred_check {
+                    required.push(serde_json::json!({
+                        "context": name,
+                        "integration_id": self.inferred_integration.unwrap_or(15368)
+                    }));
+                }
                 serde_json::json!([{
                     "type": "pull_request",
                     "parameters": {"allowed_merge_methods": ["squash"]}
                 }, {
                     "type": "required_status_checks",
                     "parameters": {
-                        "required_status_checks": [{"context": "mergespan", "integration_id": 42}],
+                        "required_status_checks": required,
                         "strict_required_status_checks_policy": false
                     }
                 }])
@@ -2940,16 +3304,8 @@ mod tests {
     }
 
     #[test]
-    fn only_confirmed_base_config_404_marks_repository_not_enabled() {
-        for (transport, expected_config, expected_summary) in [
-            (
-                FakeTransport {
-                    config_status: Some(404),
-                    ..Default::default()
-                },
-                "not_enabled",
-                "not_enabled",
-            ),
+    fn confirmed_absence_infers_from_rules_or_fails_closed_without_not_enabled() {
+        for (transport, expected_config, expected_summary, inference_failed) in [
             (
                 FakeTransport {
                     metadata_status: Some(404),
@@ -2958,6 +3314,7 @@ mod tests {
                 },
                 "unknown",
                 "unknown",
+                false,
             ),
             (
                 FakeTransport {
@@ -2966,6 +3323,7 @@ mod tests {
                 },
                 "unknown",
                 "unknown",
+                false,
             ),
             (
                 FakeTransport {
@@ -2974,6 +3332,7 @@ mod tests {
                 },
                 "unknown",
                 "unknown",
+                false,
             ),
             (
                 FakeTransport {
@@ -2982,6 +3341,26 @@ mod tests {
                 },
                 "failed",
                 "failed",
+                false,
+            ),
+            (
+                FakeTransport {
+                    config_status: Some(404),
+                    rules_branch_status: Some(403),
+                    ..Default::default()
+                },
+                "failed",
+                "failed",
+                true,
+            ),
+            (
+                FakeTransport {
+                    config_status: Some(404),
+                    ..Default::default()
+                },
+                "failed",
+                "failed",
+                true,
             ),
             (
                 FakeTransport {
@@ -2990,29 +3369,195 @@ mod tests {
                 },
                 "passed",
                 "restricted",
+                false,
             ),
         ] {
             let checks = run_setup_checks(transport);
             assert_eq!(check_status(&checks, "repository_config"), expected_config);
-            let local_status = if expected_summary == "not_enabled" {
-                FAILED
-            } else {
-                PASSED
-            };
-            let local =
-                SetupCheck::new("config_loaded", "Queue configuration", local_status, "", "");
+            let config = checks
+                .iter()
+                .find(|check| check.id == "repository_config")
+                .unwrap();
+            assert_ne!(config.status, NOT_ENABLED);
+            if inference_failed {
+                assert!(config.status == FAILED);
+                assert!(
+                    config.remediation.contains("ruleset")
+                        && config.remediation.contains(".github/mergespan.toml"),
+                    "{}",
+                    config.remediation
+                );
+            }
+            let local = SetupCheck::new("config_loaded", "Queue configuration", PASSED, "", "");
             let view = combine(1, false, checks, vec![local]);
             assert_eq!(view.summary, expected_summary);
-            if expected_summary == "not_enabled" {
-                assert_eq!(view.checks.len(), 1);
-                assert_eq!(view.checks[0].id, "repository_config");
-                assert!(view.checks[0]
-                    .remediation
-                    .contains(".github/mergespan.toml"));
-            } else {
-                assert!(view.checks.iter().any(|check| check.id == "config_loaded"));
-            }
+            assert!(view.checks.iter().any(|check| check.id == "config_loaded"));
         }
+    }
+
+    #[test]
+    fn absent_file_infers_actual_checks_from_all_rule_pages() {
+        let checks = run_setup_checks(FakeTransport {
+            config_status: Some(404),
+            inherited_rule_on_next_page: true,
+            inferred_check_on_next_page: true,
+            inferred_check: Some("verify / fast"),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, PASSED, "{}", config.detail);
+        assert!(config.detail.contains("inferred"), "{}", config.detail);
+        assert!(
+            config.detail.contains("active branch rules"),
+            "{}",
+            config.detail
+        );
+        assert!(
+            config.detail.contains("verify / fast"),
+            "the actual inferred check must be reported: {}",
+            config.detail
+        );
+        assert_eq!(
+            check_status(&checks, "required_checks_observed"),
+            PASSED,
+            "inferred checks are compared with recent Actions evidence"
+        );
+    }
+
+    #[test]
+    fn setup_uses_main_and_the_exact_commit_not_the_repository_default() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let checks = run_setup_checks(FakeTransport {
+            config_status: Some(404),
+            default_branch: Some("trunk"),
+            inferred_check: Some("verify / fast"),
+            calls: std::rc::Rc::clone(&calls),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, PASSED, "{}", config.detail);
+        assert!(config.detail.contains("inferred"), "{}", config.detail);
+        let calls = calls.borrow();
+        assert!(
+            calls.iter().any(|url| url.contains("/branches/main")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|url| url.contains("/branches/trunk")),
+            "setup must not follow the repository default branch: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|url| url.contains("/contents/.github/mergespan.toml")
+                    && url.contains("ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+            "the file lookup must use the exact base commit, not a branch name: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn setup_reports_a_missing_main_base_with_the_unsupported_default() {
+        let checks = run_setup_checks(FakeTransport {
+            branch_status: Some(404),
+            default_branch: Some("trunk"),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, FAILED);
+        assert!(config.detail.contains("main"), "{}", config.detail);
+        assert!(config.detail.contains("trunk"), "{}", config.detail);
+        assert!(config.remediation.contains("main"));
+    }
+
+    #[test]
+    fn setup_does_not_infer_when_the_exact_commit_tree_is_unreadable() {
+        let checks = run_setup_checks(FakeTransport {
+            config_status: Some(404),
+            tree_status: Some(404),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, UNKNOWN, "{}", config.detail);
+        assert!(
+            config.detail.contains("absence could not be proven"),
+            "{}",
+            config.detail
+        );
+        assert!(config.remediation.contains("does not infer"));
+    }
+
+    #[test]
+    fn setup_does_not_infer_from_a_truncated_commit_tree() {
+        let checks = run_setup_checks(FakeTransport {
+            config_status: Some(404),
+            tree_truncated: true,
+            inferred_check: Some("verify / fast"),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, FAILED, "{}", config.detail);
+        assert!(
+            config.detail.contains("could not prove the file absent"),
+            "{}",
+            config.detail
+        );
+    }
+
+    #[test]
+    fn absent_file_with_a_foreign_bound_check_is_a_visible_failure() {
+        let checks = run_setup_checks(FakeTransport {
+            config_status: Some(404),
+            inferred_check: Some("ci"),
+            inferred_integration: Some(9999),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, FAILED);
+        assert!(
+            config.detail.contains("not GitHub Actions") && config.detail.contains("9999"),
+            "{}",
+            config.detail
+        );
+        assert!(config.remediation.contains("branch ruleset"));
+        assert!(config.remediation.contains(".github/mergespan.toml"));
+    }
+
+    #[test]
+    fn absent_file_without_useful_checks_names_the_reason_and_fix() {
+        let checks = run_setup_checks(FakeTransport {
+            config_status: Some(404),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, FAILED);
+        assert!(
+            config.detail.contains("other than MergeSpan"),
+            "{}",
+            config.detail
+        );
+        assert!(config.remediation.contains("branch ruleset"));
+        assert!(config.remediation.contains(".github/mergespan.toml"));
     }
 
     #[test]

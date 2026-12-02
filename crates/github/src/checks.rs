@@ -3,9 +3,12 @@
 //! Required-check evaluation is intentionally fail-closed: any ambiguity in the
 //! source app, commit, or page completeness makes `all_passed()` false.
 
+use std::collections::BTreeSet;
+
 use crate::error::Error;
 use crate::model::{
-    CheckConclusion, CheckRun, CheckRunIdentity, CheckRunUpsert, CreateCheckRun, UpdateCheckRun,
+    BranchRule, CheckConclusion, CheckRun, CheckRunIdentity, CheckRunUpsert, CreateCheckRun,
+    UpdateCheckRun,
 };
 
 /// The only app that may produce required checks in v0.1.
@@ -186,6 +189,131 @@ fn select_latest<'a>(matches: &[&'a CheckRun]) -> Result<&'a CheckRun, ()> {
     // Same result and timestamp: choose the largest ID. GitHub IDs are
     // monotonically increasing, so this is the most recent write.
     candidates.into_iter().max_by_key(|run| run.id).ok_or(())
+}
+
+/// Why required checks could not be inferred from the branch's effective rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequiredChecksInferenceError {
+    /// No rule requires status checks on this branch.
+    NoRequiredStatusChecks,
+    /// Only MergeSpan's own gate check is required, so no external evidence
+    /// could ever authorize a merge.
+    NoUsefulChecks,
+    /// A required context is bound to an integration other than GitHub Actions.
+    /// Filtering it out would silently weaken the repository's policy.
+    ForeignIntegration {
+        context: String,
+        integration_id: u64,
+    },
+    /// The rules response is present but cannot be interpreted safely.
+    Invalid(String),
+}
+
+impl std::fmt::Display for RequiredChecksInferenceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRequiredStatusChecks => {
+                formatter.write_str("no required_status_checks rule applies to the base branch")
+            }
+            Self::NoUsefulChecks => formatter.write_str(
+                "the required checks contain no check other than MergeSpan's own gate check",
+            ),
+            Self::ForeignIntegration {
+                context,
+                integration_id,
+            } => write!(
+                formatter,
+                "required check `{context}` is bound to integration {integration_id}, not GitHub Actions"
+            ),
+            Self::Invalid(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for RequiredChecksInferenceError {}
+
+/// Collect required check contexts from every effective branch rule.
+///
+/// Contexts bound to GitHub Actions and explicitly unbound contexts are kept.
+/// `mergespan_check` is MergeSpan's own gate and is excluded before integration
+/// validation. Any other explicit integration binding is rejected rather than
+/// filtered, because dropping a foreign requirement would weaken the policy.
+/// Duplicate exact contexts are deduplicated and sorted.
+pub fn infer_required_checks(
+    rules: &[BranchRule],
+    mergespan_check: &str,
+) -> Result<Vec<String>, RequiredChecksInferenceError> {
+    if mergespan_check.trim().is_empty() {
+        return Err(RequiredChecksInferenceError::Invalid(
+            "MergeSpan check name is empty".into(),
+        ));
+    }
+
+    let mut checks = BTreeSet::new();
+    let mut saw_required_rule = false;
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.kind == "required_status_checks")
+    {
+        saw_required_rule = true;
+        let entries = rule
+            .parameters
+            .get("required_status_checks")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                RequiredChecksInferenceError::Invalid(
+                    "a required_status_checks rule has no required_status_checks list".into(),
+                )
+            })?;
+        for entry in entries {
+            let Some(object) = entry.as_object() else {
+                return Err(RequiredChecksInferenceError::Invalid(
+                    "a required status check entry is not an object".into(),
+                ));
+            };
+            let Some(context) = object.get("context").and_then(serde_json::Value::as_str) else {
+                return Err(RequiredChecksInferenceError::Invalid(
+                    "a required status check entry has no context".into(),
+                ));
+            };
+            if context.trim().is_empty() {
+                return Err(RequiredChecksInferenceError::Invalid(
+                    "a required status check context is empty".into(),
+                ));
+            }
+            if context == mergespan_check {
+                continue;
+            }
+            match object.get("integration_id") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(value) => {
+                    let integration_id = value
+                        .as_u64()
+                        .filter(|integration_id| *integration_id != 0)
+                        .ok_or_else(|| {
+                            RequiredChecksInferenceError::Invalid(format!(
+                                "required check `{context}` has an invalid integration_id"
+                            ))
+                        })?;
+                    if integration_id != GITHUB_ACTIONS_APP_ID {
+                        return Err(RequiredChecksInferenceError::ForeignIntegration {
+                            context: context.to_owned(),
+                            integration_id,
+                        });
+                    }
+                }
+            }
+            checks.insert(context.to_owned());
+        }
+    }
+
+    if !saw_required_rule {
+        return Err(RequiredChecksInferenceError::NoRequiredStatusChecks);
+    }
+    if checks.is_empty() {
+        return Err(RequiredChecksInferenceError::NoUsefulChecks);
+    }
+    Ok(checks.into_iter().collect())
 }
 
 /// Reconcile a prior check run after a crash.
@@ -416,6 +544,100 @@ mod tests {
         let report =
             evaluate_required_checks(&required, &runs, "a".repeat(40).as_str(), false).unwrap();
         assert!(!report.all_passed());
+    }
+
+    fn required_rule(entries: serde_json::Value) -> BranchRule {
+        BranchRule {
+            kind: "required_status_checks".into(),
+            parameters: serde_json::json!({ "required_status_checks": entries }),
+        }
+    }
+
+    #[test]
+    fn inference_collects_all_pages_and_dedupes_exact_contexts() {
+        let rules = vec![
+            required_rule(serde_json::json!([
+                {"context": "ci", "integration_id": GITHUB_ACTIONS_APP_ID},
+                {"context": "mergespan", "integration_id": 42}
+            ])),
+            BranchRule {
+                kind: "pull_request".into(),
+                parameters: serde_json::json!({}),
+            },
+            required_rule(serde_json::json!([
+                {"context": "lint"},
+                {"context": "ci", "integration_id": GITHUB_ACTIONS_APP_ID}
+            ])),
+        ];
+        assert_eq!(
+            infer_required_checks(&rules, "mergespan").unwrap(),
+            vec!["ci".to_string(), "lint".to_string()]
+        );
+    }
+
+    #[test]
+    fn inference_excludes_mergespan_before_integration_validation() {
+        let rules = vec![required_rule(serde_json::json!([
+            {"context": "mergespan", "integration_id": 999}
+        ]))];
+        assert_eq!(
+            infer_required_checks(&rules, "mergespan"),
+            Err(RequiredChecksInferenceError::NoUsefulChecks)
+        );
+    }
+
+    #[test]
+    fn inference_rejects_foreign_or_invalid_requirements() {
+        for (entries, expected) in [
+            (
+                serde_json::json!([{"context": "ci", "integration_id": 1234}]),
+                RequiredChecksInferenceError::ForeignIntegration {
+                    context: "ci".into(),
+                    integration_id: 1234,
+                },
+            ),
+            (
+                serde_json::json!([{"context": "ci", "integration_id": 0}]),
+                RequiredChecksInferenceError::Invalid(
+                    "required check `ci` has an invalid integration_id".into(),
+                ),
+            ),
+            (
+                serde_json::json!([{"context": "  ", "integration_id": null}]),
+                RequiredChecksInferenceError::Invalid(
+                    "a required status check context is empty".into(),
+                ),
+            ),
+        ] {
+            assert_eq!(
+                infer_required_checks(&[required_rule(entries)], "mergespan"),
+                Err(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn inference_fails_closed_without_a_useful_rule_or_list() {
+        assert_eq!(
+            infer_required_checks(&[], "mergespan"),
+            Err(RequiredChecksInferenceError::NoRequiredStatusChecks)
+        );
+        assert_eq!(
+            infer_required_checks(
+                &[BranchRule {
+                    kind: "required_status_checks".into(),
+                    parameters: serde_json::json!({}),
+                }],
+                "mergespan"
+            ),
+            Err(RequiredChecksInferenceError::Invalid(
+                "a required_status_checks rule has no required_status_checks list".into()
+            ))
+        );
+        assert_eq!(
+            infer_required_checks(&[required_rule(serde_json::json!([]))], "mergespan"),
+            Err(RequiredChecksInferenceError::NoUsefulChecks)
+        );
     }
 
     #[test]

@@ -1,21 +1,52 @@
 # Configuration
 
-MergeSpan reads `.github/mergespan.toml` from the **exact base commit** at initialization and whenever it reloads the file. The configuration is never read from a branch name or the pull request head; the file is fetched with `?ref=<base_sha>`. A missing or invalid configuration is a hard stop: the coordinator never falls back to defaults.
+MergeSpan's repository configuration is optional. It reads `.github/mergespan.toml` from the **exact base commit** at initialization and whenever it reloads the configuration, using `?ref=<base_sha>`. The file is never read from a branch name or the pull request head.
+
+The precedence is strict:
+
+1. **Explicit file wins.** If `.github/mergespan.toml` exists at the base commit, every value comes from that file.
+2. **Confirmed absence is inferred.** If the file is confirmed absent at the base commit, MergeSpan uses conservative defaults and infers the required candidate checks from the active branch rulesets on `main`.
+3. **Invalid file halts.** If the file exists but cannot be parsed or validated, initialization stops. MergeSpan never falls back to inference or defaults for an invalid file; fix the file and re-run Reconcile.
+
+A 404 for the file is the only result that selects inference. A failed read, an unresolved ref, or an unreadable ruleset is unknown, not proof that the file is absent.
+
+## Inferred configuration (no file)
+
+With no `.github/mergespan.toml` on the base commit, MergeSpan uses:
+
+| Setting | Inferred value |
+| --- | --- |
+| `base` | `main` |
+| `queue_label` | `queue` |
+| `urgent_label` | `urgent` |
+| `timeout_minutes` | `60` |
+| `same_repo_only` | `true` |
+| `required_checks` | Exact required status check contexts from the active branch rulesets on `main`, excluding the MergeSpan `mergespan` gate. |
+
+`required_checks` inference works as follows:
+
+1. MergeSpan reads the effective branch rules for `main`, which layer every active ruleset that applies to the branch. It does not read classic branch protection, request Administration permission, or change any repository permission.
+2. It collects the exact `context` of each required status check across those rulesets, deduplicated. It does not guess, glob, or strip caller prefixes.
+3. It excludes the `mergespan` check that MergeSpan itself publishes on the pull request head. That gate is not a candidate check and can never pass on candidate C.
+4. Unbound contexts are treated as GitHub Actions check runs; contexts bound to GitHub Actions are kept the same way. They must pass from GitHub Actions on the exact candidate SHA; another source cannot satisfy them.
+5. Inference **fails closed** if the rules cannot be read or interpreted, if no required-status-check rule applies, if no useful check remains, or if a required check is explicitly bound to an App other than GitHub Actions (MergeSpan matches only GitHub Actions check runs). The setup check reports the failure and remediation; MergeSpan does not queue with an empty or partial check list.
+
+Fileless inference always uses base `main`. To use another base, custom labels, a different timeout, or an explicit check list, add `.github/mergespan.toml` to the base branch. An explicit file is an override, not a requirement.
+
+## Keys (explicit file)
 
 The parser uses `deny_unknown_fields`. Any key not listed below produces a parse error.
-
-## Keys
 
 | Key | Type | Default | Required | Notes |
 | --- | --- | --- | --- | --- |
 | `base` | string | `"main"` | no | Branch candidates are built from and merged into. v0.1 bootstraps from `main`; the config must declare `base = "main"` at first initialization. A different base is rejected with `ConfigMismatch`. |
 | `queue_label` | string | `"queue"` | no | Label that enqueues a pull request. Must not be empty. Must differ from `urgent_label`. |
 | `urgent_label` | string | `"urgent"` | no | Label that moves a pull request to the front and preempts the active candidate. Must not be empty. Must differ from `queue_label`. |
-| `required_checks` | array[string] | — | **yes** | No default. Omitting the key is a TOML `missing field` parse error; `[]` passes parsing but fails validation with "must list at least one check". Exact GitHub Actions check run names, matched by name, source `GitHubActions`, and exact candidate SHA. Must not contain empty strings or duplicates. |
+| `required_checks` | array[string] | — | **yes in an explicit file** | No default in an explicit file: omitting the key is a TOML `missing field` parse error; `[]` passes parsing but fails validation with "must list at least one check". In a fileless repository this list is inferred instead. Exact GitHub Actions check run names, matched by name, source `GitHubActions`, and exact candidate SHA. Must not contain empty strings or duplicates. |
 | `timeout_minutes` | integer | `60` | no | Maximum time to wait for all required checks on a candidate. Must be `> 0`. Expressed in minutes; the runtime multiplies by 60,000 ms with saturation. |
-| `same_repo_only` | boolean | `false` (parser) / **required `true` by runtime** | no (parser) / **yes (runtime)** | When `true`, only pull requests whose head branch lives in this repository are queued. The v0.1 runtime rejects any config with `false` or omitted (`SameRepoOnlyRequired`). Must be set to `true` explicitly. |
+| `same_repo_only` | boolean | `false` (parser) / **required `true` by runtime** | no (parser) / **yes (runtime)** | When `true`, only pull requests whose head branch lives in this repository are queued. The v0.1 runtime rejects any explicit config with `false` or omitted (`SameRepoOnlyRequired`). Inference sets it to `true`. |
 
-## Example
+## Example explicit file
 
 ```toml
 base = "main"
@@ -29,7 +60,16 @@ timeout_minutes = 60
 same_repo_only = true
 ```
 
-## Exact errors (from `Config::from_toml` and `Config::validate`)
+A minimal explicit override on `main` only needs the values you are changing plus `same_repo_only = true`:
+
+```toml
+required_checks = ["ci / fast", "ci / integration"]
+same_repo_only = true
+```
+
+## Exact errors (explicit file)
+
+A missing file does not produce these errors; it selects inference. These come from `Config::from_toml` and `Config::validate` when the file exists.
 
 | Trigger | Error message (user-facing) |
 | --- | --- |
@@ -46,27 +86,30 @@ same_repo_only = true
 
 ## Runtime bootstrap constraints (additional to parser validation)
 
-| Condition | Error code | Where |
+| Condition | Result | Where |
 | --- | --- | --- |
 | `config.base != base_ref` (the branch read during bootstrap) | `ConfigMismatch { declared, expected }` | `QueueSession::load` |
-| `same_repo_only != true` | `SameRepoOnlyRequired` | `QueueSession::load` |
-| `.github/mergespan.toml` not found at base commit | `ConfigMissing` | `QueueSession::load` |
+| `same_repo_only != true` in an explicit file | `SameRepoOnlyRequired` | `QueueSession::load` |
+| `.github/mergespan.toml` confirmed absent at the base commit | inferred configuration, not an error | configuration load |
+| Inference cannot produce a safe check list | hard stop; setup failure and remediation | configuration load / setup |
 | File is not valid UTF-8 | `Invalid("mergespan.toml is not valid UTF-8")` | `load_config_at` |
-| File parse error (above) | propagated from `Config::from_toml` | `load_config_at` |
+| File parse error (above) | propagated from `Config::from_toml`; no inference fallback | `load_config_at` |
 
 The console setup check `repository_config` reports a fixed diagnostic rather than the parser's full error text:
 
-- confirmed missing file: setup is **Not enabled**; add the file to the base branch and recheck.
-- invalid or incomplete file: `.github/mergespan.toml on the base branch cannot be used: configuration is missing fields or is invalid.`
-- parser default left unchanged: ``same_repo_only is false on base `main`; MergeSpan requires true.``
+- explicit valid file: **passed**, ``Base `main` configuration is valid: N required check(s), same_repo_only=true.``
+- fileless inference succeeded: **passed**. The `Base configuration` row says `.github/mergespan.toml` is absent, that the base was inferred from the active branch rules, and lists the exact required checks. `config_loaded` later reports the inferred configuration with its base and check count, and notes that adding a file would pin it.
+- confirmed missing file with unusable inference: **failed**, `.github/mergespan.toml is absent and the effective configuration could not be inferred from the base branch's GitHub rules: <reason>.` The remediation is either an active base ruleset that requires at least one GitHub Actions check, or a valid explicit file with `required_checks`.
+- invalid or incomplete file: **failed**, `.github/mergespan.toml on the base branch cannot be used: configuration is missing fields or is invalid.`
+- explicit parser default left unchanged: ``same_repo_only is false on base `main`; MergeSpan requires true.``
 
-`config_loaded` stays UNKNOWN until a durable coordinator snapshot exists; a failed connect leaves the file diagnostic as the actionable evidence.
+`config_loaded` stays UNKNOWN until a durable coordinator snapshot exists. A successful setup row is not proof that the queue initialized; Reconcile is.
 
-A configuration change while a candidate is active is **deferred**: the old configuration stays effective until the candidate finishes (cleanup completes). The platform keeps the matching `QueueSession` until `Coordinator::apply_pending_config` returns the new configuration, then rebuilds its session before the next alarm work (`crates/engine/src/coordinator.rs:1575`, `crates/engine/src/durable.rs:535`). The live reload path used before candidate creation only offers a changed file when its `base` equals the session's base branch; a different `base` is not adopted and that attempt fails as `Stale("Baseline configuration changed")` (`crates/engine/src/orchestration.rs:420-438`). A running v0.1 queue cannot be retargeted in place: bootstrap is fixed to `main` (`QueueSession::load` with `DEFAULT_BASE`), so a different `base` is a `ConfigMismatch`, not a live reload.
+Because branch rules are live and are not part of the base commit, an inferred configuration is re-derived before candidate creation and again immediately before the final merge gate. A changed ruleset therefore makes an in-flight candidate fail closed instead of merging under a stale check list; if inference becomes unusable, the queue blocks. An **explicit** configuration change while a candidate is active is deferred: the old configuration stays effective until the candidate finishes. After changing the file or the rulesets that inference reads, re-run Reconcile and confirm `config_loaded` before queueing more work. A running v0.1 queue cannot be retargeted in place: bootstrap is fixed to `main`, so a different `base` is a `ConfigMismatch`, not a live reload.
 
 ## Verification workflow requirements
 
-The `required_checks` names are **caller-prefix qualified** check run names from the push suite that runs on `mergespan/queue/**`. For example, if the reusable workflow is called `verify` and its jobs are `fast` and `integration`, the required names are `verify / fast` and `verify / integration`.
+The required check names, explicit or inferred, must match the exact GitHub Actions check-run names produced on the candidate. With a reusable verification workflow, that means **caller-prefix qualified** names: if the workflow is called `verify` and its jobs are `fast` and `integration`, the required names are `verify / fast` and `verify / integration`.
 
 The workflow must run on `push` to `mergespan/queue/**` with `github.event.created == false`:
 
@@ -98,5 +141,6 @@ Only the candidate push C (`created == false`) produces the required check runs.
 | Function | File |
 | --- | --- |
 | `Config::from_toml` / `Config::validate` | `crates/core/src/config.rs` |
-| `QueueSession::load` / `load_config_at` | `crates/engine/src/queue_api.rs` |
-| `Coordinator::on_config` / `install_config` | `crates/engine/src/coordinator.rs` |
+| Configuration load and fileless inference | `crates/engine/src/queue_api.rs` |
+| Setup evidence | `crates/engine/src/dashboard/setup.rs` |
+| `Coordinator::new_with_source` / `on_config_with_source` | `crates/engine/src/coordinator.rs` |
