@@ -1,4 +1,4 @@
-<img src=".github/mergespan-icon.png" alt="MergeSpan logo" width="88" height="88">
+<img src=".github/mergespan-monogram.png" alt="MergeSpan logo" width="88" height="88">
 
 # MergeSpan v0.1
 
