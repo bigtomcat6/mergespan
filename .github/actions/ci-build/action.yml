@@ -14,6 +14,12 @@
 # every check. `web` runs the dashboard tests and still builds the native and
 # Worker artifacts because both embed or deploy `web/`; it skips fmt, clippy,
 # Cargo tests, the ingress JS test, the wasm package check and the arm64 binary.
+#
+# Caches are disabled for public repositories. A fork runs untrusted workspace
+# code on the same hosted runner class, so a cache key must never be treated as
+# a secrecy boundary. Release/publishing jobs must not restore caches written
+# from untrusted workspace or tool input; skipping the cache steps also skips
+# their save post-step.
 
 name: MergeSpan common build and checks
 description: Cached Rust, JS, wasm, static-musl and Worker checks shared by CI and release.
@@ -40,6 +46,7 @@ runs:
         esac
 
     - name: Restore cargo registry cache
+      if: github.event.repository.visibility != 'public'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |
@@ -51,6 +58,7 @@ runs:
           mergespan-cargo-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-
 
     - name: Restore build artifact cache
+      if: github.event.repository.visibility != 'public'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: target
@@ -59,6 +67,7 @@ runs:
           mergespan-target-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-
 
     - name: Restore worker-build and its downloaded tools
+      if: github.event.repository.visibility != 'public'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         # Keep this in sync with XDG_CACHE_HOME in the Worker build step:

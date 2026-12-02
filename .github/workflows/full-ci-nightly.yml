@@ -1,0 +1,35 @@
+# Full CI A nightly: the explicit long-test command on a clean, standard
+# GitHub-hosted runner, budgeted at 20 minutes. The same
+# command is the documented C/downstream long-test command:
+#
+#   cargo test --locked -p mergespan-engine --lib full_ci -- --ignored
+#
+# It does not touch the persistent self-hosted runner and references no
+# secrets.
+name: full-ci-nightly
+
+on:
+  schedule:
+    - cron: '30 2 * * *'  # 02:30 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-full-ci-a:
+    name: nightly-full-ci-a
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run long merge-queue tests (C command)
+        shell: bash
+        run: |
+          cargo test --locked -p mergespan-engine --lib full_ci -- --ignored

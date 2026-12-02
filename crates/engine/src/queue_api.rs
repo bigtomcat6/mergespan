@@ -3879,6 +3879,7 @@ fn merge_failure_kind(error: &GitHubError) -> FailureKind {
 mod tests {
     use super::*;
 
+    use crate::coordinator::{WebhookHint, Work, WorkResult};
     use crate::platform::{set_test_now, take_test_logs};
     use mergespan_github::api::{Method, TransportRequest, TransportResponse};
     use mergespan_github::error::{SignerError, TransportError};
@@ -4373,12 +4374,36 @@ mod tests {
         unreadable_merge_commit: bool,
         stale_pr: bool,
         stale_base: bool,
+        move_base_after_green: bool,
+        base_reads: std::cell::RefCell<Vec<String>>,
         /// Serve the file as absent so the preflight falls through to rules.
         config_absent: bool,
         /// Required contexts returned for `main`; `None` defaults to `build`.
         inferred_checks: Option<Vec<&'static str>>,
         rules_status: Option<u16>,
         requests: std::cell::RefCell<Vec<(Method, String)>>,
+        // Full CI A: randomized I1 inputs. `None` keeps the legacy fixed
+        // a/b/c/d/e fixture values used by older tests.
+        base_sha: Option<String>,
+        head_sha: Option<String>,
+        candidate_sha: Option<String>,
+        candidate_tree_sha: Option<String>,
+        merge_sha: Option<String>,
+        /// Branch ref served for the candidate branch; defaults to `candidate_sha`.
+        candidate_ref_sha: Option<String>,
+        /// Parents served for the candidate commit; defaults to `base_sha`/`head_sha`.
+        candidate_parents: Option<Vec<String>>,
+        /// Tree served for the candidate commit; defaults to `candidate_tree_sha`.
+        candidate_commit_tree_sha: Option<String>,
+        /// Parent/tree served for the squash commit. Defaults to the base and
+        /// candidate tree; overrides model GitHub landing the squash on a
+        /// base that moved after MergeSpan's last read.
+        merge_parent_sha: Option<String>,
+        merge_tree_sha: Option<String>,
+        /// Required `build` check conclusion; defaults to success.
+        candidate_conclusion: Option<&'static str>,
+        /// Captured `PUT /pulls/7/merge` bodies for expected-head assertions.
+        merge_puts: std::cell::RefCell<Vec<serde_json::Value>>,
     }
 
     impl Transport for MergeFixture {
@@ -4455,19 +4480,24 @@ mod tests {
                     headers: vec![],
                 });
             }
-            let a = "a".repeat(40);
-            let b = "b".repeat(40);
-            let c = "c".repeat(40);
-            let tree = "d".repeat(40);
-            let merge = "e".repeat(40);
+            let a = self.base_sha.clone().unwrap_or_else(|| "a".repeat(40));
+            let b = self.head_sha.clone().unwrap_or_else(|| "b".repeat(40));
+            let c = self.candidate_sha.clone().unwrap_or_else(|| "c".repeat(40));
+            let tree = self
+                .candidate_tree_sha
+                .clone()
+                .unwrap_or_else(|| "d".repeat(40));
+            let merge = self.merge_sha.clone().unwrap_or_else(|| "e".repeat(40));
+            let build_conclusion = self.candidate_conclusion.unwrap_or("success");
             let attempt = if self.rerun.get() { 2 } else { self.attempt };
             let queued = self.queued || self.rerun.get();
             let status = if queued { "queued" } else { "completed" };
-            let conclusion = (!queued).then_some(if self.optional_failure {
-                "failure"
-            } else {
-                "success"
-            });
+            let conclusion =
+                (!queued).then_some(if self.optional_failure || build_conclusion != "success" {
+                    "failure"
+                } else {
+                    "success"
+                });
             let workflow = serde_json::json!({"id": 10, "workflow_id": 100, "check_suite_id": 20,
                 "head_sha": c, "head_branch": "mergespan/queue/7", "event": "push", "status": status,
                 "conclusion": conclusion, "run_attempt": attempt});
@@ -4477,6 +4507,9 @@ mod tests {
             }
             let body = if request.method == Method::Put {
                 assert!(url.ends_with("/pulls/7/merge"));
+                let put: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap_or_default()).unwrap();
+                self.merge_puts.borrow_mut().push(put);
                 if self.refuse_puts.get() > 0 {
                     self.refuse_puts.set(self.refuse_puts.get() - 1);
                     self.refused.set(true);
@@ -4542,14 +4575,23 @@ mod tests {
                     "labels": [{"name": "queue"}], "head": {"sha": head, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
                     "base": {"sha": a, "ref": base.unwrap_or("main"), "repo": {"id": 1, "full_name": "acme/demo"}}})
             } else if url.ends_with("/branches/main") {
-                let main = if self.stale_base {
+                let main = if self.stale_base
+                    || (self.move_base_after_green
+                        && self
+                            .gate_writes
+                            .borrow()
+                            .iter()
+                            .any(|gate| gate == "success"))
+                {
                     "f".repeat(40)
                 } else {
                     a.clone()
                 };
+                self.base_reads.borrow_mut().push(main.clone());
                 serde_json::json!({"name": "main", "commit": {"sha": main}})
             } else if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
-                serde_json::json!({"name": "mergespan/queue/7", "commit": {"sha": c}})
+                let candidate_ref = self.candidate_ref_sha.clone().unwrap_or_else(|| c.clone());
+                serde_json::json!({"name": "mergespan/queue/7", "commit": {"sha": candidate_ref}})
             } else if url.ends_with("/actions/runs") {
                 serde_json::json!({"total_count": 1, "workflow_runs": [workflow]})
             } else if url.ends_with(&format!("/actions/runs/10/attempts/{attempt}/jobs")) {
@@ -4568,18 +4610,35 @@ mod tests {
                     serde_json::json!({"id": id, "name": name, "head_sha": c,
                     "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20}, "status": "completed", "conclusion": conclusion})
                 };
-                let mut checks = vec![check("build", 3, "success")];
+                let mut checks = vec![check("build", 3, build_conclusion)];
                 if self.optional_failure {
                     checks.push(check("lint", 5, "failure"));
                 }
                 serde_json::json!({"total_count": checks.len(), "check_runs": checks})
             } else if url.ends_with(&c) {
-                serde_json::json!({"sha": c, "tree": {"sha": tree}, "parents": [{"sha": a}, {"sha": b}]})
+                let parents = self
+                    .candidate_parents
+                    .clone()
+                    .unwrap_or_else(|| vec![a.clone(), b.clone()]);
+                let candidate_tree = self
+                    .candidate_commit_tree_sha
+                    .clone()
+                    .unwrap_or_else(|| tree.clone());
+                serde_json::json!({
+                    "sha": c,
+                    "tree": {"sha": candidate_tree},
+                    "parents": parents
+                        .into_iter()
+                        .map(|sha| serde_json::json!({"sha": sha}))
+                        .collect::<Vec<_>>()
+                })
             } else if url.ends_with(&merge) {
                 if self.unreadable_merge_commit {
                     return Err(TransportError::new("commit read lost"));
                 }
-                serde_json::json!({"sha": merge, "tree": {"sha": tree}, "parents": [{"sha": a}]})
+                let parent = self.merge_parent_sha.clone().unwrap_or_else(|| a.clone());
+                let merge_tree = self.merge_tree_sha.clone().unwrap_or_else(|| tree.clone());
+                serde_json::json!({"sha": merge, "tree": {"sha": merge_tree}, "parents": [{"sha": parent}]})
             } else {
                 panic!("unexpected request {url}");
             };
@@ -4647,7 +4706,7 @@ mod tests {
     /// Drive the real coordinator to an eligible ready candidate, freeze it,
     /// then unfreeze it. Returns the exact merge command the coordinator issues
     /// after the release.
-    fn ready_merge_after_unfreeze() -> (crate::coordinator::Coordinator, Command) {
+    fn ready_merge_after_unfreeze() -> (crate::coordinator::Coordinator, Work, Command) {
         use crate::coordinator::{Coordinator, PullRequestFetch, WebhookHint, WorkOp, WorkResult};
         use crate::panel::{PanelAction, PanelOutcome, PanelRequest, Permission};
 
@@ -4805,11 +4864,12 @@ mod tests {
         assert!(!queue.state().core.merge_hold());
 
         let work = queue.on_alarm(302).expect("merge after unfreeze");
-        let WorkOp::Command(command) = work.op else {
+        let WorkOp::Command(command) = &work.op else {
             panic!("expected the released merge command");
         };
+        let command = command.clone();
         assert_eq!(command.id, merge.id);
-        (queue, command)
+        (queue, work, command)
     }
 
     fn merge_session(
@@ -4916,7 +4976,7 @@ mod tests {
     fn inferred_candidate_merges_only_after_all_inferred_actions_checks_pass() {
         set_test_now(Some(302));
         let auth = Auth::installation_token("test-only");
-        let (_queue, command) = ready_merge_after_unfreeze();
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
 
         let (session, mut context) = merge_session_with_source(
             &command,
@@ -4980,7 +5040,7 @@ mod tests {
     #[test]
     fn squash_refresh_blocks_a_check_configured_after_validation_even_with_a_stale_file_source() {
         let auth = Auth::installation_token("test-only");
-        let (_queue, command) = ready_merge_after_unfreeze();
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
         let (session, mut context) = merge_session_with_source(
             &command,
             MergeFixture {
@@ -5025,7 +5085,7 @@ mod tests {
     fn inferred_refresh_accepts_a_file_with_the_same_values() {
         set_test_now(Some(302));
         let auth = Auth::installation_token("test-only");
-        let (_queue, command) = ready_merge_after_unfreeze();
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
         let (session, mut context) = merge_session_with_source(
             &command,
             MergeFixture {
@@ -5090,7 +5150,7 @@ mod tests {
     #[test]
     fn unfrozen_ready_candidate_reads_fresh_pr_and_base_before_merge() {
         set_test_now(Some(302));
-        let (_queue, command) = ready_merge_after_unfreeze();
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
         let auth = Auth::installation_token("test-only");
 
         // A healthy release still starts with fresh PR and base reads before
@@ -5389,6 +5449,78 @@ mod tests {
             };
             assert_eq!(*transport.gate_writes.borrow(), expected);
             assert_eq!(transport.sent.get(), 0);
+        }
+
+        // The same veto through the real coordinator checkpoints: a new push
+        // or an urgent reorder observed before the handoff must revoke the old
+        // green gate and persist that revocation without ever sending a PUT.
+        for urgent in [false, true] {
+            set_test_now(Some(302));
+            let (mut queue, work, command) = ready_merge_after_unfreeze();
+            crate::coordinator::coordinator_tests::record_merge_intent(&mut queue, &command);
+            let (session, mut context) = merge_session(
+                &command,
+                MergeFixture {
+                    attempt: 1,
+                    merged_base: Some("main"),
+                    ..Default::default()
+                },
+            );
+            let transport = session.api.transport();
+            let auth = Auth::installation_token("test-only");
+            let pending = std::collections::BTreeSet::new();
+            let outcome = run_ready(session.execute_guarded(
+                &auth,
+                &command,
+                work.seq,
+                &mut context,
+                false,
+                async |stage, checkpoint_context| {
+                    if stage == SquashCheckpoint::Handoff {
+                        if urgent {
+                            queue.on_webhook_hint(
+                                303,
+                                WebhookHint::PullRequestLabel {
+                                    number: 2,
+                                    activity: crate::coordinator::LabelActivity {
+                                        login: Some("alice".into()),
+                                        added: true,
+                                        head_sha: "b".repeat(40),
+                                        label: Some("urgent".into()),
+                                    },
+                                },
+                            );
+                        } else {
+                            queue.on_webhook_hint(303, WebhookHint::PullRequest { number: 7 });
+                        }
+                    }
+                    queue.checkpoint_squash(
+                        command.id,
+                        work.seq,
+                        stage,
+                        &pending,
+                        checkpoint_context,
+                    )
+                },
+            ))
+            .unwrap();
+            assert!(
+                matches!(outcome, CommandExecution::SquashPreflightVetoed),
+                "urgent={urgent}: {outcome:?}"
+            );
+            assert_eq!(
+                *transport.gate_writes.borrow(),
+                ["success".to_owned(), "failure".to_owned()],
+                "urgent={urgent}: the old green must be overwritten with failure"
+            );
+            assert_eq!(transport.sent.get(), 0);
+            assert!(transport.merge_puts.borrow().is_empty());
+            *queue.session_mut() = context;
+            assert!(
+                !queue.session().merges[&command.id].gate_may_be_green,
+                "urgent={urgent}: the revoked gate must be persisted before handoff"
+            );
+            set_test_now(None);
         }
     }
 
@@ -7767,5 +7899,488 @@ mod tests {
             evidence.details_url.as_deref(),
             Some("https://ci.example/run/5")
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Full CI A: I1 through the production merge preflight/read-back path.
+    //
+    // `execute_guarded` drives `merge_pull_request` exactly as the runtime
+    // does: it reads the base immediately before the guarded PUT, sends the
+    // PUT with the PR head as GitHub's expected `sha`, then reads the squash
+    // commit back and compares its actual parent/tree. The fixture never
+    // skips that path for a lower-level helper.
+    // -----------------------------------------------------------------------
+
+    fn merge_fixture_for_ids(
+        transport: MergeFixture,
+        a: &str,
+        b: &str,
+        c: &str,
+        tree: &str,
+    ) -> (
+        QueueSession<MergeFixture, NeverSign>,
+        Command,
+        SessionContext,
+    ) {
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(transport, NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let branch = candidate_branch(7);
+        let command = Command {
+            id: 4,
+            pr: 7,
+            generation: 2,
+            action: Action::MergePullRequest {
+                branch: branch.clone(),
+                head_sha: b.into(),
+                base_sha: a.into(),
+                candidate_sha: c.into(),
+                candidate_tree_sha: tree.into(),
+                validation_deadline_at_ms: Some(u64::MAX),
+            },
+        };
+        let mut context = SessionContext::default();
+        context.branches.insert(
+            branch,
+            BranchIntent {
+                pr: 7,
+                generation: 2,
+                base_sha: a.into(),
+                head_sha: b.into(),
+                candidate_sha: Some(c.into()),
+                candidate_tree_sha: Some(tree.into()),
+            },
+        );
+        context.check_runs.insert(check_external_id(5, 7, b), 99);
+        session.record_intent(&command, &mut context).unwrap();
+        (session, command, context)
+    }
+
+    #[test]
+    fn full_ci_i1_base_moved_before_the_last_read_never_sends_a_put() {
+        set_test_now(Some(302));
+        let (_queue, work, command) = ready_merge_after_unfreeze();
+        let Action::MergePullRequest { base_sha, .. } = &command.action else {
+            unreachable!()
+        };
+        let auth = Auth::installation_token("test-only");
+        // The last base read sees a different head, so the preflight settles
+        // before any merge request. This is the pre-read half of the race.
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                move_base_after_green: true,
+                ..Default::default()
+            },
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            work.seq,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                CommandExecution::Settle(CommandOutcome::Failed {
+                    kind: FailureKind::Stale,
+                    message,
+                }) if message == "PR, candidate, or base changed before squash"
+            ),
+            "{outcome:?}"
+        );
+        let transport = session.api.transport();
+        assert_eq!(
+            *transport.base_reads.borrow(),
+            [base_sha.clone(), "f".repeat(40)]
+        );
+        assert_eq!(*transport.gate_writes.borrow(), ["success", "failure"]);
+        assert!(!context.merges[&command.id].gate_may_be_green);
+        assert_eq!(transport.sent.get(), 0);
+        assert!(transport.merge_puts.borrow().is_empty());
+        set_test_now(None);
+    }
+
+    #[test]
+    fn full_ci_i1_correct_parent_wrong_tree_pauses_after_one_put() {
+        set_test_now(Some(302));
+        let (mut queue, work, command) = ready_merge_after_unfreeze();
+        let Action::MergePullRequest {
+            head_sha, base_sha, ..
+        } = &command.action
+        else {
+            unreachable!()
+        };
+        let wrong_tree = "1".repeat(40);
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                merge_tree_sha: Some(wrong_tree.clone()),
+                ..Default::default()
+            },
+        );
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            work.seq,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        let transport = session.api.transport();
+        assert_eq!(transport.sent.get(), 1);
+        assert_eq!(transport.merge_puts.borrow().len(), 1);
+        assert_eq!(transport.merge_puts.borrow()[0]["sha"], *head_sha);
+        let CommandExecution::Settle(CommandOutcome::PullRequestMerged {
+            parent_sha,
+            tree_sha,
+            ..
+        }) = &outcome
+        else {
+            panic!("expected the read-back outcome, got {outcome:?}");
+        };
+        assert_eq!(parent_sha, base_sha);
+        assert_eq!(tree_sha, &wrong_tree);
+
+        queue
+            .apply_work(302, work.key, WorkResult::Command(Ok(outcome)))
+            .unwrap();
+        let paused = queue.state().core.paused.as_ref().expect("queue paused");
+        assert_eq!(
+            paused.reason,
+            mergespan_core::PauseReason::PostMergeMismatch
+        );
+        assert_eq!(paused.expected.as_ref().unwrap().tree.len(), 40);
+        assert_eq!(paused.actual.as_ref().unwrap().tree, wrong_tree);
+        set_test_now(None);
+    }
+
+    #[test]
+    fn full_ci_i1_base_race_after_last_read_is_detected_from_the_squash_commit() {
+        set_test_now(Some(302));
+        let (mut queue, work, command) = ready_merge_after_unfreeze();
+        let Action::MergePullRequest {
+            head_sha, base_sha, ..
+        } = &command.action
+        else {
+            unreachable!()
+        };
+        let raced_base = "f".repeat(40);
+        assert_ne!(&raced_base, base_sha, "the race must move the base");
+
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                // Everything read before the PUT still says `a`; only the
+                // squash commit GitHub writes at the very end exposes that
+                // the base advanced in the meantime.
+                merge_parent_sha: Some(raced_base.clone()),
+                ..Default::default()
+            },
+        );
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            work.seq,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+
+        let transport = session.api.transport();
+        let puts = transport.merge_puts.borrow();
+        assert_eq!(puts.len(), 1, "exactly one guarded squash");
+        assert_eq!(
+            puts[0]["sha"], *head_sha,
+            "GitHub's expected sha pins the PR head, not the base"
+        );
+        assert!(
+            puts[0].get("base").is_none(),
+            "the merge API has no base CAS field: {puts:?}"
+        );
+        assert_eq!(puts[0]["merge_method"], "squash");
+        drop(puts);
+
+        assert!(
+            matches!(
+                &outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged {
+                    parent_sha,
+                    ..
+                }) if parent_sha == &raced_base
+            ),
+            "read_squash must report the actual commit parent: {outcome:?}"
+        );
+
+        // The coordinator is the layer that stops the queue. The merge is
+        // already committed, but the actual parent is not the verified A, so
+        // the result is detection (pause), never success.
+        queue
+            .apply_work(302, work.key, WorkResult::Command(Ok(outcome)))
+            .unwrap();
+        let paused = queue.state().core.paused.as_ref().expect("queue paused");
+        assert_eq!(
+            paused.reason,
+            mergespan_core::PauseReason::PostMergeMismatch
+        );
+        assert_eq!(paused.expected.as_ref().unwrap().parent, *base_sha);
+        assert_eq!(paused.actual.as_ref().unwrap().parent, raced_base);
+        let events = queue.take_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.detail,
+                mergespan_core::EventDetail::Merged { matched: false, .. }
+            )),
+            "the actual parent/tree mismatch must be recorded as an unmatched merge: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| !matches!(
+                &event.detail,
+                mergespan_core::EventDetail::Merged { matched: true, .. }
+            )),
+            "a raced base must never be reported as a matched success"
+        );
+        set_test_now(None);
+    }
+
+    fn run_i1_matrix_case(seed: u64, variant: u64) -> Result<(), String> {
+        let mut rng = crate::coordinator::full_ci_tests::Rng::new(seed);
+        let a = rng.sha();
+        let b = rng.sha();
+        let c = rng.sha();
+        let tree = rng.sha();
+        let merge = rng.sha();
+        let other = rng.sha();
+        let other_tree = rng.sha();
+        let auth = Auth::installation_token("test-only");
+
+        let mut fixture = MergeFixture {
+            attempt: 1,
+            merged_base: Some("main"),
+            base_sha: Some(a.clone()),
+            head_sha: Some(b.clone()),
+            candidate_sha: Some(c.clone()),
+            candidate_tree_sha: Some(tree.clone()),
+            merge_sha: Some(merge.clone()),
+            ..Default::default()
+        };
+        match variant {
+            1 => fixture.stale_pr = true,
+            2 => fixture.stale_base = true,
+            3 => fixture.candidate_ref_sha = Some(other.clone()),
+            4 => fixture.candidate_parents = Some(vec![a.clone(), other.clone()]),
+            5 => fixture.candidate_commit_tree_sha = Some(other.clone()),
+            6 => fixture.candidate_conclusion = Some("failure"),
+            7 => {
+                fixture.merge_parent_sha = Some(other.clone());
+                fixture.merge_tree_sha = Some(other_tree.clone());
+            }
+            _ => {}
+        }
+        let (session, command, mut context) = merge_fixture_for_ids(fixture, &a, &b, &c, &tree);
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .map_err(|error| {
+            format!("seed={seed} variant={variant}: production merge path errored: {error:?}")
+        })?;
+        let puts = session.api.transport().merge_puts.borrow();
+        let sent = session.api.transport().sent.get();
+        let describe = format!(
+            "seed={seed} variant={variant} a={a} b={b} c={c} tree={tree} outcome={outcome:?}"
+        );
+        match variant {
+            0..=5 => {
+                if variant == 0 {
+                    assert!(
+                        matches!(
+                            &outcome,
+                            CommandExecution::Settle(CommandOutcome::PullRequestMerged {
+                                parent_sha,
+                                tree_sha,
+                                ..
+                            }) if parent_sha == &a && tree_sha == &tree
+                        ),
+                        "{describe}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            &outcome,
+                            CommandExecution::Settle(CommandOutcome::Failed {
+                                kind: FailureKind::Stale,
+                                ..
+                            })
+                        ),
+                        "{describe}"
+                    );
+                }
+                assert_eq!(sent, u32::from(variant == 0), "{describe}");
+            }
+            6 => {
+                assert!(
+                    matches!(
+                        &outcome,
+                        CommandExecution::Settle(CommandOutcome::RevalidateChecks)
+                    ),
+                    "{describe}"
+                );
+                assert_eq!(sent, 0, "{describe}");
+            }
+            7 => {
+                assert!(
+                    matches!(
+                        &outcome,
+                        CommandExecution::Settle(CommandOutcome::PullRequestMerged {
+                            parent_sha,
+                            tree_sha,
+                            ..
+                        }) if parent_sha == &other && tree_sha == &other_tree
+                    ),
+                    "{describe}"
+                );
+                assert_eq!(sent, 1, "{describe}");
+            }
+            _ => unreachable!(),
+        }
+        if sent == 0 {
+            assert!(puts.is_empty(), "{describe}: no PUT on a preflight failure");
+        } else {
+            assert_eq!(puts.len(), 1, "{describe}");
+            assert_eq!(puts[0]["sha"], b, "{describe}: expected sha must be B");
+            assert_eq!(puts[0]["merge_method"], "squash", "{describe}");
+        }
+        Ok(())
+    }
+
+    fn run_i1_seeds(test_name: &str, default_max: u64, ignored: bool) {
+        let limit = std::env::var("MERGESPAN_FULL_CI_SEEDS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(default_max);
+        let seeds: Vec<u64> = match std::env::var("MERGESPAN_FULL_CI_SEED") {
+            Ok(seed) => vec![seed
+                .parse()
+                .expect("MERGESPAN_FULL_CI_SEED must be an integer")],
+            Err(_) => (1..=limit).collect(),
+        };
+        let variants = match std::env::var("MERGESPAN_FULL_CI_VARIANT") {
+            Ok(value) => {
+                let variant = value
+                    .parse::<u64>()
+                    .expect("invalid MERGESPAN_FULL_CI_VARIANT");
+                assert!(variant < 8, "MERGESPAN_FULL_CI_VARIANT must be in 0..8");
+                assert!(
+                    std::env::var_os("MERGESPAN_FULL_CI_SEED").is_some(),
+                    "MERGESPAN_FULL_CI_VARIANT requires a seed"
+                );
+                variant..variant + 1
+            }
+            Err(_) => 0..8,
+        };
+        for seed in seeds {
+            for variant in variants.clone() {
+                let error = match std::panic::catch_unwind(|| run_i1_matrix_case(seed, variant)) {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => error,
+                    Err(payload) => payload
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| payload.downcast_ref::<&str>().copied())
+                        .unwrap_or("non-string panic")
+                        .to_owned(),
+                };
+                let test = format!(
+                    "{}::{test_name}",
+                    module_path!().split_once("::").unwrap().1
+                );
+                let exact_case = format!("MERGESPAN_FULL_CI_VARIANT={variant}");
+                let repro = crate::coordinator::full_ci_tests::repro_command(
+                    &test,
+                    seed,
+                    &exact_case,
+                    ignored,
+                );
+                panic!("{test_name} failed seed={seed} variant={variant}\n{error}\nrepro: {repro}");
+            }
+        }
+    }
+
+    #[test]
+    fn full_ci_i1_seeded_sha_checks_base_parent_tree() {
+        run_i1_seeds("full_ci_i1_seeded_sha_checks_base_parent_tree", 6, false);
+    }
+
+    #[test]
+    #[ignore = "nightly Full CI A long I1 matrix; run with --ignored"]
+    fn full_ci_i1_seeded_long() {
+        run_i1_seeds("full_ci_i1_seeded_long", 40, true);
+    }
+
+    #[test]
+    fn full_ci_i2_duplicate_readback_does_not_repeat_the_put() {
+        let (a, b, c, tree) = (
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            "d".repeat(40),
+        );
+        let auth = Auth::installation_token("test-only");
+        for _ in 0..2 {
+            let fixture = MergeFixture {
+                attempt: 1,
+                externally_merged: true,
+                merged_base: Some("main"),
+                base_sha: Some(a.clone()),
+                head_sha: Some(b.clone()),
+                candidate_sha: Some(c.clone()),
+                candidate_tree_sha: Some(tree.clone()),
+                ..Default::default()
+            };
+            let (session, command, mut context) = merge_fixture_for_ids(fixture, &a, &b, &c, &tree);
+            let outcome = run_ready(session.execute_guarded(
+                &auth,
+                &command,
+                2,
+                &mut context,
+                false,
+                async |_, _| true,
+            ))
+            .unwrap();
+            assert!(matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
+            ));
+            assert_eq!(
+                session.api.transport().sent.get(),
+                0,
+                "a duplicate read-back must not send another squash PUT"
+            );
+            assert!(session.api.transport().merge_puts.borrow().is_empty());
+        }
     }
 }

@@ -1,8 +1,27 @@
-# MergeSpan v0.1 — same-repository CI
+# MergeSpan v0.1 — pull-request CI
 #
-# Triggered by pull requests targeting main. Only same-repository branches are
-# allowed to reach the runner; fork PRs are filtered out before any job starts.
-# The single `ci` job is intended to be the required status check on main.
+# Triggered by pull requests targeting main. The single `ci` job is intended to
+# be the required status check on main.
+#
+# Runner isolation:
+#   - A public repository always runs `ci` on a fixed, standard GitHub-hosted
+#     `ubuntu-24.04` runner, for same-repository and fork pull requests alike.
+#     A fork never reaches a persistent self-hosted host and receives no
+#     secrets; this workflow references no secrets and grants only
+#     `contents: read`.
+#   - A private repository keeps same-repository CI on the trusted
+#     `vars.CI_RUNS_ON` target (default `ubuntu-24.04`) and filters out fork
+#     pull requests.
+#   - IMPORTANT: YAML cannot grant or deny a repository access to a runner.
+#     Before making a repository public, an operator must remove that
+#     repository from every persistent self-hosted runner group in GitHub.
+#     Until that repository-settings action is confirmed, public runner
+#     isolation is BLOCKED; this workflow alone does not implement it.
+#   - Public `ci-build` caches are disabled because fork pull requests execute
+#     untrusted workspace code on the same hosted runner class. A cache key is
+#     not a secrecy boundary. Release/publishing jobs must not restore caches
+#     written by untrusted workspace/tool input.
+#
 # Its build/check steps live in .github/actions/ci-build and are shared with
 # the release workflow; the job name, trigger, runner, permissions and check
 # order stay owned here.
@@ -71,10 +90,15 @@ concurrency:
 jobs:
   ci:
     name: ci
-    # Same-repository branches only. Fork pull requests never reach the
-    # runner, which matters once self-hosted hosts are in use.
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    # Public repositories always use the fixed hosted runner (including
+    # same-repository PRs); private repositories keep the trusted CI_RUNS_ON
+    # target and filter out fork PRs. The repository-settings prerequisite in
+    # the header must be confirmed before a repository is made public.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository ||
+      github.event.repository.visibility == 'public'
+    runs-on: ${{ github.event.repository.visibility == 'public' &&
+      'ubuntu-24.04' || fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always

@@ -5328,3 +5328,7 @@ fn backoff_ms(attempts: u32) -> u64 {
 #[cfg(test)]
 #[path = "coordinator_tests.rs"]
 pub(crate) mod coordinator_tests;
+
+#[cfg(test)]
+#[path = "full_ci_tests.rs"]
+pub(crate) mod full_ci_tests;
