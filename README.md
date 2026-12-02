@@ -1,3 +1,5 @@
+<img src=".github/mergespan-icon.png" alt="MergeSpan logo" width="88" height="88">
+
 # MergeSpan v0.1
 
 MergeSpan is a GitHub App merge queue for one repository and one base branch. It builds a candidate commit from the current base plus the pull request, runs the repository's required checks on that exact candidate SHA, and squash-merges only when the candidate is green and the base has not moved.
