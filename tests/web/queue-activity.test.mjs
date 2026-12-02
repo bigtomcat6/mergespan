@@ -3,6 +3,7 @@
 // It renders real view trees in a tiny DOM and checks both locales, while
 // ensuring user titles, handles and raw external detail text stay unchanged.
 import { strict as assert } from "node:assert";
+import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
@@ -67,7 +68,9 @@ class FakeElement extends FakeNode {
       remove: (...names) => names.forEach((name) => this._classes.delete(name)),
       toggle: (name, force) => {
         if (force === undefined) {
-          this._classes.has(name) ? this._classes.delete(name) : this._classes.add(name);
+          this._classes.has(name)
+            ? this._classes.delete(name)
+            : this._classes.add(name);
         } else if (force) this._classes.add(name);
         else this._classes.delete(name);
         return this._classes.has(name);
@@ -101,8 +104,12 @@ globalThis.document = {
 
 const memory = new Map();
 globalThis.localStorage = {
-  getItem(key) { return memory.has(key) ? memory.get(key) : null; },
-  setItem(key, value) { memory.set(key, String(value)); },
+  getItem(key) {
+    return memory.has(key) ? memory.get(key) : null;
+  },
+  setItem(key, value) {
+    memory.set(key, String(value));
+  },
 };
 globalThis.window = {
   localStorage: globalThis.localStorage,
@@ -259,7 +266,7 @@ const unknownPanelEvent = {
 
 const noop = () => {};
 
-function renderHomeAt(locale) {
+function renderHomeAt(locale, options = {}) {
   setLocale(locale);
   return renderHome({
     state: homeState,
@@ -293,6 +300,7 @@ function renderHomeAt(locale) {
     onLoadMoreDequeued: noop,
     activityOpen: true,
     onToggleActivity: noop,
+    ...options,
   });
 }
 
@@ -420,7 +428,11 @@ assert.doesNotMatch(panelEn, /accepted_deferred/);
 assert.match(panelEn, /admin/);
 assert.match(panelEn, /Dashboard·accepted deferred/);
 
-const panelZh = renderEventsAt("zh-CN", [panelEvent], panelEvent.id).textContent;
+const panelZh = renderEventsAt(
+  "zh-CN",
+  [panelEvent],
+  panelEvent.id,
+).textContent;
 assert.equal(panelZh.match(/已接受（延迟生效）/g)?.length, 2);
 assert.match(panelZh, /管理员/);
 assert.match(panelZh, /仪表板·已接受（延迟生效）/);
@@ -457,7 +469,58 @@ for (const rel of [
     src.includes('from"./i18n.js"') || src.includes('from"../i18n.js"'),
     `${rel} must import from i18n.js`,
   );
-  assert.ok(src.includes("createTranslator"), `${rel} must use createTranslator`);
+  assert.ok(
+    src.includes("createTranslator"),
+    `${rel} must use createTranslator`,
+  );
 }
+
+test("empty history tabs show loading only in the list until the first response", () => {
+  for (const [tab, empty] of [
+    ["merged", /No merges/],
+    ["dequeued", /No removals/],
+  ]) {
+    const render = (loading) =>
+      renderHomeAt("en", {
+        tab,
+        [tab]: { events: [], nextCursor: null, loading, loaded: !loading },
+      });
+    const panel = (home) => {
+      const find = (node) =>
+        node.getAttribute?.("role") === "tabpanel"
+          ? node
+          : node.childNodes.map(find).find(Boolean);
+      return find(home);
+    };
+    const loading = render(true);
+    assert.match(panel(loading).textContent, /Loading…/);
+    assert.doesNotMatch(panel(loading).textContent, empty);
+    assert.doesNotMatch(loading.textContent, /Refreshing/);
+    assert.match(panel(render(false)).textContent, empty);
+  }
+});
+
+test("queue tab links are explicit and preserve the rest of the URL for modified clicks", () => {
+  const previous = window.location;
+  window.location = new URL(
+    "https://example.com/o/r?mock=1&dfilter=expiry&tab=merged#keep",
+  );
+  try {
+    const links = {};
+    function visit(node) {
+      const tab = node.getAttribute?.("data-tab");
+      if (tab) links[tab] = node.getAttribute("href");
+      node.childNodes.forEach(visit);
+    }
+    visit(renderHomeAt("en", { tab: "merged" }));
+    assert.deepEqual(links, {
+      queued: "?mock=1&dfilter=expiry&tab=queued#keep",
+      merged: "?mock=1&dfilter=expiry&tab=merged#keep",
+      dequeued: "?mock=1&dfilter=expiry&tab=dequeued#keep",
+    });
+  } finally {
+    window.location = previous;
+  }
+});
 
 console.log("PASS: queue-activity i18n smoke test");

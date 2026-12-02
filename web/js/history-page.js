@@ -1,0 +1,2 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+export async function refreshHistoryPage(load,known,tail){const events=[];let cursor=null;do{const page=await load(cursor),rows=Array.isArray(page.events)?page.events:[];for(const row of rows)events.push(row);if(rows.some(row=>known.has(row.id)))return{events,next_cursor:tail};cursor=page.next_cursor||null}while(known.size&&cursor);return{events,next_cursor:cursor}}
