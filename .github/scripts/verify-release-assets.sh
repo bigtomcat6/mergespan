@@ -3,7 +3,7 @@
 #
 # Verify the six release assets: two static linux binaries, one Worker package,
 # and one SHA-256 file per artifact. Run on Linux (the release workflow's
-# runner) so readelf, sha256sum and GNU tar are available.
+# runner) with readelf, sha256sum, GNU tar, and Python 3.11+ (tomllib).
 
 set -euo pipefail
 
@@ -135,8 +135,88 @@ if grep -Eq '^\[build\][[:space:]]*$|^[[:space:]]*command[[:space:]]*=' "$packag
     printf 'error: packaged Wrangler config still runs worker-build\n' >&2
     exit 1
 fi
+# The release package must keep the full named-environment configuration so
+# `wrangler deploy -e production` from an extracted copy targets the separate
+# production Worker, its own Durable Object namespace, and its schema. Parse
+# TOML so the default binding or migration cannot mask a broken production one.
+python3 - "$package/wrangler.toml" <<'PY'
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("error: Python 3.11+ (tomllib) is required to verify the Worker package")
+
+import tomllib
+
+try:
+    with open(sys.argv[1], "rb") as config_file:
+        config = tomllib.load(config_file)
+except (OSError, ValueError) as exc:
+    sys.exit(f"error: cannot parse Worker package wrangler.toml: {exc}")
+
+env = config.get("env")
+production = env.get("production") if isinstance(env, dict) else None
+if not isinstance(production, dict):
+    sys.exit("error: Worker package dropped the production environment")
+
+name = production.get("name")
+if name != "mergespan-prod":
+    sys.exit(
+        "error: Worker package production Worker name is "
+        f"{name!r}, expected 'mergespan-prod'"
+    )
+
+durable_objects = production.get("durable_objects")
+bindings = durable_objects.get("bindings", []) if isinstance(durable_objects, dict) else []
+if not isinstance(bindings, list):
+    sys.exit("error: Worker package production Durable Object bindings are not a list")
+repository_bindings = [
+    binding
+    for binding in bindings
+    if isinstance(binding, dict) and binding.get("name") == "REPOSITORY"
+]
+if len(repository_bindings) != 1:
+    sys.exit(
+        "error: Worker package must define exactly one production "
+        "REPOSITORY Durable Object binding"
+    )
+repository = repository_bindings[0]
+if repository.get("class_name") != "RepositoryObject":
+    sys.exit(
+        "error: Worker package production REPOSITORY class is "
+        f"{repository.get('class_name')!r}, expected 'RepositoryObject'"
+    )
+if "script_name" in repository:
+    sys.exit("error: Worker package production REPOSITORY binding must be local (no script_name)")
+
+migrations = production.get("migrations", [])
+if not isinstance(migrations, list):
+    sys.exit("error: Worker package production Durable Object migrations are not a list")
+v1_migrations = [
+    migration
+    for migration in migrations
+    if isinstance(migration, dict) and migration.get("tag") == "v1"
+]
+if len(v1_migrations) != 1:
+    sys.exit(
+        "error: Worker package must define exactly one production v1 "
+        "Durable Object migration"
+    )
+v1 = v1_migrations[0]
+if v1.get("new_sqlite_classes") != ["RepositoryObject"]:
+    sys.exit(
+        "error: Worker package production v1 new_sqlite_classes is "
+        f"{v1.get('new_sqlite_classes')!r}, expected ['RepositoryObject']"
+    )
+new_classes = v1.get("new_classes", [])
+if not isinstance(new_classes, list) or "RepositoryObject" in new_classes:
+    sys.exit("error: Worker package production v1 must not create RepositoryObject in new_classes")
+PY
 grep -Fq "MergeSpan Worker package v$version" "$package/README.md"
 grep -Fq "not the MergeSpan source" "$package/README.md"
+grep -Fq 'wrangler deploy -e production' "$package/README.md" || {
+    printf 'error: Worker package README does not deploy the production environment\n' >&2
+    exit 1
+}
 
 # Compile-time identity is part of the artifact, not just the release notes.
 # The release workflow passes the validated tag commit; both Rust binaries and

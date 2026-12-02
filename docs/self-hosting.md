@@ -36,6 +36,8 @@ curl -fsS "https://<worker-host>/health"
 
 For a tagged production release, deploy the verified Worker package instead of building from `main`; see [Deploy a tagged release (Worker)](versions-and-upgrades.md#deploy-a-tagged-release-worker). That package has no build step and embeds the tag commit.
 
+The top-level Wrangler configuration is the default deployment: `mergespan` and `mergespan-ingress`, which follow `main`. Production is the separate `mergespan-prod` Worker and its `mergespan-prod-ingress` ingress, selected with `-e production`; deploy them only from a `vX.Y.Z` release tag, never from `main`. Production has its own Durable Object namespace and SQLite storage, and it needs its own vars and secrets — do not reuse the dev App's values. The first-time production setup and commands are in [Deploy a tagged release (Worker)](versions-and-upgrades.md#deploy-a-tagged-release-worker).
+
 `GITHUB_APP_ID` is a non-secret identifier. Set it as a plain `[vars]` entry in [`runtimes/cloudflare/wrangler.toml`](https://github.com/bigtomcat6/mergespan/blob/main/runtimes/cloudflare/wrangler.toml).
 
 The Worker also hosts the console: Workers Static Assets stores `web/`, while `/auth/*` and `/api/v1/*` run the runtime-neutral dashboard service. Dashboard bindings are optional; without them, pages still serve but auth/API answer 503:
@@ -63,7 +65,7 @@ wrangler deploy
 curl -fsS "https://<ingress-host>/health"
 ```
 
-Only `GITHUB_WEBHOOK_SECRET` is needed; no App ID or private key. Deploy the existing `mergespan` Worker first, because the binding targets it. Rollback: delete the ingress Worker and point the App webhook back at the existing Worker's `/webhook`; no data migration is involved.
+Only `GITHUB_WEBHOOK_SECRET` is needed; no App ID or private key. Deploy the existing `mergespan` Worker first, because the binding targets it. For production, use `wrangler deploy -e production` (and `wrangler secret put GITHUB_WEBHOOK_SECRET -e production`); its value must match `mergespan-prod`'s, not the default Worker's. Rollback: delete the ingress Worker and point the App webhook back at the existing Worker's `/webhook`; no data migration is involved.
 
 The DO alarm transport emits one non-secret marker `{"event":"installation_token","result":"ok"}` only when an App-JWT installation-token response passes the GitHub client's acceptance checks. Failures emit no marker. It is observable with `wrangler tail`, contains no token/header/body data, and does not enable paid features or change quotas/backstop.
 

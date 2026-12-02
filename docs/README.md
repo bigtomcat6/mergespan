@@ -28,7 +28,7 @@ v0.1 is deliberately narrow:
 
 ## Status and release
 
-v0.1 is early software. The release workflow builds and publishes tagged artifacts, but no tagged release has been published yet; until a tag exists, deploy from a pinned commit SHA. See [Versions and Upgrades](versions-and-upgrades.md) for the release, upgrade, and rollback policy.
+v0.1 is early software. The release workflow builds and publishes tagged artifacts, but no tagged release has been published yet. Until a tag exists, pin a commit SHA for non-production deployments. Both production Workers must wait for a release tag. See [Versions and Upgrades](versions-and-upgrades.md) for the release, upgrade, and rollback policy.
 
 ## Documentation set
 

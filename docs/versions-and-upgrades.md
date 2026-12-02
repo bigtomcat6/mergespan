@@ -2,7 +2,7 @@
 
 ## Release status
 
-Check the [tags page](https://github.com/bigtomcat6/mergespan/tags) and the [releases page](https://github.com/bigtomcat6/mergespan/releases) for the current list, or run `git ls-remote --tags origin` and `gh release list`. If no `vX.Y.Z` tag is listed, no release has been published for it: pin to a specific commit SHA when deploying, and record the version and commit reported by the console diagnostics page. The tag-driven release workflow is present on `main`; the first published tag will be the first release. This tree's workspace version is `0.1.0`; a release tag for this tree must be `v0.1.0`.
+Check the [tags page](https://github.com/bigtomcat6/mergespan/tags) and the [releases page](https://github.com/bigtomcat6/mergespan/releases) for the current list, or run `git ls-remote --tags origin` and `gh release list`. Until a release tag exists, non-production deployments may pin a specific commit SHA and record the version and commit reported by the console diagnostics page. Both `mergespan-prod` and `mergespan-prod-ingress` must wait for a release tag. The tag-driven release workflow is present on `main`; the first published tag will be the first release. This tree's workspace version is `0.1.0`; a release tag for this tree must be `v0.1.0`.
 
 This documentation describes the code at `main`. It does not invent version numbers or release dates beyond the workspace version checked into this tree.
 
@@ -66,20 +66,68 @@ The native binaries are the same artifacts used by systemd or the distroless Doc
 
 ## Deploy a tagged release (Worker)
 
-`runtimes/cloudflare/wrangler.toml` currently declares `name = "mergespan"`. The repository history calls that deployment a sandbox, but nothing in this repository proves that a separate production Worker exists. Confirm the Cloudflare account, Worker name and environment before deploying; do not assume `mergespan` is a sandbox that is isolated from production.
+The two Wrangler configurations each define a default and a production Worker:
+
+| Directory | Default (top level) | Production (`-e production`) |
+| --- | --- | --- |
+| `runtimes/cloudflare` | `mergespan` | `mergespan-prod` |
+| `runtimes/cloudflare-ingress` | `mergespan-ingress` | `mergespan-prod-ingress`, bound to `mergespan-prod` |
+
+The default Workers follow `main`. Deploy them from a normal `main` branch with a plain `wrangler deploy`. Only the production Workers are release targets, and they are deployed only from a tagged `vX.Y.Z` commit, never from `main` and never from an untagged commit. The production Workers have their own Durable Object namespace and SQLite storage; the first production deploy creates new storage and does not read or migrate the default Worker's data.
+
+Configure the production bindings before the first production deploy. Do not reuse the default/dev App's values:
+
+- Plain vars: set the production `GITHUB_APP_ID` and, for dashboard login, `GITHUB_APP_CLIENT_ID` in `[env.production.vars]` in `runtimes/cloudflare/wrangler.toml`. They are not secrets. A plain `wrangler deploy` deletes Worker vars that are not in the configuration, so if you manage these in the Cloudflare dashboard instead, add `--keep-vars` to every production deploy.
+- Worker secrets, entered at Wrangler prompts:
+
+  ```sh
+  cd runtimes/cloudflare
+  wrangler secret put GITHUB_APP_PRIVATE_KEY -e production
+  wrangler secret put GITHUB_WEBHOOK_SECRET -e production
+  wrangler secret put GITHUB_APP_CLIENT_SECRET -e production
+  wrangler secret put SESSION_SECRET -e production
+  ```
+
+- Ingress secret: only `GITHUB_WEBHOOK_SECRET`, with the same value as `mergespan-prod`'s webhook secret (not the dev Worker's):
+
+  ```sh
+  cd runtimes/cloudflare-ingress
+  wrangler secret put GITHUB_WEBHOOK_SECRET -e production
+  ```
+
+The dashboard-related vars and secrets are optional: without them pages still serve, but auth/API answer 503. The production GitHub App's callback is `https://<mergespan-prod host>/auth/callback`; its webhook URL is the production ingress `/webhook` or, as a fallback, `mergespan-prod`'s `/webhook`.
 
 Deploy from a clean tagged worktree so the generated build identity is the tag commit:
 
 ```sh
 git fetch origin --tags
 git switch --detach vX.Y.Z
+
 cd runtimes/cloudflare
-wrangler deploy --tag vX.Y.Z --message "MergeSpan vX.Y.Z"
+wrangler deploy -e production --tag vX.Y.Z --message "MergeSpan vX.Y.Z"
+
+# Deploy the ingress only after the production Worker. It has no build step.
+cd ../cloudflare-ingress
+wrangler deploy -e production --tag vX.Y.Z --message "MergeSpan ingress vX.Y.Z"
 ```
 
-`wrangler deploy` selects the target from the checked-in configuration (`name`, bindings, environment via `-e`) and the authenticated Cloudflare account. `--tag` and `--message` attach Worker Version metadata only; they do not select a Worker, change routing, bypass rules or make `wrangler deploy` idempotent. The `[build]` command still runs `worker-build --release` from the tagged source. Verify the pinned CLI supports these flags before relying on them: Wrangler 4.169.1 documents both for `wrangler deploy`. Alternatively, extract the verified Worker package and run `wrangler deploy` inside it; the package has no build step.
+Alternatively, extract the verified Worker package (which has no build step) and deploy its production environment. The artifact version is the plain workspace version; unlike the tag, it has no leading `v`:
 
-If the sandbox and production deployments are confirmed to be different targets, the sandbox can continue to follow `main`; release tags only affect the target selected by the command above. For native deployments, replace the binary or rebuild the container using the matching `mergespan-linux-*` artifact from the same tag.
+```sh
+tar -xzf mergespan-worker-X.Y.Z.tar.gz
+cd mergespan-worker-X.Y.Z
+```
+
+Set the production `GITHUB_APP_ID` and, for dashboard login, `GITHUB_APP_CLIENT_ID` in `[env.production.vars]` in the extracted `wrangler.toml` (they are plain vars, not secrets). If you set them in the Cloudflare dashboard instead, add `--keep-vars` to the deploy command so Wrangler does not delete them.
+
+```sh
+wrangler deploy --dry-run -e production   # validate without uploading
+wrangler deploy -e production --tag vX.Y.Z --message "MergeSpan vX.Y.Z"
+```
+
+`wrangler deploy` selects the target from the checked-in configuration and `-e`; without `-e production` it targets the default `mergespan` Worker. Never omit the environment for a production release. `--tag` and `--message` attach Worker Version metadata only; they do not select a Worker, change routing, bypass rules or make `wrangler deploy` idempotent. The source `[build]` command still runs `worker-build --release` from the tagged source; the extracted package has no build command. Verify the pinned CLI supports these flags before relying on them: Wrangler 4.169.1 documents both for `wrangler deploy`.
+
+For native deployments, replace the binary or rebuild the container using the matching `mergespan-linux-*` artifact from the same tag.
 
 ## Storage schema
 
@@ -124,7 +172,7 @@ It never adopts, overwrites, or migrates these files. This is a deliberate safet
 
 ## Upgrade procedure
 
-These steps apply whether you deploy a verified release asset or a pinned commit. Because there is no automatic schema migration in v0.1:
+These steps apply whether you deploy a verified release asset or, for a non-production target, a pinned commit. Because there is no automatic schema migration in v0.1:
 
 1. **Back up** the durable state:
    - Cloudflare Worker: export the Durable Object's SQLite storage or rely on Cloudflare's backup policy.
@@ -144,8 +192,10 @@ Roll back code by redeploying the previous clean tag:
 ```sh
 git switch --detach vA.B.C
 cd runtimes/cloudflare
-wrangler deploy --tag vA.B.C --message "rollback to MergeSpan vA.B.C"
+wrangler deploy -e production --tag vA.B.C --message "rollback to MergeSpan vA.B.C"
 ```
+
+For the production ingress, run `wrangler deploy -e production` in `runtimes/cloudflare-ingress` after the production Worker. Roll back the default `mergespan`/`mergespan-ingress` Workers with a plain `wrangler deploy` from the chosen `main` commit.
 
 For native deployments, replace the binary or rebuild the container using the earlier `mergespan-linux-*` artifact. `wrangler rollback [version-id]` restores a previous Worker version, but neither rollback path reverts Durable Object SQLite storage or a deployed storage migration. MergeSpan state, deduplication records and the outbox stay at the newer format. Check code/storage compatibility before rolling back a release that changed Durable Object storage or configuration formats; restore data separately if the older code cannot read the newer storage.
 

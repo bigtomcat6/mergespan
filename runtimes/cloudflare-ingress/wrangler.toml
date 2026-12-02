@@ -32,3 +32,15 @@ script_name = "mergespan"
 # directory. Do not add GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, SESSION_SECRET,
 # or any value to this file. The ingress never receives the dashboard session
 # secret, so it cannot sign the dashboard relay.
+
+# Production ingress Worker, in front of `mergespan-prod`. Select it with
+# `-e production`; the top-level configuration above remains the default
+# (`mergespan-ingress`) deployment. The cross-script binding is not inherited
+# by named environments, so it is redeclared with the production Worker name.
+[env.production]
+name = "mergespan-prod-ingress"
+
+[[env.production.durable_objects.bindings]]
+name = "REPOSITORY"
+class_name = "RepositoryObject"
+script_name = "mergespan-prod"

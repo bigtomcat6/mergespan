@@ -54,3 +54,31 @@ new_sqlite_classes = ["RepositoryObject"]
 #
 # The App needs its mandatory Metadata repository permission (read) for the
 # collaborator-permission check. No Administration permission is used.
+
+# Production Worker. The top-level configuration above remains the default
+# (`mergespan`) deployment; select this environment with `-e production`.
+# Durable Object bindings and vars are not inherited by named environments, so
+# the production binding and migration are explicit. The production Worker
+# owns a separate Durable Object namespace and SQLite storage; it does not read
+# or migrate the default Worker's data.
+[env.production]
+name = "mergespan-prod"
+
+[[env.production.durable_objects.bindings]]
+name = "REPOSITORY"
+class_name = "RepositoryObject"
+
+[[env.production.migrations]]
+tag = "v1"
+new_sqlite_classes = ["RepositoryObject"]
+
+# Non-secret App identifiers. Set the production App's values here before the
+# first deploy; do not copy the dev App's values. GITHUB_APP_CLIENT_ID must be
+# a plain var, not a secret. If these are managed in the Cloudflare dashboard
+# instead, deploy with --keep-vars so Wrangler does not delete them.
+[env.production.vars]
+# GITHUB_APP_ID = "<numeric production App ID>"
+# GITHUB_APP_CLIENT_ID = "<production OAuth client ID>"
+
+[env.production.observability]
+enabled = true

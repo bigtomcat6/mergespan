@@ -56,7 +56,9 @@ cp -R "$web_dir/." "$stage/web/"
 
 # The checked-in wrangler.toml runs worker-build in [build]. A deployment
 # artifact must not try to compile, so remove that table and point assets at
-# the package-local web/ directory.
+# the package-local web/ directory. Preserve every environment table,
+# including [env.production], so `-e production` still selects `mergespan-prod`
+# with its explicit Durable Object binding and migration.
 awk '
     /^\[build\][[:space:]]*$/ { skip = 1; next }
     /^\[/ { skip = 0 }
@@ -97,15 +99,23 @@ tree. It contains:
 It intentionally has no \`Cargo.toml\`, \`Cargo.lock\`, \`crates/\`, \`runtimes/\`
 or CI files. Do not treat it as a source checkout.
 
-Deploy from an extracted copy with the pinned Wrangler CLI:
+Before deploying, set the production \`GITHUB_APP_ID\` and, for dashboard
+login, \`GITHUB_APP_CLIENT_ID\` in \`[env.production.vars]\` in the included
+\`wrangler.toml\`. These are not secrets. If you set them in the Cloudflare
+dashboard instead, add \`--keep-vars\` to the deploy command so Wrangler does
+not delete them. Configure production secrets as described in the repository
+deployment documentation; never reuse the dev App's credentials.
+
+Deploy the production environment with the pinned Wrangler CLI:
 
 \`\`\`sh
-wrangler deploy
+wrangler deploy --dry-run -e production   # validate without uploading
+wrangler deploy -e production --tag v$version --message "MergeSpan v$version"
 \`\`\`
 
-The target Worker name and bindings come from the included \`wrangler.toml\`;
-\`--tag\`/\`--message\` are version metadata only. Configure the Worker's vars and
-secrets first as described in the repository deployment documentation.
+\`-e production\` selects \`mergespan-prod\` from the included \`wrangler.toml\`.
+A plain \`wrangler deploy\` would target the default \`mergespan\` Worker, so do
+not omit the environment. \`--tag\`/\`--message\` are version metadata only.
 EOF
 
 mkdir -p "$out_dir"
