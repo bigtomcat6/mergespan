@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# mdBook source for the documentation served at /docs/.
+# Installed mdBook must match MDBOOK_VERSION in site/build.sh; CI downloads the
+# pinned upstream release. The landing page at / is static HTML in site/.
+# Standalone builds default to book/; site/build.sh builds the site in _site/.
+
+[book]
+title = "MergeSpan"
+description = "Self-hosted GitHub merge queue for one repository and one base branch."
+authors = ["bigtomcat"]
+language = "en"
+src = "docs"
+
+[build]
+create-missing = false
+
+[output.html]
+site-url = "/docs/"
+default-theme = "light"
+preferred-dark-theme = "light"
+no-section-label = true
+git-repository-url = "https://github.com/bigtomcat6/mergespan"
+edit-url-template = "https://github.com/bigtomcat6/mergespan/edit/main/{path}"
+additional-css = ["site/theme/docs.css"]

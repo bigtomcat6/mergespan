@@ -112,6 +112,6 @@ The Worker tarball is a deployment artifact, not a source tree: it contains
 the built `index.js`, `index_bg.wasm`, `package.json`, `worker/shim.mjs`, the `web/` dashboard
 assets, a README and a generated `wrangler.toml` without a build command.
 Extract it and run `wrangler deploy` there; do not run Cargo or `worker-build`
-inside it. See the root [release and rollback section](../README.md#9-releases-tagged-deployment-and-rollback)
+inside it. See the [release and rollback section](../docs/versions-and-upgrades.md)
 for tagging, production target selection, Worker Version tags and rollback
 limits.

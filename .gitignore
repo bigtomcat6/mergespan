@@ -5,3 +5,5 @@
 .env.*
 .wrangler/
 /dist/
+/_site/
+/book/
