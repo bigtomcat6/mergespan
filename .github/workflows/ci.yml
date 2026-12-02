@@ -7,6 +7,15 @@
 # the release workflow; the job name, trigger, runner, permissions and check
 # order stay owned here.
 #
+# The workflow intentionally has no workflow-level `paths` filter: a required
+# check that never starts would leave pull requests pending. Instead the job
+# always runs and classifies the diff against the pull request base first.
+# Documentation-only changes pass without building; frontend changes run the
+# dashboard tests plus the artifact builds that embed `web/`; every other
+# change, and any classification uncertainty, runs the full build. A pull
+# request whose head branch is a queue candidate runs full for every
+# non-documentation change.
+#
 # Toolchain:
 #   - Rust is pinned by rust-toolchain.toml at the repository root (currently
 #     1.91.1, with rustfmt, clippy and wasm32-unknown-unknown). GitHub-hosted
@@ -22,8 +31,10 @@
 #     within its supported range), wasm-opt from binaryen version_133, and
 #     esbuild 0.28.2. A self-hosted host needs network access to crates.io,
 #     GitHub releases and npmjs.org, or pre-seeded caches for those downloads.
-#   - Node.js 20+ is required for the zero-npm ingress test step. GitHub-hosted
-#     images ship it; self-hosted hosts must preinstall it.
+#   - Node.js 20+ is required for the zero-npm ingress test step, and Node
+#     22.15+ (or the actions-runner Node 24 fallback) for the dashboard tests
+#     that use module.registerHooks. GitHub-hosted images ship Node; self-hosted
+#     hosts must preinstall a suitable version or the actions-runner Node 24.
 #
 # Cache:
 #   - Cargo registry + git fetches live under ~/.cargo/{registry,git}.
@@ -71,10 +82,65 @@ jobs:
       - name: Check out the commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          # Full history makes the pull request merge base available for the
+          # changed-file classification below. The fetch is much cheaper than
+          # a full Rust, musl and Wasm build.
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Classify changed files
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          scope=full
+          candidate_ref=
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "${PR_HEAD_REF:-}" ]; then
+            # A queue candidate reaches CI as a same-repository PR head, not
+            # as the refs/pull/<n>/merge value in github.ref. Reconstruct the
+            # full head ref so the classifier can recognize the exact
+            # refs/heads/mergespan/queue/<n> shape.
+            candidate_ref="refs/heads/$PR_HEAD_REF"
+          fi
+
+          # github.sha is GitHub's synthetic two-parent PR merge commit. Its
+          # first parent is the pull request base, so the classifier diffs the
+          # merge against that parent rather than guessing a merge base.
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "${BASE_SHA:-}" ] && [ -n "${MERGE_SHA:-}" ]; then
+            if ! scope=$(.github/scripts/classify-changes.sh --git \
+              --base "$BASE_SHA" --head "$MERGE_SHA" --candidate-ref "$candidate_ref"); then
+              echo "::warning title=CI classification failed::Running the full build because changed-file classification failed."
+              scope=full
+            fi
+          fi
+          case "$scope" in
+            docs | web | full) ;;
+            *)
+              echo "classify-changes returned an unknown scope; running full" >&2
+              scope=full
+              ;;
+          esac
+          printf 'scope=%s\n' "$scope"
+          printf 'scope=%s\n' "$scope" >>"$GITHUB_OUTPUT"
+
+      - name: Documentation-only change
+        if: steps.scope.outputs.scope == 'docs'
+        shell: bash
+        run: |
+          echo "::notice title=CI skipped::Documentation-only change; no Rust, Linux or Wasm build is needed."
 
       # The cache/toolchain/check/build sequence is the same source used by
       # the release workflow. Keep required-check semantics here: job name,
       # runner, trigger, permissions and failures are owned by this workflow.
       - name: Run shared build and checks
+        if: steps.scope.outputs.scope != 'docs'
         uses: ./.github/actions/ci-build
+        with:
+          # Frontend changes still build the native and Worker artifacts because
+          # both embed or deploy `web/`; they only skip unrelated checks.
+          mode: ${{ steps.scope.outputs.scope == 'web' && 'web' || 'full' }}

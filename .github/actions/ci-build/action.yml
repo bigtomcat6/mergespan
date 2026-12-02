@@ -8,12 +8,37 @@
 #
 # CI job name, status, runner, trigger and permission are owned by the calling
 # workflow. Do not add repository settings, secrets or write permissions here.
+#
+# The optional `mode` input lets ci.yml avoid unrelated work for a frontend-only
+# pull request. `full` (the default, and the only mode used by a release) keeps
+# every check. `web` runs the dashboard tests and still builds the native and
+# Worker artifacts because both embed or deploy `web/`; it skips fmt, clippy,
+# Cargo tests, the ingress JS test, the wasm package check and the arm64 binary.
 
 name: MergeSpan common build and checks
 description: Cached Rust, JS, wasm, static-musl and Worker checks shared by CI and release.
+inputs:
+  mode:
+    description: "full (default) or web (dashboard tests plus artifact packaging)"
+    required: false
+    default: full
 runs:
   using: composite
   steps:
+    - name: Validate mode
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+      run: |
+        set -euo pipefail
+        case "$MODE" in
+          full | web) ;;
+          *)
+            echo "::error title=Unknown ci-build mode::Expected full or web, got ${MODE:-<empty>}."
+            exit 1
+            ;;
+        esac
+
     - name: Restore cargo registry cache
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
@@ -95,26 +120,32 @@ runs:
         }
 
     - name: cargo fmt --check
+      if: inputs.mode == 'full'
       shell: bash
       run: cargo fmt --all --check
 
     - name: cargo clippy --locked
+      if: inputs.mode == 'full'
       shell: bash
       run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
     - name: cargo test --locked
+      if: inputs.mode == 'full'
       shell: bash
       run: cargo test --locked --workspace
 
-    - name: Node ingress entry tests
+    - name: Node frontend and ingress tests
       shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
       run: |
         set -euo pipefail
         # The runner image may not expose Node, or may expose an older
-        # major. Reuse the actions-runner-provided Node 24 when the
-        # available `node` is missing or below the required 20, matching the
-        # ModelRouter verify.yml PATH pattern; otherwise keep the existing
-        # Node so standard hosted runners are unaffected.
+        # major. Prefer a Node that supports module.registerHooks for the
+        # dashboard tests: reuse the actions-runner-provided Node 24 when the
+        # available `node` is too old, matching the ModelRouter verify.yml
+        # PATH pattern; otherwise keep the existing Node so standard hosted
+        # runners are unaffected.
         node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
         if [ -z "$node_major" ] || [ "$node_major" -lt 20 ]; then
           if [ -x /home/runner/actions-runner/externals/node24/bin/node ]; then
@@ -124,10 +155,25 @@ runs:
             exit 1
           fi
         fi
+        if ! node --input-type=module -e 'import { registerHooks } from "node:module"; if (typeof registerHooks !== "function") process.exit(1);' \
+          >/dev/null 2>&1; then
+          if [ -x /home/runner/actions-runner/externals/node24/bin/node ]; then
+            export PATH="/home/runner/actions-runner/externals/node24/bin:$PATH"
+          else
+            echo "::error title=Node 22.15+ unavailable::The dashboard tests use module.registerHooks; install Node 22.15+ or the actions-runner Node 24."
+            exit 1
+          fi
+        fi
         node --version
-        node --test runtimes/cloudflare-ingress/test/webhook.test.mjs
+        # The dashboard tests have no npm dependencies and are cheap enough to
+        # run for every non-docs change, including the frontend-only path.
+        node --test tests/web/*.test.mjs
+        if [ "$MODE" = "full" ]; then
+          node --test runtimes/cloudflare-ingress/test/webhook.test.mjs
+        fi
 
     - name: Check portable workspace packages for wasm32-unknown-unknown
+      if: inputs.mode == 'full'
       shell: bash
       run: |
         set -euo pipefail
@@ -184,6 +230,7 @@ runs:
     - name: Build static linux-musl binaries
       shell: bash
       env:
+        MODE: ${{ inputs.mode }}
         # The self-hosted runner cannot create caches under $HOME/.cache.
         # Both cargo-zigbuild and Zig default there, so keep this step's
         # caches inside RUNNER_TEMP.
@@ -191,14 +238,25 @@ runs:
         ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
       run: |
         set -euo pipefail
-        cargo zigbuild --locked --release -p mergespan-runtime-native \
-          --target x86_64-unknown-linux-musl
-        cargo zigbuild --locked --release -p mergespan-runtime-native \
-          --target aarch64-unknown-linux-musl
+        # The frontend is embedded in the native binary, so a web-only PR must
+        # still build one native artifact. The release/full path keeps both
+        # Linux architectures.
+        targets=(x86_64-unknown-linux-musl)
+        binaries=(dist/mergespan-linux-amd64)
+        if [ "$MODE" = "full" ]; then
+          targets+=(aarch64-unknown-linux-musl)
+          binaries+=(dist/mergespan-linux-arm64)
+        fi
+        for target in "${targets[@]}"; do
+          cargo zigbuild --locked --release -p mergespan-runtime-native \
+            --target "$target"
+        done
         mkdir -p dist
         cp target/x86_64-unknown-linux-musl/release/mergespan dist/mergespan-linux-amd64
-        cp target/aarch64-unknown-linux-musl/release/mergespan dist/mergespan-linux-arm64
-        for binary in dist/mergespan-linux-amd64 dist/mergespan-linux-arm64; do
+        if [ "$MODE" = "full" ]; then
+          cp target/aarch64-unknown-linux-musl/release/mergespan dist/mergespan-linux-arm64
+        fi
+        for binary in "${binaries[@]}"; do
           # `file` is optional in minimal runner images and was missing on
           # the self-hosted runner. Capture readelf output in assignments so
           # a readelf failure aborts under `set -e` instead of being masked
@@ -259,6 +317,25 @@ runs:
         # numeric suffix) with an optional tag or digest and stage alias.
         # Anchoring the repository name prevents matches such as staticx.
         grep -Eq '^FROM[[:space:]]+gcr\.io/distroless/static(-debian[0-9]+)?(:[^[:space:]@]+)?(@[^[:space:]]+)?([[:space:]]+AS[[:space:]]+[^[:space:]]+)?[[:space:]]*$' deploy/Dockerfile
+
+    - name: Verify frontend packaging inputs
+      if: inputs.mode == 'web'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # The native build script embeds every web/ file; the Worker deploys
+        # web/ as static assets and the release packager copies it. A frontend
+        # path that only runs the UI tests must still prove those wiring points
+        # are present.
+        for file in web/index.html web/app.css web/js/main.js; do
+          test -f "$file" || {
+            echo "::error title=Frontend packaging input missing::$file is required by both runtimes."
+            exit 1
+          }
+        done
+        grep -Fq 'join("../../web")' runtimes/native/build.rs
+        grep -Fq 'directory = "../../web"' runtimes/cloudflare/wrangler.toml
+        grep -Fq "web_dir=\"\$root/web\"" .github/scripts/package-worker.sh
 
     - name: Install worker-build 0.9.0 (--locked)
       shell: bash

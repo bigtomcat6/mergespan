@@ -8,8 +8,10 @@
 #   - mdBook is the pinned upstream Linux release, verified by SHA-256. No
 #     Node.js package or third-party build action is used.
 #   - Pull requests run for docs, site and README changes. The initial PR also
-#     adds site/**, so the workflow is exercised there. book.toml and this
-#     workflow file are intentionally not pull-request path filters.
+#     adds site/**, so the workflow is exercised there. Main pushes use the
+#     same filter so an unrelated backend merge does not rebuild the site.
+#     book.toml and this workflow file are intentionally not pull-request path
+#     filters.
 #   - Same-repository PRs only, matching ci.yml: a private repository runs on
 #     the self-hosted host, so fork code must not execute there.
 
@@ -19,6 +21,12 @@ on:
   push:
     branches:
       - main
+    # Rebuild on main only when site inputs change. Pull requests keep the
+    # same explicit filter below so a docs-only PR still exercises the site.
+    paths:
+      - "docs/**"
+      - "site/**"
+      - "README.md"
   pull_request:
     paths:
       - "docs/**"

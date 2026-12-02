@@ -1,9 +1,14 @@
 # MergeSpan release workflow
 #
-# Tag pushes build and publish the release artifacts. Manual dispatch only runs
-# the same validation, checks, builds and asset verification; it never
-# publishes. The release workflow deliberately does not deploy the Worker or
-# any native host.
+# Tag pushes build and publish the release artifacts. Manual dispatch and
+# pull requests that change release inputs run the same validation, checks,
+# builds and asset verification; neither path publishes. The release workflow
+# deliberately does not deploy the Worker or any native host.
+#
+# The pull-request dry run is path-filtered because it is not a required check.
+# Tag pushes and manual dispatch ignore the path filter. It never consumes an
+# artifact from another workflow: the build and verify jobs exchange the
+# bundle inside this workflow only, and publishing remains tag-only.
 #
 # The build job calls the same .github/actions/ci-build composite action as
 # ci.yml. A release therefore passes the same fmt/clippy/test/JS/wasm checks,
@@ -27,6 +32,27 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
+    # Release dry run: only changes to release inputs. Shared source changes
+    # are covered by the required ci check; release plumbing needs its own
+    # packaging and asset verification. Keep this list explicit so an unrelated
+    # PR cannot start a second long build.
+    paths:
+      - .github/workflows/release.yml
+      - .github/actions/ci-build/action.yml
+      - .github/scripts/check-release-tag.sh
+      - .github/scripts/check-release-tag.test.sh
+      - .github/scripts/fetch-origin.sh
+      - .github/scripts/fetch-origin.test.sh
+      - .github/scripts/package-worker.sh
+      - .github/scripts/verify-release-assets.sh
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - deploy/Dockerfile
+      - runtimes/cloudflare/wrangler.toml
   workflow_dispatch:
     inputs:
       tag:
@@ -44,6 +70,10 @@ concurrency:
 jobs:
   validate:
     name: validate tag and version
+    # Same-repository PRs only: a fork dry run must never execute on the
+    # private repository's self-hosted runner. Tag pushes and manual dispatch
+    # have no pull_request payload and are unaffected.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
     timeout-minutes: 10
     outputs:
@@ -116,6 +146,7 @@ jobs:
   build:
     name: build, check and package
     needs: validate
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
     timeout-minutes: 45
     env:
@@ -165,6 +196,7 @@ jobs:
   verify:
     name: verify release assets
     needs: [validate, build]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
     timeout-minutes: 10
     steps:
