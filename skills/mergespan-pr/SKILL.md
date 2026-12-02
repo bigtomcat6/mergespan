@@ -1,6 +1,6 @@
 ---
 name: mergespan-pr
-description: Step-by-step workflow for an agent to land its own pull request through the MergeSpan merge queue — prepare the branch, open the pull request, wait for its CI, add the queue label, then watch until MergeSpan merges it or handle why it was removed. Use instead of gh pr merge or auto-merge in any repository whose base branch has .github/mergespan.toml or requires a mergespan status check, or whose pull request shows a mergespan check, a mergespan[bot] comment or a queue label.
+description: Step-by-step workflow for an agent to land its own pull request through the MergeSpan merge queue — prepare the branch, open the pull request, wait for its CI, add the queue label, then watch until MergeSpan merges it or handle why it was removed. Use instead of gh pr merge or auto-merge in any repository whose base branch has .github/mergespan.toml or requires a mergespan status check, or whose pull request shows a mergespan check, a mergespan[bot] comment or a queue label. If the user asks to enable MergeSpan on a repository with no MergeSpan gate, use mergespan-setup instead.
 license: 0BSD
 ---
 
@@ -40,10 +40,12 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   `queue` and `urgent`, a 60-minute timeout, and verifies every other context
   in that output. If `mergespan` is the only context, the queue cannot start:
   tell the user the repository needs either `.github/mergespan.toml` or its CI
-  checks in the base ruleset, and stop.
+  checks in the base ruleset, and stop. If the user wants to onboard, use
+  `mergespan-setup`.
 - The file is absent and `mergespan` is not listed: MergeSpan does not gate
   this repository, even if the App is installed. Stop using this skill and
-  follow the repository's normal process. If a `mergespan` check or a
+  follow the repository's normal process. If the user wants to enable
+  MergeSpan, use `mergespan-setup`. If a `mergespan` check or a
   `mergespan[bot]` comment is already on your pull request, someone queued it:
   leave it to MergeSpan and do not merge it yourself.
 
@@ -102,7 +104,8 @@ Queued or Validating state, or a 👍 on your comment. If nothing appears:
 2. Comment `@mergespan refresh` once.
 3. Still nothing: report to the user. The App may not be installed, or a
    repository without `.github/mergespan.toml` may have no usable checks to
-   infer. Do not fall back to merging the pull request yourself.
+   infer. If the setup is incomplete, use `mergespan-setup` to fix it; do not
+   fall back to merging the pull request yourself.
 
 ## 6. Watch until it is merged
 

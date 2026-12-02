@@ -1,6 +1,6 @@
 ---
 name: mergespan-usage
-description: How the MergeSpan merge queue behaves in a repository that uses it — the queue and urgent labels, @-mention comment commands, the mergespan check, what removes a pull request from the queue and how to recover. Use when a repository's base branch has .github/mergespan.toml or requires a mergespan status check, or a pull request shows a mergespan check, a mergespan[bot] comment or a queue label.
+description: How the MergeSpan merge queue behaves in a repository that uses it — the queue and urgent labels, @-mention comment commands, the mergespan check, what removes a pull request from the queue and how to recover. Use when a repository's base branch has .github/mergespan.toml or requires a mergespan status check, or a pull request shows a mergespan check, a mergespan[bot] comment or a queue label. If the user asks to enable MergeSpan on a repository with no MergeSpan gate, use mergespan-setup instead.
 license: 0BSD
 ---
 
@@ -13,8 +13,9 @@ it builds a candidate from the latest base branch plus the pull request, runs
 the repository's required checks on that candidate, and squash-merges the pull
 request only when the candidate passed and nothing moved in the meantime.
 
-To land your own pull request, follow the `mergespan-pr` skill. This skill is
-the reference it relies on.
+To land your own pull request, follow the `mergespan-pr` skill. To set up a
+repository that is not gated yet, follow the `mergespan-setup` skill. This
+skill is the reference `mergespan-pr` relies on.
 
 ## Is MergeSpan in use here?
 
@@ -46,10 +47,12 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   `same_repo_only = true`, and verifies every other context in that output on
   the candidate. If `mergespan` is the only context, there is nothing to
   verify and the queue cannot start: tell the user the repository needs either
-  `.github/mergespan.toml` or its CI checks in the base ruleset.
+  `.github/mergespan.toml` or its CI checks in the base ruleset. If the user
+  wants to onboard, use `mergespan-setup`.
 - The file is absent and `mergespan` is not listed: MergeSpan does not gate
   this repository, even if the App is installed. Follow the repository's
-  normal merge process. If a `mergespan` check or a `mergespan[bot]` comment is
+  normal merge process. If the user wants to enable MergeSpan, use
+  `mergespan-setup`. If a `mergespan` check or a `mergespan[bot]` comment is
   already on a pull request, someone queued it: leave it to MergeSpan.
 
 The inferred check list comes from rulesets only, never from classic branch
