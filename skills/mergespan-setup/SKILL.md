@@ -23,6 +23,28 @@ Read-only first. Do not change anything until the current state is clear.
 
 ```sh
 REPO=owner/repository
+gh repo view "$REPO" --json isEmpty,defaultBranchRef \
+  --jq '{isEmpty, default: .defaultBranchRef.name}'
+```
+
+If `isEmpty` is true or there is no `main` branch, this is a new repository.
+MergeSpan reads its configuration and rules from the `main` commit, so nothing
+can be enabled or verified until `main` exists. That is the next step, not a
+reason to stop:
+
+1. With the user's confirmation, push the project's first commit to `main`,
+   including the verification workflow from section 5. No ruleset exists yet,
+   so a direct first push is the normal process for an empty repository.
+2. Open a small same-repository pull request and let its CI run. Its check runs
+   are the evidence for section 4; it can also be the first queued pull request
+   in section 9.
+3. Continue below.
+
+An App that was installed before `main` existed is fine; do not reinstall it.
+The queue is not stored until `main` and a usable configuration exist, and the
+first event after that (a push to `main`, a label) starts it.
+
+```sh
 git fetch origin
 git show origin/main:.github/mergespan.toml
 gh api --paginate "repos/$REPO/rules/branches/main" \
@@ -48,11 +70,36 @@ A `mergespan` check or `mergespan[bot]` comment on one pull request is not proof
   can stay a PR-only gate but cannot be in `required_checks`.
 - One repository, one queue, one base. Drain any other queue first.
 
-Ask for the numeric App ID on the App's settings page: use it for
-`GITHUB_APP_ID`, the `mergespan` check's `integration_id`, and the queue
-ruleset's `actor_id`. Never guess, hardcode, or use an installation ID or
-another check's ID. An installation ID only mints installation tokens; a
+You need the numeric App ID for the `mergespan` check's `integration_id` and
+the queue ruleset's `actor_id`. Never guess, hardcode, or use an installation
+ID or a check run's ID. An installation ID only mints installation tokens; a
 ruleset that uses it will not accept the App's `mergespan` check.
+
+Look it up before asking. Repositories of the same owner that already require
+`mergespan` carry the App ID in their rules:
+
+```sh
+OWNER=${REPO%%/*}
+for r in $(gh repo list "$OWNER" --limit 100 --json nameWithOwner,isEmpty \
+    --jq '.[] | select(.isEmpty == false) | .nameWithOwner'); do
+  gh api "repos/$r/rules/branches/main" --jq '.[] |
+    select(.type == "required_status_checks") |
+    .parameters.required_status_checks[] |
+    select(.context == "mergespan") | .integration_id' 2>/dev/null |
+    sed "s|\$| $r|"
+done | sort -u
+```
+
+- One ID: show it with the repositories it came from and ask the user to
+  confirm it is the App to install here. Use it after confirmation.
+- Several IDs (for example separate development and production Apps): show
+  them and ask which one.
+- None: ask the user for the numeric App ID on the App's settings page.
+
+`gh api /apps/<slug>` answers only for public Apps; a 404 there means the App
+is private, not that it does not exist. You cannot list App installations with
+a user token, so do not try to prove the installation that way; section 9
+proves it.
 
 ## 3. Decide whether `.github/mergespan.toml` is needed
 
@@ -99,6 +146,7 @@ gh pr list --repo "$REPO" --base main --state merged --limit 20 \
   --jq '.[] | select(.isCrossRepository == false) | [.number, .headRefOid] | @tsv'
 
 SHA=...   # headRefOid from a same-repository pull request
+          # (a new repository has no merged one: use the open PR from section 1)
 gh api --paginate "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
   --jq '.check_runs[] | [.name, (.app.slug // "unbound"), .status, .conclusion] | @tsv'
 
@@ -167,7 +215,7 @@ Adding a label that does not exist is rejected by GitHub and creates no queue en
 ## 7. Prepare and apply the rulesets
 
 Prepare the bodies, show the rendered JSON and a diff, and execute only after
-confirmation. Do not duplicate an equivalent ruleset. Setup evidence expects:
+confirmation. Do not duplicate an equivalent ruleset. MergeSpan expects:
 
 - `main`: active ruleset requiring a PR and squash, requiring `mergespan` pinned
   to the App ID, strict up-to-date off, no bypass actors.
@@ -281,7 +329,8 @@ shape. If an organization owns it, stop and involve an administrator.
 ## 8. Sequence the cutover
 
 1. User deploys the runtime and creates the App per `docs/self-hosting.md` and
-   `docs/github-app.md`; do not install it yet.
+   `docs/github-app.md`; do not install it yet. If it is already installed,
+   keep it (section 1).
 2. Prepare the workflow and optional file; land them on `main` through the
    normal pre-queue process. If `mergespan` is already required, stop
    (section 1); do not bypass the gate.
@@ -289,9 +338,10 @@ shape. If an organization owns it, stop and involve an administrator.
    after confirmation.
 4. If another queue is still merging, keep the `mergespan` gate off, drain it,
    and remove its bypass actors and queue labels before adding the gate.
-5. Install the App on exactly the target repository; installation is the enable
-   action. Then Reconcile and wait for `config_loaded` to show the expected base
-   and checks; an accepted API request is not proof that the queue initialized.
+5. The user installs the App on exactly the target repository; installation is
+   the enable action. The queue starts on the next event once `main` and a
+   usable configuration exist. An accepted API request is not proof that it
+   started; the first queued pull request in section 9 is.
 6. Confirm no open pull request has a queue label and no candidate is active.
 
 ## 9. Verify the first pull request
@@ -335,6 +385,7 @@ requeue repeatedly without changing anything.
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
+| Nothing can be read or verified | The repository is empty or has no `main` | Push the first commit to `main` (section 1); do not reinstall the App. |
 | No `mergespan` check | App not installed, wrong App, missing events, or no usable check | Confirm installation and permissions; verify the App ID; inspect the workflow and explicit list. |
 | Candidate checks never report | Workflow does not run on `push` to `mergespan/queue/**`, wrong `created` guard, or wrong names | Fix the trigger; re-read the exact names. |
 | Candidate times out with a check missing | A PR-only check was put in `required_checks`, or a caller prefix was lost | Move PR-only gates out; use exact caller-prefixed names. |
