@@ -1,0 +1,20 @@
+{
+  "name": "sandbox-e2e queue branches",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "include": ["refs/heads/mergespan/queue/**"],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {"type": "deletion"},
+    {"type": "non_fast_forward"},
+    {"type": "creation"},
+    {"type": "update"}
+  ],
+  "bypass_actors": [
+    {"actor_id": "__APP_ID__", "actor_type": "Integration", "bypass_mode": "always"}
+  ]
+}

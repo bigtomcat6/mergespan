@@ -1,0 +1,18 @@
+[
+  {
+    "id": 11,
+    "name": "sandbox-e2e main",
+    "target": "branch",
+    "enforcement": "active",
+    "rules": [
+      {
+        "type": "required_status_checks",
+        "parameters": {
+          "required_status_checks": [
+            {"context": "ci", "integration_id": 0}
+          ]
+        }
+      }
+    ]
+  }
+]

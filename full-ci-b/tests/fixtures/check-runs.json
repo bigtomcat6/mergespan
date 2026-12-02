@@ -1,0 +1,21 @@
+{
+  "total_count": 2,
+  "check_runs": [
+    {
+      "id": 1,
+      "name": "mergespan",
+      "head_sha": "candidate-sha",
+      "status": "completed",
+      "conclusion": "success",
+      "app": {"id": 5961926}
+    },
+    {
+      "id": 2,
+      "name": "sandbox-verify / fast",
+      "head_sha": "candidate-sha",
+      "status": "completed",
+      "conclusion": "success",
+      "app": {"id": 15368}
+    }
+  ]
+}

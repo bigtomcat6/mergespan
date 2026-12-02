@@ -1,0 +1,17 @@
+[
+  {
+    "body": "unrelated note",
+    "html_url": "https://github.example/comment/1",
+    "performed_via_github_app": {"id": 5961926}
+  },
+  {
+    "body": "MergeSpan removed this pull request from the queue because a required check failed.",
+    "html_url": "https://github.example/comment/2",
+    "performed_via_github_app": {"id": 5961926}
+  },
+  {
+    "body": "A human wrote: MergeSpan removed this pull request from the queue.",
+    "html_url": "https://github.example/comment/3",
+    "performed_via_github_app": null
+  }
+]

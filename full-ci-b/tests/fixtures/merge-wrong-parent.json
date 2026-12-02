@@ -1,0 +1,5 @@
+{
+  "sha": "merge-sha",
+  "parents": [{"sha": "other-base"}],
+  "tree": {"sha": "candidate-tree"}
+}

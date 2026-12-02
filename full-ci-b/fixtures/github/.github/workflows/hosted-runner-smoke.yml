@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Hosted-runner smoke. The harness dispatches this workflow on the sandbox's
+# default branch and reads the job's runner name. It has no checkout, no
+# secret and no repository write; success only proves that a GitHub-hosted
+# runner is available and picked up a job in a public sandbox.
+
+name: hosted-runner-smoke
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-runner-smoke
+  cancel-in-progress: false
+
+jobs:
+  hosted-runner-smoke:
+    name: hosted-runner-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Report the runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'runner=%s\n' "$RUNNER_NAME"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              printf '### hosted runner smoke\n\n'
+              printf -- '- Runner: %s\n' "$RUNNER_NAME"
+              printf -- '- OS: %s\n' "$RUNNER_OS"
+            } >>"$GITHUB_STEP_SUMMARY"
+          fi

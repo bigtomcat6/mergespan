@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Full CI B — real GitHub + Cloudflare sandbox E2E (trial).
+#
+# This workflow is NOT a required check. It is a trial that observes a set of
+# dedicated sandbox repositories; the required `ci` check is owned by ci.yml and
+# is unchanged.
+#
+# Triggers:
+#   - workflow_dispatch: manual, only from the exact default-branch ref.
+#   - schedule: nightly, only when SANDBOX_E2E_ENABLED is "true". Scheduled
+#     workflows also run from the default-branch ref.
+#   - pull_request is deliberately absent: a PR that changes this harness
+#     cannot make it run against a live sandbox.
+#
+# Credential authorization:
+#   - The job `if` below compares the *full* ref
+#     (`refs/heads/<default-branch>`), so a tag or another branch cannot pass
+#     it even when its short name equals the default branch.
+#   - That YAML condition is a guard, not an authorization boundary. Repository
+#     secrets are readable by any workflow file that a writer can run on a
+#     branch. Real enforcement requires the repository owner to configure the
+#     `full-ci-sandbox-e2e` GitHub Environment with a deployment branch rule
+#     for the exact default branch and no tags before adding the secret.
+#     No same-name repository secret fallback; see full-ci-b/SETUP.md.
+#
+# Safety:
+#   - one hosted job; runs are serialized with cancel-in-progress: false so two
+#     suites never share a sandbox;
+#   - contents: read only, no issues/checks/actions write permission; the
+#     harness uses a separate sandbox-scoped token through GH_TOKEN, never the
+#     repository GITHUB_TOKEN;
+#   - the token is passed only to the preflight, cold-start registration, suite
+#     and cleanup steps, never to a checkout or artifact step;
+#   - the suite reads its allowlist from full-ci-b/config/sandboxes.tsv and
+#     refuses any repository outside it before invoking gh;
+#   - a missing token/variable is reported as not_configured, not green;
+#   - run and cleanup share one controlled state directory
+#     (`$RUNNER_TEMP/full-ci-b-state`) exported through GITHUB_ENV;
+#   - trial status is expressed by not being a required check; the job still
+#     fails when its own summary is not green.
+#
+# The suite is bounded: the job timeout is below the runner's hard limit and
+# the scripts carry their own per-scenario and total-budget deadlines.
+
+name: full-ci-sandbox-e2e
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Suite to run"
+        required: true
+        default: nightly
+        type: choice
+        options:
+          - nightly
+          - primary
+          - s7
+          - coldstart
+          - smoke
+      mode:
+        description: "Result mode (trial never becomes a required check)"
+        required: true
+        default: trial
+        type: choice
+        options:
+          - trial
+      run_id:
+        description: "S1 only: the run id printed by prepare-coldstart.sh"
+        required: false
+        default: ""
+        type: string
+      coldstart_state:
+        description: "S1 only: the base64 coldstart_state printed by prepare-coldstart.sh"
+        required: false
+        default: ""
+        type: string
+  schedule:
+    # 18:10 UTC daily. Nightly is a health signal; it is not a release gate.
+    - cron: "10 18 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-ci-sandbox-e2e
+  cancel-in-progress: false
+
+jobs:
+  sandbox-e2e:
+    name: sandbox-e2e
+    # The operator must enable deployment restrictions before onboarding the
+    # Environment secret; the job condition alone is not authorization.
+    environment: full-ci-sandbox-e2e
+    if: >-
+      (github.event_name == 'schedule' &&
+       vars.SANDBOX_E2E_ENABLED == 'true' &&
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SANDBOX_E2E_APP_ID: ${{ vars.SANDBOX_E2E_APP_ID }}
+      FULL_CI_MODE: ${{ github.event.inputs.mode || 'trial' }}
+      FULL_CI_B_RUN_ID: ${{ github.event.inputs.run_id || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+      FULL_CI_SUITE: ${{ github.event.inputs.suite || 'nightly' }}
+    steps:
+      - name: Check out the harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Prepare the shared run state directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          # run-suite.sh, preflight.sh, register-coldstart.sh and cleanup.sh
+          # must all use this exact directory. Exporting it once here avoids
+          # three independent defaults drifting apart.
+          state="$RUNNER_TEMP/full-ci-b-state"
+          mkdir -p "$state"
+          printf 'FULL_CI_STATE_DIR=%s\n' "$state" >>"$GITHUB_ENV"
+
+      - name: Offline harness tests
+        shell: bash
+        run: bash full-ci-b/tests/offline.test.sh
+
+      - name: Static workflow and script checks
+        shell: bash
+        run: bash full-ci-b/bin/check-workflow.sh
+
+      - name: Credential preflight
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SANDBOX_E2E_GH_TOKEN }}
+        run: bash full-ci-b/bin/preflight.sh
+
+      - name: Verify and register the prepared cold-start object
+        if: github.event.inputs.suite == 'coldstart'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SANDBOX_E2E_GH_TOKEN }}
+          COLDSTART_STATE: ${{ github.event.inputs.coldstart_state }}
+        run: bash full-ci-b/bin/register-coldstart.sh
+
+      - name: Run the selected suite
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SANDBOX_E2E_GH_TOKEN }}
+        run: bash full-ci-b/bin/run-suite.sh "${FULL_CI_SUITE}"
+
+      - name: Cleanup this run's objects
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SANDBOX_E2E_GH_TOKEN }}
+        run: bash full-ci-b/bin/cleanup.sh
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: full-ci-b-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/full-ci-b-state/results.json
+            ${{ runner.temp }}/full-ci-b-state/summary.md
+            ${{ runner.temp }}/full-ci-b-state/preflight.json
+            ${{ runner.temp }}/full-ci-b-state/*/baseline.json
+          if-no-files-found: warn
+          retention-days: 14

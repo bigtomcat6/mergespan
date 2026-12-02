@@ -1,0 +1,15 @@
+# Sandbox allowlist for Full CI B.
+#
+# This file is the only place a repository can become a write target. The
+# harness and the setup script compare the full owner/name exactly; prefixes,
+# globs, URLs, case folding and environment variables are never accepted.
+#
+# role<TAB>owner/name<TAB>visibility
+#
+# These are dedicated repositories. Do not replace an entry with a repository
+# that already has another purpose, and do not add the development Worker's
+# repository or a repository that holds other projects' secrets.
+primary	bigtomcat6/mergespan-sandbox-e2e-primary	public
+coldstart	bigtomcat6/mergespan-sandbox-e2e-coldstart	public
+infer	bigtomcat6/mergespan-sandbox-e2e-infer	public
+noinfer	bigtomcat6/mergespan-sandbox-e2e-noinfer	private

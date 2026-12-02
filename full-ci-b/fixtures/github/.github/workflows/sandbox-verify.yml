@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Sandbox verification caller. This file is copied into each dedicated
+# Full CI B sandbox repository; it is not active in the MergeSpan repository.
+#
+# The candidate push C (github.event.created == false) is the only push run
+# that produces required checks. The branch-creation push A gets its own
+# concurrency group so it cannot cancel C. A same-repository pull request is
+# allowed; a fork pull request is skipped because its head repository differs.
+
+name: sandbox-verify
+
+on:
+  push:
+    branches:
+      - "mergespan/queue/**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-verify-${{ github.ref }}-${{ github.event.created }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: sandbox-verify
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    uses: ./.github/workflows/sandbox-verify-called.yml
+    permissions:
+      contents: read

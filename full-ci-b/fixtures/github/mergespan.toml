@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Copy this file into the sandbox repository as .github/mergespan.toml for the
+# primary and coldstart roles. The required check name is the caller-prefix
+# qualified job name produced by .github/workflows/sandbox-verify.yml:
+# caller job `sandbox-verify` + called job `fast`.
+#
+# The S7 sandboxes (infer / noinfer) deliberately have no file; their
+# configuration is inferred from the main ruleset.
+
+base = "main"
+queue_label = "queue"
+urgent_label = "urgent"
+required_checks = [
+  "sandbox-verify / fast",
+]
+timeout_minutes = 60
+same_repo_only = true
