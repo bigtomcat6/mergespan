@@ -22,7 +22,8 @@ use mergespan_github::auth::SecretString;
 
 use super::assets::{self, StaticAssets};
 use super::backend::{
-    parse_event_query, ActionContext, ActionOutcome, BackendError, DashboardBackend, PanelAction,
+    parse_event_query, ActionContext, ActionOutcome, BackendError, ConflictReason,
+    DashboardBackend, PanelAction,
 };
 use super::base64url;
 use super::csrf::{self, CsrfOutcome};
@@ -1303,7 +1304,7 @@ fn backend_error_response(error: BackendError) -> Response {
             "conflict",
             "the current state does not allow this action",
         ),
-        BackendError::ConflictWith(reason) => json_error(409, "conflict", reason.message()),
+        BackendError::ConflictWith(reason) => json_conflict(reason),
         BackendError::NotFound => {
             json_error(404, "not_found", "the requested resource does not exist")
         }
@@ -1319,6 +1320,28 @@ fn backend_error_response(error: BackendError) -> Response {
             "the repository backend is unavailable",
         ),
     }
+}
+
+/// Stable, additive admission reason for the dashboard's localized conflict
+/// copy. The public `code` and English `message` keep their existing shape.
+fn json_conflict(reason: ConflictReason) -> Response {
+    let reason_code = match reason {
+        ConflictReason::DraftPullRequest => "draft_pull_request",
+        ConflictReason::PullRequestClosed => "pull_request_closed",
+        ConflictReason::BaseMismatch => "base_mismatch",
+        ConflictReason::ForkNotSupported => "fork_not_supported",
+        ConflictReason::NotInitialized => "not_initialized",
+    };
+    json_no_store(
+        409,
+        serde_json::json!({
+            "error": {
+                "code": "conflict",
+                "message": reason.message(),
+                "reason_code": reason_code,
+            }
+        }),
+    )
 }
 
 fn json_error(status: u16, code: &'static str, message: &'static str) -> Response {

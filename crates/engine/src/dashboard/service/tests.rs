@@ -195,30 +195,36 @@ fn typed_admission_conflicts_are_409_with_distinct_static_messages() {
     let cases = [
         (
             ConflictReason::DraftPullRequest,
+            "draft_pull_request",
             "the pull request is a draft and cannot be queued",
         ),
         (
             ConflictReason::PullRequestClosed,
+            "pull_request_closed",
             "the pull request is closed or merged and cannot be queued",
         ),
         (
             ConflictReason::BaseMismatch,
+            "base_mismatch",
             "the pull request targets a different base branch",
         ),
         (
             ConflictReason::ForkNotSupported,
+            "fork_not_supported",
             "pull requests from forks are not supported",
         ),
         (
             ConflictReason::NotInitialized,
+            "not_initialized",
             "MergeSpan has not received any events for this repository yet. Try Reconcile first.",
         ),
     ];
-    for (reason, message) in cases {
+    for (reason, reason_code, message) in cases {
         let response = super::backend_error_response(BackendError::ConflictWith(reason));
         assert_eq!(response.status, 409);
         let body = json(&response);
         assert_eq!(body["error"]["code"], "conflict");
+        assert_eq!(body["error"]["reason_code"], reason_code);
         assert_eq!(body["error"]["message"], message);
     }
 
@@ -226,6 +232,7 @@ fn typed_admission_conflicts_are_409_with_distinct_static_messages() {
     assert_eq!(response.status, 409);
     let body = json(&response);
     assert_eq!(body["error"]["code"], "conflict");
+    assert!(body["error"]["reason_code"].is_null());
     assert_eq!(
         body["error"]["message"],
         "the current state does not allow this action"
