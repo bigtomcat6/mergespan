@@ -141,6 +141,23 @@ pub struct CheckObservation {
     pub details_url: Option<String>,
 }
 
+/// Evidence that one required check failed on the latest base head as well as
+/// on the candidate.
+///
+/// The runtime only fills this after a best-effort read of the current base
+/// branch and its completed GitHub Actions runs. It is notification and history
+/// metadata, not an input to the queue decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseCheckFailure {
+    /// Exact required-check name that failed on both commits.
+    pub name: String,
+    /// Base commit whose latest completed run for `name` failed.
+    pub base_sha: Sha,
+    /// Link to that base run, or to the base commit when unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_url: Option<String>,
+}
+
 /// Authoritative check snapshot for one candidate generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChecksObservation {

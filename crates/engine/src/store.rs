@@ -605,6 +605,15 @@ impl<B: SqlExecutor> SqlStore<B> {
         record: StateRecord,
         events: &[QueueEventRow],
     ) -> Result<(), StoreError> {
+        self.checkpoint_with_evidence(record, events, None)
+    }
+
+    pub(crate) fn checkpoint_with_evidence(
+        &self,
+        record: StateRecord,
+        events: &[QueueEventRow],
+        evidence: Option<(u64, u64, &mergespan_core::BaseCheckFailure)>,
+    ) -> Result<(), StoreError> {
         if record.state_json.len() > MAX_STATE_JSON_BYTES {
             return Err(StoreError::TooLarge {
                 field: "state_json",
@@ -654,6 +663,26 @@ impl<B: SqlExecutor> SqlStore<B> {
                         optional_text(event.c.as_deref()),
                         optional_text(event.s.as_deref()),
                         SqlValue::Text(event.detail_json.clone()),
+                    ],
+                )?;
+            }
+            if let Some((pr, generation, evidence)) = evidence {
+                // Only enrich the named failed-check decision for this candidate.
+                tx.execute(
+                    "UPDATE queue_events \
+                     SET detail_json = json_set(detail_json, '$.base_check_failure', json(?)) \
+                     WHERE pr = ? AND generation = ? AND kind = 'dequeued' AND source = 'system' \
+                       AND json_extract(detail_json, '$.reason') = 'check_failed' \
+                       AND json_extract(detail_json, '$.failing_check') = ? \
+                       AND json_type(detail_json, '$.base_check_failure') IS NULL",
+                    &[
+                        SqlValue::Text(
+                            serde_json::to_string(evidence)
+                                .map_err(|_| StoreError::InvalidValue("base_check_failure"))?,
+                        ),
+                        SqlValue::Integer(to_i64(pr, "pr")?),
+                        SqlValue::Integer(to_i64(generation, "generation")?),
+                        SqlValue::Text(evidence.name.clone()),
                     ],
                 )?;
             }

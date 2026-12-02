@@ -1,4 +1,4 @@
-//! Append-only queue-event persistence and read queries.
+//! Queue-event persistence and read queries.
 //!
 //! Events are produced by the pure reducer ([`mergespan_core::QueueEvent`])
 //! and by dashboard operations. The runtime writes them in the same SQLite

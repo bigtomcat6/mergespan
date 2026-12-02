@@ -178,6 +178,11 @@ pub enum EventDetail {
         failing_check: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details_url: Option<String>,
+        /// Best-effort evidence that the failing required check also failed on
+        /// the latest base head. Present only for that case; omitted everywhere
+        /// else so normal dequeue rows keep their existing JSON shape.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_check_failure: Option<crate::model::BaseCheckFailure>,
         /// Head before and after an external push.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         old_head: Option<Sha>,

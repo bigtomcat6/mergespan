@@ -77,6 +77,7 @@ pub struct ApiRequest {
     query: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     headers: Vec<(String, String)>,
+    observe_only: bool,
 }
 
 impl ApiRequest {
@@ -90,12 +91,19 @@ impl ApiRequest {
             query: Vec::new(),
             body: None,
             headers: Vec::new(),
+            observe_only: false,
         })
     }
 
     /// Build a GET request.
     pub fn get(path: impl Into<String>) -> Result<Self, Error> {
         Self::new(Method::Get, path)
+    }
+
+    /// Mark an advisory GET whose failures must not set a shared retry deadline.
+    pub fn observe_only(mut self) -> Self {
+        self.observe_only = self.method == Method::Get;
+        self
     }
 
     /// Build a DELETE request.
@@ -267,6 +275,8 @@ pub struct TransportRequest {
     /// Always `false`. Implementations must return a 3xx response instead of
     /// following it, so `Authorization` can never cross hosts.
     pub follow_redirects: bool,
+    /// A best-effort read. It still counts toward the request budget.
+    pub observe_only: bool,
 }
 
 impl fmt::Debug for TransportRequest {
@@ -582,6 +592,29 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         head_sha: &str,
         auth: &Auth,
     ) -> Result<CheckRunsAll, Error> {
+        self.read_actions_check_runs(repo, head_sha, None, auth)
+            .await
+    }
+
+    /// List all attempts for a named GitHub Actions check on an exact commit.
+    pub async fn list_named_actions_check_runs(
+        &self,
+        repo: &Repo,
+        head_sha: &str,
+        name: &str,
+        auth: &Auth,
+    ) -> Result<CheckRunsAll, Error> {
+        self.read_actions_check_runs(repo, head_sha, Some(name), auth)
+            .await
+    }
+
+    async fn read_actions_check_runs(
+        &self,
+        repo: &Repo,
+        head_sha: &str,
+        name: Option<&str>,
+        auth: &Auth,
+    ) -> Result<CheckRunsAll, Error> {
         if !is_git_sha(head_sha) {
             return Err(Error::InvalidRequest(
                 "check head_sha is not a git object id".into(),
@@ -589,10 +622,13 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         }
         let query = CheckRunQuery {
             app_id: Some(GITHUB_ACTIONS_APP_ID),
-            check_name: None,
+            check_name: name.map(str::to_owned),
             per_page: 100,
         };
-        let request = endpoints::list_check_runs_for_commit(repo, head_sha, &query)?;
+        let mut request = endpoints::list_check_runs_for_commit(repo, head_sha, &query)?;
+        if name.is_some() {
+            request = request.observe_only();
+        }
         let (runs, total) = self
             .paginate_meta::<CheckRunsPage, _, _>(request, auth, MAX_PAGINATION_PAGES, |page| {
                 (page.check_runs, Some(page.total_count))
@@ -605,6 +641,14 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
                 "received {} check runs but GitHub reported {total_count}",
                 runs.len()
             )));
+        }
+        if name.is_some() {
+            let mut ids = std::collections::BTreeSet::new();
+            if runs.iter().any(|run| !ids.insert(run.id)) {
+                return Err(Error::Incomplete(
+                    "duplicate check-run id in named enumeration".into(),
+                ));
+            }
         }
         Ok(CheckRunsAll { total_count, runs })
     }
@@ -952,6 +996,7 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
             headers,
             body: request.body,
             follow_redirects: false,
+            observe_only: request.observe_only,
         };
 
         let response = self

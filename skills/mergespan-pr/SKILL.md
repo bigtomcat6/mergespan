@@ -100,6 +100,9 @@ gh pr view <number> --json state,mergedAt,mergeCommit,labels
   being rebuilt because the base moved or an urgent pull request went first.
   Keep waiting.
 - The `queue` label is gone: read the newest `mergespan[bot]` comment.
+  - The same required check also failed on a linked `<base>@<sha>`: open the
+    link and report the likely base failure to the user. Wait until the check
+    passes on the base branch before adding the configured queue label again.
   - A required check failed: open the linked run. If your change caused it,
     fix it, push, repeat step 4 and queue again. If not, report to the user
     before queueing again more than once.

@@ -1086,6 +1086,150 @@ fn active_check_poll_uses_synthetic_command_and_failure_dequeues() {
 }
 
 #[test]
+fn failed_check_notice_does_not_delay_another_candidates_final_poll() {
+    let mut queue = coordinator();
+    let started = 1_000;
+    boot_queued_pr(&mut queue, started);
+    complete_create(&mut queue, started);
+    queue.apply_event(
+        started,
+        Event::PullRequestObserved(pr_obs(2, "head2", "base1", queue.state.next_seq + 1)),
+    );
+    let checks = |work: &Work, command: &Command, sha: &str, checks| {
+        event(Event::ChecksObserved(ChecksObservation {
+            pr: command.pr,
+            generation: command.generation,
+            candidate_sha: sha.into(),
+            checks,
+            seq: work.seq,
+        }))
+    };
+
+    // PR 1 fails and its label removal backs off, letting PR 2 start CI.
+    let removal = loop {
+        let (work, command) = next_command(&mut queue, started);
+        let result = match &command.action {
+            Action::CleanupCandidate { .. } => settle(CommandOutcome::CandidateCleaned),
+            Action::PublishCheckRun { .. } => settle(CommandOutcome::Completed),
+            Action::VerifyCandidateChecks { candidate_sha } if command.pr == 1 => {
+                checks(&work, &command, candidate_sha, failed_checks(candidate_sha))
+            }
+            Action::RemoveLabel { .. } if command.pr == 1 => {
+                queue
+                    .apply_work(
+                        started,
+                        work.key,
+                        WorkResult::Command(Ok(CommandExecution::Retry("response lost".into()))),
+                    )
+                    .unwrap();
+                break command.id;
+            }
+            other => panic!("unexpected command before PR 1 label backoff: {other:?}"),
+        };
+        queue.apply_work(started, work.key, result).unwrap();
+    };
+    loop {
+        let (work, command) = next_command(&mut queue, started);
+        let result = match &command.action {
+            Action::CreateCandidate { .. } if command.pr == 2 => {
+                settle(CommandOutcome::CandidateCreated {
+                    base_sha: "base1".into(),
+                    candidate_sha: "cand2".into(),
+                    candidate_tree_sha: "tree2".into(),
+                })
+            }
+            Action::PublishCheckRun { .. } => settle(CommandOutcome::Completed),
+            Action::VerifyCandidateChecks { candidate_sha } if command.pr == 2 => {
+                queue
+                    .apply_work(
+                        started,
+                        work.key,
+                        checks(
+                            &work,
+                            &command,
+                            candidate_sha,
+                            pending_checks(candidate_sha),
+                        ),
+                    )
+                    .unwrap();
+                break;
+            }
+            other => panic!("unexpected command while starting PR 2: {other:?}"),
+        };
+        queue.apply_work(started, work.key, result).unwrap();
+    }
+
+    // A late alarm finishes PR 1's label removal just before PR 2's deadline.
+    let deadline = started + config().timeout_ms();
+    let mut now = deadline - 8_000;
+    let (work, command) = next_command(&mut queue, now);
+    assert_eq!(command.id, removal);
+    assert!(work.recovery);
+    queue
+        .apply_work(now, work.key, settle(CommandOutcome::Completed))
+        .unwrap();
+
+    let mut fallback = None;
+    now += crate::durable::SLICE_MS;
+    while now < deadline {
+        let work = next_work(&mut queue, now);
+        let result = match &work.op {
+            WorkOp::Command(command) => match &command.action {
+                Action::Comment {
+                    check_failure: Some(_),
+                    ..
+                } if command.pr == 1 => {
+                    // This optional GitHub read can consume the rest of PR 2's window.
+                    now += 8_000;
+                    WorkResult::Command(Ok(CommandExecution::CheckFailureEvidence(None)))
+                }
+                Action::Comment {
+                    body,
+                    check_failure: None,
+                    ..
+                } if command.pr == 1 => {
+                    fallback = Some(body.clone());
+                    // Match a durable slice: settle against the command as persisted at handoff.
+                    queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+                    assert_eq!(queue.state.outbox[&command.id].command, *command);
+                    settle(CommandOutcome::Completed)
+                }
+                Action::VerifyCandidateChecks { candidate_sha } if command.pr == 2 => {
+                    assert!(matches!(work.key, WorkKey::Poll { .. }));
+                    queue
+                        .apply_work(
+                            now,
+                            work.key,
+                            checks(&work, command, candidate_sha, success_checks(candidate_sha)),
+                        )
+                        .unwrap();
+                    break;
+                }
+                other => panic!("unexpected command before PR 2 poll: {other:?}"),
+            },
+            WorkOp::ObservePullRequest { number: 1 } => {
+                let mut observation = pr_obs(1, "head1", "base1", work.seq);
+                observation.labels.clear();
+                WorkResult::PullRequest(PullRequestFetch::Found(observation))
+            }
+            other => panic!("unexpected work before PR 2 poll: {other:?}"),
+        };
+        queue.apply_work(now, work.key, result).unwrap();
+        now += crate::durable::SLICE_MS;
+    }
+
+    assert!(
+        queue
+            .take_events()
+            .iter()
+            .any(|event| { event.pr == Some(2) && event.kind == EventKind::ChecksPassed }),
+        "PR 2 must read its green checks before the deadline"
+    );
+    assert_eq!(fallback.as_deref(), Some("MergeSpan removed this pull request from the queue because a required check \
+        failed.\n\n- required check `ci` failed: https://ci.example/1\n\nFix the failure, then add the `queue` label again."));
+}
+
+#[test]
 fn unresolved_merge_suppresses_reconciliation() {
     let mut coordinator = coordinator();
     let (work, command) = create_and_reach_merge(&mut coordinator, 700);
@@ -1245,6 +1389,7 @@ fn stale_generation_and_wrong_phase_commands_are_pruned() {
         action: Action::Comment {
             body: "failure from an older generation".into(),
             reply_to: None,
+            check_failure: None,
         },
     };
     coordinator.enqueue(stale_check.clone());
@@ -1486,6 +1631,7 @@ fn reply_comments(queue: &Coordinator) -> Vec<(u64, String)> {
             Action::Comment {
                 body,
                 reply_to: Some(comment_id),
+                ..
             } => Some((*comment_id, body.clone())),
             _ => None,
         })
@@ -3090,6 +3236,7 @@ fn comment_enqueue_of_a_draft_rejects_with_one_line_reason() {
             Action::Comment {
                 body,
                 reply_to: Some(comment_id),
+                ..
             } => Some((*comment_id, body.clone())),
             _ => None,
         })

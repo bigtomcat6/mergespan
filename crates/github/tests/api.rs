@@ -446,6 +446,35 @@ fn actions_check_runs_are_paginated_and_total_checked() {
 }
 
 #[test]
+fn named_check_runs_reject_duplicate_ids_across_pages() {
+    let mut first = json_response(
+        200,
+        json!({"total_count": 2, "check_runs": [
+            run_json(1, "ci", C, 15368, "completed", Some("failure"), Some("2026-11-28T00:00:00Z"))
+        ]}),
+    );
+    let second = first.clone();
+    first.headers.push((
+        "link".into(),
+        format!(
+            "<https://api.github.com/repos/acme/demo/commits/{C}/check-runs?page=2>; rel=\"next\""
+        ),
+    ));
+    let auth = installation_auth();
+    let named = client(MockTransport::with_responses(vec![
+        first.clone(),
+        second.clone(),
+    ]));
+    assert!(matches!(
+        block_on(named.list_named_actions_check_runs(&repo(), C, "ci", &auth)),
+        Err(Error::Incomplete(_))
+    ));
+    let unnamed = client(MockTransport::with_responses(vec![first, second]));
+    let all = block_on(unnamed.list_actions_check_runs(&repo(), C, &auth)).unwrap();
+    assert_eq!(all.runs.len(), 2, "keep candidate enumeration unchanged");
+}
+
+#[test]
 fn workflow_runs_must_match_exact_sha_event_and_branch() {
     let exact = json!({
         "id": 9001,

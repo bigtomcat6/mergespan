@@ -1,6 +1,7 @@
 //! Pure queue reducer. `reduce(state, event)` is the entire behaviour of
 //! MergeSpan v0.1: no clock, no network, no async runtime.
 
+use crate::command::CheckFailureNotice;
 use crate::command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
 use crate::event::Event;
 use crate::events::{
@@ -677,6 +678,7 @@ impl Reducer {
             Action::Comment {
                 body,
                 reply_to: None,
+                check_failure: None,
             },
         );
     }
@@ -759,6 +761,7 @@ impl Reducer {
                 message: Some(summary),
                 failing_check: None,
                 details_url: None,
+                base_check_failure: None,
                 old_head: Some(old_head.to_owned()),
                 new_head: Some(new_head.to_owned()),
             },
@@ -862,6 +865,7 @@ impl Reducer {
             message: Some(summary),
             failing_check: None,
             details_url: None,
+            base_check_failure: None,
             old_head: None,
             new_head: None,
         };
@@ -890,9 +894,8 @@ impl Reducer {
         summary: String,
         details_url: Option<String>,
         comment: String,
-        remove_label: bool,
         reason: DequeueReason,
-        failing_check: Option<String>,
+        check_failure: Option<CheckFailureNotice>,
     ) {
         let Some(active) = self.state.active.clone() else {
             return;
@@ -907,10 +910,17 @@ impl Reducer {
             summary.clone(),
             details_url.clone(),
         );
-        if remove_label {
-            self.remove_queue_label(active.pr);
-        }
-        self.emit_comment(active.pr, active.generation, comment);
+        self.remove_queue_label(active.pr);
+        let failing_check = check_failure.as_ref().map(|notice| notice.name.clone());
+        self.emit(
+            active.pr,
+            active.generation,
+            Action::Comment {
+                body: comment,
+                reply_to: None,
+                check_failure,
+            },
+        );
         self.events.push(QueueEvent::system(
             EventKind::Dequeued,
             Some(active.pr),
@@ -926,6 +936,7 @@ impl Reducer {
                 message: Some(summary),
                 failing_check,
                 details_url,
+                base_check_failure: None,
                 old_head: None,
                 new_head: None,
             },
@@ -958,27 +969,19 @@ impl Reducer {
                 details_url,
                 name,
             } => {
-                let body = match &details_url {
-                    Some(url) => format!(
-                        "MergeSpan removed this pull request from the queue because a required \
-                         check failed.\n\n- {summary}: {url}\n\nFix the failure, then add the \
-                         `{}` label again.",
-                        self.state.config.queue_label
-                    ),
-                    None => format!(
-                        "MergeSpan removed this pull request from the queue because a required \
-                         check failed.\n\n- {summary}\n\nFix the failure, then add the `{}` label \
-                         again.",
-                        self.state.config.queue_label
-                    ),
+                let notice = CheckFailureNotice {
+                    name,
+                    base_ref: active.base_ref,
+                    queue_label: self.state.config.queue_label.clone(),
+                    summary: summary.clone(),
+                    details_url: details_url.clone(),
                 };
                 self.fail_active(
                     summary,
                     details_url,
-                    body,
-                    true,
+                    notice.body(None),
                     DequeueReason::CheckFailed,
-                    Some(name),
+                    Some(notice),
                 );
             }
         }
@@ -1191,7 +1194,6 @@ impl Reducer {
                         "MergeSpan removed this pull request from the queue because the merge \
                          candidate did not match the exact base commit it requested."
                             .to_owned(),
-                        true,
                         DequeueReason::CheckFailed,
                         None,
                     );
@@ -1253,7 +1255,6 @@ impl Reducer {
                     format!("Merge conflict while building candidate: {message}"),
                     None,
                     body,
-                    true,
                     DequeueReason::MergeConflict,
                     None,
                 );
@@ -1264,7 +1265,7 @@ impl Reducer {
                     "MergeSpan removed this pull request from the queue because it could not \
                      build a merge candidate: {message}"
                 );
-                self.fail_active(summary, None, body, true, DequeueReason::CheckFailed, None);
+                self.fail_active(summary, None, body, DequeueReason::CheckFailed, None);
             }
             _ => {}
         }
@@ -1347,7 +1348,6 @@ impl Reducer {
                     format!("Squash merge reported a conflict: {message}"),
                     None,
                     body,
-                    true,
                     DequeueReason::MergeConflict,
                     None,
                 );
@@ -1362,7 +1362,7 @@ impl Reducer {
                     "MergeSpan removed this pull request from the queue because the squash merge \
                      failed: {message}"
                 );
-                self.fail_active(summary, None, body, true, DequeueReason::CheckFailed, None);
+                self.fail_active(summary, None, body, DequeueReason::CheckFailed, None);
             }
             _ => {}
         }
@@ -1391,7 +1391,7 @@ impl Reducer {
             "MergeSpan removed this pull request from the queue because the squash was \
              refused.\n\n{summary}"
         );
-        self.fail_active(summary, None, body, true, DequeueReason::CheckFailed, None);
+        self.fail_active(summary, None, body, DequeueReason::CheckFailed, None);
     }
 
     fn reconcile_merge(
@@ -1601,7 +1601,7 @@ impl Reducer {
             "MergeSpan removed this pull request from the queue because validation timed out \
              after {minutes} minutes."
         );
-        self.fail_active(summary, None, body, true, DequeueReason::TimedOut, None);
+        self.fail_active(summary, None, body, DequeueReason::TimedOut, None);
     }
 
     fn pump(&mut self) {

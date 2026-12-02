@@ -38,10 +38,11 @@ use std::fmt;
 
 use crate::coordinator::SYNTHETIC_COMMAND_ID_BASE;
 use mergespan_core::{
-    candidate_branch, Action, CheckConclusion as CoreConclusion, CheckObservation, CheckSource,
-    CheckState, CheckStatus as CoreCheckStatus, ChecksObservation, Command, CommandId,
-    CommandOutcome, Config, ConfigError, Event, FailureKind, Generation, HeadActor,
-    MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Seq, Sha, CHECK_NAME,
+    candidate_branch, Action, BaseCheckFailure, CheckConclusion as CoreConclusion,
+    CheckObservation, CheckSource, CheckState, CheckStatus as CoreCheckStatus, ChecksObservation,
+    Command, CommandId, CommandOutcome, Config, ConfigError, Event, FailureKind, Generation,
+    HeadActor, MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Seq, Sha,
+    CHECK_NAME,
 };
 use mergespan_github::api::{
     ApiRequest, GitHubApi, Transport, TransportRequest, TransportResponse,
@@ -124,6 +125,8 @@ impl From<ConfigError> for QueueError {
 /// Result of one core command execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandExecution {
+    /// Advisory notification preparation, never a queue observation.
+    CheckFailureEvidence(Option<BaseCheckFailure>),
     /// GitHub confirmed an actual label deletion (not an already-absent 404).
     LabelRemoved,
     /// A checkpoint vetoed the PUT (or recovery revoked a possibly green
@@ -968,7 +971,14 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 )
                 .await
             }
-            Action::Comment { body, reply_to } => {
+            Action::Comment {
+                check_failure: Some(notice),
+                ..
+            } => Ok(CommandExecution::CheckFailureEvidence(
+                self.base_check_failure_evidence(auth, &notice.base_ref, &notice.name)
+                    .await,
+            )),
+            Action::Comment { body, reply_to, .. } => {
                 self.comment(auth, command, body, *reply_to, context).await
             }
             Action::React {
@@ -1451,6 +1461,47 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 seq,
             },
         )))
+    }
+
+    /// Best-effort evidence that a required check failed on the current base
+    /// head. Any error, missing branch, incomplete run list, or non-failure
+    /// completed run returns `None`; callers must keep the legacy comment and
+    /// must not turn this into a retry or a blocked dequeue.
+    async fn base_check_failure_evidence(
+        &self,
+        auth: &Auth,
+        base_ref: &str,
+        check_name: &str,
+    ) -> Option<BaseCheckFailure> {
+        let request = endpoints::get_branch(&self.repo, base_ref)
+            .ok()?
+            .observe_only();
+        let base_sha = self
+            .api
+            .send::<Branch>(request, auth)
+            .await
+            .ok()?
+            .body
+            .commit
+            .sha;
+        let all = self
+            .api
+            .list_named_actions_check_runs(&self.repo, &base_sha, check_name, auth)
+            .await
+            .ok()?;
+        let mut evidence = latest_completed_failure(&all.runs, check_name, &base_sha)?;
+        if !evidence.details_url.as_deref().is_some_and(|url| {
+            url.starts_with("https://")
+                && !url
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '\\'))
+        }) {
+            evidence.details_url = Some(format!(
+                "https://github.com/{}/commit/{base_sha}",
+                self.repo.full_name()
+            ));
+        }
+        Some(evidence)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3114,6 +3165,9 @@ fn emit_command_result(
         Ok(CommandExecution::LabelRemoved) => ("settle", Some("completed"), String::new()),
         Ok(CommandExecution::SquashPreflightVetoed) => ("vetoed", None, String::new()),
         Ok(CommandExecution::Event(event)) => ("event", Some(event_kind(event)), String::new()),
+        Ok(CommandExecution::CheckFailureEvidence(_)) => {
+            ("settled", Some("notification_prepared"), String::new())
+        }
         Ok(CommandExecution::Retry(message)) => ("retry", None, message.clone()),
         Ok(CommandExecution::Blocked(message)) => ("blocked", None, message.clone()),
         Err(error) => ("error", None, error.to_string()),
@@ -3352,6 +3406,69 @@ fn map_failed_conclusion(conclusion: Option<GitHubConclusion>) -> CoreConclusion
         | None => CoreConclusion::Failure,
         Some(GitHubConclusion::Success) => CoreConclusion::Success,
     }
+}
+
+/// Latest *completed* Actions run for `name` on exactly `base_sha`, ordered by
+/// actual completion time.
+///
+/// The API request uses `filter=all`, so a completed run cannot
+/// be hidden by a newer queued/in-progress attempt. We deliberately do not use
+/// `started_at` or GitHub's `filter=latest`: the comment evidence must reflect
+/// which completed run finished last. A completed run without `completed_at`,
+/// or several runs at the same completion instant with different conclusions,
+/// is ambiguous and returns `None` (legacy comment). Only an exact `failure`
+/// conclusion is evidence; success, neutral, cancelled, skipped, timed out,
+/// action_required, stale, startup_failure, or unknown all return `None`.
+fn latest_completed_failure(
+    runs: &[CheckRun],
+    name: &str,
+    base_sha: &str,
+) -> Option<BaseCheckFailure> {
+    let mut latest_at: Option<&str> = None;
+    let mut latest: Vec<&CheckRun> = Vec::new();
+    for run in runs.iter().filter(|run| {
+        run.name == name
+            && run.head_sha == base_sha
+            && run.app.as_ref().map(|app| app.id) == Some(GITHUB_ACTIONS_APP_ID)
+            && run.status == GitHubCheckStatus::Completed
+    }) {
+        let Some(completed_at) = run
+            .completed_at
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        else {
+            // A completed run without a completion timestamp cannot be
+            // ordered. Never fall back to started_at for evidence.
+            return None;
+        };
+        // GitHub REST timestamps are UTC `YYYY-MM-DDTHH:MM:SSZ`, which sort chronologically.
+        match latest_at {
+            None => {
+                latest_at = Some(completed_at);
+                latest = vec![run];
+            }
+            Some(current) if completed_at > current => {
+                latest_at = Some(completed_at);
+                latest = vec![run];
+            }
+            Some(current) if completed_at == current => latest.push(run),
+            Some(_) => {}
+        }
+    }
+    let first = *latest.first()?;
+    if latest.iter().any(|run| run.conclusion != first.conclusion) {
+        // Same completion instant but different results: do not pick one.
+        return None;
+    }
+    if first.conclusion != Some(GitHubConclusion::Failure) {
+        return None;
+    }
+    let run = latest.into_iter().max_by_key(|run| run.id)?;
+    Some(BaseCheckFailure {
+        name: name.to_owned(),
+        base_sha: base_sha.to_owned(),
+        details_url: run.details_url.clone(),
+    })
 }
 
 /// True merge parents are exactly A and B. Order is not relied on; both must
@@ -5006,6 +5123,7 @@ mod tests {
                 action: Action::Comment {
                     body: body.into(),
                     reply_to: Some(comment_id),
+                    check_failure: None,
                 },
             };
             run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap()
@@ -6278,6 +6396,248 @@ mod tests {
     }
 
     #[test]
+    fn advisory_base_evidence_is_optional_and_uses_the_named_base_run() {
+        for (mode, expect_evidence) in [
+            (BaseEvidenceMode::Failure, true),
+            (BaseEvidenceMode::NoRunUrl, true),
+            (BaseEvidenceMode::Success, false),
+            (BaseEvidenceMode::OngoingOnly, false),
+            (BaseEvidenceMode::NoRuns, false),
+            (BaseEvidenceMode::UnreadableHead, false),
+            (BaseEvidenceMode::UnreadableRuns, false),
+        ] {
+            let (session, _, _, _) = evidence_fixture(mode);
+            let auth = Auth::installation_token("test-only");
+            let evidence = run_ready(session.base_check_failure_evidence(&auth, "main", "build"));
+            if expect_evidence {
+                let evidence = evidence.expect("base failure evidence");
+                assert_eq!(evidence.name, "build");
+                assert_eq!(evidence.base_sha, "e".repeat(40));
+                let expected_url = if matches!(mode, BaseEvidenceMode::NoRunUrl) {
+                    format!("https://github.com/acme/demo/commit/{}", "e".repeat(40))
+                } else {
+                    "https://ci.example/base/20".to_owned()
+                };
+                assert_eq!(evidence.details_url.as_deref(), Some(expected_url.as_str()));
+            } else {
+                assert_eq!(evidence, None, "{mode:?}");
+            }
+
+            let requests = session.api.transport().requests.borrow();
+            assert!(
+                requests.iter().any(|url| url.ends_with("/branches/main")),
+                "{mode:?}: base head was read"
+            );
+            let base_url = format!("/commits/{}/check-runs?", "e".repeat(40));
+            let read_base_checks = requests.iter().find(|url| url.contains(&base_url));
+            if matches!(mode, BaseEvidenceMode::UnreadableHead) {
+                assert!(read_base_checks.is_none());
+            } else {
+                let url = read_base_checks.expect("must read check runs on the current base head");
+                assert!(url.contains("check_name=build"), "{url}");
+                assert!(url.contains("filter=all"), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_failure_is_returned_without_reading_base_evidence() {
+        let (session, command, mut context, candidate) =
+            evidence_fixture(BaseEvidenceMode::Failure);
+        let auth = Auth::installation_token("test-only");
+        let outcome =
+            run_ready(session.observe_checks(&auth, &command, &candidate, 1, &mut context))
+                .unwrap();
+        let CommandExecution::Event(Event::ChecksObserved(observation)) = outcome else {
+            panic!("expected candidate checks observation, got {outcome:?}");
+        };
+        assert!(matches!(
+            observation.checks[0].status,
+            CoreCheckStatus::Completed {
+                conclusion: CoreConclusion::Failure
+            }
+        ));
+        assert!(!session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .any(|url| url.ends_with("/branches/main")));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum BaseEvidenceMode {
+        Failure,
+        NoRunUrl,
+        Success,
+        OngoingOnly,
+        NoRuns,
+        UnreadableHead,
+        UnreadableRuns,
+    }
+
+    struct ChecksEvidenceFixture {
+        mode: BaseEvidenceMode,
+        requests: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Transport for ChecksEvidenceFixture {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            assert_eq!(request.method, Method::Get);
+            let url = request.url.split('?').next().unwrap();
+            self.requests.borrow_mut().push(request.url.clone());
+            let base = "e".repeat(40);
+            let c = "c".repeat(40);
+            let body = if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
+                serde_json::json!({"name": "mergespan/queue/7", "commit": {"sha": c}})
+            } else if url.ends_with("/branches/main") {
+                if matches!(self.mode, BaseEvidenceMode::UnreadableHead) {
+                    return Err(TransportError::new("base read lost"));
+                }
+                serde_json::json!({"name": "main", "commit": {"sha": base}})
+            } else if url.ends_with("/actions/runs") {
+                serde_json::json!({"total_count": 1, "workflow_runs": [{
+                    "id": 10,
+                    "workflow_id": 100,
+                    "check_suite_id": 20,
+                    "head_sha": c,
+                    "head_branch": "mergespan/queue/7",
+                    "event": "push",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_attempt": 1
+                }]})
+            } else if url.ends_with("/actions/runs/10/attempts/1/jobs") {
+                serde_json::json!({"total_count": 1, "jobs": [{
+                    "name": "build",
+                    "run_id": 10,
+                    "run_attempt": 1,
+                    "head_sha": c,
+                    "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/3"
+                }]})
+            } else if url.ends_with(&format!("/commits/{c}/check-runs")) {
+                serde_json::json!({"total_count": 1, "check_runs": [{
+                    "id": 3,
+                    "name": "build",
+                    "head_sha": c,
+                    "app": {"id": GITHUB_ACTIONS_APP_ID},
+                    "check_suite": {"id": 20},
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "started_at": "2026-12-01T00:00:01Z",
+                    "completed_at": "2026-12-01T00:00:02Z",
+                    "details_url": "https://ci.example/candidate/3"
+                }]})
+            } else if url.ends_with(&format!("/commits/{base}/check-runs")) {
+                if matches!(self.mode, BaseEvidenceMode::UnreadableRuns) {
+                    return Err(TransportError::new("base check runs read lost"));
+                }
+                let check =
+                    |id, conclusion: Option<&str>, status: &str, completed_at: Option<&str>| {
+                        serde_json::json!({
+                            "id": id,
+                            "name": "build",
+                            "head_sha": base,
+                            "app": {"id": GITHUB_ACTIONS_APP_ID},
+                            "status": status,
+                            "conclusion": conclusion,
+                            "started_at": "2026-12-01T00:00:01Z",
+                            "completed_at": completed_at,
+                            "details_url": (!matches!(self.mode, BaseEvidenceMode::NoRunUrl))
+                                .then(|| format!("https://ci.example/base/{id}"))
+                        })
+                    };
+                let checks = match self.mode {
+                    BaseEvidenceMode::Failure | BaseEvidenceMode::NoRunUrl => vec![check(
+                        20,
+                        Some("failure"),
+                        "completed",
+                        Some("2026-12-01T00:00:02Z"),
+                    )],
+                    BaseEvidenceMode::Success => vec![check(
+                        21,
+                        Some("success"),
+                        "completed",
+                        Some("2026-12-01T00:00:02Z"),
+                    )],
+                    BaseEvidenceMode::OngoingOnly => {
+                        vec![check(22, None, "in_progress", None)]
+                    }
+                    BaseEvidenceMode::NoRuns => Vec::new(),
+                    BaseEvidenceMode::UnreadableHead | BaseEvidenceMode::UnreadableRuns => {
+                        unreachable!()
+                    }
+                };
+                serde_json::json!({"total_count": checks.len(), "check_runs": checks})
+            } else {
+                panic!("unexpected request {url}");
+            };
+            let body = serde_json::to_vec(&body).unwrap();
+            Ok(TransportResponse {
+                status: 200,
+                body,
+                headers: vec![],
+            })
+        }
+    }
+
+    fn evidence_fixture(
+        mode: BaseEvidenceMode,
+    ) -> (
+        QueueSession<ChecksEvidenceFixture, NeverSign>,
+        Command,
+        SessionContext,
+        String,
+    ) {
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let transport = ChecksEvidenceFixture {
+            mode,
+            requests: std::cell::RefCell::new(Vec::new()),
+        };
+        let session = QueueSession::new(
+            GitHubApi::new(transport, NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let (a, b, c, tree) = (
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            "d".repeat(40),
+        );
+        let branch = candidate_branch(7);
+        let command = Command {
+            id: 4,
+            pr: 7,
+            generation: 2,
+            action: Action::VerifyCandidateChecks {
+                candidate_sha: c.clone(),
+            },
+        };
+        let mut context = SessionContext::default();
+        context.branches.insert(
+            branch,
+            BranchIntent {
+                pr: 7,
+                generation: 2,
+                base_sha: a,
+                head_sha: b,
+                candidate_sha: Some(c.clone()),
+                candidate_tree_sha: Some(tree),
+            },
+        );
+        session.record_intent(&command, &mut context).unwrap();
+        (session, command, context, c)
+    }
+
+    #[test]
     fn workflow_attempt_jobs_request_is_fixed_to_github() {
         let repo = mergespan_github::model::Repo::new("acme", "demo").unwrap();
         let request = endpoints::list_workflow_attempt_jobs(&repo, 99, 2).unwrap();
@@ -6286,5 +6646,255 @@ mod tests {
             "https://api.github.com/repos/acme/demo/actions/runs/99/attempts/2/jobs?per_page=100"
         );
         assert!(endpoints::list_workflow_attempt_jobs(&repo, 0, 2).is_err());
+    }
+
+    fn base_run(
+        id: u64,
+        name: &str,
+        head_sha: &str,
+        status: GitHubCheckStatus,
+        conclusion: Option<GitHubConclusion>,
+        started_at: Option<&str>,
+        completed_at: Option<&str>,
+    ) -> CheckRun {
+        CheckRun {
+            id,
+            name: name.into(),
+            head_sha: head_sha.into(),
+            external_id: None,
+            status,
+            conclusion,
+            started_at: started_at.map(str::to_owned),
+            completed_at: completed_at.map(str::to_owned),
+            app: Some(mergespan_github::model::CheckApp {
+                id: GITHUB_ACTIONS_APP_ID,
+                slug: Some("github-actions".into()),
+                name: None,
+            }),
+            check_suite: None,
+            details_url: Some(format!("https://ci.example/run/{id}")),
+            output: None,
+            pull_requests: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn base_evidence_uses_completion_order_and_ignores_ongoing_reruns() {
+        let base = "a".repeat(40);
+        // The success started later but completed earlier. The in-progress
+        // attempt is newer still. Actual completion order picks the failure.
+        let runs = vec![
+            base_run(
+                4,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Failure),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:05Z"),
+            ),
+            base_run(
+                5,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Success),
+                Some("2026-12-01T00:00:02Z"),
+                Some("2026-12-01T00:00:03Z"),
+            ),
+            base_run(
+                6,
+                "build",
+                &base,
+                GitHubCheckStatus::InProgress,
+                None,
+                Some("2026-12-01T00:00:06Z"),
+                None,
+            ),
+        ];
+        let evidence = latest_completed_failure(&runs, "build", &base).expect("evidence");
+        assert_eq!(evidence.name, "build");
+        assert_eq!(evidence.base_sha, base);
+        assert_eq!(
+            evidence.details_url.as_deref(),
+            Some("https://ci.example/run/4")
+        );
+
+        // A newer completed success wins over an older completed failure.
+        let runs = vec![
+            base_run(
+                7,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Failure),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:02Z"),
+            ),
+            base_run(
+                8,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Success),
+                Some("2026-12-01T00:00:03Z"),
+                Some("2026-12-01T00:00:04Z"),
+            ),
+        ];
+        assert_eq!(latest_completed_failure(&runs, "build", &base), None);
+    }
+
+    #[test]
+    fn base_evidence_requires_exact_name_sha_actions_app_and_failure() {
+        let base = "a".repeat(40);
+        let other = "b".repeat(40);
+        let mut foreign_app = base_run(
+            1,
+            "build",
+            &base,
+            GitHubCheckStatus::Completed,
+            Some(GitHubConclusion::Failure),
+            Some("2026-12-01T00:00:01Z"),
+            Some("2026-12-01T00:00:02Z"),
+        );
+        foreign_app.app = Some(mergespan_github::model::CheckApp {
+            id: 1,
+            slug: None,
+            name: None,
+        });
+        let cases = vec![
+            base_run(
+                2,
+                "lint",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Failure),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:02Z"),
+            ),
+            base_run(
+                3,
+                "build",
+                &other,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Failure),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:02Z"),
+            ),
+            foreign_app,
+            base_run(
+                4,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Neutral),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:02Z"),
+            ),
+            base_run(
+                5,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Skipped),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:02Z"),
+            ),
+            base_run(
+                6,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Cancelled),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:02Z"),
+            ),
+            base_run(
+                7,
+                "build",
+                &base,
+                GitHubCheckStatus::InProgress,
+                None,
+                Some("2026-12-01T00:00:01Z"),
+                None,
+            ),
+        ];
+        for run in cases {
+            assert_eq!(
+                latest_completed_failure(std::slice::from_ref(&run), "build", &base),
+                None,
+                "{run:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn base_evidence_rejects_ambiguous_or_untimestamped_completion() {
+        let base = "a".repeat(40);
+        let missing_completion = base_run(
+            1,
+            "build",
+            &base,
+            GitHubCheckStatus::Completed,
+            Some(GitHubConclusion::Failure),
+            Some("2026-12-01T00:00:01Z"),
+            None,
+        );
+        assert_eq!(
+            latest_completed_failure(&[missing_completion], "build", &base),
+            None
+        );
+
+        let same_instant_disagreement = vec![
+            base_run(
+                2,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Failure),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:02Z"),
+            ),
+            base_run(
+                3,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Success),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:02Z"),
+            ),
+        ];
+        assert_eq!(
+            latest_completed_failure(&same_instant_disagreement, "build", &base),
+            None
+        );
+
+        let same_instant_agreement = vec![
+            base_run(
+                4,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Failure),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:02Z"),
+            ),
+            base_run(
+                5,
+                "build",
+                &base,
+                GitHubCheckStatus::Completed,
+                Some(GitHubConclusion::Failure),
+                Some("2026-12-01T00:00:01Z"),
+                Some("2026-12-01T00:00:02Z"),
+            ),
+        ];
+        let evidence = latest_completed_failure(&same_instant_agreement, "build", &base)
+            .expect("same-result tie is safe");
+        assert_eq!(
+            evidence.details_url.as_deref(),
+            Some("https://ci.example/run/5")
+        );
     }
 }

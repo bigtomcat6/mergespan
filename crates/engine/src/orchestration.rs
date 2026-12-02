@@ -241,8 +241,11 @@ impl<T: Transport> Transport for Budgeted<T> {
             return Err(TransportError::new("GitHub slice budget exhausted"));
         }
         self.budget.admit();
+        let observe_only = request.observe_only;
         let response = self.inner.send(request).await?;
-        self.budget.note(response.status, &response.headers)?;
+        if !observe_only {
+            self.budget.note(response.status, &response.headers)?;
+        }
         Ok(response)
     }
 }
@@ -899,6 +902,7 @@ mod tests {
                 Action::Comment {
                     reply_to: Some(comment_id),
                     body,
+                    ..
                 } => Some((*comment_id, body.clone())),
                 _ => None,
             })

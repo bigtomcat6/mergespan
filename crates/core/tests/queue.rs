@@ -208,7 +208,9 @@ fn start_candidate(
     candidate: &str,
     tree: &str,
 ) -> Started {
-    let commands = harness.observe(pr_obs(pr, head, 1));
+    let mut observation = pr_obs(pr, head, 1);
+    observation.labels = [harness.state.config.queue_label.clone()].into();
+    let commands = harness.observe(observation);
     let create = create_command(&commands).clone();
     let base_sha = match &create.action {
         Action::CreateCandidate { base_sha, .. } => base_sha.clone(),
@@ -591,6 +593,13 @@ fn check_failure_dequeues_comments_with_link_and_waits_for_acks() {
     };
     assert!(body.contains("required check `ci` failed"));
     assert!(body.contains("https://ci.example/run/1"));
+    assert_eq!(
+        body,
+        "MergeSpan removed this pull request from the queue because a required check \
+         failed.\n\n- required check `ci` failed: https://ci.example/run/1\n\nFix the \
+         failure, then add the `queue` label again.",
+        "without base evidence the legacy comment must be byte-for-byte unchanged"
+    );
 
     let failure = commands
         .iter()

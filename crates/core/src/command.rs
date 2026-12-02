@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{CommandId, Generation, PrNumber, Sha};
+use crate::model::{BaseCheckFailure, CommandId, Generation, PrNumber, Sha};
 
 /// One durable side effect requested by the core.
 ///
@@ -103,6 +103,9 @@ pub enum Action {
         /// automatic-notification marker semantics.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<u64>,
+        /// An advisory lookup to prepare this notification before sending.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_failure: Option<CheckFailureNotice>,
     },
     /// Add one reaction to an issue comment. Used to acknowledge a successful
     /// command (`+1`) or reject a definitively unauthorized one (`confused`);
@@ -112,6 +115,52 @@ pub enum Action {
         comment_id: u64,
         content: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFailureNotice {
+    pub name: String,
+    pub base_ref: String,
+    pub queue_label: String,
+    pub summary: String,
+    pub details_url: Option<String>,
+}
+
+impl CheckFailureNotice {
+    pub fn body(&self, evidence: Option<&BaseCheckFailure>) -> String {
+        let Self {
+            name,
+            base_ref,
+            queue_label,
+            summary,
+            details_url,
+        } = self;
+        let mut body = format!(
+            "MergeSpan removed this pull request from the queue because a required \
+             check failed.\n\n- {summary}"
+        );
+        if let Some(url) = details_url {
+            body.push_str(": ");
+            body.push_str(url);
+        }
+        if let Some(evidence) = evidence.filter(|evidence| evidence.name == *name) {
+            let commit = format!("`{base_ref}@{}`", evidence.base_sha);
+            let link = match &evidence.details_url {
+                Some(url) => format!("[{commit}](<{url}>)"),
+                None => commit,
+            };
+            body.push_str(&format!(
+                "\n- This same required check `{name}` also failed on {link}.\n\n\
+                 This failure was likely not caused by this pull request. \
+                 Wait until `{base_ref}` is fixed, then add the `{queue_label}` label again."
+            ));
+        } else {
+            body.push_str(&format!(
+                "\n\nFix the failure, then add the `{queue_label}` label again."
+            ));
+        }
+        body
+    }
 }
 
 impl Action {

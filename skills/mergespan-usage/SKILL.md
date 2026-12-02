@@ -108,6 +108,7 @@ why:
 
 | Reason | What to do |
 | --- | --- |
+| The comment links `<base>@<sha>` where the same required check failed | The PR likely did not cause the failure. Wait for the check to pass on the base branch, then add the configured queue label again. |
 | A required check failed on the candidate | Open the linked run. Fix it if your change caused it, push, then add `queue` again. |
 | The pull request conflicts with the base | Merge the base into the branch, resolve, push, add `queue` again. |
 | Validation exceeded `timeout_minutes` | Find out why the check was slow before queueing again. |

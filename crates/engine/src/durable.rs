@@ -15,7 +15,7 @@
 
 use std::future::Future;
 
-use mergespan_core::{Action, EventDetail, EventKind, QueueEvent};
+use mergespan_core::{Action, BaseCheckFailure, EventDetail, EventKind, QueueEvent};
 
 use crate::coordinator::{
     insert_panel_record, Coordinator, LabelActivity, PanelRecord, Signal, Work, WorkKey, WorkOp,
@@ -24,7 +24,7 @@ use crate::coordinator::{
 use crate::hint::{HintData, HintEnvelope};
 use crate::orchestration::{connect, execute, Connector, Identity, Snapshot};
 use crate::platform;
-use crate::queue_api::{SessionContext, SquashCheckpoint};
+use crate::queue_api::{CommandExecution, SessionContext, SquashCheckpoint};
 use crate::store::{InboundCommit, ReceiptMeta, SqlExecutor, SqlStore, StateRecord, StoreError};
 
 /// Alarm backstop armed before every network call.
@@ -134,10 +134,21 @@ where
         events: &[mergespan_core::QueueEvent],
         time_ms: u64,
     ) -> Result<(), G::Error> {
+        self.checkpoint_with_evidence(revision, snapshot, events, time_ms, None)
+    }
+
+    fn checkpoint_with_evidence(
+        &self,
+        revision: u64,
+        snapshot: &Snapshot,
+        events: &[QueueEvent],
+        time_ms: u64,
+        evidence: Option<(u64, u64, &BaseCheckFailure)>,
+    ) -> Result<(), G::Error> {
         let rows = crate::events::rows_for(events, time_ms as i64)
             .map_err(|_| G::Error::from_static("invalid queue event"))?;
         self.store
-            .checkpoint_with_events(
+            .checkpoint_with_evidence(
                 StateRecord {
                     generation: revision + 1,
                     state_json: serde_json::to_string(snapshot)
@@ -145,6 +156,7 @@ where
                     updated_at_ms: time_ms as i64,
                 },
                 &rows,
+                evidence,
             )
             .map_err(|_| G::Error::from_static("SQLite checkpoint write failed"))
     }
@@ -518,6 +530,15 @@ where
                     .coordinator
                     .take()
                     .ok_or_else(|| G::Error::from_static("coordinator missing"))?;
+                let evidence = match (work.as_ref().map(|work| &work.op), &result) {
+                    (Some(WorkOp::Command(command)), Some(WorkResult::Command(Ok(
+                        CommandExecution::CheckFailureEvidence(Some(evidence)),
+                    )))) if matches!(&command.action, Action::Comment { check_failure: Some(notice), .. }
+                        if notice.name == evidence.name) => {
+                        Some((command.pr, command.generation, evidence.clone()))
+                    }
+                    _ => None,
+                };
                 let mut coordinator = match (work, result) {
                     (Some(work), Some(result)) => Self::settle_work(
                         state,
@@ -556,7 +577,8 @@ where
                 }
                 latest.coordinator = Some(coordinator.state().clone());
                 let events = coordinator.take_events();
-                self.checkpoint_events(revision, &latest, &events, time_ms)?;
+                self.checkpoint_with_evidence(revision, &latest, &events, time_ms,
+                    evidence.as_ref().map(|(pr, generation, evidence)| (*pr, *generation, evidence)))?;
                 Ok(())
             })
             .await
@@ -956,6 +978,13 @@ mod tests {
     #[derive(Clone)]
     struct SliceTransport {
         requests: Rc<RefCell<Vec<String>>>,
+        failure: Option<Rc<FailureFixture>>,
+    }
+
+    struct FailureFixture {
+        base_status: u16,
+        cleanup_attempts: Cell<u32>,
+        posted: RefCell<Vec<String>>,
     }
 
     fn json_response(status: u16, value: serde_json::Value) -> TransportResponse {
@@ -974,6 +1003,71 @@ mod tests {
             self.requests.borrow_mut().push(request.url.clone());
             let url = request.url.split('?').next().unwrap();
             let sha = "a".repeat(40);
+            if let Some(failure) = &self.failure {
+                use mergespan_github::api::Method;
+                let e = "e".repeat(40);
+                if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
+                    let attempts = failure.cleanup_attempts.get() + 1;
+                    failure.cleanup_attempts.set(attempts);
+                    // Fail the first authoritative cleanup read, then confirm the ref is gone.
+                    return Ok(json_response(
+                        if attempts == 1 { 503 } else { 404 },
+                        serde_json::json!({}),
+                    ));
+                }
+                if url.ends_with("/actions/runs") {
+                    return Ok(json_response(
+                        200,
+                        serde_json::json!({"total_count": 0, "workflow_runs": []}),
+                    ));
+                }
+                if url.ends_with("/check-runs/99") {
+                    assert_eq!(request.method, Method::Patch);
+                    let patch: serde_json::Value =
+                        serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+                    assert_eq!(patch["conclusion"], "failure");
+                    return Ok(json_response(
+                        200,
+                        serde_json::json!({"id": 99, "name": "mergespan", "head_sha": "b".repeat(40), "status": "completed", "conclusion": "failure"}),
+                    ));
+                }
+                if url.ends_with("/issues/7/labels/queue") {
+                    assert_eq!(request.method, Method::Delete);
+                    return Ok(json_response(200, serde_json::json!([])));
+                }
+                if url.ends_with("/branches/main") {
+                    return Ok(json_response(
+                        200,
+                        serde_json::json!({"name": "main", "commit": {"sha": e}}),
+                    ));
+                }
+                if url.ends_with(&format!("/commits/{e}/check-runs")) {
+                    let mut response = json_response(
+                        failure.base_status,
+                        serde_json::json!({"total_count": 1, "check_runs": [{
+                            "id": 20, "name": "ci", "head_sha": e, "app": {"id": 15368},
+                            "status": "completed", "conclusion": "failure", "completed_at": "2026-12-01T00:00:02Z",
+                            "details_url": "https://ci.example/base/20"
+                        }]}),
+                    );
+                    if failure.base_status == 429 {
+                        response.headers.push(("retry-after".into(), "600".into()));
+                    }
+                    return Ok(response);
+                }
+                if url.ends_with("/issues/7/comments") {
+                    if request.method == Method::Post {
+                        let post: serde_json::Value =
+                            serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+                        failure
+                            .posted
+                            .borrow_mut()
+                            .push(post["body"].as_str().unwrap().to_owned());
+                        return Ok(json_response(201, serde_json::json!({})));
+                    }
+                    return Ok(json_response(200, serde_json::json!([])));
+                }
+            }
             if url.ends_with("/access_tokens") {
                 return Ok(json_response(
                     201,
@@ -1034,6 +1128,7 @@ mod tests {
     struct SliceConnector {
         requests: Rc<RefCell<Vec<String>>>,
         budget: Rc<Budget>,
+        failure: Option<Rc<FailureFixture>>,
     }
 
     impl Connector for SliceConnector {
@@ -1047,6 +1142,7 @@ mod tests {
                     self.budget.clone(),
                     SliceTransport {
                         requests: self.requests.clone(),
+                        failure: self.failure.clone(),
                     },
                 ),
                 SliceSigner,
@@ -1393,6 +1489,7 @@ mod tests {
         let connector = SliceConnector {
             requests: requests.clone(),
             budget: Rc::new(Budget::default()),
+            failure: None,
         };
         futures_lite_block_on(durable.run_slice(&connector)).unwrap();
 
@@ -1414,6 +1511,206 @@ mod tests {
             .borrow()
             .iter()
             .any(|url| { url.split('?').next().unwrap().ends_with("/pulls") }));
+    }
+
+    #[test]
+    fn failed_check_notification_waits_for_durable_dequeue_effects() {
+        use crate::coordinator::PullRequestFetch;
+        use mergespan_core::{
+            CheckConclusion, CheckObservation, CheckSource, CheckStatus, ChecksObservation,
+            CommandOutcome, Event, HeadActor, PrState, PullRequestObservation,
+        };
+
+        let config = config();
+        let started = 1_000;
+        let deadline = started + config.timeout_ms();
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let mut queue = Coordinator::new("acme/demo", config, Some(a.clone()));
+        queue.on_webhook_hint(started, WebhookHint::PullRequest { number: 7 });
+        let work = queue.on_alarm(started).unwrap();
+        queue
+            .apply_work(
+                started,
+                work.key,
+                WorkResult::PullRequest(PullRequestFetch::Found(PullRequestObservation {
+                    number: 7,
+                    state: PrState::Open,
+                    draft: false,
+                    base_ref: "main".into(),
+                    base_repo_full_name: "acme/demo".into(),
+                    head_repo_full_name: "acme/demo".into(),
+                    head_sha: b.clone(),
+                    base_sha: a.clone(),
+                    labels: ["queue".into()].into(),
+                    head_actor: HeadActor::External,
+                    seq: work.seq,
+                })),
+            )
+            .unwrap();
+        loop {
+            let work = queue.on_alarm(started).unwrap();
+            let WorkOp::Command(command) = work.op else {
+                panic!("unexpected work: {work:?}")
+            };
+            let outcome = match command.action {
+                Action::CreateCandidate { .. } => {
+                    CommandExecution::Settle(CommandOutcome::CandidateCreated {
+                        base_sha: a.clone(),
+                        candidate_sha: c.clone(),
+                        candidate_tree_sha: "d".repeat(40),
+                    })
+                }
+                Action::PublishCheckRun { .. } => {
+                    CommandExecution::Settle(CommandOutcome::Completed)
+                }
+                Action::VerifyCandidateChecks { .. } => {
+                    queue
+                        .apply_work(
+                            deadline - 1,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Event(
+                                Event::ChecksObserved(ChecksObservation {
+                                    pr: 7,
+                                    generation: command.generation,
+                                    candidate_sha: c.clone(),
+                                    seq: work.seq,
+                                    checks: vec![CheckObservation {
+                                        name: "ci".into(),
+                                        head_sha: c.clone(),
+                                        source: CheckSource::GitHubActions,
+                                        started_at_ms: 0,
+                                        status: CheckStatus::Completed {
+                                            conclusion: CheckConclusion::Failure,
+                                        },
+                                        details_url: Some("https://ci.example/candidate/3".into()),
+                                    }],
+                                }),
+                            ))),
+                        )
+                        .unwrap();
+                    break;
+                }
+                other => panic!("unexpected command: {other:?}"),
+            };
+            queue
+                .apply_work(started, work.key, WorkResult::Command(Ok(outcome)))
+                .unwrap();
+        }
+        queue
+            .session_mut()
+            .check_runs
+            .insert(crate::queue_api::check_external_id(42, 7, &b), 99);
+        let mut snapshot = Snapshot::new(identity());
+        snapshot.coordinator = Some(queue.state().clone());
+        let events = queue.take_events();
+
+        for base_status in [429, 200] {
+            let store = store_with_snapshot(snapshot.clone());
+            let slice = Durable {
+                store: &store,
+                gate: &Gate,
+                alarm: &AlarmTarget,
+            };
+            slice
+                .checkpoint_events(1, &snapshot, &events, deadline - 1)
+                .unwrap();
+            let event = || {
+                let result = slice
+                    .events(&crate::events::EventQuery {
+                        kinds: vec!["dequeued".into()],
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(result.events.len(), 1);
+                result.events.into_iter().next().unwrap()
+            };
+            let before = event();
+            assert_eq!(before.detail["reason"], "check_failed");
+            assert!(before.detail.get("base_check_failure").is_none());
+            let failure = Rc::new(FailureFixture {
+                base_status,
+                cleanup_attempts: Cell::new(0),
+                posted: RefCell::new(vec![]),
+            });
+            let requests = Rc::new(RefCell::new(vec![]));
+            let run = |time| {
+                platform::set_test_now(Some(time));
+                let connector = SliceConnector {
+                    requests: requests.clone(),
+                    budget: Rc::new(Budget::default()),
+                    failure: Some(failure.clone()),
+                };
+                let result = futures_lite_block_on(slice.run_slice(&connector));
+                platform::set_test_now(None);
+                result.unwrap();
+            };
+            // Each slice restores from SQLite. First cleanup backs off past the next three slices.
+            for time in deadline..deadline + 4 {
+                run(time);
+            }
+            assert_eq!(failure.cleanup_attempts.get(), 1);
+            assert!(!requests
+                .borrow()
+                .iter()
+                .any(|url| url.ends_with("/branches/main") || url.ends_with("/comments")));
+            let urls = requests.borrow();
+            assert!(urls.iter().any(|url| url.ends_with("/check-runs/99")));
+            assert!(urls
+                .iter()
+                .any(|url| url.ends_with("/issues/7/labels/queue")));
+            drop(urls);
+
+            run(deadline + 120_000);
+            assert_eq!(failure.cleanup_attempts.get(), 2);
+            let state = slice.load().unwrap().unwrap().1.coordinator.unwrap();
+            assert!(state.core.pending_cleanup.is_empty());
+            assert!(state.core.active.is_none());
+            assert!(state
+                .core
+                .pull_requests
+                .get(&7)
+                .is_none_or(|pr| pr.unlabel_pending.is_none()));
+
+            run(deadline + 121_000);
+            assert!(requests
+                .borrow()
+                .iter()
+                .any(|url| url.contains("check_name=ci") && url.contains(&"e".repeat(40))));
+            assert!(
+                failure.posted.borrow().is_empty(),
+                "checkpoint evidence and final body before POST"
+            );
+            assert_eq!(
+                slice.load().unwrap().unwrap().1.retry_at,
+                0,
+                "advisory 429 cannot stall later slices"
+            );
+            let after = event();
+            assert_eq!(after.id, before.id, "enrich the existing fallback decision");
+
+            run(deadline + 122_000);
+            let posted = failure.posted.borrow();
+            assert_eq!(posted.len(), 1);
+            let body = posted[0].split("\n\n<!--").next().unwrap();
+            if base_status == 429 {
+                assert_eq!(after.detail, before.detail);
+                assert_eq!(body, "MergeSpan removed this pull request from the queue because a required check \
+                    failed.\n\n- required check `ci` failed: https://ci.example/candidate/3\n\nFix the failure, then add the `queue` label again.");
+            } else {
+                assert_eq!(
+                    after.detail["base_check_failure"]["base_sha"],
+                    "e".repeat(40)
+                );
+                assert_eq!(
+                    after.detail["base_check_failure"]["details_url"],
+                    "https://ci.example/base/20"
+                );
+                assert!(body.contains("also failed on [`main@"));
+                assert!(
+                    body.contains("Wait until `main` is fixed, then add the `queue` label again.")
+                );
+            }
+        }
     }
 
     #[test]
@@ -1493,6 +1790,7 @@ mod tests {
         let connector = SliceConnector {
             requests,
             budget: Rc::new(Budget::default()),
+            failure: None,
         };
         futures_lite_block_on(durable.run_slice(&connector)).unwrap();
         let (initialized_generation, initialized) = durable.load().unwrap().unwrap();

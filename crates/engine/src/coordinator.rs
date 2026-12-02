@@ -1914,6 +1914,7 @@ impl Coordinator {
             Action::Comment {
                 body: crate::panel::operator_comment(PanelAction::Urgent, &request.actor),
                 reply_to: None,
+                check_failure: None,
             },
         );
         self.record_panel_label(
@@ -2026,6 +2027,7 @@ impl Coordinator {
             Action::Comment {
                 body: crate::panel::operator_comment(PanelAction::Dequeue, &request.actor),
                 reply_to: None,
+                check_failure: None,
             },
         );
         self.record_panel(request, now_ms, "accepted");
@@ -2165,6 +2167,7 @@ impl Coordinator {
             message: None,
             failing_check: None,
             details_url: None,
+            base_check_failure: None,
             old_head: None,
             new_head: None,
         };
@@ -2432,6 +2435,7 @@ impl Coordinator {
             }
             Ok(
                 CommandExecution::Event(_)
+                | CommandExecution::CheckFailureEvidence(_)
                 | CommandExecution::LabelRemoved
                 | CommandExecution::SquashPreflightVetoed,
             ) => Err(ApplyError::ResultMismatch),
@@ -2613,6 +2617,7 @@ impl Coordinator {
                 || self.squash_preflight_barred(&entry.command)
                 || self.merge_hold_barred(*id, entry)
                 || self.candidate_pause_barred(entry)
+                || self.check_failure_notice_barred(&entry.command)
             {
                 continue;
             }
@@ -2771,6 +2776,7 @@ impl Coordinator {
         if self.squash_preflight_barred(&entry.command)
             || self.merge_hold_barred(id, &entry)
             || self.candidate_pause_barred(&entry)
+            || self.check_failure_notice_barred(&entry.command)
         {
             return None;
         }
@@ -2811,6 +2817,15 @@ impl Coordinator {
 
     fn issue_command(&mut self, id: CommandId, now_ms: u64, recovery: bool) -> Option<Work> {
         let mut entry = self.state.outbox.get(&id)?.clone();
+        // Don't add an advisory read ahead of another candidate's deadline.
+        // Checkpoint the existing fallback body before sending it.
+        if let Action::Comment { check_failure, .. } = &mut entry.command.action {
+            if self.state.core.active.is_some() && check_failure.take().is_some() {
+                self.state
+                    .outbox
+                    .insert(id, OutboxEntry::ready(entry.command.clone()));
+            }
+        }
         // Dashboard Adds need their fork guard on every replay. The flag is
         // transient: linked commands carry durable `panel_add` attribution,
         // while an unlinked legacy panel-id bundle is still selected by the
@@ -3210,6 +3225,31 @@ impl Coordinator {
             && matches!(entry.command.action, Action::CreateCandidate { .. })
     }
 
+    fn check_failure_notice_barred(&self, command: &Command) -> bool {
+        matches!(
+            command.action,
+            Action::Comment {
+                check_failure: Some(_),
+                ..
+            }
+        ) && self.state.outbox.range(..command.id).any(|(_, entry)| {
+            let prior = &entry.command;
+            prior.pr == command.pr
+                && prior.generation == command.generation
+                && !entry.superseded
+                && matches!(
+                    prior.action,
+                    Action::CleanupCandidate { .. }
+                        | Action::RemoveLabel { .. }
+                        | Action::PublishCheckRun {
+                            state: CheckState::Failure,
+                            ..
+                        }
+                )
+                && self.command_is_relevant(prior)
+        })
+    }
+
     fn merge_hold_barred(&self, id: CommandId, entry: &OutboxEntry) -> bool {
         self.state.core.merge_hold()
             && matches!(entry.command.action, Action::MergePullRequest { .. })
@@ -3369,6 +3409,24 @@ impl Coordinator {
             other => other,
         };
         match outcome {
+            Ok(CommandExecution::CheckFailureEvidence(evidence)) => {
+                let mut command = entry.command;
+                let Action::Comment {
+                    body,
+                    check_failure,
+                    ..
+                } = &mut command.action
+                else {
+                    return Err(ApplyError::ResultMismatch);
+                };
+                let notice = check_failure.take().ok_or(ApplyError::ResultMismatch)?;
+                if let Some(evidence) = evidence {
+                    *body = notice.body(Some(&evidence));
+                }
+                // Checkpoint the final body before POST so recovery scans for the same marker.
+                self.state.outbox.insert(id, OutboxEntry::ready(command));
+                Ok(())
+            }
             Ok(CommandExecution::LabelRemoved) => unreachable!("normalized label result"),
             Ok(CommandExecution::SquashPreflightVetoed) => Err(ApplyError::ResultMismatch),
             Ok(CommandExecution::Settle(settlement)) => {
@@ -3557,6 +3615,7 @@ impl Coordinator {
             Ok(
                 CommandExecution::Settle(_)
                 | CommandExecution::Event(_)
+                | CommandExecution::CheckFailureEvidence(_)
                 | CommandExecution::LabelRemoved
                 | CommandExecution::SquashPreflightVetoed,
             ) => Err(ApplyError::ResultMismatch),
@@ -4038,6 +4097,7 @@ impl Coordinator {
             Action::Comment {
                 body: format!("@{login} {body}"),
                 reply_to: Some(comment_id),
+                check_failure: None,
             },
         );
     }
@@ -5141,6 +5201,10 @@ fn is_blocked_feedback(action: &Action) -> bool {
 
 fn action_class(action: &Action) -> ActionClass {
     match action {
+        Action::Comment {
+            check_failure: Some(_),
+            ..
+        } => ActionClass::Read,
         Action::CreateCandidate { .. }
         | Action::MergePullRequest { .. }
         | Action::CleanupCandidate { .. }
