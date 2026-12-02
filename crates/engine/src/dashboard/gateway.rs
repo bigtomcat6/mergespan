@@ -161,9 +161,11 @@ impl std::error::Error for GatewayError {}
 /// How a permission lookup may be cached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionRequest {
-    /// A read endpoint. The service may cache a `read` grant for 60s.
+    /// A read (non-mutating) endpoint. The service may cache the resolved
+    /// grant for 60s, whatever its permission level.
     Cached,
-    /// A mutating endpoint. Always resolved against the current state.
+    /// A mutating endpoint. Always resolved against the current state and
+    /// never reads or writes the cache.
     Fresh,
 }
 

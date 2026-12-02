@@ -536,11 +536,8 @@ fn logout_clears_session_and_requires_csrf() {
 }
 
 #[test]
-fn read_permission_is_cached_for_60_seconds_but_writes_are_always_fresh() {
+fn cacheable_read_requests_reuse_any_grant_level_for_60_seconds_then_recheck() {
     let repo = RepoRef::new(REPO.0, REPO.1);
-    let gateway = StubGateway::new().allow(7, "alice", repo.clone(), Permission::Read);
-    let backend = StubBackend::idle(Permission::Read);
-    let dashboard = Dashboard::new(config(), backend, gateway, NoAssets).unwrap();
     let entropy = CounterEntropy::new();
     let signer = SessionSigner::new(SESSION_SECRET).unwrap();
     let cookie = signer.issue(&Session {
@@ -553,19 +550,37 @@ fn read_permission_is_cached_for_60_seconds_but_writes_are_always_fresh() {
         Request::new("GET", "/api/v1/repos/acme/demo/state")
             .with_header("cookie", format!("mergespan_session={cookie}"))
     };
-    let response = block_on(dashboard.handle(state_request(), NOW, &entropy));
-    assert_eq!(response.status, 200);
-    assert_eq!(dashboard.gateway.permission_calls(), 1);
-    let response = block_on(dashboard.handle(state_request(), NOW + 1_000, &entropy));
-    assert_eq!(response.status, 200);
-    assert_eq!(dashboard.gateway.permission_calls(), 1);
-    let response = block_on(dashboard.handle(
-        state_request(),
-        NOW + crate::dashboard::READ_PERMISSION_CACHE_MS,
-        &entropy,
-    ));
-    assert_eq!(response.status, 200);
-    assert_eq!(dashboard.gateway.permission_calls(), 2);
+    for permission in [Permission::Read, Permission::Write, Permission::Admin] {
+        let gateway = StubGateway::new().allow(7, "alice", repo.clone(), permission);
+        let backend = StubBackend::idle(permission);
+        let dashboard = Dashboard::new(config(), backend, gateway, NoAssets).unwrap();
+
+        let response = block_on(dashboard.handle(state_request(), NOW, &entropy));
+        assert_eq!(response.status, 200, "{permission:?}");
+        assert_eq!(json(&response)["permission"], permission.as_str());
+        assert_eq!(dashboard.gateway.permission_calls(), 1, "{permission:?}");
+
+        let response = block_on(dashboard.handle(state_request(), NOW + 1_000, &entropy));
+        assert_eq!(response.status, 200, "{permission:?}");
+        assert_eq!(json(&response)["permission"], permission.as_str());
+        assert_eq!(
+            dashboard.gateway.permission_calls(),
+            1,
+            "a {permission:?} grant must be reused inside the cache window"
+        );
+
+        let response = block_on(dashboard.handle(
+            state_request(),
+            NOW + crate::dashboard::READ_PERMISSION_CACHE_MS + 1,
+            &entropy,
+        ));
+        assert_eq!(response.status, 200, "{permission:?}");
+        assert_eq!(
+            dashboard.gateway.permission_calls(),
+            2,
+            "a {permission:?} grant must be rechecked after the cache window"
+        );
+    }
 }
 
 #[test]
@@ -689,24 +704,87 @@ fn repo_listing_uses_the_signed_numeric_id_not_only_the_login() {
 }
 
 #[test]
-fn write_permission_is_never_cached_by_the_read_path() {
+fn fresh_requests_do_not_populate_the_cache() {
     let repo = RepoRef::new(REPO.0, REPO.1);
-    let gateway = StubGateway::new().allow(7, "alice", repo.clone(), Permission::Write);
-    let backend = StubBackend::idle(Permission::Write);
-    let dashboard = Dashboard::new(config(), backend, gateway, NoAssets).unwrap();
+    let dashboard = dashboard(Permission::Write, true);
     let entropy = CounterEntropy::new();
     let cookie = session_cookie(&SessionSigner::new(SESSION_SECRET).unwrap(), "csrf");
     let state_request = || {
         Request::new("GET", "/api/v1/repos/acme/demo/state")
             .with_header("cookie", format!("mergespan_session={cookie}"))
     };
-    let _ = block_on(dashboard.handle(state_request(), NOW, &entropy));
-    let _ = block_on(dashboard.handle(state_request(), NOW + 1_000, &entropy));
+    let state_json_request = || {
+        Request::new("GET", "/api/v1/repos/acme/demo/diagnostics/state.json")
+            .with_header("cookie", format!("mergespan_session={cookie}"))
+    };
+
+    // A fresh request with an empty cache must not populate it.
+    let response = block_on(dashboard.handle(state_json_request(), NOW, &entropy));
+    assert_eq!(response.status, 200);
+    assert_eq!(dashboard.gateway.permission_calls(), 1);
+
+    // The next cacheable read must observe the current grant, not the one the
+    // fresh request saw.
+    dashboard
+        .gateway
+        .clone()
+        .allow(7, "alice", repo, Permission::Read);
+    let response = block_on(dashboard.handle(state_request(), NOW + 1_000, &entropy));
+    assert_eq!(response.status, 200);
+    assert_eq!(json(&response)["permission"], "read");
     assert_eq!(
         dashboard.gateway.permission_calls(),
         2,
-        "a write decision must not be cached by a read route"
+        "the fresh lookup must not have seeded the cache with write"
     );
+}
+
+#[test]
+fn fresh_requests_ignore_cached_grants_and_recheck_current_state() {
+    let repo = RepoRef::new(REPO.0, REPO.1);
+    let dashboard = dashboard(Permission::Admin, true);
+    let entropy = CounterEntropy::new();
+    let cookie = session_cookie(&SessionSigner::new(SESSION_SECRET).unwrap(), "csrf");
+    let state_request = || {
+        Request::new("GET", "/api/v1/repos/acme/demo/state")
+            .with_header("cookie", format!("mergespan_session={cookie}"))
+    };
+    let state_json_request = || {
+        Request::new("GET", "/api/v1/repos/acme/demo/diagnostics/state.json")
+            .with_header("cookie", format!("mergespan_session={cookie}"))
+    };
+
+    // Cache an admin grant through a cacheable read request.
+    let response = block_on(dashboard.handle(state_request(), NOW, &entropy));
+    assert_eq!(response.status, 200);
+    assert_eq!(json(&response)["permission"], "admin");
+    assert_eq!(dashboard.gateway.permission_calls(), 1);
+
+    // A fresh request ignores the valid cached admin grant and observes the
+    // current read grant as a denial.
+    dashboard
+        .gateway
+        .clone()
+        .allow(7, "alice", repo.clone(), Permission::Read);
+    let response = block_on(dashboard.handle(state_json_request(), NOW + 1_000, &entropy));
+    assert_eq!(response.status, 403);
+    assert_eq!(dashboard.gateway.permission_calls(), 2);
+
+    // A fresh request also invokes the gateway again when the current grant
+    // allows the required level.
+    dashboard
+        .gateway
+        .clone()
+        .allow(7, "alice", repo, Permission::Write);
+    let response = block_on(dashboard.handle(state_json_request(), NOW + 2_000, &entropy));
+    assert_eq!(response.status, 200);
+    assert_eq!(dashboard.gateway.permission_calls(), 3);
+
+    // The successful fresh request must not overwrite the cached admin grant.
+    let response = block_on(dashboard.handle(state_request(), NOW + 3_000, &entropy));
+    assert_eq!(response.status, 200);
+    assert_eq!(json(&response)["permission"], "admin");
+    assert_eq!(dashboard.gateway.permission_calls(), 3);
 }
 
 #[test]

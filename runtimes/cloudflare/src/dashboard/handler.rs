@@ -7,8 +7,8 @@
 //! back into a Workers response.
 //!
 //! The dashboard is built per isolate and cached by a local fingerprint of the
-//! bindings, so the engine's 60-second read-permission cache survives across
-//! requests. A secret rotation changes the fingerprint and rebuilds it.
+//! bindings, so the engine's 60-second grant cache for read requests survives
+//! across requests. A secret rotation changes the fingerprint and rebuilds it.
 
 use std::cell::RefCell;
 use std::rc::Rc;

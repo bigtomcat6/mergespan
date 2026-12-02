@@ -3,8 +3,8 @@
 //!
 //! Every runtime calls [`Dashboard::handle`] with a [`Request`] and gets a
 //! [`Response`] back. The service owns the OAuth state machine, session cookie
-//! codec, CSRF/origin checks, the permission matrix and the 60-second
-//! read-permission cache. It performs no I/O itself:
+//! codec, CSRF/origin checks, the permission matrix and the 60-second grant
+//! cache for read requests. It performs no I/O itself:
 //!
 //! * [`GitHubGateway`] exchanges the OAuth code, lists repositories and
 //!   resolves collaborator permissions;
@@ -42,7 +42,11 @@ use super::session::{
     MIN_SESSION_SECRET_BYTES, SESSION_COOKIE_NAME, SESSION_LIFETIME_MS,
 };
 
-/// How long a successful `read` grant may be reused.
+/// How long a permission lookup made by a read (cacheable) request may be
+/// reused.
+///
+/// The lifetime applies to the resolved grant whatever its level; it is not
+/// limited to `read` grants. Mutating requests never use this cache.
 pub const READ_PERMISSION_CACHE_MS: u64 = 60_000;
 /// Total outgoing calls allowed for `GET /api/v1/repos`.
 ///
@@ -580,9 +584,11 @@ where
     /// Resolve one coherent grant and enforce its permission.
     ///
     /// The grant carries the exact numeric repository id that a runtime may
-    /// relay. There is no separate slug -> id cache. A cached read grant is
-    /// reused for at most [`READ_PERMISSION_CACHE_MS`]; writes always ask
-    /// GitHub again.
+    /// relay. There is no separate slug -> id cache. A grant resolved for a
+    /// cacheable read request is reused for at most
+    /// [`READ_PERMISSION_CACHE_MS`], whatever its level (`read`, `write` or
+    /// `admin`). Mutating requests are always resolved freshly and never read
+    /// or write this cache.
     async fn permission(
         &self,
         session: &Session,
@@ -648,7 +654,9 @@ where
                 "the repository is not available to this account",
             ));
         }
-        if request == PermissionRequest::Cached && grant.permission == Permission::Read {
+        if request == PermissionRequest::Cached {
+            // Cache every grant level for cacheable read requests. Mutating
+            // requests never populate this cache.
             self.permission_cache
                 .lock()
                 .expect("permission cache poisoned")
