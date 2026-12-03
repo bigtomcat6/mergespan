@@ -24,7 +24,7 @@ use mergespan_engine::dashboard::{
 };
 use mergespan_engine::durable::{AcceptOutcome, Durable};
 use mergespan_engine::hint::HintEnvelope;
-use mergespan_engine::orchestration::Identity;
+use mergespan_engine::orchestration::{Identity, Snapshot};
 use mergespan_engine::platform;
 use mergespan_engine::queue_api::CommandExecution;
 use mergespan_engine::store::{InboundCommit, SqlStore, StoreError};
@@ -693,6 +693,59 @@ async fn dedupe_and_state_survive_a_real_reopen() {
         let replay = store.commit_inbound(state_commit("d-dup", &hint, record.generation + 1));
         assert!(matches!(replay, Err(StoreError::DuplicateDelivery)));
     }
+}
+
+/// Historical-migration check, deliberately separate from the restart smoke.
+///
+/// The frozen v1 snapshot is inserted through the same SQLite table a previous
+/// native release wrote. Reopening it must recover the repository identity and
+/// pending PR; if a future release cannot, it needs a documented migration
+/// rather than silently reinitializing the repository.
+#[tokio::test]
+async fn historical_v1_checkpoint_reads_through_native_sqlite() {
+    install_adapters();
+    let fixture = include_str!("../../../crates/engine/tests/fixtures/upgrade/checkpoint-v1.json");
+    let directory = TempDir::new().unwrap();
+    let db = directory.path().join("repo-123.sqlite3");
+
+    {
+        let backend = SqliteBackend::open(&db).unwrap();
+        let store = SqlStore::open(backend).unwrap();
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "historical-v1-seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: fixture.to_string(),
+                outbox: vec![],
+            })
+            .unwrap();
+    }
+
+    // A brand-new connection is the closest in-process equivalent to the next
+    // release process opening the old data directory.
+    let backend = SqliteBackend::open(&db).unwrap();
+    let store = SqlStore::open(backend).unwrap();
+    let record = store
+        .load_state()
+        .unwrap()
+        .expect("historical checkpoint must survive reopen");
+    let snapshot: Snapshot = serde_json::from_str(&record.state_json).unwrap();
+    assert_eq!(snapshot.identity.id(), 123);
+    assert_eq!(snapshot.identity.repo(), "acme/demo");
+    assert!(
+        snapshot
+            .pending
+            .contains(&mergespan_engine::coordinator::Signal::Pull(7))
+    );
+    let coordinator = Coordinator::from_state(
+        snapshot
+            .coordinator
+            .expect("historical checkpoint must keep its coordinator"),
+    )
+    .expect("current native release must read the frozen v1 checkpoint");
+    assert_eq!(coordinator.repo(), "acme/demo");
 }
 
 // ---------------------------------------------------------------------------

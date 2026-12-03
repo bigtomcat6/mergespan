@@ -1,30 +1,42 @@
 # MergeSpan release workflow
 #
-# Tag pushes build and publish the release artifacts. Manual dispatch and
-# pull requests that change release inputs run the same validation, checks,
-# builds and asset verification; neither path publishes. The release workflow
-# deliberately does not deploy the Worker or any native host.
+# RC tags (`vX.Y.Z-rc.N`) and stable tags (`vX.Y.Z`) share one identity rule:
+# the workspace version is always the plain `X.Y.Z`, and both use the same six
+# asset names. A tag push is the only event that can publish.
 #
-# The pull-request dry run is path-filtered because it is not a required check.
-# Tag pushes and manual dispatch ignore the path filter. It never consumes an
-# artifact from another workflow: the build and verify jobs exchange the
-# bundle inside this workflow only, and publishing remains tag-only.
+# RC path: full shared build, A's explicit long invariant suite, then native
+# and Worker checkpoint restart evidence. The evidence manifest and the six
+# independent asset SHA-256 values are uploaded with 7-day retention. The RC
+# publishes a GitHub prerelease only after every gate succeeds, and never as
+# latest.
 #
-# The build job calls the same .github/actions/ci-build composite action as
-# ci.yml. A release therefore passes the same fmt/clippy/test/JS/wasm checks,
-# static ELF review, Worker size budget and smoke test before any artifact can
-# be published; the CI job itself, its name and its required-check status do
-# not change.
+# Stable path: NO rebuild. It resolves the unique successful RC tag-push run on
+# the same commit (ambiguity, expired artifacts, a wrong source, wrong SHA or
+# tampered bytes all fail closed), downloads that run's original bundle and
+# evidence, and publishes those exact six files. The release page checksums are
+# never a trust source.
 #
-# Tag validation uses actions/checkout's authenticated full-history fetch (all
-# branches and tags); a no-tag dry run fetches only its HEAD. The final
-# publish-time refresh uses the job token only for one trusted fetch and writes
-# no credential. Published tags must never be moved or deleted; the
-# close-to-publish recheck is not an atomic tag lock.
+# Manual dispatch has two read-only stages:
+#   * build:  build, run the gates, write dry-run/validation evidence;
+#   * promote: with an explicit RC run id, run the same promotion verification
+#     as a stable tag, without building and without publishing.
+# Neither dispatch stage has contents:write, and dry-run evidence is never
+# accepted as release provenance.
 #
-# Runner selection follows the repository-wide rule: public repositories use a
-# GitHub-hosted runner; private repositories use the self-hosted Linux label.
-# The publish job is the only job with contents: write.
+# A previous stable release additionally requires real upgrade evidence
+# (previous release assets, native and Worker resume, and I1-I4). Until that
+# evidence exists the upgrade gate is BLOCKED; it is never reported as a pass.
+# The pull-request dry run is a subset: it never publishes and does not run the
+# release-only gates. To verify before merge, run the same scripts locally and
+# use the PR dry run; after merge, the safest no-tag acceptance is a dispatch
+# build from main followed by a dispatch promotion with the explicit run id.
+#
+# Public repositories use a standard GitHub-hosted runner. Private validation
+# uses the trusted CI runner, but a publishable build and both publish jobs
+# require a dedicated clean release runner. The build job must not restore
+# executable caches, so it calls the shared action with `cache: false`.
+# Only the tag-push publish jobs get contents:write; they only verify built
+# assets and call `gh release create`, and never rebuild or execute an artifact.
 
 name: release
 
@@ -36,9 +48,8 @@ on:
     branches:
       - main
     # Release dry run: only changes to release inputs. Shared source changes
-    # are covered by the required ci check; release plumbing needs its own
-    # packaging and asset verification. Keep this list explicit so an unrelated
-    # PR cannot start a second long build.
+    # are covered by the required ci check. Keep this list explicit so an
+    # unrelated PR cannot start a second long build.
     paths:
       - .github/workflows/release.yml
       - .github/actions/ci-build/action.yml
@@ -48,6 +59,21 @@ on:
       - .github/scripts/fetch-origin.test.sh
       - .github/scripts/package-worker.sh
       - .github/scripts/verify-release-assets.sh
+      - .github/scripts/release-evidence.py
+      - .github/scripts/release-evidence.test.sh
+      - .github/scripts/fetch-release-artifacts.sh
+      - .github/scripts/fetch-release-artifacts.test.sh
+      - .github/scripts/fetch-previous-release.sh
+      - .github/scripts/fetch-previous-release.test.sh
+      - .github/scripts/check-release-tools.sh
+      - .github/scripts/check-release-tools.test.sh
+      - .github/scripts/reap-job-target.sh
+      - .github/scripts/reap-job-target.test.sh
+      - .github/scripts/checkpoint-smoke.sh
+      - .github/scripts/worker-checkpoint-smoke.mjs
+      - .github/scripts/upgrade-smoke.sh
+      - crates/engine/tests/fixtures/upgrade/**
+      - runtimes/cloudflare/tests/fixtures/upgrade/**
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -55,102 +81,318 @@ on:
       - runtimes/cloudflare/wrangler.toml
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'build (dry run, no publish) or promote (verify an explicit RC run id)'
+        required: true
+        type: choice
+        options:
+          - build
+          - promote
+        default: build
       tag:
-        description: 'Existing tag to validate and build (optional; default: current main commit)'
+        description: 'build only: optional existing RC tag to validate; promote takes no tag'
         required: false
+        type: string
+      run_id:
+        description: 'promote: explicit earlier no-tag dispatch run id'
+        required: false
+        type: string
+      run_attempt:
+        description: 'promote: exact attempt number (default 1)'
+        required: false
+        default: '1'
         type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: release-${{ github.ref_name }}
+  # All tag pushes share one queue so an RC and a stable release of the same
+  # commit cannot publish concurrently; dispatch/PR runs stay isolated.
+  group: release-${{ github.event_name == 'push' && 'publish' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
+  # Building publishable bytes and publishing releases both require a clean
+  # trusted runner: GitHub-hosted for a public repository, and for a private
+  # repository a dedicated clean runner explicitly set in RELEASE_RUNS_ON.
+  release-runner-check:
+    name: require a clean trusted release runner
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
+    steps:
+      - name: Evaluate the release runner prerequisite
+        id: gate
+        shell: bash
+        env:
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          RELEASE_RUNS_ON: ${{ vars.RELEASE_RUNS_ON }}
+        run: |
+          set -euo pipefail
+          if [ "$VISIBILITY" = "public" ]; then
+            echo "ready=true" >>"$GITHUB_OUTPUT"
+            echo "Public repository: the standard hosted release runner is available."
+            exit 0
+          fi
+          if [ -n "${RELEASE_RUNS_ON:-}" ]; then
+            echo "ready=true" >>"$GITHUB_OUTPUT"
+            echo "Private repository: dedicated release runner is configured."
+            exit 0
+          fi
+          echo "ready=false" >>"$GITHUB_OUTPUT"
+          echo "BLOCKED: a private tag-push release needs a dedicated clean trusted runner (set repository variable RELEASE_RUNS_ON)."
+          echo "::error title=Release BLOCKED::A private tag-push release must not build or publish on the shared development runner. Set RELEASE_RUNS_ON to a dedicated clean runner. No release was published."
+          exit 1
+
   validate:
     name: validate tag and version
-    # Same-repository PRs only: a fork dry run must never execute on the
-    # private repository's self-hosted runner. Tag pushes and manual dispatch
-    # have no pull_request payload and are unaffected.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux"]') }}
     timeout-minutes: 10
     outputs:
-      version: ${{ steps.check.outputs.version }}
-      tag: ${{ steps.check.outputs.tag }}
-      commit: ${{ steps.check.outputs.commit }}
-      tag_verified: ${{ steps.check.outputs.tag_verified }}
+      version: ${{ steps.mode.outputs.version }}
+      tag: ${{ steps.mode.outputs.tag }}
+      commit: ${{ steps.mode.outputs.commit }}
+      channel: ${{ steps.mode.outputs.channel }}
+      tag_verified: ${{ steps.mode.outputs.tag_verified }}
+      mode: ${{ steps.mode.outputs.mode }}
+      build_required: ${{ steps.mode.outputs.build_required }}
+      previous_stable: ${{ steps.history.outputs.previous_stable }}
     steps:
       - name: Check out release history
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Pin HEAD by SHA so checkout cannot recreate a moved or deleted tag at the event SHA.
           ref: ${{ github.sha }}
-          # Tag validation needs all branches and tags; a no-tag dry run only
-          # needs the checked-out HEAD. fetch-depth 0 makes the action perform
-          # its own authenticated fetch and then remove the token because
-          # credentials must not persist. Do not replace this with an
-          # unauthenticated raw `git fetch` for a private repository.
           fetch-depth: ${{ (github.event_name != 'push' && inputs.tag == '') && 1 || 0 }}
           persist-credentials: false
+
+      - name: Check release tool prerequisites
+        shell: bash
+        env:
+          PROVISION_GH: "1"
+        run: |
+          set -euo pipefail
+          bash .github/scripts/check-release-tools.sh --skip-node
 
       - name: Test release helper scripts
         shell: bash
         run: |
+          set -euo pipefail
           bash .github/scripts/check-release-tag.test.sh
           bash .github/scripts/fetch-origin.test.sh
+          bash .github/scripts/fetch-release-artifacts.test.sh
+          bash .github/scripts/fetch-previous-release.test.sh
+          bash .github/scripts/check-release-tools.test.sh
+          bash .github/scripts/release-evidence.test.sh
+          bash .github/scripts/reap-job-target.test.sh
 
-      - name: Validate release identity
-        id: check
+      - name: Validate identity and choose the release mode
+        id: mode
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
+          EVENT_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          mode=
           tag=
+          tag_verified=false
+          allow_rc=
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            # Only the default branch and the one approved same-repository CI
+            # branch may run a read-only validation. No other branch, tag or
+            # fork can dispatch; neither mode has contents:write.
+            case "$REF_NAME" in
+              "$DEFAULT_BRANCH" | ci/full-ci-c) ;;
+              *)
+                echo "::error title=Release dispatch is not from an approved branch::Dispatch validation must run from $DEFAULT_BRANCH or ci/full-ci-c, not $REF_NAME."
+                exit 1
+                ;;
+            esac
+          fi
           if [ "$EVENT_NAME" = "push" ]; then
-            # The workflow is tag-only, but fail closed if the ref shape is
-            # ever changed. The name comes from the environment, not an inline
-            # expression, so a hostile tag cannot become shell source.
             test "$REF_TYPE" = "tag" || {
               echo "::error title=Release ref is not a tag::push releases require a tag ref."
               exit 1
             }
             tag="$REF_NAME"
+            case "$tag" in
+              v*-rc.*) allow_rc=1 ;;
+            esac
+          elif [ "$INPUT_MODE" = "promote" ]; then
+            # This read-only mode validates an earlier no-tag dispatch run.
+            # It accepts no release tag and stays on the dispatch commit.
+            test -z "$INPUT_TAG" || {
+              echo "::error title=Promotion does not take a release tag::Mode promote validates an earlier no-tag run id; do not pass tag."
+              exit 1
+            }
           else
             tag="$INPUT_TAG"
             if [ -n "$tag" ]; then
-              git checkout --detach --quiet "refs/tags/$tag"
+              case "$tag" in
+                v*-rc.*) allow_rc=1 ;;
+              esac
+              git checkout --detach --quiet "refs/tags/$tag" || {
+                echo "::error title=Release tag missing::Input tag $tag is not present in the checked-out repository."
+                exit 1
+              }
+              tag_commit=$(git rev-parse --verify "refs/tags/${tag}^{commit}")
+              head_commit=$(git rev-parse --verify HEAD)
+              test "$head_commit" = "$tag_commit" || {
+                echo "::error title=Tag checkout mismatch::HEAD $head_commit is not the peeled tag commit $tag_commit."
+                exit 1
+              }
             fi
           fi
 
-          if [ -n "$tag" ]; then
-            tag_commit=$(git rev-parse --verify "refs/tags/${tag}^{commit}")
-            head_commit=$(git rev-parse --verify HEAD)
-            test "$head_commit" = "$tag_commit" || {
-              echo "::error title=Tag checkout mismatch::HEAD $head_commit is not the peeled tag commit $tag_commit."
+          # The tag must still peel to the event commit, so a moved tag
+          # cannot build a different tree. Push events carry the immutable
+          # github.sha; dispatch validation stays on its checked-out commit.
+          expected_commit=
+          if [ "$EVENT_NAME" = "push" ]; then
+            expected_commit="$EVENT_SHA"
+            test -n "$expected_commit" || {
+              echo "::error title=Missing event commit::A tag push must carry github.sha."
               exit 1
             }
           fi
+          output=$(
+            GITHUB_OUTPUT=/dev/null \
+            TAG="$tag" \
+            REPO_DIR=. \
+            MAIN_REF=refs/remotes/origin/main \
+            EVENT_NAME="$EVENT_NAME" \
+            EXPECTED_COMMIT="$expected_commit" \
+            RELEASE_ALLOW_RC="$allow_rc" \
+              .github/scripts/check-release-tag.sh
+          )
+          printf '%s\n' "$output"
+          version=$(awk -F= '$1 == "version" { print $2 }' <<<"$output")
+          commit=$(awk -F= '$1 == "commit" { print $2 }' <<<"$output")
+          channel=$(awk -F= '$1 == "channel" { print $2 }' <<<"$output")
+          tag_verified=$(awk -F= '$1 == "tag_verified" { print $2 }' <<<"$output")
 
-          TAG="$tag" \
-          REPO_DIR=. \
-          MAIN_REF=refs/remotes/origin/main \
-          EVENT_NAME="$EVENT_NAME" \
-            .github/scripts/check-release-tag.sh
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            mode=pull-request
+            build_required=true
+          elif [ "$EVENT_NAME" = "push" ]; then
+            mode=$channel
+            if [ "$channel" = "stable" ]; then
+              build_required=false
+            else
+              build_required=true
+            fi
+          elif [ "$INPUT_MODE" = "promote" ]; then
+            test -n "$INPUT_RUN_ID" || {
+              echo "::error title=Promotion needs a run id::Mode promote requires inputs.run_id."
+              exit 1
+            }
+            mode=promote
+            build_required=false
+            tag_verified=false
+          else
+            if [ -z "$tag" ]; then
+              mode=dry-run
+              build_required=true
+            elif [ "$channel" = "rc" ]; then
+              mode=dispatch-build
+              build_required=true
+            else
+              echo "::error title=Stable tags are not rebuilt::Use mode=promote with an explicit RC run id to verify $tag."
+              exit 1
+            fi
+          fi
+
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "commit=$commit"
+            echo "channel=$channel"
+            echo "tag_verified=$tag_verified"
+            echo "mode=$mode"
+            echo "build_required=$build_required"
+          } | tee -a "$GITHUB_OUTPUT"
+          {
+            echo "### Release identity"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Mode | \`$mode\` |"
+            echo "| Tag | \`${tag:-<none>}\` |"
+            echo "| Version | \`$version\` |"
+            echo "| Commit | \`$commit\` |"
+            echo "| Channel | \`$channel\` |"
+            echo "| Build required | \`$build_required\` |"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Query the complete release history
+        id: history
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.mode.outputs.version }}
+          TAG: ${{ steps.mode.outputs.tag }}
+          MODE: ${{ steps.mode.outputs.mode }}
+        run: |
+          set -euo pipefail
+          # gh --paginate --slurp is mandatory: a flat/truncated response must
+          # never authorize SKIP(no previous stable).
+          gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/releases?per_page=100" >releases.json
+          # The workspace version always names the release line: an RC target
+          # is vX.Y.Z-rc.N and a stable/promote target is vX.Y.Z. A promote
+          # target tag does not have to exist yet; the query is still the
+          # complete release list.
+          if [ "$MODE" = "promote" ]; then
+            tag="v$VERSION"
+          else
+            tag=${TAG:-v$VERSION}
+          fi
+          GITHUB_OUTPUT=/dev/null \
+            python3 .github/scripts/release-evidence.py baseline \
+              --releases-json releases.json \
+              --version "$VERSION" \
+              --tag "$tag" | tee history.txt
+          cat history.txt >>"$GITHUB_OUTPUT"
 
   build:
-    name: build, check and package
-    needs: validate
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
-    timeout-minutes: 45
+    name: build, qualify and package
+    needs: [release-runner-check, validate]
+    # always(): the runner gate is skipped for non-push events, which must not
+    # skip the validation build. A push requires the gate to be ready.
+    if: >-
+      always() &&
+      needs.validate.result == 'success' &&
+      needs.validate.outputs.build_required == 'true' &&
+      (github.event_name != 'push' ||
+      (needs.release-runner-check.result == 'success' && needs.release-runner-check.outputs.ready == 'true')) &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: >-
+      ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' ||
+      fromJSON(github.event_name == 'push' && vars.RELEASE_RUNS_ON ||
+      github.event_name != 'push' && (vars.CI_RUNS_ON || '["self-hosted","linux"]')) }}
+    # Shared full checks plus A's 20-minute long suite, both restart smokes,
+    # packaging and the previous-release continuation. The release build is
+    # uncached so it never restores another run's artifacts.
+    timeout-minutes: 75
     env:
       CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.validate.outputs.version }}
+      SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
     steps:
       - name: Check out the validated commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -159,18 +401,68 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Confirm a clean trusted release runner
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          RELEASE_RUNS_ON: ${{ vars.RELEASE_RUNS_ON }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          if [ "$VISIBILITY" = "public" ]; then
+            [[ $RUNNER_ENVIRONMENT == github-hosted ]] || {
+              echo "::error title=Release BLOCKED::A public release must use a GitHub-hosted runner, not $RUNNER_ENVIRONMENT."
+              exit 1
+            }
+          else
+            test -n "${RELEASE_RUNS_ON:-}" || {
+              echo "::error title=Release BLOCKED::No dedicated clean release runner is configured."
+              exit 1
+            }
+          fi
+
       # The exact CI cache/toolchain/check/build sequence lives in one common
-      # composite action used by ci.yml too. Release-specific packing and
-      # publishing remain below and never change the CI gate.
+      # composite action used by ci.yml too. Release runs never restore caches
+      # written by another run: the executable artifacts come from this build.
+      - name: Check release tool prerequisites
+        shell: bash
+        env:
+          PROVISION_GH: "1"
+          MODE: ${{ needs.validate.outputs.mode }}
+          npm_config_cache: ${{ runner.temp }}/worker-smoke/npm-cache
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$MODE" = "pull-request" ]; then args+=(--skip-node); fi
+          bash .github/scripts/check-release-tools.sh "${args[@]}"
+
       - name: Run shared build and checks
         uses: ./.github/actions/ci-build
+        with:
+          mode: full
+          cache: "false"
+
+      - name: Run A explicit long invariant suite
+        if: needs.validate.outputs.mode != 'pull-request'
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p mergespan-engine --lib full_ci -- --ignored
+          # The upgrade evidence may claim I1-I4 only when this exact run
+          # executed the suite. The suite is A's source of truth for those
+          # invariants; the restart smokes do not prove them.
+          echo "FULL_CI_LONG_RESULT=passed" >>"$GITHUB_ENV"
+          # Nothing after this phase re-enters Cargo: packaging reads the
+          # Worker build/ directory and both restart smokes run staged dist
+          # binaries. Reclaim the debug/test target, which the isolated run
+          # owns, before Worker packaging and smoke Node modules add their
+          # own files. Standard cached CI never reaches this step.
+          bash .github/scripts/reap-job-target.sh target/debug
 
       - name: Package Worker and release checksums
         shell: bash
-        env:
-          VERSION: ${{ needs.validate.outputs.version }}
-          SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
-          OUT_DIR: dist
         run: |
           set -euo pipefail
           bash .github/scripts/package-worker.sh
@@ -183,7 +475,167 @@ jobs:
               sha256sum "$file" > "$file.sha256"
             done
           )
-          find dist -maxdepth 1 -type f -printf '%f\n' | sort
+          find dist -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort
+
+      - name: Native checkpoint restart smoke
+        if: needs.validate.outputs.mode != 'pull-request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) native_asset=mergespan-linux-amd64 ;;
+            aarch64 | arm64) native_asset=mergespan-linux-arm64 ;;
+            *)
+              echo "::error title=Native checkpoint smoke needs a supported Linux architecture::No release binary runs on $(uname -m); use the trusted Linux runner."
+              exit 1
+              ;;
+          esac
+          NATIVE_BIN="dist/$native_asset" \
+            bash .github/scripts/checkpoint-smoke.sh
+
+      - name: Install pinned Miniflare for the Worker smoke
+        if: needs.validate.outputs.mode != 'pull-request'
+        shell: bash
+        env:
+          MINIFLARE_VERSION: 5.20261129.0-beta
+        run: |
+          set -euo pipefail
+          # Installed into RUNNER_TEMP after checkout; no cache or
+          # workspace-writable executable is used.
+          node "$(command -v npm)" install --no-save --no-package-lock \
+            --prefix "$RUNNER_TEMP/worker-smoke" --cache "$RUNNER_TEMP/worker-smoke/npm-cache" \
+            "miniflare@$MINIFLARE_VERSION"
+          echo "MINIFLARE_MODULE=$RUNNER_TEMP/worker-smoke/node_modules/miniflare" >>"$GITHUB_ENV"
+
+      - name: Worker checkpoint restart smoke
+        if: needs.validate.outputs.mode != 'pull-request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node .github/scripts/worker-checkpoint-smoke.mjs \
+            --tarball "dist/mergespan-worker-$VERSION.tar.gz"
+
+      - name: Write release evidence
+        if: needs.validate.outputs.mode != 'pull-request'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          HEAD_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          args=(
+            write
+            --repository "$GITHUB_REPOSITORY"
+            --run-id "$GITHUB_RUN_ID"
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+            --version "$VERSION"
+            --commit "$SOURCE_COMMIT"
+            --dist-dir dist
+            --output evidence/release-evidence.json
+            --long-tests
+            --native-checkpoint
+            --worker-checkpoint
+          )
+          # Pass values through env, never inline expressions, so a hostile
+          # tag or event string cannot become shell source.
+          if [ -n "${TAG:-}" ]; then
+            args+=(--tag "$TAG")
+            if [ "$EVENT_NAME" != "push" ]; then
+              args+=(--dispatch-run)
+            fi
+          else
+            args+=(--dry-run)
+          fi
+          if [ "$EVENT_NAME" != "push" ]; then
+            args+=(--head-branch "$HEAD_BRANCH")
+          fi
+          python3 .github/scripts/release-evidence.py "${args[@]}"
+          (cd evidence && sha256sum release-evidence.json > release-evidence.json.sha256)
+          find evidence -maxdepth 1 -type f -printf '%f\n' | sort
+
+      - name: Prove upgrade from the previous release (real assets)
+        if: needs.validate.outputs.mode != 'pull-request' && needs.validate.outputs.previous_stable != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_STABLE: ${{ needs.validate.outputs.previous_stable }}
+        run: |
+          set -euo pipefail
+          # Download the real previous release assets, verify their transport
+          # checksums, and run old -> new restart/dedupe checks. The release
+          # page checksum is not used as trust for this release; the new
+          # evidence binds the candidate and these previous bytes.
+          case "$(uname -m)" in
+            x86_64) native_asset=mergespan-linux-amd64 ;;
+            aarch64 | arm64) native_asset=mergespan-linux-arm64 ;;
+            *)
+              echo "BLOCKED: no release binary can run on $(uname -m)."
+              echo "::error title=Upgrade evidence BLOCKED::Run the previous-asset continuation on the trusted Linux runner."
+              exit 2
+              ;;
+          esac
+          previous=$(
+            REPOSITORY="$GITHUB_REPOSITORY" \
+            TAG="$PREVIOUS_STABLE" \
+            ARCH="$native_asset" \
+            DEST=previous \
+              bash .github/scripts/fetch-previous-release.sh
+          )
+          printf '%s\n' "$previous"
+          previous_worker=$(awk -F= '$1 == "worker_path" { print $2 }' <<<"$previous")
+          chmod +x "previous/$native_asset" "dist/$native_asset"
+          if ! "previous/$native_asset" --version >/dev/null 2>&1; then
+            echo "BLOCKED: the published previous $native_asset binary cannot run on this runner."
+            echo "::error title=Upgrade evidence BLOCKED::The real previous binary cannot execute; do not substitute a weaker check."
+            exit 2
+          fi
+          NATIVE_BIN="previous/$native_asset" \
+          NEXT_BIN="dist/$native_asset" \
+            bash .github/scripts/checkpoint-smoke.sh
+          node .github/scripts/worker-checkpoint-smoke.mjs \
+            --previous-tarball "$previous_worker" \
+            --tarball "dist/mergespan-worker-$VERSION.tar.gz"
+          test "${FULL_CI_LONG_RESULT:-}" = "passed" || {
+            echo "BLOCKED: upgrade evidence needs this run's long Full CI A suite, which did not pass."
+            echo "::error title=Upgrade evidence is BLOCKED::The long Full CI A suite did not run in this attempt, so I1-I4 cannot be claimed."
+            exit 2
+          }
+          gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/releases?per_page=100" >upgrade-releases.json
+          # A's long suite is recorded as i1..i4, but that is not real runtime
+          # evidence. The Worker harness proves only runtime I1/I2 here; I3/I4
+          # remain BLOCKED, so the upgrade gate cannot report PROVEN.
+          python3 .github/scripts/release-evidence.py upgrade-write \
+            --releases-json upgrade-releases.json \
+            --version "$VERSION" \
+            --commit "$SOURCE_COMMIT" \
+            --previous-stable "$PREVIOUS_STABLE" \
+            --source-run-id "$GITHUB_RUN_ID" \
+            --source-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --native-resume --worker-resume \
+            --i1 --i2 --i3 --i4 \
+            --runtime-i1 --runtime-i2 \
+            --output upgrade-evidence/upgrade-evidence.json
+          # A green A suite is not runtime I3/I4 proof. Enforce the gate in
+          # this run: partial runtime evidence must fail the job as BLOCKED,
+          # never present an upgrade artifact as a pass.
+          python3 .github/scripts/release-evidence.py upgrade-gate \
+            --releases-json upgrade-releases.json \
+            --version "$VERSION" \
+            --commit "$SOURCE_COMMIT" \
+            --upgrade-evidence upgrade-evidence/upgrade-evidence.json \
+            --source-run-id "$GITHUB_RUN_ID" \
+            --source-run-attempt "$GITHUB_RUN_ATTEMPT"
+
+      - name: Upload upgrade evidence
+        if: always() && needs.validate.outputs.mode != 'pull-request' && needs.validate.outputs.previous_stable != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upgrade-evidence
+          path: upgrade-evidence/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload release bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -193,12 +645,24 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload release evidence
+        if: needs.validate.outputs.mode != 'pull-request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
+
   verify:
-    name: verify release assets
+    name: verify bundle and evidence
     needs: [validate, build]
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+    if: needs.validate.outputs.build_required == 'true'
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux"]') }}
     timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
     steps:
       - name: Check out the validated commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -213,82 +677,164 @@ jobs:
           name: release-bundle
           path: dist
 
-      - name: Verify assets, checksums and Worker package
+      - name: Download the release evidence
+        if: needs.validate.outputs.mode != 'pull-request'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-evidence
+          path: evidence
+
+      - name: Verify the original six assets and evidence
         shell: bash
         env:
-          VERSION: ${{ needs.validate.outputs.version }}
-          SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
-          DIST_DIR: dist
-        run: bash .github/scripts/verify-release-assets.sh
+          MODE: ${{ needs.validate.outputs.mode }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/verify-release-assets.sh
+          if [ "$MODE" != "pull-request" ]; then
+            digest=evidence/release-evidence.json.sha256
+            tag_args=()
+            if [ -n "$TAG" ]; then
+              tag_args=(--tag "$TAG")
+            else
+              tag_args=(--mode dry-run --expected-branch "$BRANCH")
+            fi
+            python3 .github/scripts/release-evidence.py bundle \
+              --evidence evidence/release-evidence.json \
+              --digest "$digest" \
+              --version "$VERSION" \
+              --commit "$SOURCE_COMMIT" \
+              --dist-dir dist \
+              "${tag_args[@]}"
+          fi
 
-  publish:
-    name: publish tagged release
-    needs: [validate, build, verify]
+      - name: Upload the verified original assets
+        if: needs.validate.outputs.mode != 'pull-request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-rc:
+    name: publish RC prerelease
+    needs: [release-runner-check, validate, build, verify]
     if: >-
       github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/v') &&
+      needs.release-runner-check.outputs.ready == 'true' &&
+      needs.validate.outputs.mode == 'rc' &&
       needs.validate.outputs.tag_verified == 'true'
-    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON(vars.RELEASE_RUNS_ON) }}
     permissions:
       contents: write
+      actions: read
     timeout-minutes: 10
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
     steps:
       - name: Check out release history at the built commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.validate.outputs.commit }}
-          # A full-history action fetch is authenticated and includes every
-          # branch and tag; credentials are removed afterwards.
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Download the release bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-bundle
-          path: dist
-
-      - name: Verify assets before publishing
+      - name: Check release tool prerequisites
         shell: bash
         env:
-          VERSION: ${{ needs.validate.outputs.version }}
-          SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
-          DIST_DIR: dist
-        run: bash .github/scripts/verify-release-assets.sh
+          PROVISION_GH: "1"
+        run: bash .github/scripts/check-release-tools.sh --skip-node
+
+      - name: Download verified original assets and evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Download the evidence bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-evidence
+          path: evidence
+
+      - name: Reverify assets and qualification before publishing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/verify-release-assets.sh
+          python3 .github/scripts/release-evidence.py bundle \
+            --evidence evidence/release-evidence.json \
+            --digest evidence/release-evidence.json.sha256 \
+            --version "$VERSION" \
+            --commit "$SOURCE_COMMIT" \
+            --tag "$TAG" \
+            --dist-dir dist \
+            --require-push
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error title=Release already exists::Refusing to overwrite $TAG."
+            exit 1
+          fi
 
       - name: Revalidate the tag after the build delay
         shell: bash
         env:
-          TAG: ${{ needs.validate.outputs.tag }}
           EXPECTED_COMMIT: ${{ needs.validate.outputs.commit }}
-          EVENT_NAME: push
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Authenticated refresh immediately before publishing. The checkout
-          # action already fetched full history, but a tag moved or deleted
-          # during the build must not publish artifacts for a different
-          # commit. The helper uses the job token only for this fetch and
-          # writes no credential to disk. This close-to-publish check is not
-          # an atomic tag lock; published tags must never be moved or deleted.
           GITHUB_TOKEN="$GITHUB_TOKEN" bash .github/scripts/fetch-origin.sh
           TAG="$TAG" \
           EXPECTED_COMMIT="$EXPECTED_COMMIT" \
           REPO_DIR=. \
           MAIN_REF=refs/remotes/origin/main \
           EVENT_NAME=push \
+          RELEASE_ALLOW_RC=1 \
             .github/scripts/check-release-tag.sh
-          head_commit=$(git rev-parse --verify HEAD)
-          test "$head_commit" = "$EXPECTED_COMMIT" || {
-            echo "::error title=Built commit mismatch::Checked-out HEAD $head_commit is not the built commit $EXPECTED_COMMIT."
+          test "$(git rev-parse --verify HEAD)" = "$EXPECTED_COMMIT" || {
+            echo "::error title=Built commit mismatch::HEAD is not the built commit $EXPECTED_COMMIT."
             exit 1
           }
 
-      - name: Publish the verified tag
+      - name: Enforce the historical upgrade gate
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.validate.outputs.tag }}
+          PREVIOUS_STABLE: ${{ needs.validate.outputs.previous_stable }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/releases?per_page=100" >releases.json
+          upgrade=()
+          if [ -n "$PREVIOUS_STABLE" ]; then
+            if ! gh run download "$GITHUB_RUN_ID" -n upgrade-evidence -D upgrade; then
+              echo "BLOCKED: previous stable $PREVIOUS_STABLE needs upgrade evidence, but this run has no upgrade-evidence artifact."
+              echo "::error title=Upgrade evidence BLOCKED::A previous stable exists and the real old-asset continuation artifact is missing."
+              exit 2
+            fi
+            upgrade_evidence=upgrade/upgrade-evidence.json
+            (cd upgrade && sha256sum -c upgrade-evidence.json.sha256)
+            upgrade=(--upgrade-evidence "$upgrade_evidence")
+          fi
+          python3 .github/scripts/release-evidence.py upgrade-gate \
+            --releases-json releases.json \
+            --version "$VERSION" \
+            --commit "$SOURCE_COMMIT" \
+            --source-run-id "$GITHUB_RUN_ID" \
+            --source-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            "${upgrade[@]}"
+
+      - name: Publish the RC prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           assets=()
@@ -303,4 +849,226 @@ jobs:
             --verify-tag \
             --generate-notes \
             --title "$TAG" \
+            --prerelease \
+            --latest=false \
             "${assets[@]}"
+
+  publish-stable:
+    name: publish stable from verified RC
+    needs: [release-runner-check, validate]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.release-runner-check.outputs.ready == 'true' &&
+      needs.validate.outputs.mode == 'stable' &&
+      needs.validate.outputs.tag_verified == 'true'
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON(vars.RELEASE_RUNS_ON) }}
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out release history at the stable commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release tool prerequisites
+        shell: bash
+        env:
+          PROVISION_GH: "1"
+        run: bash .github/scripts/check-release-tools.sh --skip-node
+
+      - name: Resolve the unique qualifying RC run
+        id: rc
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/actions/runs?event=push&head_sha=$SOURCE_COMMIT&per_page=100" \
+            >runs.json
+          gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/releases?per_page=100" >releases.json
+          python3 .github/scripts/release-evidence.py resolve-rc \
+            --runs-json runs.json \
+            --releases-json releases.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --version "$VERSION" \
+            --commit "$SOURCE_COMMIT"
+
+      - name: Download the original RC artifacts for the exact attempt
+        id: fetch
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ steps.rc.outputs.rc_run_id }}
+          RUN_ATTEMPT: ${{ steps.rc.outputs.rc_run_attempt }}
+          DEST: candidate
+        run: |
+          set -euo pipefail
+          bash .github/scripts/fetch-release-artifacts.sh | tee fetched.txt
+          cat fetched.txt >>"$GITHUB_OUTPUT"
+
+      - name: Reuse the original assets (no rebuild)
+        shell: bash
+        env:
+          RC_TAG: ${{ steps.rc.outputs.rc_tag }}
+          RC_RUN_ID: ${{ steps.rc.outputs.rc_run_id }}
+          RC_RUN_ATTEMPT: ${{ steps.rc.outputs.rc_run_attempt }}
+        run: |
+          set -euo pipefail
+          upgrade=()
+          if [ -f candidate/upgrade-evidence/upgrade-evidence.json ]; then
+            (cd candidate/upgrade-evidence && sha256sum -c upgrade-evidence.json.sha256)
+            upgrade=(--upgrade-evidence candidate/upgrade-evidence/upgrade-evidence.json)
+          fi
+          python3 .github/scripts/release-evidence.py promotion \
+            --run-json candidate/run.json \
+            --evidence candidate/release-evidence/release-evidence.json \
+            --digest candidate/release-evidence/release-evidence.json.sha256 \
+            --dist-dir candidate/release-bundle \
+            --releases-json releases.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --commit "$SOURCE_COMMIT" \
+            --target-tag "$TAG" \
+            --bundle-file candidate/release-bundle.zip \
+            --bundle-digest "${{ steps.fetch.outputs.release_bundle_digest }}" \
+            --evidence-artifact-file candidate/release-evidence.zip \
+            --evidence-artifact-digest "${{ steps.fetch.outputs.release_evidence_digest }}" \
+            "${upgrade[@]}"
+          rm -rf dist
+          cp -R candidate/release-bundle dist
+          VERSION="$VERSION" DIST_DIR=dist bash .github/scripts/verify-release-assets.sh
+
+      - name: Revalidate the stable tag before publishing
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RC_TAG: ${{ steps.rc.outputs.rc_tag }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/fetch-origin.sh
+          TAG="$TAG" \
+          EXPECTED_COMMIT="$SOURCE_COMMIT" \
+          REPO_DIR=. \
+          MAIN_REF=refs/remotes/origin/main \
+          EVENT_NAME=push \
+            .github/scripts/check-release-tag.sh
+          test "$(git rev-parse --verify HEAD)" = "$SOURCE_COMMIT" || {
+            echo "::error title=Stable tag moved::HEAD is not the stable commit $SOURCE_COMMIT."
+            exit 1
+          }
+          test "$(git rev-parse --verify "refs/tags/${RC_TAG}^{commit}")" = "$SOURCE_COMMIT" || {
+            echo "::error title=RC tag moved::$RC_TAG no longer points at the stable commit $SOURCE_COMMIT."
+            exit 1
+          }
+
+      - name: Publish the stable tag from the RC assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error title=Release already exists::Refusing to overwrite $TAG."
+            exit 1
+          fi
+          assets=()
+          while IFS= read -r path; do
+            assets+=("$path")
+          done < <(find dist -maxdepth 1 -type f -printf '%p\n' | LC_ALL=C sort)
+          test "${#assets[@]}" -eq 6 || {
+            echo "::error title=Unexpected release asset count::Expected six assets, found ${#assets[@]}."
+            exit 1
+          }
+          gh release create "$TAG" \
+            --verify-tag \
+            --generate-notes \
+            --title "$TAG" \
+            "${assets[@]}"
+
+  promote-check:
+    name: verify an earlier no-tag run without building or publishing
+    needs: validate
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      needs.validate.outputs.mode == 'promote'
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux"]') }}
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out the trusted verifier
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Expected commit is this independently pinned dispatch checkout,
+          # never a commit named by the candidate artifact.
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check release tool prerequisites
+        shell: bash
+        env:
+          PROVISION_GH: "1"
+        run: bash .github/scripts/check-release-tools.sh --skip-node
+
+      - name: Download the explicit run artifacts for the exact attempt
+        id: fetch
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+          RUN_ATTEMPT: ${{ inputs.run_attempt }}
+          DEST: candidate
+        run: |
+          set -euo pipefail
+          bash .github/scripts/fetch-release-artifacts.sh | tee fetched.txt
+          cat fetched.txt >>"$GITHUB_OUTPUT"
+
+      - name: Query the complete release list
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/releases?per_page=100" >releases.json
+
+      - name: Verify the earlier no-tag run (no build, no publish)
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+          EXPECTED_BRANCH: ${{ github.ref_name }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          upgrade=()
+          if [ -f candidate/upgrade-evidence/upgrade-evidence.json ]; then
+            (cd candidate/upgrade-evidence && sha256sum -c upgrade-evidence.json.sha256)
+            upgrade=(--upgrade-evidence candidate/upgrade-evidence/upgrade-evidence.json)
+          fi
+          python3 .github/scripts/release-evidence.py validate-run \
+            --run-json candidate/run.json \
+            --evidence candidate/release-evidence/release-evidence.json \
+            --digest candidate/release-evidence/release-evidence.json.sha256 \
+            --dist-dir candidate/release-bundle \
+            --releases-json releases.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --expected-commit "$EXPECTED_COMMIT" \
+            --expected-branch "$EXPECTED_BRANCH" \
+            --bundle-file candidate/release-bundle.zip \
+            --bundle-digest "${{ steps.fetch.outputs.release_bundle_digest }}" \
+            --evidence-artifact-file candidate/release-evidence.zip \
+            --evidence-artifact-digest "${{ steps.fetch.outputs.release_evidence_digest }}" \
+            "${upgrade[@]}"
+          SOURCE_COMMIT="$EXPECTED_COMMIT" VERSION="$VERSION" DIST_DIR=candidate/release-bundle \
+            bash .github/scripts/verify-release-assets.sh
+          echo "Earlier no-tag run $RUN_ID was validated but nothing was published (dispatch is read-only)."

@@ -170,7 +170,23 @@ cargo install worker-build --version 0.9.0 --locked
 cd runtimes/cloudflare && worker-build --release
 ```
 
-The release workflow's validate job also runs `bash .github/scripts/check-release-tag.test.sh` and `bash .github/scripts/fetch-origin.test.sh`. Run those scripts after changing release logic, and run `actionlint .github/workflows/*.yml` if it is installed.
+The release workflow's validate job also runs `bash .github/scripts/check-release-tag.test.sh`, `bash .github/scripts/fetch-origin.test.sh`, `bash .github/scripts/fetch-release-artifacts.test.sh`, `bash .github/scripts/fetch-previous-release.test.sh`, `bash .github/scripts/check-release-tools.test.sh`, `bash .github/scripts/release-evidence.test.sh` and `bash .github/scripts/reap-job-target.test.sh`. Run those scripts after changing release logic, and run `actionlint .github/workflows/*.yml` and `shellcheck .github/scripts/*.sh` if installed.
+
+Release-tag, release-evidence and restart/upgrade checks are separate and can be run locally (none creates a tag or calls GitHub):
+
+```sh
+bash .github/scripts/check-release-tag.test.sh
+bash .github/scripts/fetch-release-artifacts.test.sh
+bash .github/scripts/release-evidence.test.sh
+cargo build --locked -p mergespan-runtime-native
+NATIVE_BIN=target/debug/mergespan .github/scripts/checkpoint-smoke.sh
+NATIVE_BIN=target/debug/mergespan .github/scripts/upgrade-smoke.sh historical
+node .github/scripts/worker-checkpoint-smoke.mjs --tarball dist/mergespan-worker-X.Y.Z.tar.gz
+```
+
+The Worker harness needs a built release tarball and a local Miniflare install;
+if either is unavailable it reports BLOCKED rather than replacing the check with
+a `/health` probe. See [Versions and Upgrades](versions-and-upgrades.md#storage-schema).
 
 The native runtime deliberately has no wasm target; the wasm check selects the portable packages explicitly so the Worker validation is not weakened.
 

@@ -28,6 +28,10 @@ inputs:
     description: "full (default) or web (dashboard tests plus artifact packaging)"
     required: false
     default: full
+  cache:
+    description: "true (default) or false. Release publishing jobs must pass false so no executable artifact comes from a cache writable by another run."
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -46,7 +50,7 @@ runs:
         esac
 
     - name: Restore cargo registry cache
-      if: github.event.repository.visibility != 'public'
+      if: inputs.cache == 'true' && github.event.repository.visibility != 'public'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |
@@ -58,7 +62,7 @@ runs:
           mergespan-cargo-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-
 
     - name: Restore build artifact cache
-      if: github.event.repository.visibility != 'public'
+      if: inputs.cache == 'true' && github.event.repository.visibility != 'public'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: target
@@ -67,7 +71,7 @@ runs:
           mergespan-target-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-
 
     - name: Restore worker-build and its downloaded tools
-      if: github.event.repository.visibility != 'public'
+      if: inputs.cache == 'true' && github.event.repository.visibility != 'public'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         # Keep this in sync with XDG_CACHE_HOME in the Worker build step:
@@ -78,6 +82,34 @@ runs:
         key: mergespan-worker-build-0.9.0-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}
         restore-keys: |
           mergespan-worker-build-0.9.0-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}
+
+    - name: Select job-local release tool directories
+      if: inputs.cache == 'false'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # A release build must not reuse executables from a shared writable
+        # HOME or a workspace target/ left by another job. Keep the tool and
+        # build outputs inside this job's runner temp directory instead.
+        job_root="$RUNNER_TEMP/release-tools-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        mkdir -p "$job_root/worker-build" "$job_root/worker-build-install-target" \
+          "$job_root/worker-target" "$job_root/target" "$job_root/worker-cache"
+        {
+          echo "WORKER_BUILD_ROOT=$job_root/worker-build"
+          echo "WORKER_BUILD_BIN=$job_root/worker-build/bin/worker-build"
+          echo "WORKER_BUILD_INSTALL_TARGET=$job_root/worker-build-install-target"
+          echo "WORKER_BUILD_TARGET=$job_root/worker-target"
+          echo "CARGO_TARGET_DIR=$job_root/target"
+          echo "XDG_CACHE_HOME=$job_root/worker-cache"
+          # This job checks out one clean commit (fetch-depth: 1) and never
+          # restores a target cache, so incremental state can never be reused;
+          # it only retains bulky per-crate objects across phases. Debug info
+          # is not an input to any gate, and the restart smokes run the staged
+          # dist binaries. Unoptimized CI keeps cargo's defaults.
+          echo "CARGO_INCREMENTAL=0"
+          echo "CARGO_PROFILE_DEV_DEBUG=0"
+        } >>"$GITHUB_ENV"
+        printf 'isolated release tools under %s\n' "$job_root"
 
     - name: Verify pinned Rust toolchain
       shell: bash
@@ -196,6 +228,9 @@ runs:
           -p mergespan-github \
           -p mergespan-runtime-cloudflare \
           --target wasm32-unknown-unknown
+        # Nothing later reads the debug wasm intermediates; the Worker build
+        # writes its own release target. A cached workspace target is kept.
+        bash .github/scripts/reap-job-target.sh target/wasm32-unknown-unknown
 
     - name: Install zigbuild for static linux-musl targets
       shell: bash
@@ -256,15 +291,20 @@ runs:
           targets+=(aarch64-unknown-linux-musl)
           binaries+=(dist/mergespan-linux-arm64)
         fi
-        for target in "${targets[@]}"; do
+        mkdir -p dist
+        target_dir="${CARGO_TARGET_DIR:-target}"
+        for index in "${!targets[@]}"; do
+          target="${targets[$index]}"
+          binary="${binaries[$index]}"
           cargo zigbuild --locked --release -p mergespan-runtime-native \
             --target "$target"
+          cp "$target_dir/$target/release/mergespan" "$binary"
+          # The staged binary is now in dist/, so this target's tree is
+          # disposable before the next architecture starts. Only the
+          # job-local release target is affected; a cached workspace target
+          # keeps its artifacts.
+          bash .github/scripts/reap-job-target.sh "target/$target"
         done
-        mkdir -p dist
-        cp target/x86_64-unknown-linux-musl/release/mergespan dist/mergespan-linux-amd64
-        if [ "$MODE" = "full" ]; then
-          cp target/aarch64-unknown-linux-musl/release/mergespan dist/mergespan-linux-arm64
-        fi
         for binary in "${binaries[@]}"; do
           # `file` is optional in minimal runner images and was missing on
           # the self-hosted runner. Capture readelf output in assignments so
@@ -295,6 +335,9 @@ runs:
           esac
           printf 'verified static ELF: %s\n' "$binary"
         done
+        # The cross builds needed host release objects (proc macros and build
+        # scripts) that nothing later reads; both musl trees are already gone.
+        bash .github/scripts/reap-job-target.sh target/release
 
     - name: Verify native binary and distroless image definition
       shell: bash
@@ -356,32 +399,73 @@ runs:
         # destination even when the runner uses a preinstalled Rust with a
         # different CARGO_HOME. Invoke the cached binary by absolute path and
         # leave ~/.cargo/bin off PATH so it cannot shadow the selected Rust.
-        WORKER_BUILD="$HOME/.cargo/bin/worker-build"
+        #
+        # In the isolated release target, build worker-build into its own
+        # target directory instead of the workspace build target. Its
+        # installation objects are not inputs to the Worker build, so they
+        # are reaped immediately afterward. Normal CI keeps the shared
+        # workspace target.
+        root="${WORKER_BUILD_ROOT:-$HOME/.cargo}"
+        WORKER_BUILD="${WORKER_BUILD_BIN:-$HOME/.cargo/bin/worker-build}"
         if [ "$("$WORKER_BUILD" --version 2>/dev/null || true)" != "0.9.0" ]; then
-          cargo install worker-build --version 0.9.0 --locked --force \
-            --root "$HOME/.cargo"
+          install_args=(
+            install worker-build --version 0.9.0 --locked --force
+            --root "$root"
+          )
+          if [ -n "${WORKER_BUILD_INSTALL_TARGET:-}" ]; then
+            install_args+=(--target-dir "$WORKER_BUILD_INSTALL_TARGET")
+          fi
+          cargo "${install_args[@]}"
         fi
         test "$("$WORKER_BUILD" --version)" = "0.9.0"
+        bash .github/scripts/reap-job-target.sh worker-build-install-target
+
+    - name: Record job-local disk headroom
+      if: inputs.cache == 'false'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Diagnosis only: the Worker build is the next large phase. These
+        # numbers separate job-tree growth from runner-wide capacity when a
+        # future attempt fails with ENOSPC.
+        df -h "$RUNNER_TEMP" /tmp
+        job_root="$RUNNER_TEMP/release-tools-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        for path in "$job_root"/*; do
+          [[ -e $path ]] || continue
+          du -sh "$path"
+        done
 
     - name: Build Worker release package and measure size
       shell: bash
       env:
         BUDGET_BYTES: "1000000"
+      run: |
+        set -euo pipefail
         # worker-build 0.9.0 resolves its cache through dirs-next's
         # cache_dir(): XDG_CACHE_HOME when absolute, otherwise ~/.cache.
         # ~/.cache is not writable on the self-hosted runner, so keep all of
         # the downloaded tools (wasm-bindgen, wasm-opt, esbuild) in the
-        # runner temp directory. The actions/cache path above mirrors this.
-        XDG_CACHE_HOME: ${{ runner.temp }}/worker-build-cache
-      run: |
-        set -euo pipefail
+        # runner temp directory, or in the job-local release directory when
+        # the release step selected one. The actions/cache path above mirrors
+        # the default.
+        export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${RUNNER_TEMP}/worker-build-cache}"
         # worker-build --release uses the versions pinned in worker-build
         # 0.9.0's own source: wasm-bindgen from the workspace lockfile
         # (0.2.130 here), binaryen version_133 for wasm-opt, and esbuild
         # 0.28.2. Do not override WASM_BINDGEN_BIN/WASM_OPT_BIN, so those
         # pins stay authoritative.
+        #
+        # In the isolated release target, worker-build compiles into its own
+        # target directory. That keeps its host-profile and wasm objects out
+        # of the shared CARGO_TARGET_DIR, so they can be reclaimed once the
+        # deployable files are written to build/. Normal CI keeps the shared
+        # workspace target and its cache.
         cd runtimes/cloudflare
-        "$HOME/.cargo/bin/worker-build" --release
+        worker_build_args=(--release)
+        if [ -n "${WORKER_BUILD_TARGET:-}" ]; then
+          worker_build_args+=(--target-dir "$WORKER_BUILD_TARGET")
+        fi
+        "${WORKER_BUILD_BIN:-$HOME/.cargo/bin/worker-build}" "${worker_build_args[@]}"
 
         # A workers-rs release build produces:
         #   build/index_bg.wasm   compiled module
@@ -426,3 +510,14 @@ runs:
           echo "::error title=Worker package exceeds size budget::Gzipped size ${total} bytes exceeds budget ${BUDGET_BYTES} bytes."
           exit 1
         fi
+
+    - name: Reclaim disposable Worker build intermediates
+      if: inputs.cache == 'false'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # The deployable Worker files are already in runtimes/cloudflare/build
+        # and packaging reads only those plus web/. Its compile target and
+        # downloaded tools are not inputs to either restart smoke, so reclaim
+        # them before the Node smoke dependencies are installed.
+        bash .github/scripts/reap-job-target.sh worker-target worker-cache

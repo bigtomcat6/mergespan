@@ -1,0 +1,86 @@
+{
+  "identity": {
+    "id": 123,
+    "installation": 456,
+    "repo": "acme/demo"
+  },
+  "coordinator": {
+    "schema": 1,
+    "repo": "acme/demo",
+    "config": {
+      "base": "main",
+      "queue_label": "queue",
+      "urgent_label": "urgent",
+      "required_checks": [
+        "ci"
+      ],
+      "timeout_minutes": 60,
+      "same_repo_only": false
+    },
+    "config_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "config_source": "file",
+    "pending_config": null,
+    "active_environment": null,
+    "core": {
+      "config": {
+        "base": "main",
+        "queue_label": "queue",
+        "urgent_label": "urgent",
+        "required_checks": [
+          "ci"
+        ],
+        "timeout_minutes": 60,
+        "same_repo_only": false
+      },
+      "paused": null,
+      "pull_requests": {},
+      "pruned_observations_through": null,
+      "queue": [],
+      "pending_cleanup": {},
+      "next_generation": 0,
+      "next_command_id": 0,
+      "active": null
+    },
+    "session": {
+      "branches": {},
+      "merges": {},
+      "check_runs": {},
+      "squash_refusals": {}
+    },
+    "outbox": {},
+    "next_seq": 0,
+    "next_read_id": 4611686018427387904,
+    "hints": {
+      "7": {
+        "attempts": 0,
+        "next_attempt_at_ms": 1700000000000,
+        "in_flight": false
+      }
+    },
+    "active_poll": null,
+    "reconcile": null,
+    "next_reconcile_at_ms": 0,
+    "last_reconcile_ms": null,
+    "reconcile_attempts": 0,
+    "last_reconcile_result": null,
+    "next_plan_generation": 0,
+    "blocked": null,
+    "next_panel_id": 13835058055282163712,
+    "panel_requests": {},
+    "pending_panel": {},
+    "pr_info": {},
+    "observed_pull_requests": {},
+    "queue_since": {},
+    "active_checks": null,
+    "next_history_prune_ms": 0,
+    "reconcile_requested_at_ms": null,
+    "pending_comments": {}
+  },
+  "pending": [
+    {
+      "Pull": 7
+    }
+  ],
+  "retry_at": 0,
+  "failures": 0
+}

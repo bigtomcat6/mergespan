@@ -252,7 +252,7 @@ cargo install worker-build --version 0.9.0 --locked
 cd runtimes/cloudflare && worker-build --release
 ```
 
-The release workflow's validate job also runs `bash .github/scripts/check-release-tag.test.sh` and `bash .github/scripts/fetch-origin.test.sh`. Run those scripts after changing release logic, and run `actionlint .github/workflows/*.yml` if it is installed. Tagged artifacts, deployment, and rollback are documented in [Versions and Upgrades](versions-and-upgrades.md).
+The release workflow's validate job also runs `bash .github/scripts/check-release-tag.test.sh`, `bash .github/scripts/fetch-origin.test.sh`, `bash .github/scripts/fetch-release-artifacts.test.sh`, `bash .github/scripts/fetch-previous-release.test.sh`, `bash .github/scripts/check-release-tools.test.sh`, `bash .github/scripts/release-evidence.test.sh` and `bash .github/scripts/reap-job-target.test.sh`. Run those scripts after changing release logic, and run `actionlint .github/workflows/*.yml` and `shellcheck .github/scripts/*.sh` if installed. Tagged artifacts, deployment, and rollback are documented in [Versions and Upgrades](versions-and-upgrades.md). Release evidence, the RC tag rules and the restart/upgrade harness are also documented there; `bash .github/scripts/release-evidence.test.sh` covers the provenance checks without creating a tag.
 
 The native runtime deliberately has no wasm target; the wasm check selects the portable packages explicitly so the Worker validation is not weakened.
 

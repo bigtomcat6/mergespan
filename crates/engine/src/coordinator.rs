@@ -5332,3 +5332,7 @@ pub(crate) mod coordinator_tests;
 #[cfg(test)]
 #[path = "full_ci_tests.rs"]
 pub(crate) mod full_ci_tests;
+
+#[cfg(test)]
+#[path = "upgrade_tests.rs"]
+pub(crate) mod upgrade_tests;

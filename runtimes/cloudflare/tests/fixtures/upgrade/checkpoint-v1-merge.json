@@ -1,0 +1,216 @@
+{
+  "identity": {
+    "id": 123,
+    "installation": 456,
+    "repo": "acme/demo"
+  },
+  "coordinator": {
+    "schema": 1,
+    "repo": "acme/demo",
+    "config": {
+      "base": "main",
+      "queue_label": "queue",
+      "urgent_label": "urgent",
+      "required_checks": [
+        "ci"
+      ],
+      "timeout_minutes": 60,
+      "same_repo_only": true
+    },
+    "config_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "config_source": "file",
+    "pending_config": null,
+    "active_environment": {
+      "generation": 1,
+      "config_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "core": {
+      "config": {
+        "base": "main",
+        "queue_label": "queue",
+        "urgent_label": "urgent",
+        "required_checks": [
+          "ci"
+        ],
+        "timeout_minutes": 60,
+        "same_repo_only": true
+      },
+      "paused": null,
+      "pull_requests": {
+        "7": {
+          "number": 7,
+          "state": "open",
+          "draft": false,
+          "base_ref": "main",
+          "base_repo_full_name": "acme/demo",
+          "head_repo_full_name": "acme/demo",
+          "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "labels": [
+            "queue"
+          ],
+          "last_seq": 5,
+          "generation": 1,
+          "queue": null,
+          "unlabel_pending": null,
+          "last_check": {
+            "generation": 1,
+            "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "state": {
+              "state": "validating"
+            },
+            "summary": "Required checks passed; merging",
+            "details_url": null
+          }
+        }
+      },
+      "pruned_observations_through": null,
+      "queue": [],
+      "pending_cleanup": {},
+      "next_generation": 1,
+      "next_command_id": 8,
+      "active": {
+        "pr": 7,
+        "generation": 1,
+        "branch": "mergespan/queue/7",
+        "base_ref": "main",
+        "pr_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "candidate_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "candidate_tree_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "phase": {
+          "phase": "merging",
+          "command_id": 7
+        },
+        "checks_seq": 4,
+        "validation_started_at_ms": 1700000000000
+      }
+    },
+    "session": {
+      "branches": {
+        "mergespan/queue/7": {
+          "pr": 7,
+          "generation": 1,
+          "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "candidate_sha": "cccccccccccccccccccccccccccccccccccccccc",
+          "candidate_tree_sha": "dddddddddddddddddddddddddddddddddddddddd"
+        }
+      },
+      "merges": {
+        "7": {
+          "pr": 7,
+          "generation": 1,
+          "branch": "mergespan/queue/7",
+          "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_sha": "cccccccccccccccccccccccccccccccccccccccc",
+          "candidate_tree_sha": "dddddddddddddddddddddddddddddddddddddddd",
+          "accepted_sha": null,
+          "gate_may_be_green": true,
+          "deadline_skipped_put": false
+        }
+      },
+      "check_runs": {},
+      "squash_refusals": {}
+    },
+    "outbox": {
+      "7": {
+        "command": {
+          "id": 7,
+          "pr": 7,
+          "generation": 1,
+          "action": {
+            "action": "merge_pull_request",
+            "branch": "mergespan/queue/7",
+            "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "candidate_sha": "cccccccccccccccccccccccccccccccccccccccc",
+            "candidate_tree_sha": "dddddddddddddddddddddddddddddddddddddddd",
+            "validation_deadline_at_ms": 1700003600000
+          }
+        },
+        "phase": "sending",
+        "attempts": 1,
+        "next_attempt_at_ms": 1700000000000,
+        "last_attempt_at_ms": 1700000000000,
+        "last_error": null,
+        "issued_seq": 6
+      },
+      "8": {
+        "command": {
+          "id": 8,
+          "pr": 7,
+          "generation": 1,
+          "action": {
+            "action": "publish_check_run",
+            "name": "mergespan",
+            "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "state": {
+              "state": "validating"
+            },
+            "summary": "Required checks passed; merging",
+            "details_url": null
+          }
+        },
+        "phase": "ready",
+        "attempts": 0,
+        "next_attempt_at_ms": 0,
+        "last_attempt_at_ms": null,
+        "last_error": null
+      }
+    },
+    "next_seq": 6,
+    "next_read_id": 4611686018427387904,
+    "hints": {},
+    "active_poll": null,
+    "reconcile": null,
+    "next_reconcile_at_ms": 0,
+    "last_reconcile_ms": null,
+    "reconcile_attempts": 0,
+    "last_reconcile_result": null,
+    "next_plan_generation": 0,
+    "blocked": null,
+    "next_panel_id": 13835058055282163712,
+    "panel_requests": {},
+    "pending_panel": {},
+    "pr_info": {},
+    "observed_pull_requests": {
+      "7": {
+        "state": "open",
+        "draft": false,
+        "base_ref": "main",
+        "base_repo_full_name": "acme/demo",
+        "head_repo_full_name": "acme/demo",
+        "seq": 5,
+        "observed_at_ms": 1700000000000
+      }
+    },
+    "queue_since": {},
+    "active_checks": {
+      "pr": 7,
+      "generation": 1,
+      "candidate_sha": "cccccccccccccccccccccccccccccccccccccccc",
+      "checks": [
+        {
+          "name": "ci",
+          "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+          "source": "git_hub_actions",
+          "started_at_ms": 0,
+          "status": {
+            "status": "completed",
+            "conclusion": "success"
+          },
+          "details_url": null
+        }
+      ],
+      "seq": 4
+    },
+    "next_history_prune_ms": 0,
+    "reconcile_requested_at_ms": null,
+    "pending_comments": {}
+  },
+  "pending": [],
+  "retry_at": 0,
+  "failures": 0
+}
