@@ -46,9 +46,8 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   `main`, labels `queue` and `urgent`, a 60-minute timeout and
   `same_repo_only = true`, and verifies every other context in that output on
   the candidate. If `mergespan` is the only context, there is nothing to
-  verify and the queue cannot start: tell the user the repository needs either
-  `.github/mergespan.toml` or its CI checks in the base ruleset. If the user
-  wants to onboard, use `mergespan-setup`.
+  verify and the queue cannot start: the setup is incomplete; fix it with
+  `mergespan-setup`.
 - The file is absent and `mergespan` is not listed: MergeSpan does not gate
   this repository, even if the App is installed. Follow the repository's
   normal merge process. If the user wants to enable MergeSpan, use

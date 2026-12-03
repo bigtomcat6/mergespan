@@ -39,9 +39,7 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   that is exactly `mergespan`: MergeSpan is in use without a file. It uses
   `queue` and `urgent`, a 60-minute timeout, and verifies every other context
   in that output. If `mergespan` is the only context, the queue cannot start:
-  tell the user the repository needs either `.github/mergespan.toml` or its CI
-  checks in the base ruleset, and stop. If the user wants to onboard, use
-  `mergespan-setup`.
+  the setup is incomplete. Fix it with `mergespan-setup`, then continue here.
 - The file is absent and `mergespan` is not listed: MergeSpan does not gate
   this repository, even if the App is installed. Stop using this skill and
   follow the repository's normal process. If the user wants to enable
@@ -102,10 +100,9 @@ Queued or Validating state, or a 👍 on your comment. If nothing appears:
 1. Confirm the label is on the pull request and the pull request is open,
    ready, targets the base and comes from this repository.
 2. Comment `@mergespan refresh` once.
-3. Still nothing: report to the user. The App may not be installed, or a
-   repository without `.github/mergespan.toml` may have no usable checks to
-   infer. If the setup is incomplete, use `mergespan-setup` to fix it; do not
-   fall back to merging the pull request yourself.
+3. Still nothing: the App is probably not installed, or the setup is
+   incomplete. Follow `mergespan-setup`, which asks the user only for what an
+   agent cannot do. Do not fall back to merging the pull request yourself.
 
 ## 6. Watch until it is merged
 
@@ -141,6 +138,6 @@ gh pr view <number> --json state,mergedAt,mergeCommit,labels
 
 ## 7. Report
 
-Give the pull request number, the merge commit, the candidate run that
-verified it (`gh run list --branch mergespan/queue/<number>`), and anything
-that took it out of the queue along the way.
+One sentence: pull request #N was merged by the queue as `<short commit>`. Add
+one more only if it left the queue on the way, saying why and what you did. Do
+not narrate the queue's steps.
