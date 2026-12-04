@@ -367,6 +367,201 @@ if full_ci_check_app_matches "$checks" mergespan 15368; then
 else
     ok "the MergeSpan check is not attributed to Actions"
 fi
+expect_eq "the gate output title is read" Success \
+    "$(full_ci_check_run_title "$checks" mergespan)"
+expect_eq "the gate summary is read" "Merged as merge-sha" \
+    "$(full_ci_check_run_summary "$checks" mergespan)"
+expect_eq "the gate details URL is read" "https://github.example/actions/job/1" \
+    "$(full_ci_check_run_details_url "$checks" mergespan)"
+expect_eq "the required check job URL is read" "https://github.example/actions/job/2" \
+    "$(full_ci_check_run_details_url "$checks" 'sandbox-verify / fast')"
+
+# Status comment v1 marker parsing. The core trusts the App bot user id; a
+# human quoting the same marker must never be mistaken for the status comment.
+status_comments=$(cat "$fixtures/status-comments.json")
+statuses=$(full_ci_status_comments "$status_comments" 5961926)
+expect_eq "one App status comment is selected" 1 "$(printf '%s' "$statuses" | jq 'length')"
+expect_eq "the status comment id is exposed" 3 \
+    "$(printf '%s' "$statuses" | jq -r '.[0].id')"
+expect_eq "the status state is the removed enum" removed \
+    "$(printf '%s' "$statuses" | jq -r '.[0].state')"
+expect_eq "the status reason is the core check_failed enum" check_failed \
+    "$(printf '%s' "$statuses" | jq -r '.[0].reason')"
+expect_eq "the status head_sha is parsed" \
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+    "$(printf '%s' "$statuses" | jq -r '.[0].head')"
+expect_eq "the status candidate_sha is parsed" \
+    cccccccccccccccccccccccccccccccccccccccc \
+    "$(printf '%s' "$statuses" | jq -r '.[0].candidate')"
+expect_eq "the failures name and URL are parsed" \
+    "sandbox-verify / fast|https://github.example/actions/job/222" \
+    "$(printf '%s' "$statuses" | jq -r '.[0].failures[0] | "\(.name)|\(.details_url)"')"
+expect_eq "the merged SHA is not a marker field" "" \
+    "$(printf '%s' "$statuses" | jq -r '.[0].merge_sha')"
+expect_eq "the six-key marker contract is enforced" ok \
+    "$(full_ci_status_marker_keys_verdict "$(printf '%s' "$statuses" | jq -c '.[0]')")"
+expect_eq "the millisecond updated_at is accepted" ok \
+    "$(full_ci_status_updated_at_verdict "$(printf '%s' "$statuses" | jq -r '.[0].updated_at')")"
+expect_eq "a human marker is not a status comment" 0 \
+    "$(full_ci_malformed_status_comments "$status_comments" 5961926)"
+user_only_comment=$(jq -c '[.[] | select(.id == 3) | .performed_via_github_app = null]' <<<"$status_comments")
+expect_eq "a matching bot user id without the App field is not App authorship" 0 \
+    "$(full_ci_status_comments "$user_only_comment" 5961926 | jq 'length')"
+
+active_status=$(cat "$fixtures/status-comment-active.json")
+expect_eq "the space-v1 marker is accepted" validating \
+    "$(full_ci_status_comments "$active_status" 5961926 | jq -r '.[0].state')"
+expect_eq "a validating status has an empty failures list" 0 \
+    "$(full_ci_status_comments "$active_status" 5961926 | jq '.[0].failures | length')"
+expect_eq "the active marker keeps the six-key contract" ok \
+    "$(full_ci_status_marker_keys_verdict "$(full_ci_status_comments "$active_status" 5961926 | jq -c '.[0]')")"
+merged_status=$(cat "$fixtures/status-comment-merged.json")
+expect_eq "a merged status is the merged enum" merged \
+    "$(full_ci_status_comments "$merged_status" 5961926 | jq -r '.[0].state')"
+expect_eq "a merged status carries no merge_sha marker field" "" \
+    "$(full_ci_status_comments "$merged_status" 5961926 | jq -r '.[0].merge_sha')"
+expect_eq "a merged status body carries the merge SHA" "true" \
+    "$(full_ci_status_comments "$merged_status" 5961926 | jq -r '.[0].body | contains("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")')"
+expect_eq "the merged updated_at is milliseconds" ok \
+    "$(full_ci_status_updated_at_verdict "$(full_ci_status_comments "$merged_status" 5961926 | jq -r '.[0].updated_at')")"
+duplicate_status=$(cat "$fixtures/status-comments-duplicate.json")
+expect_eq "duplicate status comments are visible to the waiter" 2 \
+    "$(full_ci_status_comments "$duplicate_status" 5961926 | jq 'length')"
+malformed_status=$(cat "$fixtures/status-comments-malformed.json")
+expect_eq "a non-v1 or unparseable App marker is malformed" 2 \
+    "$(full_ci_malformed_status_comments "$malformed_status" 5961926)"
+expect_eq "a malformed marker is not reported as a valid status" 0 \
+    "$(full_ci_status_comments "$malformed_status" 5961926 | jq 'length')"
+expect_eq "an impossible updated_at is rejected" invalid \
+    "$(full_ci_status_updated_at_verdict "not-a-time")"
+expect_eq "a seconds value is not accepted as milliseconds" invalid \
+    "$(full_ci_status_updated_at_verdict 1796400000)"
+expect_eq "an unexpected marker key is rejected" \
+    "unexpected keys: candidate_sha,failures,head_sha,reason,state,updated_at,version" \
+    "$(full_ci_status_marker_keys_verdict '{"marker_keys":["state","reason","head_sha","candidate_sha","failures","updated_at","version"]}')"
+
+# The waiter must distinguish duplicates and malformed markers from a match,
+# and must filter on the candidate instead of returning a stale comment.
+wait_rc=0
+wait_out=$(
+    full_ci_list_comments() { printf '%s\n' "$duplicate_status"; }
+    full_ci_sleep() { :; }
+    full_ci_wait_status_comment 7 5961926 '.*' 1
+) || wait_rc=$?
+expect_eq "the status waiter reports duplicate comments" 2 "$wait_rc"
+wait_rc=0
+(
+    full_ci_list_comments() { printf '%s\n' "$malformed_status"; }
+    full_ci_sleep() { :; }
+    full_ci_wait_status_comment 7 5961926 '.*' 1
+) >/dev/null 2>&1 || wait_rc=$?
+expect_eq "the status waiter reports malformed markers" 3 "$wait_rc"
+wait_rc=0
+wait_out=$(
+    full_ci_list_comments() { printf '%s\n' "$active_status"; }
+    full_ci_sleep() { :; }
+    full_ci_wait_status_comment 7 5961926 '^(queued|validating)$' 1 \
+        dddddddddddddddddddddddddddddddddddddddd "" 1
+) || wait_rc=$?
+expect_eq "the status waiter matches an active candidate" 0 "$wait_rc"
+expect_eq "the status waiter returns the matching marker" validating \
+    "$(printf '%s' "$wait_out" | jq -r '.state')"
+wait_rc=0
+(
+    full_ci_list_comments() { printf '%s\n' "$active_status"; }
+    full_ci_sleep() { :; }
+    full_ci_wait_status_comment 7 5961926 '^(queued|validating)$' 1 \
+        ffffffffffffffffffffffffffffffffffffffff ""
+) >/dev/null 2>&1 || wait_rc=$?
+expect_eq "the status waiter rejects a stale candidate" 1 "$wait_rc"
+
+# A transient completed/success "Validation passed; merge pending" must not be
+# accepted as the final merged gate; only the summary naming the read-back
+# merge SHA may terminate the wait.
+merge_sha=mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+merge_gate_counter="$tmp/merged-gate-counter"
+printf '0\n' >"$merge_gate_counter"
+wait_rc=0
+wait_out=$(
+    full_ci_list_check_runs() {
+        local n summary="Validation passed; merge pending"
+        n=$(cat "$merge_gate_counter")
+        n=$((n + 1))
+        printf '%s\n' "$n" >"$merge_gate_counter"
+        if [ "$n" -gt 1 ]; then
+            summary="Merged as $merge_sha"
+        fi
+        printf '{"check_runs":[{"id":%s,"name":"mergespan","status":"completed","conclusion":"success","output":{"title":"Success","summary":"%s"}}]}\n' \
+            "$n" "$summary"
+    }
+    full_ci_sleep() { :; }
+    full_ci_wait_check_completed_summary head mergespan "$merge_sha" 5
+) || wait_rc=$?
+expect_eq "the merged gate waiter skips the transient merge-pending success" 0 "$wait_rc"
+expect_eq "the merged gate waiter returns the confirmed summary" "true" \
+    "$(printf '%s' "$wait_out" | jq -r '[.check_runs[].output.summary | contains("Merged as")] | any')"
+wait_rc=0
+(
+    full_ci_list_check_runs() {
+        printf '{"check_runs":[{"id":1,"name":"mergespan","status":"completed","conclusion":"success","output":{"title":"Success","summary":"Validation passed; merge pending"}}]}\n'
+    }
+    full_ci_sleep() { :; }
+    full_ci_wait_check_completed_summary head mergespan "$merge_sha" 2
+) >/dev/null 2>&1 || wait_rc=$?
+expect_eq "the merged gate waiter times out on a merge-pending success" 1 "$wait_rc"
+
+# The fix commit deletes the fail control through a normal tree entry; a JSON
+# null must become `sha: null` and must not create a blob.
+tree_body="$tmp/tree-body.json"
+set +e
+tree_out=$(
+    FULL_CI_REPO=bigtomcat6/mergespan-sandbox-e2e-primary
+    full_ci_create_blob() { printf '%s\n' dddddddddddddddddddddddddddddddddddddddd; }
+    full_ci_api() {
+        local method=$1 path=$2 body=${3:-}
+        [ "$method" = POST ] && [ "$path" = "/repos/$FULL_CI_REPO/git/trees" ] || return 1
+        printf '%s' "$body" >"$tree_body"
+        printf '{"sha":"%s"}\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    }
+    full_ci_create_tree_from_files base-tree \
+        '{"keep.txt":"new content","gone.txt":null}'
+)
+tree_rc=$?
+set -e
+expect_eq "a tree with a deletion is accepted" 0 "$tree_rc"
+expect_eq "the tree response SHA is returned" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$tree_out"
+if jq -e --arg blob dddddddddddddddddddddddddddddddddddddddd '
+    (.base_tree == "base-tree")
+    and (.tree | length == 2)
+    and ([.tree[] | select(.path == "keep.txt" and .sha == $blob)] | length == 1)
+    and ([.tree[] | select(.path == "gone.txt" and .sha == null)] | length == 1)
+  ' "$tree_body" >/dev/null; then
+    ok "the null file produces a tree deletion entry"
+else
+    fail "the null file produces a tree deletion entry"
+fi
+
+# The fixture accepts the trusted FAIL/SLEEP environment as well as the
+# candidate files. The environment is the only control a workflow can set
+# without trusting candidate content.
+fixture_check="$suite_dir/fixtures/github/.sandbox-e2e/check.sh"
+fixture_cwd="$tmp/fixture-check"
+mkdir -p "$fixture_cwd"
+if ( cd "$fixture_cwd" && FAIL=1 SLEEP=0 GITHUB_STEP_SUMMARY=/dev/null bash "$fixture_check" ) >/dev/null 2>&1; then
+    fail "trusted FAIL=1 fails the fixture"
+else
+    ok "trusted FAIL=1 fails the fixture"
+fi
+if ( cd "$fixture_cwd" && FAIL=0 SLEEP=0 GITHUB_STEP_SUMMARY=/dev/null bash "$fixture_check" ) >/dev/null 2>&1; then
+    ok "trusted FAIL=0 leaves the fixture green"
+else
+    fail "trusted FAIL=0 leaves the fixture green"
+fi
+if ( cd "$fixture_cwd" && FAIL=2 SLEEP=0 GITHUB_STEP_SUMMARY=/dev/null bash "$fixture_check" ) >/dev/null 2>&1; then
+    fail "an invalid trusted FAIL is rejected"
+else
+    ok "an invalid trusted FAIL is rejected"
+fi
 
 jobs=$(cat "$fixtures/jobs-hosted.json")
 if full_ci_runner_name_is_hosted "$jobs"; then
@@ -1083,6 +1278,14 @@ grep -q 'full_ci_wait_workflow_run_sha_status' "$suite_dir/scenarios/s4-push-whi
 grep -q 'full_ci_wait_workflow_run_sha_status' "$suite_dir/scenarios/s5-urgent-preempt.sh" &&
     grep -q 'full_ci_run_was_cancelled' "$suite_dir/scenarios/s5-urgent-preempt.sh" ||
     fail "S5 saves the in_progress run and requires a real cancellation"
+grep -q 'run_one S8 ' "$suite_dir/bin/run-suite.sh" ||
+    fail "S8 is registered in the suite runner"
+grep -q 'full_ci_wait_status_comment' "$suite_dir/scenarios/s8-status-comment-lifecycle.sh" &&
+    grep -q 'full_ci_status_comments' "$suite_dir/scenarios/s8-status-comment-lifecycle.sh" &&
+    grep -q 'full_ci_wait_check_status_any' "$suite_dir/scenarios/s8-status-comment-lifecycle.sh" ||
+    fail "S8 requires the same mutable status comment and a fresh same-head gate"
+grep -q '".sandbox-e2e/fail": null' "$suite_dir/scenarios/s8-status-comment-lifecycle.sh" ||
+    fail "S8 fixes the failure with a new head instead of reusing the failed candidate"
 grep -q 'SANDBOX_E2E_ENABLED' "$workflow" || fail "the nightly schedule is opt-in"
 grep -q 'secrets.SANDBOX_E2E_GH_TOKEN' "$workflow" || fail "the dedicated sandbox token is referenced"
 grep -q 'secrets.GITHUB_TOKEN' "$workflow" && fail "GITHUB_TOKEN must not be used for sandbox writes"

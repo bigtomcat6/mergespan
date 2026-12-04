@@ -31,7 +31,7 @@ use crate::hint::HintEnvelope;
 use crate::platform;
 use crate::queue_api::{
     is_transient_queue, CommandExecution, CommentPermission, QueueError, QueueSession,
-    SessionContext, SquashCheckpoint,
+    SessionContext, SquashCheckpoint, StatusCommentIntent,
 };
 
 /// Hard ceiling on GitHub calls in one alarm slice. One coordinator work item
@@ -657,6 +657,7 @@ pub async fn execute<T: Transport, S: Signer>(
     work: &Work,
     intent_error: bool,
     checkpoint: impl AsyncFnMut(SquashCheckpoint, &SessionContext) -> bool,
+    claim_status_create: impl AsyncFnOnce(&StatusCommentIntent) -> bool,
 ) -> WorkResult {
     match &work.op {
         WorkOp::Command(command) => WorkResult::Command(
@@ -799,6 +800,7 @@ pub async fn execute<T: Transport, S: Signer>(
                             coordinator.session_mut(),
                             work.recovery,
                             checkpoint,
+                            claim_status_create,
                         )
                         .await;
                     match outcome {
@@ -1284,6 +1286,7 @@ mod tests {
             &work,
             false,
             async |_, _| true,
+            async |_| false,
         ));
         (work, result)
     }
@@ -1546,6 +1549,7 @@ mod tests {
             &work,
             false,
             async |_, _| true,
+            async |_| false,
         ));
         assert!(matches!(
             result,
@@ -1583,6 +1587,7 @@ mod tests {
                 &work,
                 false,
                 async |_, _| true,
+                async |_| false,
             ));
             assert!(matches!(
                 result,
@@ -1727,6 +1732,7 @@ mod tests {
             &work,
             false,
             async |_, _| true,
+            async |_| false,
         ));
         assert!(
             matches!(first, WorkResult::Command(Ok(CommandExecution::Retry(_)))),
@@ -1746,6 +1752,7 @@ mod tests {
             &work,
             false,
             async |_, _| true,
+            async |_| false,
         ));
         assert!(
             matches!(second, WorkResult::Command(Err(_))),

@@ -132,17 +132,32 @@ full_ci_create_blob() {
     full_ci_api POST "$(full_ci_repo_api '/git/blobs')" "$body" | full_ci_json_sha '.sha'
 }
 
+# A string value creates or replaces a blob. A JSON null removes the path from
+# the resulting tree (GitHub's tree API uses `sha: null` for a deletion), so a
+# scenario can fix a pull request with a normal fast-forward commit.
 full_ci_create_tree_from_files() {
-    local base_tree=$1 files_json=$2 entries paths path content blob_sha body
+    local base_tree=$1 files_json=$2 entries paths path kind content blob_sha body
     entries='[]'
     paths=$(jq -er 'keys | join("\n")' <<<"$files_json") || return 1
     while IFS= read -r path; do
         [ -n "$path" ] || continue
-        content=$(jq -er --arg path "$path" '.[$path] | strings' <<<"$files_json") || return 1
-        blob_sha=$(full_ci_create_blob "$content") || return 1
-        entries=$(printf '%s' "$entries" | jq -c \
-            --arg path "$path" --arg sha "$blob_sha" \
-            '. + [{path: $path, mode: "100644", type: "blob", sha: $sha}]') || return 1
+        kind=$(jq -r --arg path "$path" '.[$path] | type' <<<"$files_json") || return 1
+        case "$kind" in
+            string)
+                content=$(jq -er --arg path "$path" '.[$path]' <<<"$files_json") || return 1
+                blob_sha=$(full_ci_create_blob "$content") || return 1
+                entries=$(printf '%s' "$entries" | jq -c \
+                    --arg path "$path" --arg sha "$blob_sha" \
+                    '. + [{path: $path, mode: "100644", type: "blob", sha: $sha}]') || return 1
+                ;;
+            null)
+                entries=$(printf '%s' "$entries" | jq -c --arg path "$path" \
+                    '. + [{path: $path, mode: "100644", type: "blob", sha: null}]') || return 1
+                ;;
+            *)
+                return 1
+                ;;
+        esac
     done <<<"$paths"
     body=$(jq -cn --arg base "$base_tree" --argjson entries "$entries" \
         '{base_tree: $base, tree: $entries}') || return 1
@@ -239,6 +254,16 @@ full_ci_check_run_app_id() {
 full_ci_check_run_summary() {
     local checks_json=$1 name=$2
     full_ci_check_run "$checks_json" "$name" | jq -r '.output.summary // ""'
+}
+
+full_ci_check_run_title() {
+    local checks_json=$1 name=$2
+    full_ci_check_run "$checks_json" "$name" | jq -r '.output.title // ""'
+}
+
+full_ci_check_run_details_url() {
+    local checks_json=$1 name=$2
+    full_ci_check_run "$checks_json" "$name" | jq -r '.details_url // ""'
 }
 
 full_ci_workflow_run_field() {

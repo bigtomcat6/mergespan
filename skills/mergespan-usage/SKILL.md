@@ -30,7 +30,7 @@ git fetch origin
 git rev-parse --verify origin/<base>
 git show origin/<base>:.github/mergespan.toml
 gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
-  --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'
+  --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | {context, integration_id}'
 ```
 
 - Any of these fails (network, permissions, a missing local ref): the answer
@@ -41,18 +41,22 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   `queue_label`, `urgent_label`, `required_checks`, `timeout_minutes` and
   `same_repo_only`. If it is invalid, MergeSpan halts instead of falling back;
   report it.
-- `git show` says the path does not exist, and the `gh api` output has a line
-  that is exactly `mergespan`: MergeSpan is in use without a file. It uses base
-  `main`, labels `queue` and `urgent`, a 60-minute timeout and
+- `git show` says the path does not exist, and the `gh api` output has an entry
+  whose `context` is `mergespan`: MergeSpan is in use without a file. It uses
+  base `main`, labels `queue` and `urgent`, a 60-minute timeout and
   `same_repo_only = true`, and verifies every other context in that output on
   the candidate. If `mergespan` is the only context, there is nothing to
   verify and the queue cannot start: the setup is incomplete; fix it with
   `mergespan-setup`.
-- The file is absent and `mergespan` is not listed: MergeSpan does not gate
-  this repository, even if the App is installed. Follow the repository's
-  normal merge process. If the user wants to enable MergeSpan, use
-  `mergespan-setup`. If a `mergespan` check or a `mergespan[bot]` comment is
+- The file is absent and no entry has `context` `mergespan`: MergeSpan does
+  not gate this repository, even if the App is installed. Follow the
+  repository's normal merge process. If the user wants to enable MergeSpan,
+  use `mergespan-setup`. If a `mergespan` check or a `mergespan[bot]` comment is
   already on a pull request, someone queued it: leave it to MergeSpan.
+
+The `integration_id` on the `mergespan` entry identifies the App that owns the
+gate. Status comments and check runs from any other App are not the gate. When
+the ID is absent, verify the App from the current check run's `.app`.
 
 The inferred check list comes from rulesets only, never from classic branch
 protection. A required check bound to an App other than GitHub Actions makes
@@ -95,6 +99,82 @@ Never run `gh pr merge`, with or without `--auto`, on a MergeSpan-enabled
 repository: it bypasses candidate verification. Wait for MergeSpan to merge
 the pull request.
 
+## Reading the current state
+
+Once a pull request has been queued, MergeSpan keeps one status comment on it,
+edited in place as the state changes. The raw comment contains a
+machine-readable marker:
+
+```text
+<!-- mergespan:status v1 {json} -->
+```
+
+`state` is the current state, `updated_at` is epoch milliseconds, and the
+visible text has the failure links, base evidence and next steps. The
+`mergespan` check output mirrors the state.
+
+Verify the App. The base ruleset's `mergespan` entry has an `integration_id`;
+when present, require it on the comment (`performed_via_github_app.id`) and the
+check run (`.app.id`). When absent, use the current check run's `.app` and its
+login. Never match any `[bot]` or a check name alone.
+
+```sh
+app_id=$(gh api "repos/{owner}/{repo}/rules/branches/<base>" \
+  --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.context == "mergespan")][0].integration_id')
+```
+
+Read the status comment from that App and print the whole body:
+
+```sh
+gh api "repos/{owner}/{repo}/issues/<number>/comments?per_page=100" --paginate \
+  --jq ".[] | select(.performed_via_github_app.id != null and .performed_via_github_app.id == ${app_id:-null}) | select(.body | contains(\"<!-- mergespan:status v1 \")) | .body"
+```
+
+If there is no status comment, read the current check run from the same App:
+
+```sh
+head=$(gh pr view <number> --json headRefOid --jq .headRefOid)
+gh api "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" \
+  --jq "[.check_runs[] | select(.name == \"mergespan\" and (${app_id:-null} == null or .app.id == ${app_id:-null}))] | sort_by(.id) | last | if . == null then null else {app_id:.app.id, login:(.app.slug + \"[bot]\"), output:.output} end"
+```
+
+- `gh pr checks --json description` is empty for check runs; use `.output`.
+- If `app_id` is a number, trust only that App. If neither output above appears,
+  the verified App has not acted yet: wait for the queue to publish them; do
+  not use another App's comment.
+- Only when the ruleset has no App ID, use the check run's `login` without
+  `[bot]`, or the deployment's login if there is no run (sandbox/Mux:
+  `mergespan-nightly[bot]`; self-hosted: its `<slug>[bot]`). Read the latest
+  actionable status or removal comment from that exact login, skipping help
+  and replies:
+
+```sh
+slug=mergespan-nightly   # sandbox/Mux; use the verified App slug
+owner=$(gh repo view --json owner --jq .owner.login)
+repo=$(gh repo view --json name --jq .name)
+gh api graphql -f owner="$owner" -f name="$repo" -F number=<number> -f query='
+  query($owner:String!,$name:String!,$number:Int!){
+    repository(owner:$owner,name:$name){
+      pullRequest(number:$number){
+        comments(last:100){nodes{author{login} body createdAt lastEditedAt}}
+      }
+    }
+  }' --jq "(.data.repository.pullRequest.comments.nodes | map(select((.author.login == \"$slug\") or (.author.login == \"$slug[bot]\")) | select((.body | contains(\"<!-- mergespan:status v1 \")) or (.body | contains(\"from the queue because\")))) | sort_by(.lastEditedAt // .createdAt) | last) | .body"
+```
+
+The status describes MergeSpan's latest attempt. If its head is not the current
+pull request head, do not act on it: the attempt is for an earlier push.
+Read the labels with `gh pr view <number> --json labels --jq '.labels[].name'`
+and compare `updated_at` with the `queued_at` recorded when the label was
+added:
+
+- `updated_at` below `queued_at`: previous attempt; wait for the status to
+  update.
+- `updated_at` at or above `queued_at`: read the marker's `state`. `queued`
+  or `validating` means keep waiting, even if a check still shows the previous
+  failure. `removed` means follow the status body's next step. `merged` means
+  confirm the PR is `MERGED`. Do not infer removal from an absent label alone.
+
 ## Comment commands
 
 Write `@mergespan <command>` as the first non-empty line of a new comment, with
@@ -125,8 +205,9 @@ Labels are the source of truth. Commands only change labels; removing the
    or delete these branches; a ruleset normally restricts them to the App.
 2. The checks listed in `required_checks` run on that candidate push. Find the
    run with `gh run list --branch mergespan/queue/<number>`.
-3. The pull request carries a `mergespan` check: Queued, then Validating, then
-   Success or Failure.
+3. The pull request carries a `mergespan` check: Queued while waiting, then
+   Validating, then Success or Failure. An idle queue can start directly at
+   Validating. The status comment tracks the same state.
 4. When the candidate passes, MergeSpan re-reads the pull request and the base.
    If neither moved, it squash-merges the pull request through the GitHub API
    and deletes the candidate branch. The squash commit title follows the
@@ -140,12 +221,14 @@ verified. The interrupted pull request stays queued and is rebuilt later.
 
 ## What removes a pull request from the queue
 
-In these cases MergeSpan removes the `queue` label and posts a comment saying
-why:
+When MergeSpan removes a pull request, it removes the `queue` label and
+records the reason in the status comment. Read that comment from the verified
+App; if it has no marker, use the latest actionable comment from the same exact
+bot login (skip help and replies). The reasons are:
 
 | Reason | What to do |
 | --- | --- |
-| The comment links `<base>@<sha>` where the same required check failed | The PR likely did not cause the failure. Wait for the check to pass on the base branch, then add the configured queue label again. |
+| The status comment links `<base>@<sha>` where the same required check failed | The PR likely did not cause the failure. Wait for the check to pass on the base branch, then add the configured queue label again. |
 | A required check failed on the candidate | Open the linked run. Fix it if your change caused it, push, then add `queue` again. |
 | The pull request conflicts with the base | Merge the base into the branch, resolve, push, add `queue` again. |
 | Validation exceeded `timeout_minutes` | Find out why the check was slow before queueing again. |
@@ -158,8 +241,8 @@ once it is eligible again.
 
 ## Paused or frozen queue
 
-The `mergespan` check summary on a queued pull request can say
-`Queue manually paused: <reason>` (no new candidates, no merges) or
+The `mergespan` check summary and the status comment on a queued pull request
+can say `Queue manually paused: <reason>` (no new candidates, no merges) or
 `Queue frozen: <reason>` (candidates are still verified, nothing is merged).
 The pull request keeps its place. Do not remove the label or push to get around
 it. Wait, and tell the user if it blocks your task.

@@ -355,6 +355,58 @@ full_ci_wait_comment() {
     return 1
 }
 
+# full_ci_wait_status_comment NUMBER APP_ID STATE_ERE [TIMEOUT] [CANDIDATE] [MERGE_SHA] [REQUIRE_CLEAN]
+# Waits for exactly one valid App status comment whose marker state matches,
+# optionally for an exact candidate, an exact merge SHA, and an empty failed
+# check list. Filtering the candidate/merge/clean fields here prevents a
+# just-started requeue from being read mid-update with stale failure data.
+# Distinguishes the states the caller must not paper over:
+#   0  matched; prints the normalized comment object
+#   1  timeout
+#   2  duplicate status comments (never update-in-place)
+#   3  malformed status marker
+full_ci_wait_status_comment() {
+    local number=$1 app_id=$2 pattern=${3:-.*} timeout=${4:-$FULL_CI_DEQUEUE_TIMEOUT}
+    local candidate=${5:-} merge_sha=${6:-} require_clean=${7:-0}
+    local deadline comments statuses count malformed match
+    deadline=$(full_ci_deadline_after "$timeout")
+    while [ "$(date -u '+%s')" -lt "$deadline" ]; do
+        comments=$(full_ci_list_comments "$number")
+        malformed=$(full_ci_malformed_status_comments "$comments" "$app_id")
+        if [ "$malformed" -gt 0 ]; then
+            printf 'PR #%s has %s App comment(s) with a missing or malformed status marker\n' \
+                "$number" "$malformed" >&2
+            return 3
+        fi
+        statuses=$(full_ci_status_comments "$comments" "$app_id")
+        count=$(printf '%s' "$statuses" | jq 'length')
+        if [ "$count" -gt 1 ]; then
+            printf 'PR #%s has %s status comments; the contract is one updated in place\n' \
+                "$number" "$count" >&2
+            return 2
+        fi
+        if [ "$count" -eq 1 ]; then
+            match=$(printf '%s' "$statuses" | jq -c \
+                --arg pattern "$pattern" \
+                --arg candidate "$candidate" \
+                --arg merge_sha "$merge_sha" \
+                --argjson require_clean "$require_clean" '
+                    .[0]
+                    | select(.state | test($pattern; "i"))
+                    | select($candidate == "" or .candidate == $candidate)
+                    | select($merge_sha == "" or .merge_sha == $merge_sha)
+                    | select($require_clean == 0 or (.failures | length) == 0)')
+            if [ -n "$match" ]; then
+                printf '%s\n' "$match"
+                return 0
+            fi
+        fi
+        full_ci_sleep
+    done
+    printf 'timed out waiting for PR #%s status comment state %s\n' "$number" "$pattern" >&2
+    return 1
+}
+
 full_ci_wait_check_status() {
     local sha=$1 name=$2 wanted=$3 timeout=${4:-$FULL_CI_CANDIDATE_TIMEOUT}
     local deadline checks status
@@ -372,6 +424,28 @@ full_ci_wait_check_status() {
     return 1
 }
 
+# full_ci_wait_check_status_any SHA NAME ERE [TIMEOUT]
+# Returns the full check-run list when the named check's status matches any
+# alternative. A requeue scenario uses this to accept the fresh queued or
+# in_progress gate without depending on which state the next poll happens to
+# see.
+full_ci_wait_check_status_any() {
+    local sha=$1 name=$2 pattern=$3 timeout=${4:-$FULL_CI_CANDIDATE_TIMEOUT}
+    local deadline checks status
+    deadline=$(full_ci_deadline_after "$timeout")
+    while [ "$(date -u '+%s')" -lt "$deadline" ]; do
+        checks=$(full_ci_list_check_runs "$sha")
+        status=$(full_ci_check_run_status "$checks" "$name")
+        if printf '%s' "$status" | grep -qE "$pattern"; then
+            printf '%s\n' "$checks"
+            return 0
+        fi
+        full_ci_sleep
+    done
+    printf 'timed out waiting for check %s on %s to match %s\n' "$name" "$sha" "$pattern" >&2
+    return 1
+}
+
 full_ci_wait_check_completed() {
     local sha=$1 name=$2 timeout=${3:-$FULL_CI_RUN_TIMEOUT}
     local deadline checks status
@@ -386,6 +460,29 @@ full_ci_wait_check_completed() {
         full_ci_sleep
     done
     printf 'timed out waiting for check %s on %s to complete\n' "$name" "$sha" >&2
+    return 1
+}
+
+# full_ci_wait_check_completed_summary SHA NAME PATTERN [TIMEOUT]
+# Requires both completed status and a matching output summary. This is how the
+# final merged gate is read: the same attempt can briefly be completed/success
+# with "Validation passed; merge pending" before the squash, so a bare
+# completed check is not terminal evidence.
+full_ci_wait_check_completed_summary() {
+    local sha=$1 name=$2 pattern=$3 timeout=${4:-$FULL_CI_DEQUEUE_TIMEOUT}
+    local deadline checks status summary
+    deadline=$(full_ci_deadline_after "$timeout")
+    while [ "$(date -u '+%s')" -lt "$deadline" ]; do
+        checks=$(full_ci_list_check_runs "$sha")
+        status=$(full_ci_check_run_status "$checks" "$name")
+        summary=$(full_ci_check_run_summary "$checks" "$name")
+        if [ "$status" = completed ] && printf '%s' "$summary" | grep -qiE "$pattern"; then
+            printf '%s\n' "$checks"
+            return 0
+        fi
+        full_ci_sleep
+    done
+    printf 'timed out waiting for check %s on %s to complete with summary %s\n' "$name" "$sha" "$pattern" >&2
     return 1
 }
 

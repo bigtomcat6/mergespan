@@ -16,6 +16,7 @@ use crate::state::{
     ActiveCandidate, CandidatePhase, CleanupRef, ManualHold, PublishedCheck, QueuePause,
     QueuedPullRequest, State, TrackedPullRequest,
 };
+use crate::status::{RemovalEvidence, StatusReason, StatusState};
 
 /// Why an active candidate is being returned to the queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,13 +216,29 @@ impl Reducer {
         if record.last_check.as_ref() == Some(&view) {
             return;
         }
+        // Persist the transition before rendering so the snapshot sees it.
+        // Validating snapshots derive their saved refusal text from
+        // `last_check`; rendering first would drop the refusal the queue just
+        // published.
+        if let Some(record) = self.state.pull_requests.get_mut(&pr) {
+            record.last_check = Some(view);
+        }
+        // ONE render: when the PR's visible snapshot describes this exact
+        // check state, its rendering is the single source for the check output
+        // and the status comment, including failed job links and the hold.
+        // Transitions without a matching snapshot keep their own text.
+        let rendered = self
+            .state
+            .status_snapshot(pr, 0)
+            .filter(|snapshot| check_state_matches_snapshot(&state, snapshot.state));
+        let title = rendered.as_ref().map(|snapshot| snapshot.title());
         let published = match hold {
             Some(hold) => format!("{summary} · {hold}"),
             None => summary,
         };
-        if let Some(record) = self.state.pull_requests.get_mut(&pr) {
-            record.last_check = Some(view);
-        }
+        let summary = rendered
+            .map(|snapshot| snapshot.summary())
+            .unwrap_or(published);
         let command = self.state.make_command(
             pr,
             generation,
@@ -229,7 +246,8 @@ impl Reducer {
                 name: CHECK_NAME.into(),
                 head_sha: head_sha.to_owned(),
                 state,
-                summary: published,
+                title,
+                summary,
                 details_url,
             },
         );
@@ -320,6 +338,23 @@ impl Reducer {
         let was_queued = previous.queue.is_some();
 
         self.update_record_from_observation(&observation);
+
+        // A merge observed through a pull request read is terminal. Record it
+        // before the ineligible/dequeue paths so their stale removal evidence
+        // cannot overwrite the merged status. The decision paths below still
+        // run unchanged; this only supplies the status.
+        if observation.state == PrState::Merged
+            && !self
+                .state
+                .status_evidence
+                .get(&observation.number)
+                .is_some_and(|evidence| evidence.merge_confirmed)
+            && (was_queued
+                || was_active
+                || self.state.status_evidence.contains_key(&observation.number))
+        {
+            self.record_observed_merge(observation.number);
+        }
 
         if head_changed && (was_queued || was_active) {
             if observation.head_actor.is_external() {
@@ -417,6 +452,7 @@ impl Reducer {
                 interrupted: false,
             });
         }
+        self.clear_status_evidence(pr);
         let position = if urgent {
             self.state.queue.insert(0, pr);
             1
@@ -656,6 +692,94 @@ impl Reducer {
         }
     }
 
+    /// A fresh entry starts a new status episode; nothing from a previous
+    /// removal or merge may leak into the new queued/validating snapshot.
+    fn clear_status_evidence(&mut self, pr: PrNumber) {
+        if let Some(evidence) = self.state.status_evidence.get_mut(&pr) {
+            evidence.removal = None;
+            evidence.merge_confirmed = false;
+            evidence.merge_verified = false;
+            evidence.merge_sha = None;
+            evidence.candidate_sha = None;
+        }
+    }
+
+    fn record_removal(&mut self, pr: PrNumber, removal: RemovalEvidence) {
+        // An external merge is terminal. The existing ineligible/external-push
+        // paths still run unchanged, but their stale removal evidence must not
+        // override the terminal merged snapshot.
+        if self
+            .state
+            .pull_requests
+            .get(&pr)
+            .is_some_and(|record| record.state == PrState::Merged)
+        {
+            self.record_observed_merge(pr);
+            return;
+        }
+        let evidence = self.state.status_evidence.entry(pr).or_default();
+        evidence.removal = Some(removal);
+        evidence.merge_confirmed = false;
+        evidence.merge_verified = false;
+        evidence.merge_sha = None;
+    }
+
+    /// Record a merge observed through a pull request read. It is terminal but
+    /// not verified by MergeSpan; a known merge commit may be attached later.
+    fn record_observed_merge(&mut self, pr: PrNumber) {
+        let evidence = self.state.status_evidence.entry(pr).or_default();
+        if evidence.merge_verified {
+            return;
+        }
+        if !evidence.merge_confirmed {
+            evidence.merge_sha = None;
+            evidence.candidate_sha = None;
+        }
+        evidence.merge_confirmed = true;
+        evidence.merge_verified = false;
+        evidence.removal = None;
+    }
+
+    fn ineligible_next_action(&self, record: &TrackedPullRequest) -> String {
+        let config = &self.state.config;
+        let mut actions = Vec::new();
+        if record.state == PrState::Closed {
+            actions.push("Reopen the pull request.".to_owned());
+        } else if record.state == PrState::Merged {
+            actions.push("No action needed; the pull request is already merged.".to_owned());
+        } else if record.draft {
+            actions.push("Mark the pull request ready for review.".to_owned());
+        }
+        if record.base_ref != config.base {
+            actions.push(format!("Retarget the pull request to {}.", config.base));
+        }
+        let same_repo = !record.head_repo_full_name.is_empty()
+            && record.head_repo_full_name == record.base_repo_full_name;
+        if config.same_repo_only && !same_repo {
+            actions.push("Push the head branch to the base repository.".to_owned());
+        }
+        if !record.has_label(&config.queue_label) {
+            actions.push(format!("Add the {} label again.", config.queue_label));
+        }
+        if actions.is_empty() {
+            "The pull request is no longer eligible for the queue.".to_owned()
+        } else {
+            actions.join(" ")
+        }
+    }
+
+    fn ineligible_removal(&self, record: &TrackedPullRequest) -> RemovalEvidence {
+        RemovalEvidence {
+            reason: StatusReason::from(self.ineligible_reason(record)),
+            summary: Some("Pull request is no longer eligible for the queue".to_owned()),
+            head_sha: Some(record.head_sha.clone()),
+            candidate_sha: None,
+            check_failure: None,
+            base_check_failure: None,
+            next_action: Some(self.ineligible_next_action(record)),
+        }
+    }
+
     fn remove_queue_label(&mut self, pr: PrNumber) {
         let Some(record) = self.state.pull_requests.get(&pr) else {
             return;
@@ -716,6 +840,12 @@ impl Reducer {
     }
 
     fn external_push_dequeue(&mut self, pr: PrNumber, old_head: &str, new_head: &str) {
+        let candidate_sha = self
+            .state
+            .active
+            .as_ref()
+            .filter(|active| active.pr == pr)
+            .and_then(|active| active.candidate_sha.clone());
         if self
             .state
             .active
@@ -732,6 +862,18 @@ impl Reducer {
         };
         let summary =
             format!("Head moved from {old_head} to {new_head} by someone other than MergeSpan");
+        self.record_removal(
+            pr,
+            RemovalEvidence {
+                reason: StatusReason::ExternalPush,
+                summary: Some(summary.clone()),
+                head_sha: Some(old_head.to_owned()),
+                candidate_sha,
+                check_failure: None,
+                base_check_failure: None,
+                next_action: None,
+            },
+        );
         self.publish_check(
             pr,
             generation,
@@ -785,15 +927,29 @@ impl Reducer {
         let Some(active) = self.state.active.clone() else {
             return;
         };
-        let reason = self
-            .state
-            .pull_requests
-            .get(&active.pr)
+        let record = self.state.pull_requests.get(&active.pr).cloned();
+        let reason = record
+            .as_ref()
             .map(|record| self.ineligible_reason(record))
             .unwrap_or(DequeueReason::LabelRemoved);
+        let mut removal = record
+            .as_ref()
+            .map(|record| self.ineligible_removal(record))
+            .unwrap_or_else(|| RemovalEvidence {
+                reason: StatusReason::from(reason),
+                summary: Some("Pull request is no longer eligible for the queue".to_owned()),
+                head_sha: Some(active.pr_head_sha.clone()),
+                candidate_sha: active.candidate_sha.clone(),
+                check_failure: None,
+                base_check_failure: None,
+                next_action: None,
+            });
+        removal.head_sha = Some(active.pr_head_sha.clone());
+        removal.candidate_sha = active.candidate_sha.clone();
         self.end_active_with_cleanup();
         self.remove_from_queue(active.pr);
         let summary = "Pull request is no longer eligible for the queue".to_owned();
+        self.record_removal(active.pr, removal);
         self.publish_check(
             active.pr,
             active.generation,
@@ -822,8 +978,10 @@ impl Reducer {
             return;
         };
         let reason = self.ineligible_reason(&record);
+        let removal = self.ineligible_removal(&record);
         self.remove_from_queue(pr);
         let summary = "Pull request is no longer eligible for the queue".to_owned();
+        self.record_removal(pr, removal);
         self.publish_check(
             pr,
             record.generation,
@@ -900,8 +1058,18 @@ impl Reducer {
         let Some(active) = self.state.active.clone() else {
             return;
         };
+        let removal = RemovalEvidence {
+            reason: StatusReason::from(reason),
+            summary: Some(summary.clone()),
+            head_sha: Some(active.pr_head_sha.clone()),
+            candidate_sha: active.candidate_sha.clone(),
+            check_failure: check_failure.clone(),
+            base_check_failure: None,
+            next_action: None,
+        };
         self.end_active_with_cleanup();
         self.remove_from_queue(active.pr);
+        self.record_removal(active.pr, removal);
         self.publish_check(
             active.pr,
             active.generation,
@@ -1404,6 +1572,9 @@ impl Reducer {
         let expected_base = active.base_sha.clone().unwrap_or_default();
         let expected_tree = active.candidate_tree_sha.clone().unwrap_or_default();
         self.finish_merged(&active);
+        if let Some(evidence) = self.state.status_evidence.get_mut(&active.pr) {
+            evidence.merge_sha = Some(merge_sha.clone());
+        }
 
         let is_match = !expected_base.is_empty()
             && !expected_tree.is_empty()
@@ -1461,6 +1632,12 @@ impl Reducer {
             record.state = PrState::Merged;
             record.queue = None;
         }
+        let evidence = self.state.status_evidence.entry(active.pr).or_default();
+        evidence.merge_confirmed = true;
+        evidence.merge_verified = true;
+        evidence.merge_sha = None;
+        evidence.candidate_sha = active.candidate_sha.clone();
+        evidence.removal = None;
     }
 
     fn pause_post_merge(
@@ -1617,15 +1794,24 @@ impl Reducer {
             let Some(&pr) = self.state.queue.first() else {
                 return;
             };
-            let Some(record) = self.state.pull_requests.get(&pr) else {
+            let Some(record) = self.state.pull_requests.get(&pr).cloned() else {
                 self.state.queue.remove(0);
                 continue;
             };
-            if record.queue.is_none() || !record.is_eligible(&self.state.config) {
+            if record.queue.is_none() {
                 self.state.queue.remove(0);
-                if let Some(record) = self.state.pull_requests.get_mut(&pr) {
-                    record.queue = None;
+                continue;
+            }
+            if !record.is_eligible(&self.state.config) {
+                self.state.queue.remove(0);
+                if let Some(current) = self.state.pull_requests.get_mut(&pr) {
+                    current.queue = None;
                 }
+                // The engine may have replaced the config (for example the
+                // queue label). The drop decision is unchanged; record the
+                // terminal status so the comment does not stay stale.
+                let removal = self.ineligible_removal(&record);
+                self.record_removal(pr, removal);
                 continue;
             }
             if record.base_sha.is_empty() {
@@ -1673,6 +1859,16 @@ impl Reducer {
             return;
         }
     }
+}
+
+fn check_state_matches_snapshot(check: &CheckState, snapshot: StatusState) -> bool {
+    matches!(
+        (check, snapshot),
+        (CheckState::Queued { .. }, StatusState::Queued)
+            | (CheckState::Validating, StatusState::Validating)
+            | (CheckState::Success, StatusState::Merged)
+            | (CheckState::Failure, StatusState::Removed)
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]

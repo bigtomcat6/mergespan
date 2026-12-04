@@ -7,6 +7,11 @@
       "head_sha": "candidate-sha",
       "status": "completed",
       "conclusion": "success",
+      "details_url": "https://github.example/actions/job/1",
+      "output": {
+        "title": "Success",
+        "summary": "Merged as merge-sha"
+      },
       "app": {"id": 5961926}
     },
     {
@@ -15,6 +20,11 @@
       "head_sha": "candidate-sha",
       "status": "completed",
       "conclusion": "success",
+      "details_url": "https://github.example/actions/job/2",
+      "output": {
+        "title": "fast",
+        "summary": "sandbox fixture ok"
+      },
       "app": {"id": 15368}
     }
   ]

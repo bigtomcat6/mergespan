@@ -5,7 +5,10 @@ add other projects, real credentials, or production automation here.
 
 - `.sandbox-e2e/config.json` binds the repository to one harness role.
 - `.github/workflows/sandbox-verify*.yml` is the candidate verification path.
-- `.sandbox-e2e/check.sh` is the credential-free check body.
+- `.sandbox-e2e/check.sh` is the credential-free check body. A committed
+  `.sandbox-e2e/fail` or `.sandbox-e2e/sleep` controls one candidate. The
+  workflow may also pass trusted `FAIL=1`/`SLEEP=N` variables; candidate
+  content cannot set the environment.
 - `.github/workflows/hosted-runner-smoke.yml` proves a hosted runner is
   available without any secret.
 

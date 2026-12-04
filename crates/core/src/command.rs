@@ -92,6 +92,11 @@ pub enum Action {
         name: String,
         head_sha: Sha,
         state: CheckState,
+        /// Canonical one-line title rendered by the core; falls back to the
+        /// state label when absent (legacy persisted commands, internal gate
+        /// transitions). Identical to the heading text of the status comment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
         summary: String,
         details_url: Option<String>,
     },

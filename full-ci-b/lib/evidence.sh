@@ -193,3 +193,107 @@ full_ci_runner_name_is_hosted() {
         [ .jobs[]? | .runner_name // "" | select(startswith("GitHub Actions")) ]
         | length > 0' >/dev/null
 }
+
+# full_ci_status_comments COMMENTS_JSON APP_ID
+# Parses the App's single mutable pull-request status comment. The canonical
+# marker is one single-line HTML comment rendered by
+# crates/core/src/status.rs::StatusSnapshot::marker_comment:
+#
+#   <!-- mergespan:status v1 {"state":"removed","reason":"check_failed",
+#   "head_sha":"<B>","candidate_sha":"<C>",
+#   "failures":[{"name":"sandbox-verify / fast","url":"<job-url>"}],
+#   "updated_at":<milliseconds>} -->
+#
+# The six marker fields are the contract: state, reason, head_sha,
+# candidate_sha, failures and updated_at. `state` is one of queued, validating,
+# merged or removed. Only comments whose `performed_via_github_app.id` equals
+# the configured App are considered, so a human quoting the marker is never
+# mistaken for the status comment; the scenario separately enforces the exact
+# six-key payload. Tolerated aliases are normalized here, not treated as the
+# acceptance contract.
+full_ci_status_comments() {
+    local comments_json=$1 app_id=$2
+    printf '%s' "$comments_json" | jq -c --arg app "$app_id" '
+        def norm_check:
+            if type == "string" then {name: ., details_url: "", conclusion: ""}
+            elif type == "object" then
+                {name: ((.name // .check // .check_name // .context // "") | tostring),
+                 details_url: ((.details_url // .detailsUrl // .url // .job_url // "") | tostring),
+                 conclusion: ((.conclusion // "") | tostring)}
+            else {name: "", details_url: "", conclusion: ""} end;
+        def optional_text:
+            if . == null then "" else tostring end;
+        [ .[]
+          | select(((.performed_via_github_app.id? // 0) | tostring) == $app)
+          | . as $comment
+          | [ (($comment.body // "")
+               | match("<!--\\s*mergespan:status(:v1|\\s+v1)?\\s+(\\{[\\s\\S]*?\\})\\s*-->"; "g")) ]
+          | .[]
+          | .captures as $captures
+          | ($captures[1].string // "") as $payload
+          | (try ($payload | fromjson) catch null) as $data
+          | select($data != null)
+          | select((($captures[0].string // "") != "")
+                   or ((($data.version // $data.v // 0) | tostring) == "1"))
+          | {id: $comment.id,
+             url: ($comment.html_url // ""),
+             body: ($comment.body // ""),
+             state: (((($data.state // $data.status // "") | tostring)) | ascii_downcase),
+             reason: ((($data.reason // "") | tostring)),
+             head: (((($data.head_sha // $data.head // $data.headSha // "")) | tostring)),
+             candidate: (((($data.candidate_sha // $data.candidate // $data.candidateSha // null)) | optional_text)),
+             failures: ([($data.failures // $data.failed_checks // $data.failed_check_list // $data.failedChecks // [])[]? | norm_check]),
+             merge_sha: (((($data.merge_sha // $data.merge // $data.mergeSha // null)) | optional_text)),
+             updated_at: (((($data.updated_at // $data.updatedAt // "")) | tostring)),
+             marker_keys: ($data | keys)}
+        ]'
+}
+
+# full_ci_status_marker_keys_verdict NORMALIZED_COMMENT_JSON
+# The core marker is `deny_unknown_fields`; the six keys are part of the v1
+# contract. Aliases are tolerated by the parser for older experiments, but an
+# acceptance run requires the exact six-key payload so a silent schema drift is
+# visible.
+full_ci_status_marker_keys_verdict() {
+    local comment_json=$1
+    printf '%s' "$comment_json" | jq -r '
+        if (.marker_keys | sort) ==
+           ["candidate_sha", "failures", "head_sha", "reason", "state", "updated_at"]
+        then "ok"
+        else "unexpected keys: \((.marker_keys // []) | sort | join(","))"
+        end'
+}
+
+# full_ci_malformed_status_comments COMMENTS_JSON APP_ID
+# Counts App comments that look like a status comment but carry no parseable v1
+# marker. Duplicate or malformed status comments must fail the scenario rather
+# than be silently ignored.
+full_ci_malformed_status_comments() {
+    local comments_json=$1 app_id=$2
+    printf '%s' "$comments_json" | jq -r --arg app "$app_id" '
+        def valid_markers:
+            [ (.body // "")
+              | match("<!--\\s*mergespan:status(:v1|\\s+v1)?\\s+(\\{[\\s\\S]*?\\})\\s*-->"; "g") ]
+            | map(.captures as $captures
+                  | ($captures[1].string // "") as $payload
+                  | (try ($payload | fromjson) catch null) as $data
+                  | select($data != null)
+                  | select((($captures[0].string // "") != "")
+                           or ((($data.version // $data.v // 0) | tostring) == "1")))
+            | length;
+        [ .[]
+          | select(((.performed_via_github_app.id? // 0) | tostring) == $app)
+          | select(((.body // "") | test("mergespan:status")))
+          | select((valid_markers) != 1)
+        ] | length'
+}
+
+# full_ci_status_updated_at_verdict VALUE
+# The core marker's `updated_at` is an integer millisecond clock. Accept only a
+# plausible epoch-millisecond value (13+ digits); seconds, ISO strings and junk
+# are rejected so the field cannot silently change units.
+full_ci_status_updated_at_verdict() {
+    local value=${1:-}
+    printf '%s' "$value" | jq -Rr '
+        if test("^[0-9]+$") and (tonumber >= 1000000000000) then "ok" else "invalid" end'
+}
