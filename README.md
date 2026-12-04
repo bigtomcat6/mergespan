@@ -93,7 +93,7 @@ Output is written to `_site/`. The build includes link and Markdown checks.
 
 ## Status
 
-v0.1 is early software. The release workflow builds and publishes tagged artifacts, but no tagged release has been published yet. Until a tag exists, pin a commit SHA for non-production deployments. Both production Workers must wait for a release tag. See [Versions and Upgrades](docs/versions-and-upgrades.md) for the release, upgrade, and rollback policy.
+v0.1 is early software. Tagged releases and their artifacts are published on the [releases page](https://github.com/bigtomcat6/mergespan/releases). Production Workers deploy only from a stable release tag. Report security problems privately; see [SECURITY.md](SECURITY.md). See [Versions and Upgrades](docs/versions-and-upgrades.md) for the release, upgrade, and rollback policy.
 
 ## License
 
