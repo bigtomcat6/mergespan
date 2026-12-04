@@ -256,7 +256,7 @@ The release workflow's validate job also runs `bash .github/scripts/check-releas
 
 The native runtime deliberately has no wasm target; the wasm check selects the portable packages explicitly so the Worker validation is not weakened.
 
-Native static validation additionally runs in CI: `cargo zigbuild --release -p mergespan-runtime-native` for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, then rejects any binary with `PT_INTERP` or `DT_NEEDED`; CI smoke-tests the prebuilt amd64 binary and verifies the distroless Dockerfile definition (the runner has no Docker daemon, so no image is built in CI).
+Native static validation additionally runs in CI: `cargo zigbuild --release -p mergespan-runtime-native` for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, then rejects any binary with `PT_INTERP` or `DT_NEEDED`; CI smoke-tests the prebuilt amd64 binary and verifies the distroless Dockerfile definition (CI does not build the image).
 
 CI runs one job named `ci` on `pull_request` to `main`, with `contents: read`,
 on the fixed GitHub-hosted `ubuntu-24.04` runner. Same-repository pull requests
