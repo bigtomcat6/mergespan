@@ -131,6 +131,79 @@ impl WebhookEvent {
     }
 }
 
+/// The two GitHub App lifecycle deliveries that can remove repository state.
+///
+/// Only these exact event/action pairs are parsed. Other installation actions,
+/// such as `created`, `suspend`, or `unsuspend`, are not removal lifecycle
+/// events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallationLifecycleKind {
+    /// `installation` with action `deleted`: the App was uninstalled.
+    Uninstalled,
+    /// `installation_repositories` with action `removed`: repository access was
+    /// revoked for the installation.
+    RepositoriesRemoved,
+}
+
+/// Signed installation repository selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallationRepositorySelection {
+    /// The installation can access all repositories.
+    All,
+    /// The installation can access a selected set of repositories.
+    Selected,
+}
+
+/// Repository IDs named by a removal lifecycle delivery.
+///
+/// A present, nonempty list of signed repository IDs is preserved exactly as
+/// [`Self::Explicit`], regardless of the accompanying repository selection.
+/// Only an omitted or empty list is [`Self::Unspecified`]. That means the body
+/// did not identify a safe set of repositories and the caller must fall back to
+/// an authoritative read before removing any repository state. This is not a
+/// purge-all signal, and a fallback must not be expanded to every repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallationRepositoryScope {
+    /// A non-empty explicit list of signed repository IDs. Only these IDs may be
+    /// affected.
+    Explicit(Vec<u64>),
+    /// An omitted or empty repository list. Never purge from this delivery
+    /// alone and never expand the fallback to every repository.
+    Unspecified,
+}
+
+/// Parsed GitHub App removal lifecycle metadata.
+///
+/// The installation and repository IDs come from the signed top-level payload.
+/// Signature verification is the caller's responsibility; use
+/// [`verify_and_parse_installation_lifecycle`] to verify the raw body first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallationLifecycle {
+    /// Delivery ID, for deduplication.
+    pub delivery_id: String,
+    /// Exact lifecycle action.
+    pub kind: InstallationLifecycleKind,
+    /// Authoritative installation ID.
+    pub installation_id: u64,
+    /// Signed repository selection, retained for the fallback path.
+    pub repository_selection: Option<InstallationRepositorySelection>,
+    /// Signed repository scope. [`InstallationRepositoryScope::Unspecified`]
+    /// when the delivery did not name a nonempty explicit list.
+    pub repositories: InstallationRepositoryScope,
+}
+
+impl InstallationLifecycle {
+    /// The explicit signed repository IDs, or an empty slice when the delivery
+    /// did not name a nonempty list. Never interpret the empty slice as every
+    /// repository.
+    pub fn repository_ids(&self) -> &[u64] {
+        match &self.repositories {
+            InstallationRepositoryScope::Explicit(ids) => ids,
+            InstallationRepositoryScope::Unspecified => &[],
+        }
+    }
+}
+
 /// Authoritative repository context from the signed envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepositoryRef {
@@ -418,6 +491,125 @@ pub fn parse_webhook(
         WebhookEvent::WorkflowRun => parse_workflow_run(delivery_id, payload),
         WebhookEvent::IssueComment => parse_issue_comment(delivery_id, payload),
     }
+}
+
+/// Verify the signature over the exact raw body, then parse a GitHub App
+/// removal lifecycle delivery.
+///
+/// Signature verification always runs before JSON parsing, so an unsigned or
+/// forged body can never escape as lifecycle metadata.
+pub fn verify_and_parse_installation_lifecycle(
+    secret: &[u8],
+    event_header: &str,
+    delivery_id: &str,
+    signature_header: &str,
+    payload: &[u8],
+) -> Result<Option<InstallationLifecycle>, WebhookError> {
+    verify_webhook_signature(secret, payload, signature_header)?;
+    parse_installation_lifecycle(event_header, delivery_id, payload)
+}
+
+/// Parse one of the two GitHub App removal lifecycle deliveries.
+///
+/// Recognizes only `installation`/`deleted` and
+/// `installation_repositories`/`removed`. Any other event or action returns
+/// `Ok(None)`; malformed payloads for a recognized lifecycle event fail closed.
+///
+/// Signature verification is the caller's responsibility. Use
+/// [`verify_and_parse_installation_lifecycle`] to verify the raw body first.
+pub fn parse_installation_lifecycle(
+    event_header: &str,
+    delivery_id: &str,
+    payload: &[u8],
+) -> Result<Option<InstallationLifecycle>, WebhookError> {
+    validate_delivery_id(delivery_id).map_err(|_| WebhookError::InvalidDeliveryId)?;
+
+    let kind = match event_header {
+        "installation" => InstallationLifecycleKind::Uninstalled,
+        "installation_repositories" => InstallationLifecycleKind::RepositoriesRemoved,
+        _ => return Ok(None),
+    };
+
+    let InstallationLifecyclePayload {
+        action,
+        installation,
+        repository_selection,
+        repositories,
+        repositories_removed,
+    } = serde_json::from_slice(payload).map_err(json_error)?;
+
+    let action = action.ok_or(WebhookError::MissingField("action"))?;
+    validate_action(&action).map_err(|_| WebhookError::InvalidField("action"))?;
+    let (repositories, repository_id_field) = match (kind, action.as_str()) {
+        (InstallationLifecycleKind::Uninstalled, "deleted") => (repositories, "repositories.id"),
+        (InstallationLifecycleKind::RepositoriesRemoved, "removed") => {
+            (repositories_removed, "repositories_removed.id")
+        }
+        _ => return Ok(None),
+    };
+
+    let installation = installation.ok_or(WebhookError::MissingField("installation"))?;
+    validate_positive_id(installation.id, "installation.id")?;
+
+    let payload_selection =
+        parse_installation_repository_selection(repository_selection, "repository_selection")?;
+    let installation_selection = parse_installation_repository_selection(
+        installation.repository_selection,
+        "installation.repository_selection",
+    )?;
+    let repository_selection = match (payload_selection, installation_selection) {
+        (Some(payload), Some(installation)) if payload != installation => {
+            return Err(WebhookError::InvalidField("repository_selection"));
+        }
+        (Some(selection), _) | (_, Some(selection)) => Some(selection),
+        (None, None) => None,
+    };
+
+    let repositories = match parse_lifecycle_repository_ids(repositories, repository_id_field)? {
+        // A present nonempty signed list is preserved exactly as the explicit
+        // scope, regardless of the accompanying selection metadata. Only an
+        // omitted or empty list falls back to `Unspecified`, which requires an
+        // authoritative read and never expands to every repository.
+        Some(ids) if !ids.is_empty() => InstallationRepositoryScope::Explicit(ids),
+        _ => InstallationRepositoryScope::Unspecified,
+    };
+
+    Ok(Some(InstallationLifecycle {
+        delivery_id: delivery_id.to_owned(),
+        kind,
+        installation_id: installation.id,
+        repository_selection,
+        repositories,
+    }))
+}
+
+fn parse_installation_repository_selection(
+    value: Option<String>,
+    field: &'static str,
+) -> Result<Option<InstallationRepositorySelection>, WebhookError> {
+    match value.as_deref() {
+        None => Ok(None),
+        Some("all") => Ok(Some(InstallationRepositorySelection::All)),
+        Some("selected") => Ok(Some(InstallationRepositorySelection::Selected)),
+        Some(_) => Err(WebhookError::InvalidField(field)),
+    }
+}
+
+fn parse_lifecycle_repository_ids(
+    repositories: Option<Vec<InstallationLifecycleRepositoryPayload>>,
+    id_field: &'static str,
+) -> Result<Option<Vec<u64>>, WebhookError> {
+    let Some(repositories) = repositories else {
+        return Ok(None);
+    };
+    let mut ids = Vec::with_capacity(repositories.len());
+    for repository in repositories {
+        validate_positive_id(repository.id, id_field)?;
+        if !ids.contains(&repository.id) {
+            ids.push(repository.id);
+        }
+    }
+    Ok(Some(ids))
 }
 
 fn parse_ping(delivery_id: &str, payload: &[u8]) -> Result<Webhook, WebhookError> {
@@ -1128,6 +1320,32 @@ struct IssueCommentPayload {
     sender: Option<SenderPayload>,
     issue: IssuePayload,
     comment: CommentPayload,
+}
+
+#[derive(Deserialize)]
+struct InstallationLifecyclePayload {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    installation: Option<InstallationLifecycleInstallationPayload>,
+    #[serde(default)]
+    repository_selection: Option<String>,
+    #[serde(default)]
+    repositories: Option<Vec<InstallationLifecycleRepositoryPayload>>,
+    #[serde(default)]
+    repositories_removed: Option<Vec<InstallationLifecycleRepositoryPayload>>,
+}
+
+#[derive(Deserialize)]
+struct InstallationLifecycleInstallationPayload {
+    id: u64,
+    #[serde(default)]
+    repository_selection: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InstallationLifecycleRepositoryPayload {
+    id: u64,
 }
 
 #[derive(Deserialize)]

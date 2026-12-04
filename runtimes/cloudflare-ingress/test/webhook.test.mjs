@@ -11,6 +11,7 @@ import test from "node:test";
 
 import {
   handleRequest,
+  parseInstallationRemoval,
   parseWebhook,
   readBounded,
   signInternalRequest,
@@ -815,4 +816,372 @@ test("safe integers are required before any routing value is used", async () => 
   assert.throws(
     () => parseWebhook("pull_request", "delivery-unsafe", body),
   );
+});
+
+// The removal parser is standalone: this slice does not add these events to
+// `parseWebhook` dispatch or forward anything. Shapes below are private to the
+// helper, not a hinted wire contract or shared parity vector.
+
+function encodeJson(value) {
+  return new TextEncoder().encode(
+    typeof value === "string" ? value : JSON.stringify(value),
+  );
+}
+
+function installationDeletedPayload(repositories) {
+  return {
+    action: "deleted",
+    installation: { id: 456 },
+    sender: { login: "alice" },
+    ...(repositories !== undefined ? { repositories } : {}),
+  };
+}
+
+test("standalone removal parser reads only ids under all selection", () => {
+  const body = encodeJson({
+    action: "deleted",
+    installation: { id: 456, repository_selection: "all" },
+    repository_selection: "all",
+    sender: { login: "alice" },
+    repositories: [
+      { id: 123 },
+      {
+        id: 789,
+        full_name: "acme/other",
+        owner: { login: "acme" },
+        name: "other",
+      },
+    ],
+    repositories_added: [{ id: 999 }],
+  });
+  const parsed = parseInstallationRemoval(
+    "installation",
+    "delivery-installation-deleted",
+    body,
+  );
+  assert.deepEqual(parsed, {
+    kind: "removal",
+    event: "installation",
+    action: "deleted",
+    delivery_id: "delivery-installation-deleted",
+    installation_id: 456,
+    repositories: [123, 789],
+  });
+});
+
+test("standalone removal parser accepts an absent or empty repositories list", () => {
+  for (const repositories of [undefined, []]) {
+    const parsed = parseInstallationRemoval(
+      "installation",
+      "delivery-installation-empty",
+      encodeJson(installationDeletedPayload(repositories)),
+    );
+    assert.equal(parsed.kind, "removal");
+    assert.equal(parsed.event, "installation");
+    assert.equal(parsed.action, "deleted");
+    assert.equal(parsed.installation_id, 456);
+    assert.deepEqual(parsed.repositories, []);
+    assert.equal(parsed.truncated, undefined);
+  }
+});
+
+test("installation_repositories.removed never uses repositories_added", () => {
+  const added = [
+    { id: 111, full_name: "acme/added-one" },
+    { id: 222, full_name: "acme/added-two" },
+  ];
+  const removed = [
+    { id: 333, full_name: "acme/removed-one" },
+    { id: 444, full_name: "acme/removed-two" },
+  ];
+  const parsed = parseInstallationRemoval(
+    "installation_repositories",
+    "delivery-repositories-removed",
+    encodeJson({
+      action: "removed",
+      installation: { id: 456 },
+      sender: { login: "alice" },
+      repositories_added: added,
+      repositories_removed: removed,
+    }),
+  );
+  assert.deepEqual(parsed, {
+    kind: "removal",
+    event: "installation_repositories",
+    action: "removed",
+    delivery_id: "delivery-repositories-removed",
+    installation_id: 456,
+    repositories: [
+      { id: 333, owner: "acme", name: "removed-one" },
+      { id: 444, owner: "acme", name: "removed-two" },
+    ],
+  });
+
+  // An added-only delivery is not a removal and yields no purge targets.
+  const addedOnly = parseInstallationRemoval(
+    "installation_repositories",
+    "delivery-repositories-added-only",
+    encodeJson({
+      action: "removed",
+      installation: { id: 456 },
+      repositories_added: added,
+    }),
+  );
+  assert.deepEqual(addedOnly.repositories, []);
+});
+
+test("standalone removal parser retains every removed repository", () => {
+  const repositories = Array.from({ length: 150 }, (_, index) => ({
+    id: index + 1,
+    full_name: `acme/repo-${index + 1}`,
+  }));
+  const parsed = parseInstallationRemoval(
+    "installation",
+    "delivery-installation-many",
+    encodeJson(installationDeletedPayload(repositories)),
+  );
+  assert.equal(parsed.repositories.length, 150);
+  assert.equal(parsed.repositories[149].id, 150);
+  assert.deepEqual(
+    parsed.repositories.map((repository) => repository.id),
+    Array.from({ length: 150 }, (_, index) => index + 1),
+  );
+});
+
+test("standalone removal parser rejects wrong event and wrong action kinds", () => {
+  const installationPayload = installationDeletedPayload([]);
+  const repositoriesRemovedPayload = {
+    action: "removed",
+    installation: { id: 456 },
+    repositories_removed: [],
+  };
+
+  for (const event of [
+    "push",
+    "pull_request",
+    "installation_repositories",
+    "installation.deleted",
+    "",
+  ]) {
+    assert.throws(
+      () =>
+        parseInstallationRemoval(
+          event,
+          "delivery-wrong-event",
+          encodeJson(installationPayload),
+        ),
+      `installation parser accepted event ${JSON.stringify(event)}`,
+    );
+  }
+  for (const event of [
+    "installation",
+    "push",
+    "installation_repositories.removed",
+    "",
+  ]) {
+    assert.throws(
+      () =>
+        parseInstallationRemoval(
+          event,
+          "delivery-wrong-event",
+          encodeJson(repositoriesRemovedPayload),
+        ),
+      `repositories parser accepted event ${JSON.stringify(event)}`,
+    );
+  }
+
+  for (const action of [
+    "created",
+    "removed",
+    "new_permissions_accepted",
+    "Deleted",
+    "deleted ",
+    "",
+  ]) {
+    assert.throws(
+      () =>
+        parseInstallationRemoval(
+          "installation",
+          "delivery-wrong-action",
+          encodeJson({ ...installationPayload, action }),
+        ),
+      `installation parser accepted action ${JSON.stringify(action)}`,
+    );
+  }
+  for (const action of ["added", "deleted", "Removed", "removed ", ""]) {
+    assert.throws(
+      () =>
+        parseInstallationRemoval(
+          "installation_repositories",
+          "delivery-wrong-action",
+          encodeJson({ ...repositoriesRemovedPayload, action }),
+        ),
+      `repositories parser accepted action ${JSON.stringify(action)}`,
+    );
+  }
+});
+
+test("standalone removal parser rejects malformed payloads and unsafe ids", () => {
+  const valid = installationDeletedPayload([
+    { id: 123, full_name: "acme/demo" },
+  ]);
+  const repositoriesValid = {
+    action: "removed",
+    installation: { id: 456 },
+    repositories_removed: [{ id: 123, full_name: "acme/demo" }],
+  };
+
+  const cases = [
+    ["installation", "delivery-bad-json", "{not json"],
+    ["installation", "delivery-bad-utf8", Uint8Array.from([0xff])],
+    ["installation", "delivery-bad-root", encodeJson([])],
+    [
+      "installation",
+      "delivery-missing-installation",
+      encodeJson({ ...valid, installation: undefined }),
+    ],
+    [
+      "installation",
+      "delivery-zero-installation",
+      encodeJson({ ...valid, installation: { id: 0 } }),
+    ],
+    [
+      "installation",
+      "delivery-bad-array",
+      encodeJson({ ...valid, repositories: {} }),
+    ],
+    [
+      "installation",
+      "delivery-zero-repo",
+      encodeJson({
+        ...valid,
+        repositories: [{ id: 0, full_name: "acme/demo" }],
+      }),
+    ],
+    [
+      "installation",
+      "delivery-unsafe-repo",
+      encodeJson({
+        ...valid,
+        repositories: [{ id: 9007199254740993, full_name: "acme/demo" }],
+      }),
+    ],
+    [
+      "installation",
+      "delivery-missing-full-name",
+      encodeJson({ ...valid, repositories: [{ id: 123 }] }),
+    ],
+    [
+      "installation",
+      "delivery-mismatched-owner",
+      encodeJson({
+        ...valid,
+        repositories: [
+          { id: 123, full_name: "acme/demo", owner: { login: "other" } },
+        ],
+      }),
+    ],
+    [
+      "installation_repositories",
+      "delivery-object-removed",
+      encodeJson({ ...repositoriesValid, repositories_removed: {} }),
+    ],
+    [
+      "installation_repositories",
+      "delivery-missing-installation",
+      encodeJson({ ...repositoriesValid, installation: undefined }),
+    ],
+  ];
+  for (const [event, delivery, body] of cases) {
+    assert.throws(
+      () => parseInstallationRemoval(event, delivery, body),
+      `${event} accepted malformed case ${delivery}`,
+    );
+  }
+
+  // Delivery IDs keep the existing ingress validation rules.
+  for (const delivery of [
+    "",
+    "delivery,with,commas",
+    '"quoted"',
+    "x".repeat(129),
+  ]) {
+    assert.throws(
+      () =>
+        parseInstallationRemoval(
+          "installation",
+          delivery,
+          encodeJson(valid),
+        ),
+      `delivery id ${JSON.stringify(delivery)} was accepted`,
+    );
+  }
+});
+
+test("installation removals stay behind the existing signature boundary", async () => {
+  const secret = vectors.secret;
+  const installationBody = encodeJson(installationDeletedPayload([]));
+  const repositoriesBody = encodeJson({
+    action: "removed",
+    installation: { id: 456 },
+    repositories_removed: [],
+  });
+
+  // This slice adds no dispatch: the existing parser still ignores both
+  // events, so nothing can reach forwarding without the lifecycle merge.
+  assert.equal(
+    parseWebhook("installation", "delivery-boundary", installationBody).kind,
+    "ignore",
+  );
+  assert.equal(
+    parseWebhook(
+      "installation_repositories",
+      "delivery-boundary",
+      repositoriesBody,
+    ).kind,
+    "ignore",
+  );
+
+  for (const [event, body] of [
+    ["installation", installationBody],
+    ["installation_repositories", repositoriesBody],
+  ]) {
+    const goodSignature = await signature256(secret, body);
+    const badSignature = await signature256(`${secret}-wrong`, body);
+    const repository = new FakeRepository();
+    const env = { GITHUB_WEBHOOK_SECRET: secret, REPOSITORY: repository };
+
+    const forged = await handleRequest(
+      new Request("https://ingress.test/webhook", {
+        method: "POST",
+        headers: {
+          "x-github-event": event,
+          "x-github-delivery": "delivery-boundary-forged",
+          "x-hub-signature-256": badSignature,
+        },
+        body,
+      }),
+      env,
+      () => vectors.timestamp_ms,
+    );
+    assert.equal(forged.status, 401, `${event} forged signature`);
+    assert.equal(repository.calls.length, 0, `${event} forged signature call`);
+
+    const signed = await handleRequest(
+      new Request("https://ingress.test/webhook", {
+        method: "POST",
+        headers: {
+          "x-github-event": event,
+          "x-github-delivery": "delivery-boundary-signed",
+          "x-hub-signature-256": goodSignature,
+        },
+        body,
+      }),
+      env,
+      () => vectors.timestamp_ms,
+    );
+    assert.equal(signed.status, 202, `${event} signed ignore`);
+    assert.equal(await signed.text(), "");
+    assert.equal(repository.calls.length, 0, `${event} signed ignore call`);
+  }
 });

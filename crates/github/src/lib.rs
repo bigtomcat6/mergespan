@@ -76,8 +76,10 @@ pub use model::{
     WorkflowRunQuery, WorkflowRunsPage,
 };
 pub use webhook::{
-    CheckRunHint, CheckSuiteHint, HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256, PingHint,
-    PullRequestHint, PushHint, RepositoryRef, Webhook, WebhookEvent, WebhookPayload,
-    WorkflowRunHint, parse_webhook, verify_and_parse_webhook, verify_webhook_signature,
+    CheckRunHint, CheckSuiteHint, HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256,
+    InstallationLifecycle, InstallationLifecycleKind, InstallationRepositoryScope,
+    InstallationRepositorySelection, PingHint, PullRequestHint, PushHint, RepositoryRef, Webhook,
+    WebhookEvent, WebhookPayload, WorkflowRunHint, parse_installation_lifecycle, parse_webhook,
+    verify_and_parse_installation_lifecycle, verify_and_parse_webhook, verify_webhook_signature,
     webhook_signature_256,
 };

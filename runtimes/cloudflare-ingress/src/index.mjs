@@ -120,6 +120,18 @@ const TOP_PING_KEYS = new Set([
   "installation",
   "sender",
 ]);
+const TOP_INSTALLATION_KEYS = new Set([
+  "action",
+  "installation",
+  "sender",
+  "repositories",
+]);
+const TOP_INSTALLATION_REPOSITORIES_KEYS = new Set([
+  "action",
+  "installation",
+  "sender",
+  "repositories_removed",
+]);
 
 const REPOSITORY_KEYS = new Set([
   "id",
@@ -135,6 +147,7 @@ const SENDER_KEYS = new Set(["login"]);
 const USER_KEYS = new Set(["login"]);
 const LABEL_KEYS = new Set(["name"]);
 const REPO_BRIEF_KEYS = new Set(["id"]);
+const REMOVAL_REPOSITORY_KEYS = new Set(["id"]);
 const PR_REF_KEYS = new Set(["sha", "ref", "repo"]);
 const PR_KEYS = new Set([
   "number",
@@ -435,6 +448,79 @@ export function parseWebhook(event, delivery, bodyBytes) {
     default:
       return { kind: "ignore" };
   }
+}
+
+/**
+ * Standalone removal parser for the pre-lifecycle slice. It recognizes only
+ * `installation.deleted` and `installation_repositories.removed` (which reads
+ * `repositories_removed` only, never `repositories_added`). Repository entries
+ * contribute only their positive exact `id`; names and owner metadata are not
+ * required or returned. It returns plain normalized IDs for a future lifecycle
+ * fanout and deliberately is not part of `parseWebhook` dispatch,
+ * `Signal::from_hint`, or forwarding: until the idle-queue lifecycle merge,
+ * `/webhook` keeps its existing ignore behavior for these events.
+ */
+export function parseInstallationRemoval(event, delivery, bodyBytes) {
+  validateDeliveryId(delivery);
+  let expectedAction;
+  let repositoriesKey;
+  if (event === "installation") {
+    expectedAction = "deleted";
+    repositoriesKey = "repositories";
+  } else if (event === "installation_repositories") {
+    expectedAction = "removed";
+    repositoriesKey = "repositories_removed";
+  } else {
+    throw new InvalidWebhook();
+  }
+
+  const text = decodeUtf8(bodyBytes);
+  let root;
+  try {
+    root = JSON.parse(text);
+  } catch {
+    throw new InvalidWebhook();
+  }
+
+  const top = objectFields(
+    root,
+    event === "installation"
+      ? TOP_INSTALLATION_KEYS
+      : TOP_INSTALLATION_REPOSITORIES_KEYS,
+    true,
+  );
+  const action = requireAction(top);
+  if (action !== expectedAction) {
+    throw new InvalidWebhook();
+  }
+  const installationId = parseRequiredInstallation(
+    optionalNode(top, "installation"),
+  );
+  parseSender(optionalNode(top, "sender"));
+
+  const repositories = [];
+  const nodes = optionalNode(top, repositoriesKey);
+  if (nodes !== undefined) {
+    if (!Array.isArray(nodes)) {
+      throw new InvalidWebhook();
+    }
+    for (const node of nodes) {
+      const fields = objectFields(node, REMOVAL_REPOSITORY_KEYS, true);
+      const id = positiveU64(fields, "id");
+      if (!repositories.includes(id)) {
+        repositories.push(id);
+      }
+    }
+  }
+
+  return {
+    kind: "removal",
+    event,
+    action,
+    delivery_id: delivery,
+    installation_id: installationId,
+    repositories,
+  };
 }
 
 export function signalFromHint(hint) {
