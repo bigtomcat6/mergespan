@@ -351,3 +351,62 @@ fn manual_holds_and_observed_blocked_prs_are_exposed_without_github_calls() {
     assert_eq!(diagnostics.manual_pause.unwrap().reason, "operator window");
     assert_eq!(diagnostics.freeze.unwrap().reason, "no merges");
 }
+
+#[test]
+fn diagnostics_api_shape_puts_dormancy_and_status_at_the_top_level() {
+    let state = coordinator().state().clone();
+    let diagnostics =
+        diagnostics_view_with_dormant(&state, Vec::new(), 100, Some("removed".into()));
+    let value = serde_json::to_value(&diagnostics).unwrap();
+    assert_eq!(value["status"], "dormant");
+    assert_eq!(value["dormant_reason"], "removed");
+    assert!(value["reconcile"]["next_at_ms"].is_null());
+    assert!(value["reconcile"].get("dormant_reason").is_none());
+
+    // The pre-lifecycle payload has no status and no dormant reason.
+    let old = serde_json::json!({
+        "deliveries": [],
+        "outbox": [],
+        "reconcile": {"last_at_ms": null, "last_result": null, "next_at_ms": 5},
+        "snapshot": {"generation": 0, "pending_cleanup": 0},
+        "dormant": true
+    });
+    let parsed: DiagnosticsView = serde_json::from_value(old).unwrap();
+    assert!(parsed.status.is_empty());
+    assert!(parsed.dormant_reason.is_none());
+    assert_eq!(parsed.reconcile.next_at_ms, Some(5));
+}
+
+#[test]
+fn dormant_reason_is_visible_without_an_alarm_and_omitted_while_awake() {
+    let state = coordinator().state().clone();
+    let awake = state_view(&state, Permission::Read, 100);
+    assert!(awake.dormant_reason.is_none());
+    assert!(!serde_json::to_string(&awake).unwrap().contains("dormant"));
+
+    let view = state_view_with_dormant(&state, Permission::Read, 100, Some("not_installed".into()));
+    assert_eq!(view.status, Status::Idle);
+    assert_eq!(view.dormant_reason.as_deref(), Some("not_installed"));
+    assert_eq!(view.next_reconcile_at_ms, None);
+    let value = serde_json::to_value(&view).unwrap();
+    assert_eq!(value["dormant_reason"], "not_installed");
+    assert!(value["next_reconcile_at_ms"].is_null());
+
+    let idle = idle_view(Permission::Write, Some("removed".into()));
+    assert_eq!(idle.status, Status::Idle);
+    assert_eq!(idle.dormant_reason.as_deref(), Some("removed"));
+
+    let diagnostics = diagnostics_view_with_dormant(
+        &state,
+        Vec::new(),
+        100,
+        Some("terminal_configuration".into()),
+    );
+    assert!(diagnostics.reconcile.next_at_ms.is_none());
+    assert_eq!(
+        diagnostics.dormant_reason.as_deref(),
+        Some("terminal_configuration")
+    );
+    let value = serde_json::to_value(&diagnostics).unwrap();
+    assert_eq!(value["dormant_reason"], "terminal_configuration");
+}

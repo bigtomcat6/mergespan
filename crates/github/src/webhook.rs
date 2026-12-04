@@ -100,6 +100,10 @@ pub enum WebhookEvent {
     WorkflowRun,
     /// `issue_comment`.
     IssueComment,
+    /// `installation`.
+    Installation,
+    /// `installation_repositories`.
+    InstallationRepositories,
 }
 
 impl WebhookEvent {
@@ -113,6 +117,8 @@ impl WebhookEvent {
             Self::CheckSuite => "check_suite",
             Self::WorkflowRun => "workflow_run",
             Self::IssueComment => "issue_comment",
+            Self::Installation => "installation",
+            Self::InstallationRepositories => "installation_repositories",
         }
     }
 
@@ -126,6 +132,8 @@ impl WebhookEvent {
             "check_suite" => Some(Self::CheckSuite),
             "workflow_run" => Some(Self::WorkflowRun),
             "issue_comment" => Some(Self::IssueComment),
+            "installation" => Some(Self::Installation),
+            "installation_repositories" => Some(Self::InstallationRepositories),
             _ => None,
         }
     }
@@ -241,6 +249,10 @@ pub struct Webhook {
     pub repository: Option<RepositoryRef>,
     /// Authoritative installation ID.
     pub installation_id: Option<u64>,
+    /// Repositories this delivery proves have left the installation. Only
+    /// `installation.deleted` and `installation_repositories.removed` fill
+    /// this; every other event leaves it empty.
+    pub removals: Vec<RepositoryRef>,
     /// Sender login, when present.
     pub sender_login: Option<String>,
     /// Event-specific routing hints.
@@ -266,6 +278,27 @@ pub enum WebhookPayload {
     /// retained: only the signed author identity and the first command line's
     /// bounded mention/command tokens leave the ingress.
     IssueComment(IssueCommentHint),
+    /// Installation-level removal. The parsed repositories live on
+    /// [`Webhook::removals`]; this variant tells routing this is not an
+    /// ordinary repository event.
+    Installation(InstallationHint),
+    /// Installation repository removal. `repositories_added` is deliberately
+    /// ignored: a new binding is established only by verified access.
+    InstallationRepositories(InstallationRepositoriesHint),
+}
+
+/// Installation-level hint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallationHint {
+    /// `created`, `deleted`, `new_permissions_accepted`, ...
+    pub action: Option<String>,
+}
+
+/// Installation repository hint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallationRepositoriesHint {
+    /// `added` or `removed`.
+    pub action: Option<String>,
 }
 
 /// Ping details.
@@ -490,6 +523,10 @@ pub fn parse_webhook(
         WebhookEvent::CheckSuite => parse_check_suite(delivery_id, payload),
         WebhookEvent::WorkflowRun => parse_workflow_run(delivery_id, payload),
         WebhookEvent::IssueComment => parse_issue_comment(delivery_id, payload),
+        WebhookEvent::Installation => parse_installation_event(delivery_id, payload),
+        WebhookEvent::InstallationRepositories => {
+            parse_installation_repositories(delivery_id, payload)
+        }
     }
 }
 
@@ -623,6 +660,7 @@ fn parse_ping(delivery_id: &str, payload: &[u8]) -> Result<Webhook, WebhookError
         action: None,
         repository,
         installation_id,
+        removals: Vec::new(),
         sender_login,
         payload: WebhookPayload::Ping(PingHint {
             zen: parsed.zen,
@@ -668,6 +706,7 @@ fn parse_pull_request(delivery_id: &str, payload: &[u8]) -> Result<Webhook, Webh
         action: Some(action),
         repository: Some(repository),
         installation_id: Some(installation_id),
+        removals: Vec::new(),
         sender_login,
         payload: WebhookPayload::PullRequest(PullRequestHint {
             number: pull.number,
@@ -711,6 +750,7 @@ fn parse_push(delivery_id: &str, payload: &[u8]) -> Result<Webhook, WebhookError
         action: None,
         repository: Some(repository),
         installation_id: Some(installation_id),
+        removals: Vec::new(),
         sender_login,
         payload: WebhookPayload::Push(PushHint {
             ref_name: parsed.ref_name,
@@ -759,6 +799,7 @@ fn parse_check_run(delivery_id: &str, payload: &[u8]) -> Result<Webhook, Webhook
         action: Some(action),
         repository: Some(repository),
         installation_id: Some(installation_id),
+        removals: Vec::new(),
         sender_login,
         payload: WebhookPayload::CheckRun(CheckRunHint {
             id: check.id,
@@ -808,6 +849,7 @@ fn parse_check_suite(delivery_id: &str, payload: &[u8]) -> Result<Webhook, Webho
         action: Some(action),
         repository: Some(repository),
         installation_id: Some(installation_id),
+        removals: Vec::new(),
         sender_login,
         payload: WebhookPayload::CheckSuite(CheckSuiteHint {
             id: suite.id,
@@ -849,6 +891,7 @@ fn parse_workflow_run(delivery_id: &str, payload: &[u8]) -> Result<Webhook, Webh
         action: Some(action),
         repository: Some(repository),
         installation_id: Some(installation_id),
+        removals: Vec::new(),
         sender_login,
         payload: WebhookPayload::WorkflowRun(WorkflowRunHint {
             id: run.id,
@@ -887,6 +930,7 @@ fn parse_issue_comment(delivery_id: &str, payload: &[u8]) -> Result<Webhook, Web
         action: Some(action),
         repository: Some(repository),
         installation_id: Some(installation_id),
+        removals: Vec::new(),
         sender_login,
         payload: WebhookPayload::IssueComment(IssueCommentHint {
             number: parsed.issue.number,
@@ -899,6 +943,73 @@ fn parse_issue_comment(delivery_id: &str, payload: &[u8]) -> Result<Webhook, Web
             command,
         }),
     })
+}
+
+fn parse_installation_event(delivery_id: &str, payload: &[u8]) -> Result<Webhook, WebhookError> {
+    let parsed: InstallationEventPayload = serde_json::from_slice(payload).map_err(json_error)?;
+    let action = require_action(parsed.action)?;
+    let installation_id = require_installation(parse_installation(parsed.installation)?)?;
+    let sender_login = parse_sender(parsed.sender)?;
+    // Only a deletion tells us the installation is gone. `deleted` may carry
+    // the remaining repository list; every other action is a no-op hint.
+    let removals = if action == "deleted" {
+        parse_removal_repositories(parsed.repositories)?
+    } else {
+        Vec::new()
+    };
+    Ok(Webhook {
+        delivery_id: delivery_id.to_owned(),
+        event: WebhookEvent::Installation,
+        action: Some(action.clone()),
+        repository: None,
+        installation_id: Some(installation_id),
+        removals,
+        sender_login,
+        payload: WebhookPayload::Installation(InstallationHint {
+            action: Some(action),
+        }),
+    })
+}
+
+fn parse_installation_repositories(
+    delivery_id: &str,
+    payload: &[u8],
+) -> Result<Webhook, WebhookError> {
+    let parsed: InstallationRepositoriesPayload =
+        serde_json::from_slice(payload).map_err(json_error)?;
+    let action = require_action(parsed.action)?;
+    let installation_id = require_installation(parse_installation(parsed.installation)?)?;
+    let sender_login = parse_sender(parsed.sender)?;
+    // `repositories_added` never creates a binding: only verified access can.
+    let removals = if action == "removed" {
+        parse_removal_repositories(parsed.repositories_removed)?
+    } else {
+        Vec::new()
+    };
+    Ok(Webhook {
+        delivery_id: delivery_id.to_owned(),
+        event: WebhookEvent::InstallationRepositories,
+        action: Some(action.clone()),
+        repository: None,
+        installation_id: Some(installation_id),
+        removals,
+        sender_login,
+        payload: WebhookPayload::InstallationRepositories(InstallationRepositoriesHint {
+            action: Some(action),
+        }),
+    })
+}
+
+fn parse_removal_repositories(
+    repositories: Vec<RepositoryPayload>,
+) -> Result<Vec<RepositoryRef>, WebhookError> {
+    let mut removals = Vec::with_capacity(repositories.len());
+    for repository in repositories {
+        removals.push(
+            parse_repository(Some(repository))?.ok_or(WebhookError::MissingField("repository"))?,
+        );
+    }
+    Ok(removals)
 }
 
 fn parse_repository(
@@ -1127,6 +1238,30 @@ struct PrPayload {
     updated_at: Option<String>,
     #[serde(default)]
     merged_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InstallationEventPayload {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    installation: Option<InstallationPayload>,
+    #[serde(default)]
+    sender: Option<SenderPayload>,
+    #[serde(default)]
+    repositories: Vec<RepositoryPayload>,
+}
+
+#[derive(Deserialize)]
+struct InstallationRepositoriesPayload {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    installation: Option<InstallationPayload>,
+    #[serde(default)]
+    sender: Option<SenderPayload>,
+    #[serde(default)]
+    repositories_removed: Vec<RepositoryPayload>,
 }
 
 #[derive(Deserialize)]

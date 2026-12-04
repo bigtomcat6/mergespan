@@ -26,12 +26,17 @@ fn historical_v1_checkpoint_reads_and_preserves_pending_work() {
     assert_eq!(snapshot.identity.id(), 123);
     assert_eq!(snapshot.identity.repo(), "acme/demo");
     assert!(snapshot.pending.contains(&Signal::Pull(7)));
+    assert!(!snapshot.dormant);
+    assert_eq!(snapshot.dormant_reason, None);
+    assert_eq!(snapshot.lifecycle_generation, 0);
+    assert!(!snapshot.comment_probe);
 
     let state = snapshot
         .coordinator
         .expect("historical checkpoint must contain a coordinator");
     assert_eq!(state.schema, SCHEMA_VERSION);
     assert_eq!(state.repo, "acme/demo");
+    assert_eq!(state.idle_rescans, 0);
 
     let coordinator = Coordinator::from_state(state.clone())
         .expect("the current release must read a v1 checkpoint");

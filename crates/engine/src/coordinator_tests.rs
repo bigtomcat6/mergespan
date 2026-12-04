@@ -2580,6 +2580,138 @@ fn normal_post_merge_pause_resumes_without_a_gate_revocation() {
 }
 
 #[test]
+fn idle_reconciles_back_off_from_one_minute_to_thirty_minutes_and_cap() {
+    let mut queue = coordinator();
+    queue.state.next_reconcile_at_ms = 0;
+    queue.state.idle_rescans = 0;
+    let mut now = 1_000_000;
+    for expected in [
+        60_000_u64, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000,
+    ] {
+        let work = queue.on_alarm(now).expect("idle reconcile");
+        assert!(matches!(work.key, WorkKey::ListQueue { .. }));
+        queue
+            .apply_work(now, work.key, WorkResult::Queue(Ok(Vec::new())))
+            .unwrap();
+        assert_eq!(
+            queue.state.next_reconcile_at_ms,
+            now.saturating_add(expected),
+            "idle rescan after {now}"
+        );
+        now = queue.state.next_reconcile_at_ms;
+    }
+    assert!(queue.state.idle_rescans >= 6);
+}
+
+#[test]
+fn accepted_work_shortens_the_armed_idle_rescan_deadline() {
+    let mut queue = coordinator();
+    queue.state.idle_rescans = 6;
+    queue.state.next_reconcile_at_ms = 2_000_000;
+    queue.on_webhook_hint(1_000_000, WebhookHint::PullRequest { number: 9 });
+    assert_eq!(queue.state.idle_rescans, 0);
+    assert_eq!(
+        queue.state.next_reconcile_at_ms,
+        1_000_000 + FULL_RECONCILE_MS,
+        "the outstanding 30-minute scan is shortened to the normal cadence"
+    );
+    let hint = queue
+        .on_alarm(1_000_000)
+        .expect("the queued hint runs before the shortened scan");
+    assert!(matches!(hint.op, WorkOp::ObservePullRequest { number: 9 }));
+    assert_eq!(queue.state.next_reconcile_at_ms, 1_060_000);
+}
+
+#[test]
+fn accepted_hint_resets_idle_backoff() {
+    let mut queue = coordinator();
+    queue.state.next_reconcile_at_ms = 0;
+    for (level, now) in (0..4).zip([1_000_000_u64, 1_060_000, 1_180_000, 1_420_000]) {
+        let work = queue.on_alarm(now).expect("idle reconcile");
+        queue
+            .apply_work(now, work.key, WorkResult::Queue(Ok(Vec::new())))
+            .unwrap();
+        assert_eq!(queue.state.idle_rescans, level + 1);
+    }
+    queue.on_webhook_hint(2_000_000, WebhookHint::PullRequest { number: 9 });
+    assert_eq!(queue.state.idle_rescans, 0);
+    let work = queue.on_alarm(2_000_000).expect("hint read");
+    assert!(matches!(work.op, WorkOp::ObservePullRequest { number: 9 }));
+}
+
+#[test]
+fn a_nonempty_queue_resets_idle_backoff() {
+    let mut queue = coordinator();
+    queue.state.next_reconcile_at_ms = 0;
+    for now in [1_000_000_u64, 1_060_000, 1_180_000] {
+        let work = queue.on_alarm(now).expect("idle reconcile");
+        queue
+            .apply_work(now, work.key, WorkResult::Queue(Ok(Vec::new())))
+            .unwrap();
+    }
+    assert!(queue.state.idle_rescans >= 3);
+
+    queue.on_webhook_hint(1_300_000, WebhookHint::PullRequest { number: 3 });
+    let read = queue.on_alarm(1_300_000).expect("hint read");
+    queue
+        .apply_work(
+            1_300_000,
+            read.key,
+            WorkResult::PullRequest(PullRequestFetch::Found(pr_obs(3, "head3", "", read.seq))),
+        )
+        .unwrap();
+    assert_eq!(queue.state.core.queue, vec![3]);
+
+    queue.on_webhook_hint(1_300_000, WebhookHint::Reconcile);
+    let list = loop {
+        let work = queue.on_alarm(1_300_000).expect("reconcile work");
+        match work.op {
+            WorkOp::ObserveQueue => break work,
+            WorkOp::Command(_) => queue
+                .apply_work(1_300_000, work.key, settle(CommandOutcome::Completed))
+                .unwrap(),
+            other => panic!("unexpected work before the list: {other:?}"),
+        }
+    };
+    queue
+        .apply_work(
+            1_300_000,
+            list.key,
+            WorkResult::Queue(Ok(vec![pr_obs(3, "head3", "", list.seq)])),
+        )
+        .unwrap();
+    assert_eq!(queue.state.idle_rescans, 0);
+    assert_eq!(
+        queue.state.next_reconcile_at_ms,
+        1_300_000 + FULL_RECONCILE_MS
+    );
+}
+
+#[test]
+fn an_active_candidate_does_not_grow_idle_backoff() {
+    let mut queue = coordinator();
+    let (work, command) = create_and_reach_merge(&mut queue, 700);
+    assert!(queue.state.core.active.is_some());
+    let reconcile = queue.next_reconcile_work(701);
+    assert!(reconcile.is_none(), "active work owns the alarm");
+    assert_eq!(queue.state.idle_rescans, 0);
+    assert!(queue.state.next_reconcile_at_ms >= 700);
+    let _ = (work, command);
+}
+
+#[test]
+fn old_coordinator_state_without_idle_rescans_still_decodes() {
+    let state = coordinator().state().clone();
+    let mut value = serde_json::to_value(state).unwrap();
+    value.as_object_mut().unwrap().remove("idle_rescans");
+    let parsed: CoordinatorState = serde_json::from_value(value).unwrap();
+    assert_eq!(parsed.idle_rescans, 0);
+    assert!(!serde_json::to_string(&coordinator().state())
+        .unwrap()
+        .contains("idle_rescans"));
+}
+
+#[test]
 fn panel_reconcile_schedules_an_immediate_reconcile() {
     let mut coordinator = coordinator();
     let _ = coordinator.take_events();

@@ -933,7 +933,10 @@ where
         };
         let mut view = match self.backend.diagnostics(&grant, now_ms).await {
             Ok(view) => view,
-            Err(BackendError::NotFound) => DiagnosticsView::default(),
+            Err(BackendError::NotFound) => DiagnosticsView {
+                status: "idle".into(),
+                ..DiagnosticsView::default()
+            },
             Err(backend_error) => return backend_error_response(backend_error),
         };
         // Build identity is a property of the running service, not of the

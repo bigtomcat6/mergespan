@@ -204,6 +204,7 @@ const WORKFLOW_RUN_KEYS = new Set([
 const COMMENT_USER_KEYS = new Set(["login", "id", "type"]);
 const ISSUE_KEYS = new Set(["number", "pull_request"]);
 const COMMENT_KEYS = new Set(["id", "body", "user"]);
+const MAX_INSTALLATION_FANOUT = 100;
 const MAX_COMMENT_COMMAND_LINE_CHARS = 200;
 const MAX_COMMENT_COMMAND_CHARS = 32;
 
@@ -300,19 +301,22 @@ export async function handleWebhook(request, env, now = Date.now) {
   if (parsed.kind === "ignore") {
     return new Response(null, { status: 202 });
   }
-  if (signalFromHint(parsed.hint) === null) {
-    return new Response(null, { status: 202 });
-  }
-
+  const hints = parsed.kind === "hints" ? parsed.hints : [parsed.hint];
   try {
-    const accepted = await notifyQueue(env, parsed.hint, secret, now());
-    if (accepted) {
-      return new Response(null, { status: 202 });
+    for (const hint of hints) {
+      if (signalFromHint(hint) === null) {
+        continue;
+      }
+      const accepted = await notifyQueue(env, hint, secret, now());
+      if (!accepted) {
+        return errorResponse("queue notification failed", 502);
+      }
     }
   } catch {
     // The response stays fixed and value-free, like the Rust handler.
+    return errorResponse("queue notification failed", 502);
   }
-  return errorResponse("queue notification failed", 502);
+  return new Response(null, { status: 202 });
 }
 
 export async function readBounded(request, limit = MAX_WEBHOOK_BODY_BYTES) {
@@ -445,6 +449,10 @@ export function parseWebhook(event, delivery, bodyBytes) {
       return { kind: "hint", hint: parseWorkflowRun(delivery, root) };
     case "issue_comment":
       return { kind: "hint", hint: parseIssueComment(delivery, root) };
+    case "installation":
+      return installationRemoval(delivery, root, false);
+    case "installation_repositories":
+      return installationRemoval(delivery, root, true);
     default:
       return { kind: "ignore" };
   }
@@ -546,6 +554,8 @@ export function signalFromHint(hint) {
       return { type: "checks", headSha: data.head_sha };
     case "issue_comment":
       return commentSignal(hint, data);
+    case "removal":
+      return { type: "removal", installation: hint.installation_id };
     default:
       return null;
   }
@@ -820,7 +830,9 @@ function isKnownEvent(value) {
     value === "check_run" ||
     value === "check_suite" ||
     value === "workflow_run" ||
-    value === "issue_comment"
+    value === "issue_comment" ||
+    value === "installation" ||
+    value === "installation_repositories"
   );
 }
 
@@ -1426,6 +1438,57 @@ function parseWorkflowRun(delivery, root) {
       ...(runNumber !== undefined ? { run_number: runNumber } : {}),
     },
   };
+}
+
+function installationRemoval(delivery, root, repositoriesRemoved) {
+  const top = objectFields(
+    root,
+    repositoriesRemoved ? TOP_INSTALLATION_REPOSITORIES_KEYS : TOP_INSTALLATION_KEYS,
+    true,
+  );
+  const action = requireAction(top);
+  const installationId = parseRequiredInstallation(
+    optionalNode(top, "installation"),
+  );
+  parseSender(optionalNode(top, "sender"));
+
+  const removals = [];
+  if (
+    (!repositoriesRemoved && action === "deleted") ||
+    (repositoriesRemoved && action === "removed")
+  ) {
+    const key = repositoriesRemoved
+      ? "repositories_removed"
+      : "repositories";
+    const nodes = optionalNode(top, key);
+    if (nodes !== undefined) {
+      if (!Array.isArray(nodes)) {
+        throw new InvalidWebhook();
+      }
+      for (const node of nodes) {
+        removals.push(parseRequiredRepository(node));
+      }
+    }
+  }
+  if (removals.length === 0) {
+    return { kind: "ignore" };
+  }
+  const truncated = removals.length > MAX_INSTALLATION_FANOUT;
+  const hints = removals.slice(0, MAX_INSTALLATION_FANOUT).map((repository) => ({
+    delivery_id: `${delivery}:${repository.id}`,
+    event: repositoriesRemoved
+      ? "installation_repositories"
+      : "installation",
+    action,
+    repository_id: repository.id,
+    repository_owner: repository.owner,
+    repository_name: repository.name,
+    installation_id: installationId,
+    data: { kind: "removal", ...(truncated ? { truncated: true } : {}) },
+  }));
+  return hints.length === 1
+    ? { kind: "hint", hint: hints[0] }
+    : { kind: "hints", hints };
 }
 
 function parsePing(root) {
