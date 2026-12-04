@@ -43,6 +43,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod attribution;
 pub mod auth;
 pub mod checks;
 pub mod endpoints;
@@ -56,6 +57,10 @@ pub use api::{
     API_BASE_URL, API_HOST, ApiRequest, ApiResponse, DEFAULT_USER_AGENT, GITHUB_API_VERSION,
     GitHubApi, MAX_PAGINATION_PAGES, Method, PageInfo, Transport, TransportRequest,
     TransportResponse,
+};
+pub use attribution::{
+    BotIdentity, MAX_ATTRIBUTION_MESSAGE_CHARS, SquashAttribution, TRAILER_SEPARATOR,
+    build_squash_attribution, parse_coauthor_trailers,
 };
 pub use auth::{AppJwtClaims, Auth, SecretString, Signer, create_app_jwt};
 pub use checks::{
@@ -71,9 +76,9 @@ pub use model::{
     CreateRefRequest, FileContent, GitCommit, GitObjectRef, GitPerson, GitRef, GitShaRef, GitTree,
     GitTreeEntry, IssueComment, IssueCommentRequest, Label, MERGESPAN_CONFIG_PATH,
     MergeBranchRequest, MergeCommitDetails, MergeCommitResponse, MergeMethod, MergeOutcome,
-    MergePullRequest, MergePullResult, PermissionLevel, PullRequest, PullRequestBranch, Repo,
-    RepositorySummary, SquashExpectation, SquashReconciliation, UpdateCheckRun, User, WorkflowRun,
-    WorkflowRunQuery, WorkflowRunsPage,
+    MergePullRequest, MergePullResult, PermissionLevel, PullRequest, PullRequestBranch,
+    PullRequestCommit, PullRequestCommitDetails, Repo, RepositorySummary, SquashExpectation,
+    SquashReconciliation, UpdateCheckRun, User, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
 };
 pub use webhook::{
     CheckRunHint, CheckSuiteHint, HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256, PingHint,

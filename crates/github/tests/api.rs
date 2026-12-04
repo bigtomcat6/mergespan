@@ -902,3 +902,78 @@ fn required_checks_ignore_non_actions_apps_and_wrong_shas() {
     let report = mergespan_github::evaluate_required_checks(&required, &runs, D, true).unwrap();
     assert!(!report.all_passed());
 }
+
+#[test]
+fn pull_request_commits_follow_pages_and_keep_oldest_first_order() {
+    let mut first = json_response(
+        200,
+        json!([{
+            "sha": B,
+            "parents": [{"sha": A}],
+            "author": {"login": "alice", "id": 11},
+            "commit": {
+                "author": {"name": "Alice", "email": "alice@example.com"},
+                "message": "first: one\n\nFirst body."
+            }
+        }]),
+    );
+    first.headers.push((
+        "link".into(),
+        "<https://api.github.com/repos/acme/demo/pulls/42/commits?per_page=100&page=2>; rel=\"next\", \
+         <https://api.github.com/repos/acme/demo/pulls/42/commits?per_page=100&page=2>; rel=\"last\""
+            .to_string(),
+    ));
+    let second = json_response(
+        200,
+        json!([{
+            "sha": C,
+            "parents": [{"sha": B}],
+            "author": {"login": "bob", "id": 22},
+            "commit": {
+                "author": {"name": "Bob", "email": "bob@example.com"},
+                "message": "second: two"
+            }
+        }]),
+    );
+    let transport = MockTransport::with_responses(vec![first, second]);
+    let api = client(transport.clone());
+    let commits =
+        block_on(api.list_pull_request_commits(&repo(), 42, &installation_auth())).unwrap();
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].commit.message, "first: one\n\nFirst body.");
+    assert_eq!(commits[1].commit.message, "second: two");
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].url,
+        "https://api.github.com/repos/acme/demo/pulls/42/commits?per_page=100"
+    );
+    assert!(requests[1].url.contains("page=2"));
+}
+
+#[test]
+fn user_lookup_requires_the_exact_login_and_numeric_id() {
+    let transport = MockTransport::with_responses(vec![json_response(
+        200,
+        json!({"login": "mergespan[bot]", "id": 4242}),
+    )]);
+    let api = client(transport.clone());
+    let user = block_on(api.get_user("mergespan[bot]", &installation_auth())).unwrap();
+    assert_eq!(user.id, Some(4242));
+    assert_eq!(
+        transport.requests()[0].url,
+        "https://api.github.com/users/mergespan%5Bbot%5D"
+    );
+
+    let transport = MockTransport::with_responses(vec![json_response(
+        200,
+        json!({"login": "someone-else", "id": 1}),
+    )]);
+    let api = client(transport);
+    assert!(block_on(api.get_user("mergespan[bot]", &installation_auth())).is_err());
+
+    let transport =
+        MockTransport::with_responses(vec![json_response(200, json!({"login": "mergespan[bot]"}))]);
+    let api = client(transport);
+    assert!(block_on(api.get_user("mergespan[bot]", &installation_auth())).is_err());
+}
