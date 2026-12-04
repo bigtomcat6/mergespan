@@ -30,6 +30,7 @@ use crate::orchestration::{
 use crate::platform;
 use crate::queue_api::{
     CommandExecution, CommentPermission, QueueSession, SessionContext, SquashCheckpoint,
+    StatusCommentIntent,
 };
 use crate::store::{InboundCommit, ReceiptMeta, SqlExecutor, SqlStore, StateRecord, StoreError};
 
@@ -586,6 +587,38 @@ where
             .await
     }
 
+    async fn checkpoint_status_comment_create(
+        &self,
+        work: &Work,
+        claim: &StatusCommentIntent,
+        expected_lifecycle: u64,
+    ) -> Result<bool, G::Error> {
+        self.gate
+            .exclusive(async || {
+                let (revision, mut latest) = self
+                    .load()?
+                    .ok_or_else(|| G::Error::from_static("queue missing"))?;
+                if latest.lifecycle_generation != expected_lifecycle {
+                    return Ok(false);
+                }
+                let state = latest
+                    .coordinator
+                    .take()
+                    .ok_or_else(|| G::Error::from_static("coordinator missing"))?;
+                let mut coordinator = Coordinator::from_state(state)
+                    .map_err(|_| G::Error::from_static("invalid coordinator state"))?;
+                if !coordinator.checkpoint_status_comment_create(work, claim) {
+                    return Ok(false);
+                }
+                latest.coordinator = Some(coordinator.state().clone());
+                let time_ms =
+                    platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+                self.checkpoint(revision, &latest, time_ms)?;
+                Ok(true)
+            })
+            .await
+    }
+
     /// A probe proves eligibility to wake, not permission to execute a command
     /// later. Leave authorized commands for the ordinary ordered comment path.
     async fn run_comment_probe<C: Connector>(
@@ -875,6 +908,11 @@ where
                         )
                         .await
                         .unwrap_or(false)
+                    },
+                    async |claim| {
+                        self.checkpoint_status_comment_create(work, claim, slice_lifecycle)
+                            .await
+                            .unwrap_or(false)
                     },
                 )
                 .await,
@@ -1416,10 +1454,14 @@ mod tests {
         failure: Option<Rc<FailureFixture>>,
     }
 
+    #[derive(Default)]
     struct FailureFixture {
         base_status: u16,
+        failed_generation: u64,
         cleanup_attempts: Cell<u32>,
         posted: RefCell<Vec<String>>,
+        patches: RefCell<Vec<serde_json::Value>>,
+        comment_response: Cell<Option<u16>>,
     }
 
     fn json_response(status: u16, value: serde_json::Value) -> TransportResponse {
@@ -1461,9 +1503,25 @@ mod tests {
                     let patch: serde_json::Value =
                         serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
                     assert_eq!(patch["conclusion"], "failure");
+                    failure.patches.borrow_mut().push(patch);
                     return Ok(json_response(
                         200,
                         serde_json::json!({"id": 99, "name": "mergespan", "head_sha": "b".repeat(40), "status": "completed", "conclusion": "failure"}),
+                    ));
+                }
+                let b = "b".repeat(40);
+                if url.ends_with(&format!("/commits/{b}/check-runs")) {
+                    // Re-adopt the exact failed attempt after cache compaction,
+                    // not the newer same-head run in the response.
+                    let generation = failure.failed_generation;
+                    return Ok(json_response(
+                        200,
+                        serde_json::json!({"total_count": 2, "check_runs": [
+                            {"id": 99, "name": "mergespan", "head_sha": b, "app": {"id": 42},
+                             "status": "completed", "external_id": format!("mergespan:42:7:{generation}:{b}")},
+                            {"id": 101, "name": "mergespan", "head_sha": b, "app": {"id": 42},
+                             "status": "in_progress", "external_id": format!("mergespan:42:7:{}:{b}", generation + 1)}
+                        ]}),
                     ));
                 }
                 if url.ends_with("/issues/7/labels/queue") {
@@ -1498,6 +1556,21 @@ mod tests {
                             .posted
                             .borrow_mut()
                             .push(post["body"].as_str().unwrap().to_owned());
+                        if mergespan_core::parse_status_marker(post["body"].as_str().unwrap())
+                            .is_some()
+                        {
+                            return match failure.comment_response.get() {
+                                None => std::future::pending().await,
+                                Some(status) => {
+                                    let mut response =
+                                        json_response(status, serde_json::json!({"id": 100}));
+                                    if status == 429 {
+                                        response.headers.push(("retry-after".into(), "600".into()));
+                                    }
+                                    Ok(response)
+                                }
+                            };
+                        }
                         return Ok(json_response(201, serde_json::json!({})));
                     }
                     return Ok(json_response(200, serde_json::json!([])));
@@ -2397,8 +2470,8 @@ mod tests {
             assert!(before.detail.get("base_check_failure").is_none());
             let failure = Rc::new(FailureFixture {
                 base_status,
-                cleanup_attempts: Cell::new(0),
-                posted: RefCell::new(vec![]),
+                failed_generation: generation,
+                ..Default::default()
             });
             let requests = Rc::new(RefCell::new(vec![]));
             let run = |time| {
@@ -2461,6 +2534,44 @@ mod tests {
                     Some("e".repeat(40).as_str()),
                     "late base-failure evidence is persisted on the core status model"
                 );
+                let status_body = state
+                    .outbox
+                    .values()
+                    .find_map(|entry| match &entry.command.action {
+                        Action::Comment { body, .. }
+                            if mergespan_core::parse_status_marker(body).is_some() =>
+                        {
+                            Some(body)
+                        }
+                        _ => None,
+                    })
+                    .expect("an enriched status comment is queued");
+                let check = state.outbox.values().find(|entry| matches!(&entry.command.action,
+                    Action::PublishCheckRun { summary, .. } if summary.contains("https://ci.example/base/20")
+                )).expect("the exact failed check is queued for refresh");
+                assert_eq!(check.command.generation, generation);
+                let Action::PublishCheckRun {
+                    head_sha,
+                    state: check_state,
+                    summary,
+                    title,
+                    details_url,
+                    ..
+                } = &check.command.action
+                else {
+                    unreachable!()
+                };
+                assert_eq!(head_sha, &b);
+                assert_eq!(check_state, &mergespan_core::CheckState::Failure);
+                assert_eq!(
+                    details_url.as_deref(),
+                    Some("https://ci.example/candidate/3")
+                );
+                assert!(status_body.contains(summary));
+                assert_eq!(
+                    title.as_deref(),
+                    Some("Removed: required check `ci` failed")
+                );
             }
             assert!(
                 failure.posted.borrow().is_empty(),
@@ -2475,6 +2586,14 @@ mod tests {
             assert_eq!(after.id, before.id, "enrich the existing fallback decision");
 
             run(deadline + 122_000);
+            if base_status == 200 {
+                run(deadline + 123_000);
+                assert_eq!(failure.patches.borrow().len(), 2);
+                assert!(failure.patches.borrow()[1]["output"]["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("https://ci.example/base/20"));
+            }
             let posted = failure.posted.borrow();
             assert_eq!(posted.len(), 1);
             let body = posted[0].split("\n\n<!--").next().unwrap();
@@ -2497,6 +2616,191 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn insert_status_work(snapshot: &mut Snapshot, id: u64, generation: u64) {
+        use crate::coordinator::{OutboxEntry, OutboxPhase};
+        use mergespan_core::{Command, StatusReason, StatusSnapshot, StatusState};
+
+        let body = StatusSnapshot {
+            pr: 7,
+            state: StatusState::Queued,
+            reason: StatusReason::Queued,
+            head_sha: "b".repeat(40),
+            candidate_sha: None,
+            merge_sha: None,
+            merge_verified: false,
+            position: Some(1),
+            urgent: false,
+            wait_reason: None,
+            checks: Vec::new(),
+            failures: Vec::new(),
+            check_failure: None,
+            base_check_failure: None,
+            reason_summary: None,
+            next_action: None,
+            hold: None,
+            updated_at_ms: generation,
+        }
+        .comment_body();
+        let state = snapshot.coordinator.as_mut().unwrap();
+        state.next_reconcile_at_ms = u64::MAX;
+        state.outbox.insert(
+            id,
+            OutboxEntry {
+                command: Command {
+                    id,
+                    pr: 7,
+                    generation,
+                    action: Action::Comment {
+                        body,
+                        reply_to: None,
+                        check_failure: None,
+                    },
+                },
+                phase: OutboxPhase::Ready,
+                attempts: 0,
+                next_attempt_at_ms: 0,
+                last_attempt_at_ms: None,
+                last_error: None,
+                issued_seq: None,
+                superseded: false,
+                comment_reply_owner: None,
+                panel_add: None,
+            },
+        );
+    }
+
+    #[test]
+    fn status_create_claim_survives_post_crash_and_display_expiry() {
+        use crate::coordinator::{MAX_ATTEMPTS, STATUS_COMMAND_ID_BASE};
+        use std::task::{Context, Poll, Waker};
+
+        let id = STATUS_COMMAND_ID_BASE;
+        let mut snapshot = Snapshot::new(identity());
+        snapshot.coordinator = Some(
+            Coordinator::new("acme/demo", config(), None)
+                .state()
+                .clone(),
+        );
+        insert_status_work(&mut snapshot, id, 1);
+        let store = store_with_snapshot(snapshot);
+        let slice = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        };
+        let failure = Rc::new(FailureFixture::default());
+        let connector = SliceConnector {
+            requests: Rc::new(RefCell::new(vec![])),
+            budget: Rc::new(Budget::default()),
+            failure: Some(failure.clone()),
+        };
+
+        platform::set_test_now(Some(1_000));
+        {
+            let mut dispatched = std::pin::pin!(slice.run_slice(&connector));
+            assert_eq!(
+                dispatched
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Pending
+            );
+            assert_eq!(
+                failure.posted.borrow().len(),
+                1,
+                "remote accepted the POST, but did not answer yet"
+            );
+        } // Drop the in-flight continuation before it can settle.
+        platform::set_test_now(None);
+        assert_eq!(
+            slice
+                .load()
+                .unwrap()
+                .unwrap()
+                .1
+                .coordinator
+                .unwrap()
+                .session
+                .status_comments
+                .get(&7)
+                .and_then(|intent| intent.ambiguous_create),
+            Some(id),
+            "the create claim was on disk before the POST"
+        );
+        failure.comment_response.set(Some(201));
+        for attempt in 1..=MAX_ATTEMPTS {
+            platform::set_test_now(Some(u64::from(attempt) * 120_000));
+            let result = futures_lite_block_on(slice.run_slice(&connector));
+            platform::set_test_now(None);
+            result.unwrap();
+        }
+        let (revision, mut snapshot) = slice.load().unwrap().unwrap();
+        let state = snapshot.coordinator.as_ref().unwrap();
+        assert!(!state.outbox.contains_key(&id));
+        assert!(state.blocked.is_none());
+        insert_status_work(&mut snapshot, id + 1, 2);
+        slice.checkpoint(revision, &snapshot, 1_200_000).unwrap();
+        platform::set_test_now(Some(1_200_000));
+        let result = futures_lite_block_on(slice.run_slice(&connector));
+        platform::set_test_now(None);
+        result.unwrap();
+        assert_eq!(
+            failure.posted.borrow().len(),
+            1,
+            "empty reads must not duplicate the comment even in a new display command"
+        );
+    }
+
+    #[test]
+    fn definitive_status_create_rejection_allows_a_later_publication() {
+        let id = crate::coordinator::STATUS_COMMAND_ID_BASE;
+        let mut snapshot = Snapshot::new(identity());
+        snapshot.coordinator = Some(
+            Coordinator::new("acme/demo", config(), None)
+                .state()
+                .clone(),
+        );
+        insert_status_work(&mut snapshot, id, 1);
+        let store = store_with_snapshot(snapshot);
+        let slice = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        };
+        let failure = Rc::new(FailureFixture::default());
+        let run = |now, status| {
+            failure.comment_response.set(Some(status));
+            let connector = SliceConnector {
+                requests: Rc::new(RefCell::new(vec![])),
+                budget: Rc::new(Budget::default()),
+                failure: Some(failure.clone()),
+            };
+            platform::set_test_now(Some(now));
+            let result = futures_lite_block_on(slice.run_slice(&connector));
+            platform::set_test_now(None);
+            result.unwrap();
+        };
+        run(1_000, 429);
+        let (_, snapshot) = slice.load().unwrap().unwrap();
+        assert_eq!(
+            snapshot.retry_at, 0,
+            "a display-only POST must not back off the queue"
+        );
+        let state = snapshot.coordinator.as_ref().unwrap();
+        assert!(state.outbox.contains_key(&id));
+        assert_eq!(state.session.status_comments[&7].ambiguous_create, None);
+        run(121_000, 422);
+        let (revision, mut snapshot) = slice.load().unwrap().unwrap();
+        let state = snapshot.coordinator.as_ref().unwrap();
+        assert!(!state.outbox.contains_key(&id));
+        assert!(state.blocked.is_none());
+        insert_status_work(&mut snapshot, id + 1, 2);
+        slice.checkpoint(revision, &snapshot, 122_000).unwrap();
+        run(123_000, 201);
+        assert_eq!(failure.posted.borrow().len(), 3);
+        let state = slice.load().unwrap().unwrap().1.coordinator.unwrap();
+        assert!(!state.outbox.contains_key(&(id + 1)));
     }
 
     #[test]

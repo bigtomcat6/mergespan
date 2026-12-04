@@ -456,14 +456,27 @@ fn removed_status_carries_reason_failing_check_links_and_next_action() {
 
     // The late base-failure evidence must be carried, not dropped. It also
     // changes the visible next action to the base-remediation wording.
-    assert!(harness.state.set_status_base_check_failure(
-        5,
-        BaseCheckFailure {
-            name: "ci".into(),
-            base_sha: "a1".into(),
-            details_url: Some("https://ci.example/base/1".into()),
-        },
-    ));
+    let notice = status.check_failure.clone().unwrap();
+    let generation = harness.state.pull_requests[&5].generation;
+    let evidence = BaseCheckFailure {
+        name: "ci".into(),
+        base_sha: "a1".into(),
+        details_url: Some("https://ci.example/base/1".into()),
+    };
+    // An earlier same-head attempt can have the exact same notice.
+    assert!(
+        harness
+            .state
+            .refresh_check_failure_status(5, generation - 1, &notice, evidence.clone(), 3_100,)
+            .is_none()
+    );
+    assert!(harness.status(5, 3_100).base_check_failure.is_none());
+    assert!(
+        harness
+            .state
+            .refresh_check_failure_status(5, generation, &notice, evidence, 3_100,)
+            .is_some()
+    );
     let status = harness.status(5, 3_100);
     let base = status.base_check_failure.as_ref().expect("base evidence");
     assert_eq!(base.name, "ci");
@@ -493,14 +506,22 @@ fn removed_status_carries_reason_failing_check_links_and_next_action() {
         "updated_at follows the runtime clock supplied to the snapshot"
     );
 
-    assert!(!harness.state.set_status_base_check_failure(
-        5,
-        BaseCheckFailure {
-            name: "not-ci".into(),
-            base_sha: "a1".into(),
-            details_url: None,
-        },
-    ));
+    assert!(
+        harness
+            .state
+            .refresh_check_failure_status(
+                5,
+                generation,
+                &notice,
+                BaseCheckFailure {
+                    name: "not-ci".into(),
+                    base_sha: "a1".into(),
+                    details_url: None,
+                },
+                3_100,
+            )
+            .is_none()
+    );
 }
 
 #[test]

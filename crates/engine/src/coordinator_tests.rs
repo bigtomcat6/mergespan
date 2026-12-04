@@ -2605,10 +2605,29 @@ fn resume_of_a_blocked_merge_revokes_the_exact_gate_before_releasing() {
         .outbox
         .contains_key(&revocation.revocation_command_id));
 
-    // Only the revocation command may run while blocked.
+    // Checkpoint written by the old binary after resume was accepted, but
+    // before revocation was dispatched. It has no session binding and the
+    // original merge intent has no attempt-scoped identity flag.
+    let mut old = serde_json::to_value(coordinator.state()).unwrap();
+    old["session"]
+        .as_object_mut()
+        .unwrap()
+        .remove("revocation_merges");
+    old["session"]["merges"][merge.id.to_string()]
+        .as_object_mut()
+        .unwrap()
+        .remove("attempt_check_identity");
+    let mut coordinator = Coordinator::from_state(serde_json::from_value(old).unwrap()).unwrap();
+
+    // Only the exact revocation command may run while blocked.
     let work = coordinator.on_alarm(211).expect("revocation work");
     let command = command_of(&work);
     assert_eq!(command.id, revocation.revocation_command_id);
+    assert_eq!(
+        coordinator.session().revocation_merges.get(&command.id),
+        Some(&merge.id)
+    );
+    assert!(!coordinator.session().merges[&merge.id].attempt_check_identity);
     assert!(matches!(
         command.action,
         Action::PublishCheckRun {

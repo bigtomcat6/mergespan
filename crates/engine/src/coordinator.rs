@@ -119,7 +119,9 @@ use mergespan_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::panel::{PanelAcceptance, PanelAction, PanelOutcome, PanelRejection, PanelRequest};
-use crate::queue_api::{refusal_key, CommandExecution, SessionContext, SquashCheckpoint};
+use crate::queue_api::{
+    refusal_key, CommandExecution, SessionContext, SquashCheckpoint, StatusCommentIntent,
+};
 
 /// Current persisted-state schema version.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -1349,6 +1351,40 @@ impl Coordinator {
             if self.issued_squash(*id, work.seq).is_some_and(|entry| &entry.command == command))
     }
 
+    pub(crate) fn checkpoint_status_comment_create(
+        &mut self,
+        work: &Work,
+        claim: &StatusCommentIntent,
+    ) -> bool {
+        let (WorkKey::Command(id), WorkOp::Command(command)) = (&work.key, &work.op) else {
+            return false;
+        };
+        if self.is_blocked()
+            || self.state.next_seq != work.seq
+            || !is_status_comment(&command.action)
+            || !self.state.outbox.get(id).is_some_and(|entry| {
+                entry.command == *command
+                    && entry.phase == OutboxPhase::Reading
+                    && !entry.superseded
+            })
+            || self
+                .state
+                .session
+                .status_comments
+                .get(&command.pr)
+                .is_some_and(|previous| {
+                    previous.generation > command.generation || previous.ambiguous_create.is_some()
+                })
+        {
+            return false;
+        }
+        self.state
+            .session
+            .status_comments
+            .insert(command.pr, claim.clone());
+        true
+    }
+
     pub(crate) fn merge_squash_result_context(
         &mut self,
         command: &Command,
@@ -2488,13 +2524,6 @@ impl Coordinator {
                 details_url: None,
             },
         });
-        // Carry the exact attempt-scoped (or legacy pre-attempt) gate identity
-        // so the runtime revokes the right run and does not leave an old green
-        // check behind when it resolves the command to a different key.
-        self.state
-            .session
-            .revocation_merges
-            .insert(id, merge_command_id);
         if let Some(blocked) = self.state.blocked.as_mut() {
             blocked.gate_revocation = Some(GateRevocation {
                 revocation_command_id: id,
@@ -2509,6 +2538,33 @@ impl Coordinator {
             });
         }
         Ok(())
+    }
+
+    fn bind_gate_revocation(&mut self, command: &Command, revocation: &GateRevocation) -> bool {
+        let merge_id = revocation.merge_command_id;
+        let matches = |pr, generation, head: &str| {
+            pr == revocation.pr
+                && generation == revocation.generation
+                && head == revocation.head_sha
+        };
+        if !matches!(&command.action, Action::PublishCheckRun { name, state: CheckState::Failure, head_sha, .. }
+            if name == CHECK_NAME && matches(command.pr, command.generation, head_sha))
+            || !self
+                .state
+                .session
+                .merges
+                .get(&merge_id)
+                .is_some_and(|intent| matches(intent.pr, intent.generation, &intent.head_sha))
+        {
+            return false;
+        }
+        // GateRevocation and the original merge intent predate the session
+        // index. Rebuild it on dispatch, even for a pre-attempt checkpoint.
+        self.state
+            .session
+            .revocation_merges
+            .insert(command.id, merge_id);
+        true
     }
 
     fn is_gate_revocation(&self, id: CommandId) -> Option<GateRevocation> {
@@ -2910,6 +2966,24 @@ impl Coordinator {
     }
 
     fn advance_outbox(&mut self, id: CommandId, now_ms: u64) -> Option<Work> {
+        if let Some(revocation) = self.is_gate_revocation(id) {
+            if now_ms < revocation.next_attempt_at_ms {
+                return None;
+            }
+            let command = self
+                .state
+                .outbox
+                .get(&id)
+                .map(|entry| entry.command.clone());
+            if !command.is_some_and(|command| self.bind_gate_revocation(&command, &revocation)) {
+                self.retry_gate_revocation(
+                    now_ms,
+                    id,
+                    "gate revocation identity is unavailable; queue stays paused".into(),
+                );
+                return None;
+            }
+        }
         let entry = self.state.outbox.get(&id)?.clone();
         if entry.superseded {
             // Never replay an old conflicting label write on top of the newer
@@ -3000,7 +3074,29 @@ impl Coordinator {
                 *validation_deadline_at_ms = deadline;
             }
         }
-        let phase = if recovery {
+        let status_comment = is_status_comment(&entry.command.action);
+        if status_comment && recovery {
+            // Old binaries marked the whole read/POST path Sending. Migrate
+            // that uncertainty before a read-only replay can expire.
+            let intent = self
+                .state
+                .session
+                .status_comments
+                .entry(entry.command.pr)
+                .or_insert_with(|| StatusCommentIntent {
+                    generation: entry.command.generation,
+                    marker_prefix: STATUS_MARKER_PREFIX.to_owned(),
+                    comment_id: None,
+                    body_hash: None,
+                    ambiguous_create: None,
+                });
+            intent.ambiguous_create.get_or_insert(id);
+        }
+        let phase = if status_comment {
+            // The initial read cannot create anything. The separate claim
+            // checkpoint, not the outbox phase, fences a possible POST.
+            OutboxPhase::Reading
+        } else if recovery {
             OutboxPhase::Recovering
         } else if class == ActionClass::Read
             || matches!(entry.command.action, Action::MergePullRequest { .. })
@@ -3618,18 +3714,19 @@ impl Coordinator {
                 };
                 let notice = check_failure.take().ok_or(ApplyError::ResultMismatch)?;
                 if let Some(evidence) = evidence {
-                    // Persist the late base-failure evidence in the core's
-                    // status model before rewriting the legacy notification.
-                    // A recorded removal then renders the same link in its
-                    // updatable status comment.
-                    let recorded = self
-                        .state
-                        .core
-                        .set_status_base_check_failure(pr, evidence.clone());
+                    let generation = command.generation;
+                    let refreshed = self.state.core.refresh_check_failure_status(
+                        pr,
+                        generation,
+                        &notice,
+                        evidence.clone(),
+                        now_ms,
+                    );
                     *body = notice.body(Some(&evidence));
                     self.state.outbox.insert(id, OutboxEntry::ready(command));
-                    if recorded {
-                        self.publish_status_comments(now_ms);
+                    if let Some((check, snapshot)) = refreshed {
+                        self.enqueue(check);
+                        self.publish_status_comment(pr, generation, &snapshot);
                     }
                     return Ok(());
                 }
@@ -4997,10 +5094,6 @@ impl Coordinator {
                 continue;
             };
             retained.insert(pr);
-            let key = status_content_key(&snapshot);
-            if self.state.status_published.get(&pr) == Some(&key) {
-                continue;
-            }
             let generation = self
                 .state
                 .core
@@ -5008,13 +5101,24 @@ impl Coordinator {
                 .get(&pr)
                 .map(|record| record.generation)
                 .unwrap_or_default();
-            let body = snapshot.comment_body();
-            self.enqueue_status_comment(pr, generation, body);
-            self.state.status_published.insert(pr, key);
+            self.publish_status_comment(pr, generation, &snapshot);
         }
         self.state
             .status_published
             .retain(|pr, _| retained.contains(pr));
+    }
+
+    fn publish_status_comment(
+        &mut self,
+        pr: PrNumber,
+        generation: Generation,
+        snapshot: &StatusSnapshot,
+    ) {
+        let key = status_content_key(snapshot);
+        if self.state.status_published.get(&pr) != Some(&key) {
+            self.enqueue_status_comment(pr, generation, snapshot.comment_body());
+            self.state.status_published.insert(pr, key);
+        }
     }
 
     fn enqueue_status_comment(&mut self, pr: PrNumber, generation: Generation, body: String) {
@@ -5035,6 +5139,7 @@ impl Coordinator {
                 )
         });
         if let Some((_, entry)) = pending {
+            entry.command.generation = generation;
             entry.command.action = Action::Comment {
                 body,
                 reply_to: None,
@@ -5271,14 +5376,13 @@ impl Coordinator {
                 None => false,
             }
         });
-        // The status-comment cache is an optimisation, not evidence: dropping
-        // it only costs the next write one complete paginated lookup, which
-        // re-adopts the same comment. Keep it only while the pull request is
-        // tracked or has durable work outstanding.
-        state
-            .session
-            .status_comments
-            .retain(|pr, _| state.core.pull_requests.contains_key(pr) || dependents.contains(pr));
+        // A confirmed comment ID can be re-adopted. An unsettled create claim
+        // must survive even when the PR and all its display work expire.
+        state.session.status_comments.retain(|pr, intent| {
+            intent.ambiguous_create.is_some()
+                || state.core.pull_requests.contains_key(pr)
+                || dependents.contains(pr)
+        });
     }
 
     fn command_is_relevant(&self, command: &Command) -> bool {
@@ -5544,7 +5648,7 @@ fn is_blocked_feedback(action: &Action) -> bool {
 }
 
 /// True for the runtime's updatable per-PR status publication command.
-fn is_status_comment(action: &Action) -> bool {
+pub(crate) fn is_status_comment(action: &Action) -> bool {
     matches!(
         action,
         Action::Comment { body, reply_to: None, .. } if body.contains(STATUS_MARKER_PREFIX)
@@ -5570,6 +5674,7 @@ fn status_content_key(snapshot: &StatusSnapshot) -> String {
 
 fn action_class(action: &Action) -> ActionClass {
     match action {
+        action if is_status_comment(action) => ActionClass::Display,
         Action::Comment {
             check_failure: Some(_),
             ..

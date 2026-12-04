@@ -98,6 +98,9 @@ pub struct User {
     /// Numeric ID, when present.
     #[serde(default)]
     pub id: Option<u64>,
+    /// GitHub account type (for example `User` or `Bot`), when provided.
+    #[serde(default, rename = "type")]
+    pub account_type: Option<String>,
 }
 
 /// A Git object reference with only a SHA.

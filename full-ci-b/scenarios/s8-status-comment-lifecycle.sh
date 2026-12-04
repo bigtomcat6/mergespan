@@ -101,27 +101,29 @@ FULL_CI_SCENARIO_EVIDENCE=$(jq -cn \
 
 full_ci_add_labels "$number" '["queue"]'
 
-# 1. Initial queued gate. This is a fresh App check on the PR head, never the
-# candidate, and it reports its queue position before validation starts.
-checks=$(full_ci_wait_check_summary "$head_sha" mergespan 'Queued at position' 180) || {
-    full_ci_scenario_timed_out "the mergespan check never reported a queued position" \
+# 1. An idle queue can advance directly to Validating. If observed waiting,
+# the fresh App check on the PR head must report its position.
+checks=$(full_ci_wait_check_status_any "$head_sha" mergespan '^(queued|in_progress)$' 180) || {
+    full_ci_scenario_timed_out "the mergespan check never reported queued or validating" \
         "$FULL_CI_SCENARIO_EVIDENCE" "{\"pr\":\"$url\"}"
     exit 0
 }
 queued_status=$(full_ci_check_run_status "$checks" mergespan)
 queued_summary=$(full_ci_check_run_summary "$checks" mergespan)
 queued_app=$(full_ci_check_run_app_id "$checks" mergespan)
-if [ "$queued_status" != queued ] || [ "$queued_app" != "$app_id" ] ||
-    ! printf '%s' "$queued_summary" | grep -q 'Queued at position'; then
-    full_ci_scenario_fail "the initial gate was not a queued App check with a position" \
+if [ "$queued_app" != "$app_id" ] ||
+    { [ "$queued_status" = queued ] && ! printf '%s' "$queued_summary" | grep -q 'Queued at position'; } ||
+    { [ "$queued_status" = in_progress ] && ! printf '%s' "$queued_summary" | grep -Eqi 'validat|required checks running'; }; then
+    full_ci_scenario_fail "the initial App gate reported neither a queued position nor validation" \
         "$(printf '%s' "$FULL_CI_SCENARIO_EVIDENCE" | jq -c \
             --arg status "$queued_status" --arg app "$queued_app" --arg summary "$queued_summary" \
-            '. + {queued: {status: $status, app: $app, summary: $summary}}')" \
+            '. + {initial_gate: {status: $status, app: $app, summary: $summary}}')" \
         "{\"pr\":\"$url\"}"
     exit 0
 fi
 FULL_CI_SCENARIO_EVIDENCE=$(printf '%s' "$FULL_CI_SCENARIO_EVIDENCE" | jq -c \
-    --arg summary "$queued_summary" '. + {queued_summary: $summary}')
+    --arg status "$queued_status" --arg summary "$queued_summary" \
+    '. + {initial_gate: {status: $status, summary: $summary}}')
 
 candidate=$(full_ci_wait_candidate "$number" 300) || {
     full_ci_scenario_timed_out "no two-parent candidate appeared" "$FULL_CI_SCENARIO_EVIDENCE" "{\"pr\":\"$url\"}"

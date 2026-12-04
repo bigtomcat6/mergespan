@@ -18,7 +18,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::command::CheckFailureNotice;
+use crate::CHECK_NAME;
+use crate::command::{Action, CheckFailureNotice, CheckState, Command};
 use crate::config::Config;
 use crate::events::DequeueReason;
 use crate::model::{BaseCheckFailure, PrNumber, PrState, Sha};
@@ -507,34 +508,49 @@ impl State {
         before - self.status_evidence.len()
     }
 
-    /// Attach base-failure evidence to an already-recorded check-failure removal.
-    ///
-    /// This is the late-arriving half of the runtime's two-step check-failure
-    /// preparation. Returns `false` when the pull request has no matching
-    /// check-failure removal, so callers cannot attach unrelated evidence.
-    pub fn set_status_base_check_failure(
+    /// Enrich the current removed attempt and render its check and comment
+    /// from the same snapshot. Late evidence never changes queue state.
+    pub fn refresh_check_failure_status(
         &mut self,
         pr: PrNumber,
+        generation: u64,
+        notice: &CheckFailureNotice,
         evidence: BaseCheckFailure,
-    ) -> bool {
-        let Some(removal) = self
+        now_ms: u64,
+    ) -> Option<(Command, StatusSnapshot)> {
+        let record = self.pull_requests.get(&pr)?;
+        if record.generation != generation
+            || record.queue.is_some()
+            || record.state == PrState::Merged
+            || self.active.as_ref().is_some_and(|active| active.pr == pr)
+        {
+            return None;
+        }
+        let removal = self
             .status_evidence
             .get_mut(&pr)
-            .and_then(|status| status.removal.as_mut())
-        else {
-            return false;
-        };
-        if removal.reason != StatusReason::CheckFailed {
-            return false;
-        }
-        let Some(notice) = removal.check_failure.as_ref() else {
-            return false;
-        };
-        if notice.name != evidence.name {
-            return false;
+            .and_then(|status| status.removal.as_mut())?;
+        if removal.reason != StatusReason::CheckFailed
+            || removal.check_failure.as_ref() != Some(notice)
+            || notice.name != evidence.name
+        {
+            return None;
         }
         removal.base_check_failure = Some(evidence);
-        true
+        let snapshot = self.status_snapshot(pr, now_ms)?;
+        let check = self.make_command(
+            pr,
+            generation,
+            Action::PublishCheckRun {
+                name: CHECK_NAME.into(),
+                head_sha: snapshot.head_sha.clone(),
+                state: CheckState::Failure,
+                title: Some(snapshot.title()),
+                summary: snapshot.summary(),
+                details_url: notice.details_url.clone(),
+            },
+        );
+        Some((check, snapshot))
     }
 
     fn queued_snapshot(&self, record: &TrackedPullRequest, now_ms: u64) -> StatusSnapshot {

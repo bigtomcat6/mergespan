@@ -990,7 +990,15 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
     ) -> Result<CommandExecution, QueueError> {
         self.log_command(auth, command, seq, async |session| {
             session
-                .execute_dispatch(auth, command, seq, context, recovery, checkpoint)
+                .execute_dispatch(
+                    auth,
+                    command,
+                    seq,
+                    context,
+                    recovery,
+                    checkpoint,
+                    async |_| false,
+                )
                 .await
         })
         .await
@@ -1028,6 +1036,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_dispatch(
         &self,
         auth: &Auth,
@@ -1036,6 +1045,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         context: &mut SessionContext,
         recovery: bool,
         checkpoint: impl AsyncFnMut(SquashCheckpoint, &SessionContext) -> bool,
+        claim_status_create: impl AsyncFnOnce(&StatusCommentIntent) -> bool,
     ) -> Result<CommandExecution, QueueError> {
         match &command.action {
             Action::CreateCandidate {
@@ -1139,8 +1149,16 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 ))
             }
             Action::Comment { body, reply_to, .. } => {
-                self.comment(auth, command, body, *reply_to, context, recovery)
-                    .await
+                self.comment(
+                    auth,
+                    command,
+                    body,
+                    *reply_to,
+                    context,
+                    recovery,
+                    claim_status_create,
+                )
+                .await
             }
             Action::React {
                 comment_id,
@@ -2785,11 +2803,17 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             )));
         }
         ensure_commit_sha(head_sha, "check head sha")?;
-        let external_id = if let Some(merge_id) = context.revocation_merges.get(&command.id) {
+        let revocation = context.revocation_merges.get(&command.id);
+        let external_id = if let Some(merge_id) = revocation {
             // A dashboard resume revokes the exact run its merge intent
             // greened. Legacy intents own the pre-attempt key; a plain
             // attempt-scoped key here would leave the old green check behind.
-            match context.merges.get(merge_id) {
+            match context.merges.get(merge_id).filter(|intent| {
+                intent.pr == command.pr
+                    && intent.generation == command.generation
+                    && intent.head_sha == head_sha
+                    && *state == CheckState::Failure
+            }) {
                 Some(intent) => intent.check_external_id(self.app_id),
                 None => {
                     return Ok(CommandExecution::Blocked(
@@ -2836,6 +2860,11 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 }
             }
         }
+        if revocation.is_some() && previous.is_none() {
+            return Ok(CommandExecution::Blocked(
+                "exact gate check run is unavailable; queue stays paused".into(),
+            ));
+        }
         // `details_url` is an optional non-null field. A PATCH that omits it
         // would keep a previous failure link, so an update always replaces it
         // with a real URL: the supplied job link or the pull request itself.
@@ -2863,6 +2892,29 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 .send::<CheckRun>(endpoints::create_check_run(&self.repo, &body)?, auth)
                 .await
                 .map(|response| response.body),
+            CheckRunUpsert::Update {
+                check_run_id,
+                update,
+            } if revocation.is_some() => {
+                match self
+                    .api
+                    .send::<CheckRun>(
+                        endpoints::update_check_run(&self.repo, check_run_id, &update)?,
+                        auth,
+                    )
+                    .await
+                {
+                    Ok(response) => Ok(response.body),
+                    Err(error) => {
+                        if error.is_not_found() {
+                            // Reconcile the exact external ID, never create a
+                            // replacement and assume the old green was revoked.
+                            context.check_runs.remove(&external_id);
+                        }
+                        Err(error)
+                    }
+                }
+            }
             CheckRunUpsert::Update {
                 check_run_id,
                 update,
@@ -2906,6 +2958,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn comment(
         &self,
         auth: &Auth,
@@ -2914,6 +2967,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         reply_to: Option<u64>,
         context: &mut SessionContext,
         recovery: bool,
+        claim_status_create: impl AsyncFnOnce(&StatusCommentIntent) -> bool,
     ) -> Result<CommandExecution, QueueError> {
         if reply_to == Some(0) {
             return Err(QueueError::Invalid("reply comment id is zero".into()));
@@ -2928,7 +2982,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 ));
             }
             return self
-                .upsert_status_comment(auth, command, body, context, recovery)
+                .upsert_status_comment(auth, command, body, context, recovery, claim_status_create)
                 .await;
         }
         let marker = match reply_to {
@@ -3016,6 +3070,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         body: &str,
         context: &mut SessionContext,
         recovery: bool,
+        claim_status_create: impl AsyncFnOnce(&StatusCommentIntent) -> bool,
     ) -> Result<CommandExecution, QueueError> {
         if !status_marker_is_well_formed(body) {
             return Ok(CommandExecution::Blocked(
@@ -3120,14 +3175,15 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     trusted.push(comment.id);
                 }
                 Some(_) => {}
+                None if comment
+                    .user
+                    .as_ref()
+                    .and_then(|user| user.account_type.as_deref())
+                    == Some("User") => {}
                 None => {
-                    // A complete, well-formed marker with no App metadata has
-                    // unknown ownership. Treating it as ours could edit a
-                    // human's copy; ignoring it could POST a duplicate. Fail
-                    // safe: never create while such a comment exists.
-                    if status_marker_is_well_formed(&comment.body) {
-                        unknown_ownership.push(comment.id);
-                    }
+                    // A bot or an unidentifiable author without App metadata
+                    // could already own the status surface. Never guess.
+                    unknown_ownership.push(comment.id);
                 }
             }
         }
@@ -3180,31 +3236,22 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                             .into(),
                     ));
                 }
-                // Claim the create durably before the POST. The coordinator
-                // checkpoints this context with the command result, and a
-                // crash before settlement replays as `recovery`.
-                let generation = previous
-                    .as_ref()
-                    .map(|intent| intent.generation.max(command.generation))
-                    .unwrap_or(command.generation);
-                context.status_comments.insert(
-                    command.pr,
-                    StatusCommentIntent {
-                        generation,
-                        marker_prefix: STATUS_COMMENT_MARKER_PREFIX.to_owned(),
-                        comment_id: None,
-                        body_hash: None,
-                        ambiguous_create: Some(command.id),
-                    },
-                );
-                match self
-                    .api
-                    .send::<IssueComment>(
-                        endpoints::create_issue_comment(&self.repo, command.pr, &request_body)?,
-                        auth,
-                    )
-                    .await
-                {
+                let request =
+                    endpoints::create_issue_comment(&self.repo, command.pr, &request_body)?;
+                let claim = StatusCommentIntent {
+                    generation: command.generation,
+                    marker_prefix: STATUS_COMMENT_MARKER_PREFIX.to_owned(),
+                    comment_id: None,
+                    body_hash: None,
+                    ambiguous_create: Some(command.id),
+                };
+                if !claim_status_create(&claim).await {
+                    return Ok(CommandExecution::Retry(
+                        "status comment create was not checkpointed".into(),
+                    ));
+                }
+                context.status_comments.insert(command.pr, claim);
+                match self.api.send::<IssueComment>(request, auth).await {
                     // A lost response stays claimed and is recovered by the
                     // next complete list, which adopts the created comment.
                     Ok(response) if response.body.id != 0 => {
@@ -3214,15 +3261,24 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     Ok(_) => Ok(CommandExecution::Retry(
                         "GitHub returned no usable status comment id; reconciling".into(),
                     )),
-                    Err(error) if is_transient(&error) => {
-                        Ok(CommandExecution::Retry(error.to_string()))
+                    Err(error)
+                        if matches!(error, GitHubError::Api(ref api)
+                        if matches!(api.status, 400 | 401 | 403 | 404 | 410 | 422 | 429)) =>
+                    {
+                        // Only a definite rejection, not a timeout, malformed
+                        // response or server error, proves there was no create.
+                        context
+                            .status_comments
+                            .get_mut(&command.pr)
+                            .unwrap()
+                            .ambiguous_create = None;
+                        if is_transient(&error) {
+                            Ok(CommandExecution::Retry(error.to_string()))
+                        } else {
+                            Ok(settle_failed(FailureKind::Other, error.to_string()))
+                        }
                     }
-                    Err(error) => {
-                        // A definitive error response proves no comment was
-                        // created, so the claim may be cleared.
-                        self.forget_status_comment_id(context, command);
-                        Ok(settle_failed(FailureKind::Other, error.to_string()))
-                    }
+                    Err(error) => Ok(CommandExecution::Retry(error.to_string())),
                 }
             }
             _ => Ok(CommandExecution::Blocked(format!(
@@ -3636,7 +3692,15 @@ pub(crate) struct ObservedTransport<'a, T> {
 }
 
 impl<T: Transport> Transport for ObservedTransport<'_, T> {
-    async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
+    async fn send(
+        &self,
+        mut request: TransportRequest,
+    ) -> Result<TransportResponse, TransportError> {
+        // Status comments have their own outbox backoff. A display retry
+        // must not put the whole queue to sleep.
+        if crate::coordinator::is_status_comment(&self.command.action) {
+            request.observe_only = true;
+        }
         let response = self.inner.send(request).await?;
         let observed = HttpObservation {
             status: response.status,
@@ -6656,6 +6720,24 @@ mod tests {
         }
     }
 
+    fn execute_status_test(
+        session: &QueueSession<StatusTransport, NeverSign>,
+        auth: &Auth,
+        command: &Command,
+        context: &mut SessionContext,
+    ) -> CommandExecution {
+        run_ready(session.execute_dispatch(
+            auth,
+            command,
+            1,
+            context,
+            false,
+            async |_, _| false,
+            async |_| true,
+        ))
+        .unwrap()
+    }
+
     #[test]
     fn status_comment_edits_the_real_app_authored_marker() {
         let auth = Auth::installation_token("test-only");
@@ -6699,7 +6781,7 @@ mod tests {
         let mut context = SessionContext::default();
         let command = status_command(1, body.clone());
         assert!(matches!(
-            run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap(),
+            execute_status_test(&session, &auth, &command, &mut context),
             CommandExecution::Retry(_)
         ));
         assert_eq!(
@@ -6843,7 +6925,7 @@ mod tests {
         let mut context = SessionContext::default();
         let command = status_command(1, body);
         assert!(matches!(
-            run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap(),
+            execute_status_test(&session, &auth, &command, &mut context),
             CommandExecution::Retry(_)
         ));
         assert_eq!(context.status_comments[&7].ambiguous_create, Some(1));
@@ -6950,7 +7032,7 @@ mod tests {
         let mut context = SessionContext::default();
         let command = status_command(1, body);
         assert_eq!(
-            run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap(),
+            execute_status_test(&session, &auth, &command, &mut context),
             CommandExecution::Settle(CommandOutcome::Completed)
         );
         assert_eq!(
@@ -6974,13 +7056,18 @@ mod tests {
             Ok(comments_page(vec![
                 issue_comment(90, 9, &forged),
                 issue_comment(91, 5, &legacy),
+                serde_json::json!({
+                    "id": 92, "body": forged,
+                    "user": {"id": 42, "login": "human", "type": "User"},
+                    "performed_via_github_app": null
+                }),
             ])),
             Ok(comment_ok(101, &body)),
         ]);
         let session = status_session(transport);
         let mut context = SessionContext::default();
         assert_eq!(
-            run_ready(session.execute(&auth, &status_command(1, body), 1, &mut context)).unwrap(),
+            execute_status_test(&session, &auth, &status_command(1, body), &mut context),
             CommandExecution::Settle(CommandOutcome::Completed)
         );
         let requests = session.api.transport().requests.borrow();
@@ -7043,7 +7130,7 @@ mod tests {
             },
         };
         assert_eq!(
-            run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap(),
+            execute_status_test(&session, &auth, &command, &mut context),
             CommandExecution::Settle(CommandOutcome::Completed),
             "a status upsert must not return CheckFailureEvidence"
         );
@@ -7101,7 +7188,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            run_ready(session.execute(&auth, &status_command(1, body), 1, &mut context)).unwrap(),
+            execute_status_test(&session, &auth, &status_command(1, body), &mut context),
             CommandExecution::Settle(CommandOutcome::Completed)
         );
         let requests = session.api.transport().requests.borrow();

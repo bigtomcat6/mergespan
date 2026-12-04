@@ -170,9 +170,10 @@ added:
 
 - `updated_at` below `queued_at`: previous attempt; wait for the status to
   update.
-- `updated_at` at or above `queued_at` and `queue` is present: current attempt.
-  A completed `mergespan` failure on the same head is the old run; wait.
-- `updated_at` at or above `queued_at` and `queue` is gone: current removal.
+- `updated_at` at or above `queued_at`: read the marker's `state`. `queued`
+  or `validating` means keep waiting, even if a check still shows the previous
+  failure. `removed` means follow the status body's next step. `merged` means
+  confirm the PR is `MERGED`. Do not infer removal from an absent label alone.
 
 ## Comment commands
 
@@ -204,8 +205,9 @@ Labels are the source of truth. Commands only change labels; removing the
    or delete these branches; a ruleset normally restricts them to the App.
 2. The checks listed in `required_checks` run on that candidate push. Find the
    run with `gh run list --branch mergespan/queue/<number>`.
-3. The pull request carries a `mergespan` check: Queued, then Validating, then
-   Success or Failure. The status comment tracks the same state.
+3. The pull request carries a `mergespan` check: Queued while waiting, then
+   Validating, then Success or Failure. An idle queue can start directly at
+   Validating. The status comment tracks the same state.
 4. When the candidate passes, MergeSpan re-reads the pull request and the base.
    If neither moved, it squash-merges the pull request through the GitHub API
    and deletes the candidate branch. The squash commit title follows the

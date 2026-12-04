@@ -180,11 +180,11 @@ gh api "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" \
 - With a status marker, compare `updated_at` with `queued_at` from step 5:
   - below `queued_at`: previous attempt; do not act, wait for the status to
     update.
-  - at or above `queued_at` and `queue` is present: current attempt. If the
-    `mergespan` check still shows failure on this same head, it is the old run;
-    keep waiting.
-  - at or above `queued_at` and `queue` is gone: current removal; use the
-    body's links and next step.
+  - at or above `queued_at`: use the marker's `state`. `queued` or
+    `validating` means keep waiting for the current attempt, even if a check
+    still shows the previous failure or labels have not caught up. `removed`
+    means use the body's links and next step; `merged` means confirm the PR
+    is `MERGED`. The label alone does not establish a terminal result.
 
 Wait in the background instead of ending your turn. `gh pr checks <number>
 --watch --interval 60` returns once the `mergespan` check completes. If it
@@ -203,12 +203,11 @@ gh pr view <number> --json state,mergedAt,mergeCommit,labels
 
 - `state` is `MERGED`: done. Clean up your local branch and worktree as the
   repository asks.
-- Still open and still labelled `queue`: it is waiting, or its candidate is
-  being rebuilt because the base moved or an urgent pull request went first.
-  Keep waiting.
-- The `queue` label is gone: act on the status comment for the current attempt
-  (`updated_at` at or above `queued_at`). If it has no marker, use the legacy
-  comment above.
+- A current `queued` or `validating` marker: keep waiting. The candidate may
+  be rebuilt because the base moved or an urgent pull request went first.
+- A current `removed` marker (`updated_at` at or above `queued_at`): act on
+  its links and next step. If no marker is available, use a current legacy
+  removal comment as evidence; label absence alone is not a removal result.
   - The same required check also failed on a linked `<base>@<sha>`: open the
     link and report the likely base failure to the user. Wait until the check
     passes on the base branch before adding the configured queue label again.

@@ -275,7 +275,8 @@ pub struct TransportRequest {
     /// Always `false`. Implementations must return a 3xx response instead of
     /// following it, so `Authorization` can never cross hosts.
     pub follow_redirects: bool,
-    /// A best-effort read. It still counts toward the request budget.
+    /// Advisory work that does not set a shared retry deadline. It still
+    /// counts toward the request budget.
     pub observe_only: bool,
 }
 
