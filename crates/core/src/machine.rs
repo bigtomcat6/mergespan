@@ -16,7 +16,7 @@ use crate::state::{
     ActiveCandidate, CandidatePhase, CleanupRef, ManualHold, PublishedCheck, QueuePause,
     QueuedPullRequest, State, TrackedPullRequest,
 };
-use crate::status::{RemovalEvidence, StatusReason};
+use crate::status::{RemovalEvidence, StatusReason, StatusState};
 
 /// Why an active candidate is being returned to the queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,13 +216,29 @@ impl Reducer {
         if record.last_check.as_ref() == Some(&view) {
             return;
         }
+        // Persist the transition before rendering so the snapshot sees it.
+        // Validating snapshots derive their saved refusal text from
+        // `last_check`; rendering first would drop the refusal the queue just
+        // published.
+        if let Some(record) = self.state.pull_requests.get_mut(&pr) {
+            record.last_check = Some(view);
+        }
+        // ONE render: when the PR's visible snapshot describes this exact
+        // check state, its rendering is the single source for the check output
+        // and the status comment, including failed job links and the hold.
+        // Transitions without a matching snapshot keep their own text.
+        let rendered = self
+            .state
+            .status_snapshot(pr, 0)
+            .filter(|snapshot| check_state_matches_snapshot(&state, snapshot.state));
+        let title = rendered.as_ref().map(|snapshot| snapshot.title());
         let published = match hold {
             Some(hold) => format!("{summary} · {hold}"),
             None => summary,
         };
-        if let Some(record) = self.state.pull_requests.get_mut(&pr) {
-            record.last_check = Some(view);
-        }
+        let summary = rendered
+            .map(|snapshot| snapshot.summary())
+            .unwrap_or(published);
         let command = self.state.make_command(
             pr,
             generation,
@@ -230,7 +246,8 @@ impl Reducer {
                 name: CHECK_NAME.into(),
                 head_sha: head_sha.to_owned(),
                 state,
-                summary: published,
+                title,
+                summary,
                 details_url,
             },
         );
@@ -1842,6 +1859,16 @@ impl Reducer {
             return;
         }
     }
+}
+
+fn check_state_matches_snapshot(check: &CheckState, snapshot: StatusState) -> bool {
+    matches!(
+        (check, snapshot),
+        (CheckState::Queued { .. }, StatusState::Queued)
+            | (CheckState::Validating, StatusState::Validating)
+            | (CheckState::Success, StatusState::Merged)
+            | (CheckState::Failure, StatusState::Removed)
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]

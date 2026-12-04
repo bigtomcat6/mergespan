@@ -670,10 +670,9 @@ mod tests {
             "Validation passed; merge pending"
         );
         assert!(
-            body.get("details_url").is_some(),
-            "a stale link is cleared with an explicit null: {body}"
+            body.get("details_url").is_none(),
+            "an absent link is omitted, never sent as null: {body}"
         );
-        assert!(body["details_url"].is_null());
 
         let mut failed = desired;
         failed.details_url = Some("https://ci.example/run/1".into());

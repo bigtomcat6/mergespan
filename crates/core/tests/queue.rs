@@ -614,18 +614,30 @@ fn check_failure_dequeues_comments_with_link_and_waits_for_acks() {
         "without base evidence the legacy comment must be byte-for-byte unchanged"
     );
 
-    let failure = commands
+    let (failure_details, failure_title, failure_summary) = commands
         .iter()
         .find_map(|command| match &command.action {
             Action::PublishCheckRun {
                 state: CheckState::Failure,
                 details_url,
+                title,
+                summary,
                 ..
-            } => Some(details_url.clone()),
+            } => Some((details_url.clone(), title.clone(), summary.clone())),
             _ => None,
         })
         .expect("failure check");
-    assert_eq!(failure.as_deref(), Some("https://ci.example/run/1"));
+    assert_eq!(failure_details.as_deref(), Some("https://ci.example/run/1"));
+    assert_eq!(
+        failure_title.as_deref(),
+        Some("Removed: required check `ci` failed"),
+        "the check title is the canonical one-line state and reason"
+    );
+    assert!(
+        failure_summary.contains("### MergeSpan: Removed: required check \\`ci\\` failed")
+            && failure_summary.contains("https://ci.example/run/1"),
+        "the check summary is the same rendered surface as the status comment: {failure_summary}"
+    );
     assert_no_merge(&commands);
 
     let old_generation = started.generation;
@@ -777,7 +789,7 @@ fn exhausted_squash_refusal_keeps_refusal_wording() {
     assert!(
         check_summaries(&commands)
             .iter()
-            .any(|summary| summary == "squash refused: Required status check is expected")
+            .any(|summary| summary.contains("squash refused: Required status check is expected"))
     );
     assert!(
         check_summaries(&commands)
@@ -837,7 +849,7 @@ fn squash_refused_before_deadline_returns_to_validation() {
     assert!(
         check_summaries(&commands)
             .iter()
-            .any(|summary| summary == "squash refused: Required status check is expected")
+            .any(|summary| summary.contains("squash refused: Required status check is expected"))
     );
 }
 
@@ -877,7 +889,8 @@ fn timeout_keeps_confirmed_refusal_during_revalidation_and_merge_preflight() {
         assert!(harness.state.active.is_none());
         assert!(commands.iter().any(|command| matches!(
             &command.action,
-            Action::PublishCheckRun { state: CheckState::Failure, summary, .. } if summary == REFUSAL
+            Action::PublishCheckRun { state: CheckState::Failure, summary, .. }
+                if summary.contains(REFUSAL)
         )));
         assert!(commands.iter().any(|command| matches!(
             &command.action,
@@ -914,7 +927,7 @@ fn squash_refused_after_deadline_dequeues_with_saved_refusal() {
     assert!(
         check_summaries(&commands)
             .iter()
-            .any(|summary| summary == "squash refused: Required status check is expected")
+            .any(|summary| summary.contains("squash refused: Required status check is expected"))
     );
     let body = match &comment_commands(&commands)[0].action {
         Action::Comment { body, .. } => body,
@@ -1782,8 +1795,11 @@ fn manual_pause_is_independent_and_blocks_new_candidates() {
             _ => None,
         })
         .expect("waiting check summary");
+    // The check output now renders the canonical snapshot: the pause appears
+    // as the reason and the hold text in the visible wait line.
     assert!(
-        waiting_summary.contains("Queue manually paused: maintenance window"),
+        waiting_summary.contains("queue manually paused")
+            && waiting_summary.contains("maintenance window"),
         "{waiting_summary}"
     );
 

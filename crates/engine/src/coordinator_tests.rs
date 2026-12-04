@@ -1546,6 +1546,7 @@ fn stale_generation_and_wrong_phase_commands_are_pruned() {
             name: "mergespan".into(),
             head_sha: "head1".into(),
             state: CheckState::Validating,
+            title: None,
             summary: "stale".into(),
             details_url: None,
         },

@@ -323,6 +323,12 @@ pub struct StatusCommentIntent {
     /// Hash of the last confirmed body, so an identical rewrite is skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_hash: Option<u64>,
+    /// Command id whose create POST may have reached GitHub without a
+    /// confirmed response. Set durably before the POST; never cleared
+    /// implicitly, so a retry or restart can never POST a duplicate from an
+    /// empty or ambiguous list. A later successful PATCH clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambiguous_create: Option<CommandId>,
 }
 
 /// Small serializable state the Durable Object must persist with the core
@@ -338,6 +344,13 @@ pub struct SessionContext {
     /// Check-run IDs keyed by deterministic external ID.
     #[serde(default)]
     pub check_runs: BTreeMap<String, u64>,
+    /// Gate-revocation outbox commands keyed by command id, pointing at the
+    /// merge command whose exact attempt-scoped (or legacy pre-attempt) gate
+    /// run must be revoked. A plain `PublishCheckRun` for the revocation uses
+    /// the stored merge intent's identity instead of a freshly computed key,
+    /// so an old green gate is revoked rather than left behind.
+    #[serde(default)]
+    pub revocation_merges: BTreeMap<CommandId, CommandId>,
     /// Definitive squash refusals keyed by `"<pr>:<generation>"`. This spans
     /// rebuilt merge commands so the saved detail survives revalidation and
     /// runtime restarts.
@@ -430,9 +443,20 @@ impl<T, S> QueueSession<T, S> {
         &self.config
     }
 
-    /// MergeSpan App ID used for check-run ownership.
+    /// MergeSpan App ID used for check-run ownership and App-authorship checks.
+    ///
+    /// This is the App id, never the bot account's user id (a different value).
     pub fn app_id(&self) -> u64 {
         self.app_id
+    }
+
+    /// URL of the pull request on github.com.
+    pub fn pull_request_url(&self, pr: PrNumber) -> String {
+        format!(
+            "https://github.com/{}/{}/pull/{pr}",
+            self.repo.owner(),
+            self.repo.name()
+        )
     }
 
     /// Resolve the configured App's verified identity from `GET /app`.
@@ -1055,6 +1079,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 head_sha,
                 state,
                 summary,
+                title,
                 details_url,
             } => {
                 self.publish_check(
@@ -1064,6 +1089,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     head_sha,
                     state,
                     summary,
+                    title.as_deref(),
                     details_url.as_deref(),
                     context,
                 )
@@ -1080,7 +1106,8 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 ))
             }
             Action::Comment { body, reply_to, .. } => {
-                self.comment(auth, command, body, *reply_to, context).await
+                self.comment(auth, command, body, *reply_to, context, recovery)
+                    .await
             }
             Action::React {
                 comment_id,
@@ -1890,53 +1917,10 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 )));
             }
         }
-        // The last GitHub reads happen before the gate is greened. Nothing below
-        // may call GitHub between the gate PATCH and the guarded squash PUT:
-        // that window is the authorization contract.
-        let fresh = async {
-            let pull = fetch_pull_request(&self.api, &self.repo, command.pr, auth).await?;
-            if pull.number != command.pr
-                || self
-                    .validate_merge_pull(&pull, branch, head_sha, base_sha)
-                    .is_err()
-            {
-                return Ok::<_, QueueError>(false);
-            }
-            if fetch_branch_head(&self.api, &self.repo, branch, auth)
-                .await?
-                .as_deref()
-                != Some(candidate_sha)
-            {
-                return Ok(false);
-            }
-            Ok(
-                fetch_branch_head(&self.api, &self.repo, &self.config.base, auth)
-                    .await?
-                    .as_deref()
-                    == Some(base_sha),
-            )
-        }
-        .await;
-        if !matches!(fresh, Ok(true)) {
-            let outcome = if matches!(fresh, Ok(false)) {
-                settle_failed(
-                    FailureKind::Stale,
-                    "PR, candidate, or base changed before squash".into(),
-                )
-            } else {
-                CommandExecution::Retry("Final freshness read failed".into())
-            };
-            if context
-                .merges
-                .get(&command.id)
-                .is_some_and(|intent| intent.gate_may_be_green)
-            {
-                return self
-                    .revoke_merge_gate(auth, command, head_sha, context, outcome)
-                    .await;
-            }
-            return Ok(outcome);
-        }
+        // Baseline order: green the gate, then run the original pull request,
+        // candidate and base freshness reads, then the guarded squash PUT. A
+        // move or read failure in that window revokes the exact gate instead
+        // of merging stale state.
         // Green is only ever a PATCH of a known ID, so restart can revoke the
         // exact attempt check even when the PATCH response never arrives.
         // Legacy pending merges bind to their original pre-attempt run.
@@ -1950,6 +1934,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     head_sha,
                     &CheckState::Validating,
                     "Preparing the guarded squash",
+                    None,
                     None,
                     context,
                 )
@@ -1966,6 +1951,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             &CheckState::Success,
             "Validation passed; merge pending",
             None,
+            Some(&self.pull_request_url(command.pr)),
         )?;
         if let Some(output) = &mut desired.output {
             output.title = "Validation passed; merge pending".to_owned();
@@ -1992,6 +1978,51 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     head_sha,
                     context,
                     CommandExecution::Retry("Could not confirm publication of merge gate".into()),
+                )
+                .await;
+        }
+        // The gate is published before the final freshness reads so a base
+        // move during the PATCH is caught here rather than merged: that window
+        // is the authorization contract, and no other GitHub call is inserted.
+        let fresh = async {
+            let pull = fetch_pull_request(&self.api, &self.repo, command.pr, auth).await?;
+            if pull.number != command.pr
+                || self
+                    .validate_merge_pull(&pull, branch, head_sha, base_sha)
+                    .is_err()
+            {
+                return Ok::<_, QueueError>(false);
+            }
+            if fetch_branch_head(&self.api, &self.repo, branch, auth)
+                .await?
+                .as_deref()
+                != Some(candidate_sha)
+            {
+                return Ok(false);
+            }
+            Ok(
+                fetch_branch_head(&self.api, &self.repo, &self.config.base, auth)
+                    .await?
+                    .as_deref()
+                    == Some(base_sha),
+            )
+        }
+        .await;
+        if !matches!(fresh, Ok(true)) {
+            return self
+                .revoke_merge_gate(
+                    auth,
+                    command,
+                    head_sha,
+                    context,
+                    if matches!(fresh, Ok(false)) {
+                        settle_failed(
+                            FailureKind::Stale,
+                            "PR, candidate, or base changed before squash".into(),
+                        )
+                    } else {
+                        CommandExecution::Retry("Final freshness read failed".into())
+                    },
                 )
                 .await;
         }
@@ -2347,6 +2378,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 head_sha,
                 &CheckState::Failure,
                 "Squash was not confirmed; MergeSpan revoked authorization",
+                None,
                 None,
                 context,
             )
@@ -2710,6 +2742,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         head_sha: &str,
         state: &CheckState,
         summary: &str,
+        title: Option<&str>,
         details_url: Option<&str>,
         context: &mut SessionContext,
     ) -> Result<CommandExecution, QueueError> {
@@ -2719,18 +2752,32 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             )));
         }
         ensure_commit_sha(head_sha, "check head sha")?;
-        let external_id = match &command.action {
-            // A pending merge persisted before attempt fencing owns the
-            // pre-attempt gate run. Update or revoke exactly that run instead
-            // of creating a second same-name run for the same head.
-            Action::MergePullRequest { .. } => match context.merges.get(&command.id) {
+        let external_id = if let Some(merge_id) = context.revocation_merges.get(&command.id) {
+            // A dashboard resume revokes the exact run its merge intent
+            // greened. Legacy intents own the pre-attempt key; a plain
+            // attempt-scoped key here would leave the old green check behind.
+            match context.merges.get(merge_id) {
                 Some(intent) => intent.check_external_id(self.app_id),
-                None => check_external_id(self.app_id, command.pr, command.generation, head_sha),
-            },
-            _ => check_external_id(self.app_id, command.pr, command.generation, head_sha),
+                None => {
+                    return Ok(CommandExecution::Blocked(
+                        "gate revocation identity is unavailable; queue stays paused".into(),
+                    ));
+                }
+            }
+        } else {
+            match &command.action {
+                // A pending merge persisted before attempt fencing owns the
+                // pre-attempt gate run. Update or revoke exactly that run
+                // instead of creating a second same-name run for the same head.
+                Action::MergePullRequest { .. } => match context.merges.get(&command.id) {
+                    Some(intent) => intent.check_external_id(self.app_id),
+                    None => {
+                        check_external_id(self.app_id, command.pr, command.generation, head_sha)
+                    }
+                },
+                _ => check_external_id(self.app_id, command.pr, command.generation, head_sha),
+            }
         };
-        let desired = desired_check_run(name, head_sha, &external_id, state, summary, details_url)?;
-
         let mut previous = context.check_runs.get(&external_id).copied();
         if previous.is_none() {
             let identity = CheckRunIdentity {
@@ -2756,6 +2803,22 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 }
             }
         }
+        // `details_url` is an optional non-null field. A PATCH that omits it
+        // would keep a previous failure link, so an update always replaces it
+        // with a real URL: the supplied job link or the pull request itself.
+        // Never send `null`.
+        let details_url = details_url
+            .map(str::to_owned)
+            .or_else(|| previous.map(|_| self.pull_request_url(command.pr)));
+        let desired = desired_check_run(
+            name,
+            head_sha,
+            &external_id,
+            state,
+            summary,
+            title,
+            details_url.as_deref(),
+        )?;
 
         let plan = match plan_check_run_upsert(previous, &desired) {
             Ok(plan) => plan,
@@ -2817,6 +2880,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         body: &str,
         reply_to: Option<u64>,
         context: &mut SessionContext,
+        recovery: bool,
     ) -> Result<CommandExecution, QueueError> {
         if reply_to == Some(0) {
             return Err(QueueError::Invalid("reply comment id is zero".into()));
@@ -2831,7 +2895,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 ));
             }
             return self
-                .upsert_status_comment(auth, command, body, context)
+                .upsert_status_comment(auth, command, body, context, recovery)
                 .await;
         }
         let marker = match reply_to {
@@ -2897,12 +2961,16 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
     /// persists the comment binding and applies these rules:
     ///
     /// * writes are fenced by queue generation (`StatusCommentIntent`);
-    /// * a comment is trusted only when it was authored by this App (the App's
-    ///   bot user id equals the configured App id), carries exactly one strict
-    ///   v1 marker, and the full paginated list is complete;
+    /// * a comment is trusted only when it was authored by this App
+    ///   (`performed_via_github_app.id` equals the configured App id; the bot
+    ///   user id is a different value), carries exactly one strict v1 marker,
+    ///   and the full paginated list is complete;
     /// * an existing trusted comment is edited in place, never appended to;
-    /// * a create happens only after a complete read proves no trusted comment
-    ///   exists, so a lost create response or a stale cached id re-lists first;
+    /// * a create is durably claimed before the POST. On a retry or restart
+    ///   with an unconfirmed claim, an empty or ownership-unknown list never
+    ///   POSTs again; the display command reconciles reads only until it
+    ///   reaches its attempt cap. A missing comment is preferred to a
+    ///   duplicate one;
     /// * forged (non-App) and legacy-marker comments are ignored untouched.
     ///
     /// Every failure here settles or retries the comment command only. It is
@@ -2914,6 +2982,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         command: &Command,
         body: &str,
         context: &mut SessionContext,
+        recovery: bool,
     ) -> Result<CommandExecution, QueueError> {
         if !status_marker_is_well_formed(body) {
             return Ok(CommandExecution::Blocked(
@@ -3002,20 +3071,32 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             }
         };
         let mut trusted = Vec::new();
+        let mut unknown_ownership = Vec::new();
         for comment in comments {
             // Legacy and forged markers are preserved but never adopted.
             if !comment.body.contains(STATUS_COMMENT_MARKER_PREFIX) {
                 continue;
             }
-            if comment.user.as_ref().and_then(|user| user.id) != Some(self.app_id) {
-                continue;
+            match comment.performed_via_github_app.as_ref() {
+                Some(app) if app.id == self.app_id => {
+                    if !status_marker_is_well_formed(&comment.body) {
+                        return Ok(CommandExecution::Blocked(
+                            "an App-authored status comment has a malformed marker".into(),
+                        ));
+                    }
+                    trusted.push(comment.id);
+                }
+                Some(_) => {}
+                None => {
+                    // A complete, well-formed marker with no App metadata has
+                    // unknown ownership. Treating it as ours could edit a
+                    // human's copy; ignoring it could POST a duplicate. Fail
+                    // safe: never create while such a comment exists.
+                    if status_marker_is_well_formed(&comment.body) {
+                        unknown_ownership.push(comment.id);
+                    }
+                }
             }
-            if !status_marker_is_well_formed(&comment.body) {
-                return Ok(CommandExecution::Blocked(
-                    "an App-authored status comment has a malformed marker".into(),
-                ));
-            }
-            trusted.push(comment.id);
         }
         match trusted.as_slice() {
             [comment_id] => {
@@ -3045,6 +3126,44 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 }
             }
             [] => {
+                // Never create from an incomplete proof: an unknown-owner
+                // marker could already be our status surface.
+                if !unknown_ownership.is_empty() {
+                    return Ok(CommandExecution::Retry(
+                        "status comment ownership is unknown; not creating a duplicate".into(),
+                    ));
+                }
+                // A prior create may have reached GitHub without a confirmed
+                // response. The durable claim (or a recovery replay) forbids
+                // another POST from an empty list; reconcile reads only.
+                if recovery
+                    || previous
+                        .as_ref()
+                        .and_then(|intent| intent.ambiguous_create)
+                        .is_some()
+                {
+                    return Ok(CommandExecution::Retry(
+                        "status comment create outcome is unknown; reconciling without a duplicate"
+                            .into(),
+                    ));
+                }
+                // Claim the create durably before the POST. The coordinator
+                // checkpoints this context with the command result, and a
+                // crash before settlement replays as `recovery`.
+                let generation = previous
+                    .as_ref()
+                    .map(|intent| intent.generation.max(command.generation))
+                    .unwrap_or(command.generation);
+                context.status_comments.insert(
+                    command.pr,
+                    StatusCommentIntent {
+                        generation,
+                        marker_prefix: STATUS_COMMENT_MARKER_PREFIX.to_owned(),
+                        comment_id: None,
+                        body_hash: None,
+                        ambiguous_create: Some(command.id),
+                    },
+                );
                 match self
                     .api
                     .send::<IssueComment>(
@@ -3053,17 +3172,24 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     )
                     .await
                 {
-                    // A lost response is recovered by the next attempt's
-                    // complete list, which adopts the comment created here.
+                    // A lost response stays claimed and is recovered by the
+                    // next complete list, which adopts the created comment.
                     Ok(response) if response.body.id != 0 => {
                         self.remember_status_comment(context, command, response.body.id, body_hash);
                         Ok(CommandExecution::Settle(CommandOutcome::Completed))
                     }
-                    Ok(_) => Ok(CommandExecution::Settle(CommandOutcome::Completed)),
+                    Ok(_) => Ok(CommandExecution::Retry(
+                        "GitHub returned no usable status comment id; reconciling".into(),
+                    )),
                     Err(error) if is_transient(&error) => {
                         Ok(CommandExecution::Retry(error.to_string()))
                     }
-                    Err(error) => Ok(settle_failed(FailureKind::Other, error.to_string())),
+                    Err(error) => {
+                        // A definitive error response proves no comment was
+                        // created, so the claim may be cleared.
+                        self.forget_status_comment_id(context, command);
+                        Ok(settle_failed(FailureKind::Other, error.to_string()))
+                    }
                 }
             }
             _ => Ok(CommandExecution::Blocked(format!(
@@ -3092,6 +3218,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 marker_prefix: STATUS_COMMENT_MARKER_PREFIX.to_owned(),
                 comment_id: Some(comment_id),
                 body_hash: Some(body_hash),
+                ambiguous_create: None,
             },
         );
     }
@@ -3102,6 +3229,10 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             .get(&command.pr)
             .map(|previous| previous.generation.max(command.generation))
             .unwrap_or(command.generation);
+        let ambiguous_create = context
+            .status_comments
+            .get(&command.pr)
+            .and_then(|previous| previous.ambiguous_create);
         context.status_comments.insert(
             command.pr,
             StatusCommentIntent {
@@ -3109,6 +3240,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 marker_prefix: STATUS_COMMENT_MARKER_PREFIX.to_owned(),
                 comment_id: None,
                 body_hash: None,
+                ambiguous_create,
             },
         );
     }
@@ -3809,9 +3941,10 @@ fn desired_check_run(
     external_id: &str,
     state: &CheckState,
     summary: &str,
+    title: Option<&str>,
     details_url: Option<&str>,
 ) -> Result<CreateCheckRun, QueueError> {
-    let (status, conclusion, title) = match state {
+    let (status, conclusion, state_title) = match state {
         CheckState::Queued { .. } => (GitHubCheckStatus::Queued, None, "Queued"),
         CheckState::Validating => (GitHubCheckStatus::InProgress, None, "Validating"),
         CheckState::Success => (
@@ -3834,7 +3967,10 @@ fn desired_check_run(
         started_at: None,
         conclusion,
         output: Some(CheckRunOutput {
-            title: title.to_owned(),
+            // The core-rendered one-line title wins so the check line cannot
+            // drift from the status comment heading; the state label is the
+            // fallback for legacy commands and internal gate transitions.
+            title: title.unwrap_or(state_title).to_owned(),
             summary: summary.to_owned(),
             text: None,
         }),
@@ -5828,9 +5964,9 @@ mod tests {
             success["output"]["summary"],
             "Validation passed; merge pending"
         );
-        assert!(
-            success["details_url"].is_null(),
-            "the gate PATCH clears any stale details link: {success}"
+        assert_eq!(
+            success["details_url"], "https://github.com/acme/demo/pull/7",
+            "a PATCH replaces a stale link with a legitimate PR URL, never null"
         );
         assert_eq!(transport.sent.get(), 1);
     }
@@ -6184,6 +6320,7 @@ mod tests {
                 name: CHECK_NAME.into(),
                 head_sha: "b".repeat(40),
                 state,
+                title: None,
                 summary: summary.into(),
                 details_url: None,
             },
@@ -6334,14 +6471,14 @@ mod tests {
             serde_json::from_slice(requests[2].body.as_ref().unwrap()).unwrap();
         assert_eq!(patched["status"], "in_progress");
         assert!(
-            patched.get("conclusion").is_some() && patched["conclusion"].is_null(),
-            "an in-progress PATCH clears the prior terminal conclusion: {patched}"
+            patched.get("conclusion").is_none(),
+            "an in-progress PATCH omits the non-null conclusion field: {patched}"
         );
         assert_eq!(patched["output"]["title"], "Validating");
         assert_eq!(patched["output"]["summary"], "Validating merge candidate");
-        assert!(
-            patched.get("details_url").is_some() && patched["details_url"].is_null(),
-            "the PATCH clears the previous failure link: {patched}"
+        assert_eq!(
+            patched["details_url"], "https://github.com/acme/demo/pull/7",
+            "the PATCH replaces the stale failure link with a legitimate URL, never null: {patched}"
         );
     }
 
@@ -6415,6 +6552,7 @@ mod tests {
             head_sha: "b".repeat(40),
             candidate_sha: None,
             merge_sha: None,
+            merge_verified: false,
             position: Some(1),
             urgent: false,
             wait_reason: None,
@@ -6443,11 +6581,23 @@ mod tests {
         }
     }
 
-    fn issue_comment(id: u64, user_id: u64, body: &str) -> serde_json::Value {
+    fn issue_comment(id: u64, app_id: u64, body: &str) -> serde_json::Value {
+        // Real REST responses never make the bot user id equal the App id.
+        // Authorship is proven only by `performed_via_github_app`.
         serde_json::json!({
             "id": id,
             "body": body,
-            "user": {"id": user_id, "login": if user_id == 5 { "mergespan[bot]" } else { "someone" }}
+            "user": {"id": 9000 + app_id, "login": if app_id == 5 { "mergespan[bot]" } else { "someone" }},
+            "performed_via_github_app": if app_id == 0 { serde_json::Value::Null } else { serde_json::json!({"id": app_id}) }
+        })
+    }
+
+    fn issue_comment_user_only(id: u64, user_id: u64, body: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "body": body,
+            "user": {"id": user_id, "login": "mergespan[bot]"},
+            "performed_via_github_app": null
         })
     }
 
@@ -6513,12 +6663,17 @@ mod tests {
             run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap(),
             CommandExecution::Retry(_)
         ));
-        assert!(context.status_comments.is_empty());
+        assert_eq!(
+            context.status_comments[&7].ambiguous_create,
+            Some(1),
+            "the lost create stays durably claimed"
+        );
         assert_eq!(
             run_ready(session.execute(&auth, &command, 2, &mut context)).unwrap(),
             CommandExecution::Settle(CommandOutcome::Completed)
         );
         assert_eq!(context.status_comments[&7].comment_id, Some(100));
+        assert_eq!(context.status_comments[&7].ambiguous_create, None);
         let requests = session.api.transport().requests.borrow();
         assert_eq!(
             requests
@@ -6529,6 +6684,221 @@ mod tests {
             "the second attempt must reconcile the lost create instead of posting again"
         );
         assert_eq!(requests.last().unwrap().method, Method::Patch);
+    }
+
+    #[test]
+    fn legacy_gate_revocation_targets_the_pre_attempt_run() {
+        let auth = Auth::installation_token("test-only");
+        let head = "b".repeat(40);
+        let legacy = legacy_check_external_id(5, 7, &head);
+        let merge_command_id = 41;
+        let revocation_id = 77;
+        let intent = MergeIntent {
+            pr: 7,
+            generation: 2,
+            branch: candidate_branch(7),
+            head_sha: head.clone(),
+            base_sha: "a".repeat(40),
+            candidate_sha: "c".repeat(40),
+            candidate_tree_sha: "d".repeat(40),
+            accepted_sha: None,
+            gate_may_be_green: true,
+            deadline_skipped_put: false,
+            // A pending merge persisted before attempt fencing owns the
+            // pre-attempt run, not the generation-fenced key.
+            attempt_check_identity: false,
+        };
+        let mut context = SessionContext::default();
+        context.merges.insert(merge_command_id, intent);
+        context.check_runs.insert(legacy.clone(), 42);
+        context
+            .revocation_merges
+            .insert(revocation_id, merge_command_id);
+        let transport = LabelTransport::new(vec![TransportResponse {
+            status: 200,
+            body: serde_json::to_vec(&serde_json::json!({
+                "id": 42, "name": "mergespan", "head_sha": head, "status": "completed"
+            }))
+            .unwrap(),
+            headers: vec![],
+        }]);
+        let session = label_session(transport);
+        let command = Command {
+            id: revocation_id,
+            pr: 7,
+            generation: 2,
+            action: Action::PublishCheckRun {
+                name: CHECK_NAME.into(),
+                head_sha: head.clone(),
+                state: CheckState::Failure,
+                title: None,
+                summary: "MergeSpan revoked the merge authorization before resuming the queue"
+                    .into(),
+                details_url: None,
+            },
+        };
+        assert_eq!(
+            run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap(),
+            CommandExecution::Settle(CommandOutcome::Completed)
+        );
+        let requests = session.api.transport().requests.borrow();
+        assert_eq!(
+            requests.len(),
+            1,
+            "the cached legacy run is patched directly"
+        );
+        assert_eq!(requests[0].method, Method::Patch);
+        assert!(
+            requests[0].url.ends_with("/check-runs/42"),
+            "must revoke the exact legacy gate run: {}",
+            requests[0].url
+        );
+        assert!(
+            context.check_runs.contains_key(&legacy),
+            "the legacy identity is retained after revocation"
+        );
+    }
+
+    #[test]
+    fn legacy_gate_revocation_with_a_missing_intent_fails_closed() {
+        let auth = Auth::installation_token("test-only");
+        let mut context = SessionContext::default();
+        context.revocation_merges.insert(77, 41);
+        let transport = LabelTransport::new(vec![]);
+        let session = label_session(transport);
+        let command = Command {
+            id: 77,
+            pr: 7,
+            generation: 2,
+            action: Action::PublishCheckRun {
+                name: CHECK_NAME.into(),
+                head_sha: "b".repeat(40),
+                state: CheckState::Failure,
+                title: None,
+                summary: "revoked".into(),
+                details_url: None,
+            },
+        };
+        assert!(matches!(
+            run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap(),
+            CommandExecution::Blocked(_)
+        ));
+        assert!(
+            session.api.transport().requests.borrow().is_empty(),
+            "a missing identity never falls back to a new key"
+        );
+    }
+
+    #[test]
+    fn status_comment_never_duplicates_after_a_lost_create_with_an_empty_read() {
+        let auth = Auth::installation_token("test-only");
+        let body = status_body(1);
+        // The POST reaches GitHub but the response is lost; the next complete
+        // list is still empty. Missing comment is preferred to a duplicate.
+        let transport = StatusTransport::new(vec![
+            Ok(comments_page(vec![])),
+            Err(TransportError::new("create response lost")),
+            Ok(comments_page(vec![])),
+        ]);
+        let session = status_session(transport);
+        let mut context = SessionContext::default();
+        let command = status_command(1, body);
+        assert!(matches!(
+            run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap(),
+            CommandExecution::Retry(_)
+        ));
+        assert_eq!(context.status_comments[&7].ambiguous_create, Some(1));
+        assert!(matches!(
+            run_ready(session.execute(&auth, &command, 2, &mut context)).unwrap(),
+            CommandExecution::Retry(_)
+        ));
+        assert_eq!(context.status_comments[&7].ambiguous_create, Some(1));
+        let requests = session.api.transport().requests.borrow();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == Method::Post)
+                .count(),
+            1,
+            "an empty follow-up list must never trigger a second POST"
+        );
+        assert_eq!(requests.len(), 3, "create then reconcile read only");
+    }
+
+    #[test]
+    fn status_comment_recovery_replay_never_creates_from_an_empty_list() {
+        let auth = Auth::installation_token("test-only");
+        let body = status_body(1);
+        // A restart replays the command as recovery. Even with no persisted
+        // claim, an empty list is not proof the earlier POST did not land.
+        let transport = StatusTransport::new(vec![Ok(comments_page(vec![]))]);
+        let session = status_session(transport);
+        let mut context = SessionContext::default();
+        assert!(matches!(
+            run_ready(session.execute_with_recovery(
+                &auth,
+                &status_command(1, body),
+                1,
+                &mut context,
+                true
+            ))
+            .unwrap(),
+            CommandExecution::Retry(_)
+        ));
+        assert_eq!(
+            session.api.transport().requests.borrow().len(),
+            1,
+            "recovery only lists; it never creates"
+        );
+        assert!(context.status_comments.is_empty());
+    }
+
+    #[test]
+    fn status_comment_requires_app_authorship_not_the_bot_user_id() {
+        let auth = Auth::installation_token("test-only");
+        let body = status_body(1);
+        // The bot user id equals the configured App id, but the comment has no
+        // App metadata. It must not be adopted or duplicated.
+        let user_only = issue_comment_user_only(100, 5, &body);
+        let transport = StatusTransport::new(vec![Ok(comments_page(vec![user_only]))]);
+        let session = status_session(transport);
+        let mut context = SessionContext::default();
+        assert!(matches!(
+            run_ready(session.execute(&auth, &status_command(1, body), 1, &mut context)).unwrap(),
+            CommandExecution::Retry(_)
+        ));
+        let requests = session.api.transport().requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, Method::Get);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.method != Method::Post && request.method != Method::Patch),
+            "unknown ownership never edits or creates: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn status_comment_edits_a_different_bot_user_id_with_the_app_field() {
+        let auth = Auth::installation_token("test-only");
+        let old = status_body(1);
+        let new = status_body(2);
+        // Real REST: the App field carries the App id; user.id is the bot id.
+        let transport = StatusTransport::new(vec![
+            Ok(comments_page(vec![issue_comment(100, 5, &old)])),
+            Ok(comment_ok(100, &new)),
+        ]);
+        let session = status_session(transport);
+        let mut context = SessionContext::default();
+        assert_eq!(
+            run_ready(session.execute(&auth, &status_command(1, new), 1, &mut context)).unwrap(),
+            CommandExecution::Settle(CommandOutcome::Completed)
+        );
+        assert_eq!(
+            session.api.transport().requests.borrow()[1].method,
+            Method::Patch
+        );
+        assert_eq!(context.status_comments[&7].comment_id, Some(100));
     }
 
     #[test]
@@ -6602,6 +6972,7 @@ mod tests {
             head_sha: "b".repeat(40),
             candidate_sha: Some("c".repeat(40)),
             merge_sha: None,
+            merge_verified: false,
             position: None,
             urgent: false,
             wait_reason: None,
@@ -6684,6 +7055,7 @@ mod tests {
                     marker_prefix: STATUS_COMMENT_MARKER_PREFIX.into(),
                     comment_id: Some(100),
                     body_hash: None,
+                    ambiguous_create: None,
                 },
             )]
             .into(),
@@ -6713,6 +7085,7 @@ mod tests {
                     marker_prefix: STATUS_COMMENT_MARKER_PREFIX.into(),
                     comment_id: Some(100),
                     body_hash: None,
+                    ambiguous_create: None,
                 },
             )]
             .into(),
@@ -9035,28 +9408,22 @@ mod tests {
     }
 
     #[test]
-    fn full_ci_i1_no_github_read_between_gate_and_guarded_put() {
+    fn full_ci_i1_base_moved_before_the_last_read_never_sends_a_put() {
         set_test_now(Some(302));
-        let (mut queue, work, command) = ready_merge_after_unfreeze();
-        let Action::MergePullRequest {
-            head_sha, base_sha, ..
-        } = &command.action
-        else {
+        let (_queue, work, command) = ready_merge_after_unfreeze();
+        let Action::MergePullRequest { base_sha, .. } = &command.action else {
             unreachable!()
         };
         let auth = Auth::installation_token("test-only");
-        // The last pre-gate base read cannot see a move that happens after the
-        // gate is greened. Such a move is detected from the squash commit
-        // instead, because there is deliberately no GitHub call between the
-        // gate PATCH and the PUT.
-        let raced_base = "f".repeat(40);
+        // The gate is published first, then the existing final freshness reads
+        // run. A base move during the gate PATCH is caught before any merge
+        // request: that order is the authorization contract.
         let (session, mut context) = merge_session(
             &command,
             MergeFixture {
                 attempt: 1,
                 merged_base: Some("main"),
                 move_base_after_green: true,
-                merge_parent_sha: Some(raced_base.clone()),
                 ..Default::default()
             },
         );
@@ -9069,44 +9436,26 @@ mod tests {
             async |_, _| true,
         ))
         .unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                CommandExecution::Settle(CommandOutcome::Failed {
+                    kind: FailureKind::Stale,
+                    message,
+                }) if message == "PR, candidate, or base changed before squash"
+            ),
+            "{outcome:?}"
+        );
         let transport = session.api.transport();
         assert_eq!(
-            *transport.gate_writes.borrow(),
-            ["success", "failure"],
-            "the confirmed placement mismatch revokes the exact gate after the PUT"
-        );
-        assert_eq!(transport.sent.get(), 1);
-        assert_eq!(transport.merge_puts.borrow()[0]["sha"], *head_sha);
-        // The success gate PATCH is the request immediately before the PUT.
-        // Any read inserted between them would break the authorization
-        // contract; the later failure PATCH is the post-merge revocation.
-        let requests = transport.requests.borrow();
-        let gate = requests
-            .iter()
-            .position(|(method, url)| *method == Method::Patch && url.ends_with("/check-runs/99"))
-            .expect("gate PATCH");
-        assert_eq!(
-            requests[gate + 1].0,
-            Method::Put,
-            "no GitHub call may sit between gate and PUT: {requests:?}"
-        );
-        assert!(matches!(
-            &outcome,
-            CommandExecution::Settle(CommandOutcome::PullRequestMerged { parent_sha, .. })
-                if parent_sha == &raced_base
-        ));
-        assert_eq!(
             *transport.base_reads.borrow(),
-            [base_sha.clone(), base_sha.clone()],
-            "the final base read belongs before the gate"
+            [base_sha.clone(), "f".repeat(40)],
+            "the final base read runs after the gate PATCH"
         );
-        queue
-            .apply_work(302, work.key, WorkResult::Command(Ok(outcome)))
-            .unwrap();
-        assert_eq!(
-            queue.state().core.paused.as_ref().map(|pause| pause.reason),
-            Some(mergespan_core::PauseReason::PostMergeMismatch)
-        );
+        assert_eq!(*transport.gate_writes.borrow(), ["success", "failure"]);
+        assert!(!context.merges[&command.id].gate_may_be_green);
+        assert_eq!(transport.sent.get(), 0);
+        assert!(transport.merge_puts.borrow().is_empty());
         set_test_now(None);
     }
 

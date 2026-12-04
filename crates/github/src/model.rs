@@ -844,20 +844,20 @@ impl CreateCheckRun {
 
 /// Request body for updating a check run.
 ///
-/// `conclusion` and `details_url` are always serialized, including an explicit
-/// `null`. A PATCH that merely omitted `details_url` would leave the previous
-/// link in place, and an omitted conclusion could preserve a previous terminal
-/// result while the status is moving back to in progress. Every MergeSpan
-/// check PATCH therefore carries status, the applicable conclusion, output
-/// title and summary, and a link that is cleared when absent.
+/// `conclusion` and `details_url` are optional non-null fields in the GitHub
+/// 2022-11-28 schema: omit them when absent, and never send an explicit
+/// `null`. A stale details link is replaced with a current candidate/job or
+/// legitimate pull-request URL instead of being cleared to null.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UpdateCheckRun {
     /// New status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<CheckStatus>,
-    /// New conclusion. Always present; `null` when the status is not complete.
+    /// New conclusion. Omitted when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub conclusion: Option<CheckConclusion>,
-    /// New details URL. Always present so `None` clears a stale link.
+    /// New details URL. Omitted when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub details_url: Option<String>,
     /// New output.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1332,6 +1332,13 @@ pub struct IssueComment {
     /// Author.
     #[serde(default)]
     pub user: Option<User>,
+    /// The GitHub App that performed the action, when one authored it.
+    ///
+    /// This is the only field that proves App authorship. The bot account's
+    /// numeric `user.id` is a different value from the App id, and a human can
+    /// post an identical body, so author comparison must use this field.
+    #[serde(default)]
+    pub performed_via_github_app: Option<CheckApp>,
 }
 
 /// Validate a label name for the remove-label endpoint.

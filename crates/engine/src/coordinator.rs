@@ -2454,11 +2454,19 @@ impl Coordinator {
                 name: CHECK_NAME.into(),
                 head_sha: intent.head_sha.clone(),
                 state: CheckState::Failure,
+                title: None,
                 summary: "MergeSpan revoked the merge authorization before resuming the queue"
                     .to_owned(),
                 details_url: None,
             },
         });
+        // Carry the exact attempt-scoped (or legacy pre-attempt) gate identity
+        // so the runtime revokes the right run and does not leave an old green
+        // check behind when it resolves the command to a different key.
+        self.state
+            .session
+            .revocation_merges
+            .insert(id, merge_command_id);
         if let Some(blocked) = self.state.blocked.as_mut() {
             blocked.gate_revocation = Some(GateRevocation {
                 revocation_command_id: id,
@@ -2576,6 +2584,10 @@ impl Coordinator {
             return;
         }
         self.state.outbox.remove(&revocation.revocation_command_id);
+        self.state
+            .session
+            .revocation_merges
+            .remove(&revocation.revocation_command_id);
         self.release_pause(now_ms);
         self.sync_active_environment(now_ms);
     }
@@ -2876,11 +2888,13 @@ impl Coordinator {
             // intent. A handed-off attempt that still returns is settled by
             // apply_command_work; this path is only a crash/abandoned replay.
             self.state.outbox.remove(&id);
+            self.state.session.revocation_merges.remove(&id);
             self.clear_unlabel_owner(entry.command.pr, id);
             return None;
         }
         if !self.command_is_relevant(&entry.command) {
             self.state.outbox.remove(&id);
+            self.state.session.revocation_merges.remove(&id);
             return None;
         }
         if self.squash_preflight_barred(&entry.command)
@@ -4988,6 +5002,7 @@ impl Coordinator {
                 .collect();
             for id in stale {
                 self.state.outbox.remove(&id);
+                self.state.session.revocation_merges.remove(&id);
             }
         }
         self.state
@@ -5103,6 +5118,7 @@ impl Coordinator {
             .collect();
         for id in stale {
             self.state.outbox.remove(&id);
+            self.state.session.revocation_merges.remove(&id);
         }
     }
 

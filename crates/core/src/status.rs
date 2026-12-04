@@ -718,9 +718,12 @@ impl State {
         active: &ActiveCandidate,
     ) -> Option<String> {
         let check = record.last_check.as_ref()?;
+        // A confirmed refusal is stored verbatim; an unconfirmed read-back is
+        // stored as `Squash read-back unconfirmed; squash refused: …`. Both
+        // must keep the refusal evidence visible on the validating snapshot.
         (check.generation == active.generation
             && check.head_sha == active.pr_head_sha
-            && check.summary.starts_with("squash refused:"))
+            && check.summary.contains("squash refused:"))
         .then(|| check.summary.clone())
     }
 }
