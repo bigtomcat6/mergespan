@@ -129,6 +129,21 @@ The `urgent` label moves a pull request to position `1` and interrupts the candi
 | Squash refused / gate revocation failed closed | Dequeued with squash refusal reason; label removed | Investigate GitHub merge API status; re-queue after investigation |
 | Pull request closed, converted to draft, retargeted, or `queue` label removed | Removed | Re-queue once eligible again |
 
+## Idle and dormant queues
+
+A queue with no active candidate, no queued pull request and no outbox work is idle. After each complete successful idle rescan the next full scan backs off from 1 to 2, 4, 8, 16 and 30 minutes, then stays at 30 minutes. Any accepted relevant webhook hint, recognized comment command, console write or non-empty queue resets the schedule to the normal one-minute cadence. Active candidate check polling keeps its own 30-second schedule, and every network call keeps the ordinary 60-second alarm backstop, independent of the idle cadence.
+
+A queue becomes **dormant** when retrying cannot help:
+
+- the installation token has been refused with 404 for the existing consecutive-refusal streak;
+- a repository that never completed initialization is refused as not installed;
+- the stored configuration, App ID or repository identity is terminally invalid;
+- a verified installation removal matches the stored installation binding.
+
+A dormant queue has no periodic alarm. It keeps its coordinator state, pending hints, outbox and history. It wakes for label activity on the configured `queue` or `urgent` label (or the documented defaults before the first coordinator), a base-branch move, or a console **Reconcile**. Each accepted recognized comment command gets one durable authorization probe, even before configuration is loaded. It can wake the queue only after the App mention and the actor's write permission are verified. Wrong mentions, unknown verbs, the App's own bot, read-only authors and failed permission reads leave it asleep. Ordinary pull-request activity, check runs, workflow runs and unrelated labels stay recorded but do not wake it. An installation removal is a no-op when the stored binding is missing or names a different installation, and duplicate deliveries are deduplicated per repository.
+
+An installation removal never deletes the queue. A removal whose installation ID matches the stored binding puts the queue to sleep with reason `removed`; every other removal is ignored. The ingress fans out at most 100 repositories per delivery and marks the rest `truncated`; a repository not named by the signed payload is never guessed. A request already sent to GitHub when the removal arrives is not recalled; the queue fences its result so it cannot re-arm or resume. Reinstalling the App with a **new** installation ID does not rebind it either: a normal verified webhook only records the candidate ID, the stored binding stays protected, and the identity changes only after a slice mints a repository-scoped token under the new ID successfully. A removal from the old installation therefore cannot erase the newer binding.
+
 ## Manual controls
 
 The console exposes:

@@ -4,17 +4,27 @@
 # fragment. This workflow only verifies; it does not upload, deploy or write to
 # the repository, Pages, releases or settings.
 #
+# Triggers:
+#   - Pushes to main build only when docs/, site/ or README.md changed. The
+#     former main-push path filter is evaluated in the job because the same
+#     push trigger must also produce the `site` check for every non-creation
+#     queue candidate push, where no path filter may skip it.
+#   - Pull requests run for every same-repository pull request, not only site
+#     inputs, so the required `site` check exists on pull requests that do not
+#     touch the site. Fork pull requests are skipped; fork code must not
+#     execute here.
+#   - Queue candidate update pushes (`created == false`) run the full site
+#     build. The branch-creation push A is skipped and gets its own concurrency
+#     group, so it cannot cancel the candidate run for C.
+#
 # Inputs:
 #   - mdBook is the pinned upstream Linux release, verified by SHA-256. No
 #     Node.js package or third-party build action is used.
-#   - Pull requests run for docs, site and README changes. The initial PR also
-#     adds site/**, so the workflow is exercised there. Main pushes use the
-#     same filter so an unrelated backend merge does not rebuild the site.
-#     book.toml and this workflow file are intentionally not pull-request path
-#     filters.
-#   - Same-repository pull requests only; fork code must not execute here.
-#     The job runs on the fixed GitHub-hosted `ubuntu-24.04` runner and
-#     references no secrets.
+#   - book.toml and this workflow file are intentionally not main-push site
+#     input filters. A full PR run still exercises the workflow itself.
+#   - The job runs on the fixed GitHub-hosted `ubuntu-24.04` runner and
+#     references no secrets. Permissions grant only `contents: read`; nothing
+#     here deploys or writes to the repository.
 
 name: site
 
@@ -22,38 +32,75 @@ on:
   push:
     branches:
       - main
-    # Rebuild on main only when site inputs change. Pull requests keep the
-    # same explicit filter below so a docs-only PR still exercises the site.
-    paths:
-      - "docs/**"
-      - "site/**"
-      - "README.md"
+      - "mergespan/queue/**"
   pull_request:
-    paths:
-      - "docs/**"
-      - "site/**"
-      - "README.md"
 
 permissions:
   contents: read
 
 concurrency:
-  group: site-${{ github.workflow }}-${{ github.ref }}
+  # `created` separates the branch-creation push from the candidate update on
+  # the same ref, so a late creation run cannot cancel the candidate run. A
+  # later candidate push still cancels the previous candidate run. A main push
+  # gets its own SHA-keyed group because the site-input filter is evaluated in
+  # the job: an unrelated backend merge must not cancel an in-flight site build
+  # for an earlier docs/site/README push. Pull requests still cancel by ref.
+  group: >-
+    site-${{ github.workflow }}-${{ github.ref }}-${{ github.event.created }}-${{
+    github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || '' }}
   cancel-in-progress: true
 
 jobs:
   site:
     name: site
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/main' ||
+        (github.event.created == false &&
+         startsWith(github.ref, 'refs/heads/mergespan/queue/')))) ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check out the commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          # Full history makes the before/after comparison below available for
+          # the main-push site-input filter. PR and candidate runs ignore it.
+          fetch-depth: 0
           persist-credentials: false
 
+      - name: Detect main-push site inputs
+        id: scope
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Preserve the former main-push paths filter without applying it to
+          # queue candidate pushes. If the comparison is uncertain, build the
+          # site rather than skip validation.
+          needed=true
+          before=${BEFORE_SHA:-}
+          [[ $before == *[!0]* ]] || before=
+          if [[ -n $before ]] &&
+            git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            if git diff --quiet "$before" "$GITHUB_SHA" -- docs site README.md; then
+              needed=false
+            fi
+          fi
+          printf 'needed=%s\n' "$needed" >>"$GITHUB_OUTPUT"
+
+      - name: Site inputs unchanged
+        if: steps.scope.outputs.needed == 'false'
+        shell: bash
+        run: |
+          echo "::notice title=Site skipped::No docs, site or README.md changes on this main push."
+
       - name: Install mdBook
+        if: steps.scope.outputs.needed != 'false'
         shell: bash
         env:
           MDBOOK_VERSION: "0.5.4"
@@ -80,9 +127,11 @@ jobs:
           "$install_dir/mdbook" --version
 
       - name: Build site and check links
+        if: steps.scope.outputs.needed != 'false'
         shell: bash
         run: ./site/build.sh
 
       - name: Test build isolation and ownership
+        if: steps.scope.outputs.needed != 'false'
         shell: bash
         run: ./site/tests/build.test.sh

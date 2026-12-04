@@ -800,7 +800,7 @@
       "replace": [
         [
           "\"login\":\"s\"",
-          "\"login\":\"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\""
+          "\"login\":\"ééééééééééééééééééééééééééééééééééééééééééééééééééé\""
         ]
       ],
       "expected": {
@@ -987,13 +987,13 @@
       "replace": [
         [
           "\"login\":\"s\"",
-          "\"login\":\"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\""
+          "\"login\":\"éééééééééééééééééééééééééééééééééééééééééééééééééé\""
         ]
       ],
       "expected": {
         "status": 202,
         "body": "",
-        "hint_json": "{\"delivery_id\":\"delivery-sender-100\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request\",\"number\":1,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"1111111111111111111111111111111111111111\",\"head_ref\":\"topic\",\"base_sha\":\"0000000000000000000000000000000000000000\",\"base_ref\":\"main\",\"sender_login\":\"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\"}}",
+        "hint_json": "{\"delivery_id\":\"delivery-sender-100\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request\",\"number\":1,\"state\":\"open\",\"draft\":false,\"merged\":false,\"head_sha\":\"1111111111111111111111111111111111111111\",\"head_ref\":\"topic\",\"base_sha\":\"0000000000000000000000000000000000000000\",\"base_ref\":\"main\",\"sender_login\":\"éééééééééééééééééééééééééééééééééééééééééééééééééé\"}}",
         "forward": true,
         "internal_signature": "f468dd11976c5bfa19605577a5fd0e804f4b28b2a3a2084ccab7d4d54ea333e1",
         "object_name": "1"
@@ -1146,7 +1146,7 @@
       "expected": {
         "status": 202,
         "body": "",
-        "hint_json": "{\"delivery_id\":\"delivery-valid-pairs\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request\",\"number\":1,\"state\":\"open\ud83d\ude00\",\"draft\":false,\"merged\":false,\"head_sha\":\"1111111111111111111111111111111111111111\",\"head_ref\":\"topic\",\"base_sha\":\"0000000000000000000000000000000000000000\",\"base_ref\":\"main\",\"labels\":[\"q\ud83d\ude00\"],\"sender_login\":\"s\ud83d\ude00\"}}",
+        "hint_json": "{\"delivery_id\":\"delivery-valid-pairs\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request\",\"number\":1,\"state\":\"open😀\",\"draft\":false,\"merged\":false,\"head_sha\":\"1111111111111111111111111111111111111111\",\"head_ref\":\"topic\",\"base_sha\":\"0000000000000000000000000000000000000000\",\"base_ref\":\"main\",\"labels\":[\"q😀\"],\"sender_login\":\"s😀\"}}",
         "forward": true,
         "internal_signature": "9e81f10991d59fff7d164fb2b270c9d2be72d12d98b1db3df18565dc9b4f0933",
         "object_name": "1"
@@ -1167,7 +1167,7 @@
       "expected": {
         "status": 202,
         "body": "",
-        "hint_json": "{\"delivery_id\":\"delivery-valid-label\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request_label\",\"number\":1,\"head_sha\":\"1111111111111111111111111111111111111111\",\"changed_label\":\"x\ud83d\ude00\",\"sender_login\":\"s\"}}",
+        "hint_json": "{\"delivery_id\":\"delivery-valid-label\",\"event\":\"pull_request\",\"action\":\"labeled\",\"repository_id\":1,\"repository_owner\":\"a\",\"repository_name\":\"b\",\"installation_id\":2,\"data\":{\"kind\":\"pull_request_label\",\"number\":1,\"head_sha\":\"1111111111111111111111111111111111111111\",\"changed_label\":\"x😀\",\"sender_login\":\"s\"}}",
         "forward": true,
         "internal_signature": "fd943d310dc2d6b8a87e5d9fa7632838747fbdbaec7cc45c2f5fb8e1a79dc786",
         "object_name": "1"
@@ -1243,6 +1243,51 @@
         "status": 202,
         "body": "",
         "hint_json": "{\"delivery_id\":\"delivery-comment-long\",\"event\":\"issue_comment\",\"action\":\"created\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"issue_comment\",\"number\":42,\"comment_id\":99005,\"user_login\":\"alice\",\"user_id\":9001,\"command\":\"invalid\"}}",
+        "forward": false,
+        "internal_signature": null,
+        "object_name": null
+      }
+    },
+    {
+      "name": "installation_deleted_without_repositories_is_ignored",
+      "event": "installation",
+      "delivery": "delivery-install-empty",
+      "signature": "valid",
+      "body": "{\"action\":\"deleted\",\"installation\":{\"id\":456},\"sender\":{\"login\":\"alice\"}}",
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": null,
+        "forward": false,
+        "internal_signature": null,
+        "object_name": null
+      }
+    },
+    {
+      "name": "installation_repositories_removed_forwards_one_repository",
+      "event": "installation_repositories",
+      "delivery": "delivery-repos-1",
+      "signature": "valid",
+      "body": "{\"action\":\"removed\",\"installation\":{\"id\":456},\"sender\":{\"login\":\"alice\"},\"repositories_added\":[{\"id\":200,\"full_name\":\"acme/new\",\"name\":\"new\",\"owner\":{\"login\":\"acme\"}}],\"repositories_removed\":[{\"id\":123,\"full_name\":\"acme/demo\",\"name\":\"demo\",\"owner\":{\"login\":\"acme\"}}]}",
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-repos-1:123\",\"event\":\"installation_repositories\",\"action\":\"removed\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"removal\"}}",
+        "forward": true,
+        "internal_signature": "84aefa7117fe802d6ef19fd59588dee5ec3360a7ada16413d0e56e47121ee49f",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "installation_repositories_added_never_creates_a_binding",
+      "event": "installation_repositories",
+      "delivery": "delivery-repos-added",
+      "signature": "valid",
+      "body": "{\"action\":\"added\",\"installation\":{\"id\":456},\"sender\":{\"login\":\"alice\"},\"repositories_added\":[{\"id\":200,\"full_name\":\"acme/new\",\"name\":\"new\",\"owner\":{\"login\":\"acme\"}}],\"repositories_removed\":[]}",
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": null,
         "forward": false,
         "internal_signature": null,
         "object_name": null
