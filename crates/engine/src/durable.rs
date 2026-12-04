@@ -393,7 +393,15 @@ where
                     return Ok(false);
                 }
                 if stage == SquashCheckpoint::Gate {
-                    let key = crate::queue_api::check_external_id(app_id, command.pr, head_sha);
+                    let key = match context.merges.get(&command.id) {
+                        Some(intent) => intent.check_external_id(app_id),
+                        None => crate::queue_api::check_external_id(
+                            app_id,
+                            command.pr,
+                            command.generation,
+                            head_sha,
+                        ),
+                    };
                     if let Some(id) = context.check_runs.get(&key) {
                         coordinator.session_mut().check_runs.insert(key, *id);
                     }
@@ -613,7 +621,15 @@ where
                     return Err(G::Error::from_static("stale squash checkpoint"));
                 }
                 let context = executed.session();
-                let key = crate::queue_api::check_external_id(app_id, command.pr, head_sha);
+                let key = match context.merges.get(&command.id) {
+                    Some(intent) => intent.check_external_id(app_id),
+                    None => crate::queue_api::check_external_id(
+                        app_id,
+                        command.pr,
+                        command.generation,
+                        head_sha,
+                    ),
+                };
                 if let Some(id) = context.check_runs.get(&key) {
                     latest.session_mut().check_runs.insert(key, *id);
                 } else {
@@ -1383,6 +1399,15 @@ mod tests {
                 assert_eq!(request.method, Method::Put);
                 self.puts.set(self.puts.get() + 1);
                 (200, json!({"merged": true, "sha": e, "message": "merged"}))
+            } else if url.ends_with("/issues/7/comments") {
+                match request.method {
+                    Method::Get => (200, json!([])),
+                    Method::Post => (201, json!({"id": 501, "body": "status"})),
+                    other => panic!("unexpected status comment method: {other:?}"),
+                }
+            } else if url.ends_with("/issues/comments/501") {
+                assert_eq!(request.method, Method::Patch);
+                (200, json!({"id": 501, "body": "status"}))
             } else {
                 panic!("unexpected request {:?} {}", request.method, request.url);
             };
@@ -1929,10 +1954,11 @@ mod tests {
                 .apply_work(started, work.key, WorkResult::Command(Ok(outcome)))
                 .unwrap();
         }
-        queue
-            .session_mut()
-            .check_runs
-            .insert(crate::queue_api::check_external_id(42, 7, &b), 99);
+        let generation = queue.state().core.pull_requests[&7].generation;
+        queue.session_mut().check_runs.insert(
+            crate::queue_api::check_external_id(42, 7, generation, &b),
+            99,
+        );
         let mut snapshot = Snapshot::new(identity());
         snapshot.coordinator = Some(queue.state().clone());
         let events = queue.take_events();
@@ -2009,6 +2035,24 @@ mod tests {
                 .borrow()
                 .iter()
                 .any(|url| url.contains("check_name=ci") && url.contains(&"e".repeat(40))));
+            if base_status == 200 {
+                let state = slice.load().unwrap().unwrap().1.coordinator.unwrap();
+                let removal = state
+                    .core
+                    .status_evidence
+                    .get(&7)
+                    .and_then(|status| status.removal.as_ref())
+                    .expect("removal evidence is retained");
+                assert_eq!(removal.reason, mergespan_core::StatusReason::CheckFailed);
+                assert_eq!(
+                    removal
+                        .base_check_failure
+                        .as_ref()
+                        .map(|evidence| evidence.base_sha.as_str()),
+                    Some("e".repeat(40).as_str()),
+                    "late base-failure evidence is persisted on the core status model"
+                );
+            }
             assert!(
                 failure.posted.borrow().is_empty(),
                 "checkpoint evidence and final body before POST"

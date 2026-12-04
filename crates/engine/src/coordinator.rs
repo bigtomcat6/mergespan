@@ -113,7 +113,8 @@ use std::fmt;
 use mergespan_core::{
     reduce, Action, CheckState, Command, CommandId, CommandOutcome, CommandSettlement, Config,
     DequeueReason, Event, EventDetail, EventKind, Generation, PrNumber, PrState,
-    PullRequestObservation, QueueEvent, Seq, Sha, State, CHECK_NAME,
+    PullRequestObservation, QueueEvent, Seq, Sha, State, StatusSnapshot, CHECK_NAME,
+    STATUS_MARKER_PREFIX,
 };
 use serde::{Deserialize, Serialize};
 
@@ -142,6 +143,9 @@ pub const SYNTHETIC_COMMAND_ID_BASE: CommandId = 1 << 62;
 /// Reserved command-id range for dashboard operations. Distinct from the
 /// poll range so a diagnostic row can always tell them apart.
 pub const PANEL_COMMAND_ID_BASE: CommandId = 3 << 62;
+/// Reserved command-id range for synthesized status-comment publications.
+/// Kept distinct from polls and dashboard operations.
+pub const STATUS_COMMAND_ID_BASE: CommandId = 2 << 62;
 
 /// Queue events, delivery attempts and cached pull-request display data are
 /// retained for 90 days.
@@ -253,6 +257,15 @@ pub struct CoordinatorState {
     /// Monotonic id allocator for dashboard-created commands.
     #[serde(default)]
     pub next_panel_id: CommandId,
+    /// Monotonic id allocator for synthesized status-comment publications.
+    #[serde(default)]
+    pub next_status_id: CommandId,
+    /// Last rendered status content (visible summary plus the strict marker with
+    /// `updated_at` zeroed) that was enqueued for each pull request. Advisory
+    /// publication bookkeeping: losing it only causes one redundant,
+    /// body-hash-deduplicated upsert.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub status_published: BTreeMap<PrNumber, String>,
     /// Operator requests already accepted, keyed by `X-MergeSpan-Request-Id`.
     /// Bounded; a replay returns the original outcome without acting twice.
     #[serde(default)]
@@ -1014,6 +1027,8 @@ impl Coordinator {
                 next_plan_generation: 0,
                 blocked: None,
                 next_panel_id: PANEL_COMMAND_ID_BASE,
+                next_status_id: STATUS_COMMAND_ID_BASE,
+                status_published: BTreeMap::new(),
                 panel_requests: BTreeMap::new(),
                 pending_panel: BTreeMap::new(),
                 recorded_exits: BTreeMap::new(),
@@ -1085,6 +1100,9 @@ impl Coordinator {
             .max(state.core.pruned_observations_through.unwrap_or_default());
         state.next_read_id = state.next_read_id.max(SYNTHETIC_COMMAND_ID_BASE);
         state.next_panel_id = state.next_panel_id.max(PANEL_COMMAND_ID_BASE);
+        // `next_status_id` is deliberately not repaired in place: a historical
+        // checkpoint must round-trip byte-for-byte. Allocation lifts it into the
+        // reserved range on first use instead.
         while state.comment_denials.len() > COMMENT_DENIAL_CACHE_LIMIT {
             state.comment_denials.pop_front();
         }
@@ -1701,7 +1719,7 @@ impl Coordinator {
                 entry.last_error = None;
             }
         }
-        self.apply_core_event(Event::ResumeQueue);
+        self.apply_core_event(now_ms, Event::ResumeQueue);
     }
 
     /// Apply one idempotent dashboard request.
@@ -1917,10 +1935,10 @@ impl Coordinator {
             at_ms: now_ms,
         };
         match (set, freeze) {
-            (true, false) => self.apply_core_event(Event::ManualPause(control)),
-            (false, false) => self.apply_core_event(Event::ManualResume(control)),
-            (true, true) => self.apply_core_event(Event::Freeze(control)),
-            (false, true) => self.apply_core_event(Event::Unfreeze(control)),
+            (true, false) => self.apply_core_event(now_ms, Event::ManualPause(control)),
+            (false, false) => self.apply_core_event(now_ms, Event::ManualResume(control)),
+            (true, true) => self.apply_core_event(now_ms, Event::Freeze(control)),
+            (false, true) => self.apply_core_event(now_ms, Event::Unfreeze(control)),
         }
         let applied = if freeze {
             self.state.core.freeze.is_some()
@@ -2612,7 +2630,7 @@ impl Coordinator {
         // Timeout handling lives in the core. Applying the timer on every wake
         // also lets a new configuration pump waiting pull requests.
         if !self.active_panel_dequeue_paused() {
-            self.apply_core_event(Event::Timer { now_ms });
+            self.apply_core_event(now_ms, Event::Timer { now_ms });
         }
         self.prune_outbox();
         self.compact_history();
@@ -2630,7 +2648,10 @@ impl Coordinator {
         if let Some(work) = self.next_poll_work(now_ms) {
             return Some(work);
         }
-        self.next_reconcile_work(now_ms)
+        if let Some(work) = self.next_reconcile_work(now_ms) {
+            return Some(work);
+        }
+        self.next_status_work(now_ms)
     }
 
     /// Earliest instant at which [`Self::on_alarm`] should run again.
@@ -2808,7 +2829,35 @@ impl Coordinator {
     // -----------------------------------------------------------------------
 
     fn next_outbox_work(&mut self, now_ms: u64) -> Option<Work> {
-        let ids: Vec<CommandId> = self.state.outbox.keys().copied().collect();
+        let ids: Vec<CommandId> = self
+            .state
+            .outbox
+            .iter()
+            .filter(|(_, entry)| !is_status_comment(&entry.command.action))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if !self.state.outbox.contains_key(&id) {
+                continue;
+            }
+            if let Some(work) = self.advance_outbox(id, now_ms) {
+                return Some(work);
+            }
+        }
+        None
+    }
+
+    /// Status comments are display-only and deliberately run after reads,
+    /// polls and reconciliation. They must never preempt queue work, but they
+    /// also must not starve while a critical command backs off.
+    fn next_status_work(&mut self, now_ms: u64) -> Option<Work> {
+        let ids: Vec<CommandId> = self
+            .state
+            .outbox
+            .iter()
+            .filter(|(_, entry)| is_status_comment(&entry.command.action))
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             if !self.state.outbox.contains_key(&id) {
                 continue;
@@ -3471,6 +3520,7 @@ impl Coordinator {
         };
         match outcome {
             Ok(CommandExecution::CheckFailureEvidence(evidence)) => {
+                let pr = entry.command.pr;
                 let mut command = entry.command;
                 let Action::Comment {
                     body,
@@ -3482,7 +3532,20 @@ impl Coordinator {
                 };
                 let notice = check_failure.take().ok_or(ApplyError::ResultMismatch)?;
                 if let Some(evidence) = evidence {
+                    // Persist the late base-failure evidence in the core's
+                    // status model before rewriting the legacy notification.
+                    // A recorded removal then renders the same link in its
+                    // updatable status comment.
+                    let recorded = self
+                        .state
+                        .core
+                        .set_status_base_check_failure(pr, evidence.clone());
                     *body = notice.body(Some(&evidence));
+                    self.state.outbox.insert(id, OutboxEntry::ready(command));
+                    if recorded {
+                        self.publish_status_comments(now_ms);
+                    }
+                    return Ok(());
                 }
                 // Checkpoint the final body before POST so recovery scans for the same marker.
                 self.state.outbox.insert(id, OutboxEntry::ready(command));
@@ -3523,11 +3586,14 @@ impl Coordinator {
                         record.last_seq = record.last_seq.max(self.state.next_seq);
                     }
                 }
-                self.apply_core_event(Event::CommandSettled(CommandSettlement {
-                    command_id: id,
-                    at_ms: now_ms,
-                    outcome: settlement,
-                }));
+                self.apply_core_event(
+                    now_ms,
+                    Event::CommandSettled(CommandSettlement {
+                        command_id: id,
+                        at_ms: now_ms,
+                        outcome: settlement,
+                    }),
+                );
                 Ok(())
             }
             Ok(CommandExecution::Event(event)) => {
@@ -3540,14 +3606,17 @@ impl Coordinator {
                 self.apply_event(now_ms, event);
                 if critical && self.command_is_relevant(&entry.command) {
                     self.state.outbox.remove(&id);
-                    self.apply_core_event(Event::CommandSettled(CommandSettlement {
-                        command_id: id,
-                        at_ms: now_ms,
-                        outcome: CommandOutcome::Failed {
-                            kind: mergespan_core::FailureKind::Stale,
-                            message: "pre-build validation changed the pull request".to_owned(),
-                        },
-                    }));
+                    self.apply_core_event(
+                        now_ms,
+                        Event::CommandSettled(CommandSettlement {
+                            command_id: id,
+                            at_ms: now_ms,
+                            outcome: CommandOutcome::Failed {
+                                kind: mergespan_core::FailureKind::Stale,
+                                message: "pre-build validation changed the pull request".to_owned(),
+                            },
+                        }),
+                    );
                 } else {
                     self.state.outbox.remove(&id);
                 }
@@ -4456,7 +4525,7 @@ impl Coordinator {
             }
             _ => {}
         }
-        self.apply_core_event(event);
+        self.apply_core_event(now_ms, event);
     }
 
     fn remember_active_checks(&mut self, observation: &mergespan_core::ChecksObservation) {
@@ -4600,7 +4669,7 @@ impl Coordinator {
             fresh && previous.is_none_or(|previous| previous.head_sha == observation.head_sha);
         self.state.next_seq = self.state.next_seq.max(observation.seq);
         let first = self.pending_events.len();
-        self.apply_core_event(event);
+        self.apply_core_event(now_ms, event);
         let events = self.pending_events.split_off(first);
 
         // The observation is authoritative immediately; only its audit row
@@ -4778,7 +4847,7 @@ impl Coordinator {
         }
     }
 
-    fn observe_gone(&mut self, number: PrNumber, _now_ms: u64) {
+    fn observe_gone(&mut self, number: PrNumber, now_ms: u64) {
         // A 404 means "gone", not a confirmed closed snapshot. Do not cache
         // this synthetic observation, and evict any older open/closed evidence
         // for the number; the async prewrite read decides.
@@ -4787,22 +4856,25 @@ impl Coordinator {
             return;
         };
         let seq = self.allocate_seq();
-        self.apply_core_event(Event::PullRequestObserved(PullRequestObservation {
-            number,
-            state: PrState::Closed,
-            draft: record.draft,
-            base_ref: record.base_ref,
-            base_repo_full_name: record.base_repo_full_name,
-            head_repo_full_name: record.head_repo_full_name,
-            head_sha: record.head_sha,
-            base_sha: record.base_sha,
-            labels: BTreeSet::new(),
-            head_actor: mergespan_core::HeadActor::External,
-            seq,
-        }));
+        self.apply_core_event(
+            now_ms,
+            Event::PullRequestObserved(PullRequestObservation {
+                number,
+                state: PrState::Closed,
+                draft: record.draft,
+                base_ref: record.base_ref,
+                base_repo_full_name: record.base_repo_full_name,
+                head_repo_full_name: record.head_repo_full_name,
+                head_sha: record.head_sha,
+                base_sha: record.base_sha,
+                labels: BTreeSet::new(),
+                head_actor: mergespan_core::HeadActor::External,
+                seq,
+            }),
+        );
     }
 
-    fn apply_core_event(&mut self, event: Event) {
+    fn apply_core_event(&mut self, now_ms: u64, event: Event) {
         let transition = reduce(self.state.core.clone(), event);
         self.state.core = transition.state;
         if self
@@ -4817,6 +4889,85 @@ impl Coordinator {
             self.enqueue(command);
         }
         self.prune_outbox();
+        // Core reducers do not emit status publication. The coordinator adds
+        // one append-only comment command per changed PR after the step, using
+        // the core's rendered snapshot. The runtime detects its marker and
+        // upserts the single status comment in place.
+        self.publish_status_comments(now_ms);
+    }
+
+    /// Enqueue the newest core-rendered status snapshot for every pull request
+    /// whose visible status or strict marker changed since the last enqueue.
+    ///
+    /// This never changes a queue decision and never replaces a core command:
+    /// it only synthesizes a display-only `Action::Comment`. The body is
+    /// rendered entirely by the core; the runtime owns marker detection,
+    /// generation fencing and the in-place upsert.
+    fn publish_status_comments(&mut self, now_ms: u64) {
+        let prs: Vec<PrNumber> = self.state.core.pull_requests.keys().copied().collect();
+        let mut retained = BTreeSet::new();
+        for pr in prs {
+            let Some(snapshot) = self.state.core.status_snapshot(pr, now_ms) else {
+                continue;
+            };
+            retained.insert(pr);
+            let key = status_content_key(&snapshot);
+            if self.state.status_published.get(&pr) == Some(&key) {
+                continue;
+            }
+            let generation = self
+                .state
+                .core
+                .pull_requests
+                .get(&pr)
+                .map(|record| record.generation)
+                .unwrap_or_default();
+            let body = snapshot.comment_body();
+            self.enqueue_status_comment(pr, generation, body);
+            self.state.status_published.insert(pr, key);
+        }
+        self.state
+            .status_published
+            .retain(|pr, _| retained.contains(pr));
+    }
+
+    fn enqueue_status_comment(&mut self, pr: PrNumber, generation: Generation, body: String) {
+        // Coalesce onto a pending status publication for the same PR. The
+        // newest body wins; a later retry of the same command is body-hash
+        // deduplicated by the runtime and still targets the one comment.
+        // Only coalesce a command whose body has not already been handed to
+        // GitHub. Replacing a `Sending`/`Recovering` body would be lost when
+        // its older attempt settles and removes the entry; a fresh command
+        // then carries the newer snapshot.
+        let pending = self.state.outbox.iter_mut().find(|(_, entry)| {
+            matches!(entry.phase, OutboxPhase::Ready | OutboxPhase::Ambiguous)
+                && entry.command.pr == pr
+                && matches!(
+                    &entry.command.action,
+                    Action::Comment { body, reply_to: None, .. }
+                        if body.contains(STATUS_MARKER_PREFIX)
+                )
+        });
+        if let Some((_, entry)) = pending {
+            entry.command.action = Action::Comment {
+                body,
+                reply_to: None,
+                check_failure: None,
+            };
+            return;
+        }
+        let id = self.state.next_status_id.max(STATUS_COMMAND_ID_BASE);
+        self.state.next_status_id = id.saturating_add(1);
+        self.enqueue(Command {
+            id,
+            pr,
+            generation,
+            action: Action::Comment {
+                body,
+                reply_to: None,
+                check_failure: None,
+            },
+        });
     }
 
     fn enqueue(&mut self, command: Command) {
@@ -4983,6 +5134,13 @@ impl Coordinator {
         if state.core.pull_requests.len() < before {
             state.core.pruned_observations_through = Some(state.next_seq);
         }
+        // Status evidence is history, not a tombstone. Drop it together with
+        // the settled record it explains; a later re-entry starts a fresh
+        // status episode and old checkpoints are never backfilled.
+        state
+            .core
+            .status_evidence
+            .retain(|pr, _| state.core.pull_requests.contains_key(pr) || dependents.contains(pr));
         state.recorded_exits.retain(|pr, generation| {
             state
                 .core
@@ -4991,33 +5149,48 @@ impl Coordinator {
                 .is_some_and(|record| record.generation == *generation)
         });
 
-        let mut check_heads: BTreeSet<_> = state
+        // Attempt identity is `(pr, generation, head)`. Legacy pre-attempt IDs have
+        // no generation, so they are retained while any live attempt for the
+        // same PR head still needs them (an in-flight legacy merge).
+        let mut check_attempts: BTreeSet<(PrNumber, Generation, &str)> = state
             .core
             .pull_requests
             .iter()
             .filter(|(pr, record)| Some(**pr) == active_pr || record.queue.is_some())
-            .map(|(pr, record)| (*pr, record.head_sha.as_str()))
+            .map(|(pr, record)| (*pr, record.generation, record.head_sha.as_str()))
             .collect();
-        check_heads.extend(
-            state
-                .outbox
-                .values()
-                .filter_map(|entry| match &entry.command.action {
-                    Action::PublishCheckRun { head_sha, .. }
-                    | Action::MergePullRequest { head_sha, .. } => {
-                        Some((entry.command.pr, head_sha.as_str()))
-                    }
-                    _ => None,
-                }),
-        );
+        check_attempts.extend(state.outbox.values().filter_map(
+            |entry| match &entry.command.action {
+                Action::PublishCheckRun { head_sha, .. }
+                | Action::MergePullRequest { head_sha, .. } => Some((
+                    entry.command.pr,
+                    entry.command.generation,
+                    head_sha.as_str(),
+                )),
+                _ => None,
+            },
+        ));
+        let legacy_check_heads: BTreeSet<(PrNumber, &str)> = check_attempts
+            .iter()
+            .map(|(pr, _, head)| (*pr, *head))
+            .collect();
         state.session.check_runs.retain(|id, _| {
-            id.rsplit_once(':')
-                .and_then(|(prefix, head)| {
-                    let (_, pr) = prefix.rsplit_once(':')?;
-                    Some((pr.parse::<PrNumber>().ok()?, head))
-                })
-                .is_some_and(|identity| check_heads.contains(&identity))
+            match crate::queue_api::parse_check_external_id_for_compaction(id) {
+                Some((pr, Some(generation), head)) => {
+                    check_attempts.contains(&(pr, generation, head))
+                }
+                Some((pr, None, head)) => legacy_check_heads.contains(&(pr, head)),
+                None => false,
+            }
         });
+        // The status-comment cache is an optimisation, not evidence: dropping
+        // it only costs the next write one complete paginated lookup, which
+        // re-adopts the same comment. Keep it only while the pull request is
+        // tracked or has durable work outstanding.
+        state
+            .session
+            .status_comments
+            .retain(|pr, _| state.core.pull_requests.contains_key(pr) || dependents.contains(pr));
     }
 
     fn command_is_relevant(&self, command: &Command) -> bool {
@@ -5234,7 +5407,7 @@ impl Coordinator {
         }
         // Re-evaluate eligibility and pump under the new configuration. The
         // core ignores the timer unless a candidate timeout is due.
-        self.apply_core_event(Event::Timer { now_ms });
+        self.apply_core_event(now_ms, Event::Timer { now_ms });
     }
 
     fn allocate_seq(&mut self) -> Seq {
@@ -5280,6 +5453,31 @@ fn is_blocked_feedback(action: &Action) -> bool {
         } => true,
         _ => false,
     }
+}
+
+/// True for the runtime's updatable per-PR status publication command.
+fn is_status_comment(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Comment { body, reply_to: None, .. } if body.contains(STATUS_MARKER_PREFIX)
+    )
+}
+
+/// Stable content identity for a rendered status snapshot.
+///
+/// The core intentionally varies `updated_at_ms` on every reduction; it must
+/// not cause a publication. The visible summary plus the strict marker (with
+/// the timestamp zeroed) covers everything [`StatusSnapshot::same_content`]
+/// compares, including display-only fields such as position, wait reason,
+/// checks and the manual hold.
+fn status_content_key(snapshot: &StatusSnapshot) -> String {
+    let mut marker = snapshot.marker();
+    marker.updated_at_ms = 0;
+    format!(
+        "{}\n{}",
+        snapshot.summary(),
+        serde_json::to_string(&marker).expect("status marker is serializable")
+    )
 }
 
 fn action_class(action: &Action) -> ActionClass {

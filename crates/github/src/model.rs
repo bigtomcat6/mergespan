@@ -843,16 +843,21 @@ impl CreateCheckRun {
 }
 
 /// Request body for updating a check run.
+///
+/// `conclusion` and `details_url` are always serialized, including an explicit
+/// `null`. A PATCH that merely omitted `details_url` would leave the previous
+/// link in place, and an omitted conclusion could preserve a previous terminal
+/// result while the status is moving back to in progress. Every MergeSpan
+/// check PATCH therefore carries status, the applicable conclusion, output
+/// title and summary, and a link that is cleared when absent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UpdateCheckRun {
     /// New status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<CheckStatus>,
-    /// New conclusion.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// New conclusion. Always present; `null` when the status is not complete.
     pub conclusion: Option<CheckConclusion>,
-    /// New details URL.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// New details URL. Always present so `None` clears a stale link.
     pub details_url: Option<String>,
     /// New output.
     #[serde(skip_serializing_if = "Option::is_none")]

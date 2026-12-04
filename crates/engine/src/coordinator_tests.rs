@@ -213,6 +213,166 @@ pub(crate) fn create_and_reach_merge(coordinator: &mut Coordinator, now: u64) ->
 }
 
 #[test]
+fn status_comment_is_synthesized_from_the_core_snapshot() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 700);
+    let entry = queue
+        .state
+        .outbox
+        .values()
+        .find(|entry| is_status_comment(&entry.command.action))
+        .expect("a queued pull request gets one status publication");
+    assert!(entry.command.id >= STATUS_COMMAND_ID_BASE);
+    assert_eq!(
+        entry.command.generation,
+        queue.state.core.pull_requests[&1].generation
+    );
+    let Action::Comment { body, .. } = &entry.command.action else {
+        unreachable!()
+    };
+    let marker = mergespan_core::parse_status_marker(body).expect("canonical strict marker");
+    // The core pumps immediately after the enqueue transition, so the first
+    // published snapshot is the candidate-building state.
+    assert_eq!(marker.state, mergespan_core::StatusState::Validating);
+    assert_eq!(
+        marker.reason,
+        mergespan_core::StatusReason::CandidateCreating
+    );
+    assert_eq!(marker.head_sha, "head1");
+    assert_eq!(marker.candidate_sha, None);
+    assert!(marker.failures.is_empty());
+}
+
+#[test]
+fn unchanged_status_does_not_republish_on_a_timer() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 701);
+    let status_count = |queue: &Coordinator| {
+        queue
+            .state
+            .outbox
+            .values()
+            .filter(|entry| is_status_comment(&entry.command.action))
+            .count()
+    };
+    assert_eq!(status_count(&queue), 1);
+    queue.apply_core_event(701, Event::Timer { now_ms: 701 });
+    assert_eq!(
+        status_count(&queue),
+        1,
+        "updated_at alone must not enqueue another publication"
+    );
+}
+
+#[test]
+fn status_update_during_an_in_flight_publication_is_not_lost() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 730);
+    let (_, status) = loop {
+        let (work, command) = next_command(&mut queue, 730);
+        if is_status_comment(&command.action) {
+            break (work, command);
+        }
+        queue
+            .apply_work(730, work.key, settle(CommandOutcome::Completed))
+            .unwrap();
+    };
+    // The older publication is already handed to GitHub; its body must not be
+    // replaced under the execution that is in flight.
+    queue.state.outbox.get_mut(&status.id).unwrap().phase = OutboxPhase::Sending;
+    queue.apply_core_event(
+        730,
+        Event::ManualPause(mergespan_core::ManualControl {
+            reason: "maintenance".into(),
+            actor: "alice".into(),
+            request_id: Some("hold-1".into()),
+            at_ms: 730,
+        }),
+    );
+    let statuses: Vec<&OutboxEntry> = queue
+        .state
+        .outbox
+        .values()
+        .filter(|entry| is_status_comment(&entry.command.action))
+        .collect();
+    assert_eq!(
+        statuses.len(),
+        2,
+        "a new publication follows the in-flight one"
+    );
+    let newest = statuses
+        .iter()
+        .max_by_key(|entry| entry.command.id)
+        .unwrap();
+    let Action::Comment { body, .. } = &newest.command.action else {
+        unreachable!()
+    };
+    assert!(body.contains("Queue manually paused: maintenance"));
+    let old = queue.state.outbox.get(&status.id).unwrap();
+    let Action::Comment { body, .. } = &old.command.action else {
+        unreachable!()
+    };
+    assert!(
+        !body.contains("Queue manually paused: maintenance"),
+        "the already-issued command keeps its exact body"
+    );
+}
+
+#[test]
+fn status_comment_failure_cannot_block_the_queue() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 720);
+    let (status_work, status) = loop {
+        let (work, command) = next_command(&mut queue, 720);
+        if is_status_comment(&command.action) {
+            break (work, command);
+        }
+        queue
+            .apply_work(720, work.key, settle(CommandOutcome::Completed))
+            .unwrap();
+    };
+    assert!(is_status_comment(&status.action));
+    queue
+        .apply_work(
+            720,
+            status_work.key,
+            WorkResult::Command(Ok(CommandExecution::Blocked("github unavailable".into()))),
+        )
+        .unwrap();
+    assert!(!queue.is_blocked(), "a display publication never blocks");
+    assert!(
+        queue
+            .state
+            .outbox
+            .values()
+            .all(|entry| !is_status_comment(&entry.command.action)),
+        "the failed display command is dropped, not parked"
+    );
+}
+
+#[test]
+fn check_run_cache_compacts_to_the_current_attempt_and_keeps_legacy() {
+    use crate::queue_api::{check_external_id, legacy_check_external_id};
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 710);
+    let generation = queue.state.core.pull_requests[&1].generation;
+    let current = check_external_id(5, 1, generation, "head1");
+    let stale = check_external_id(5, 1, generation.saturating_add(1), "head1");
+    let legacy = legacy_check_external_id(5, 1, "head1");
+    queue.session_mut().check_runs.insert(current.clone(), 1);
+    queue.session_mut().check_runs.insert(stale.clone(), 2);
+    queue.session_mut().check_runs.insert(legacy.clone(), 3);
+    queue.on_alarm(710);
+    let cache = &queue.session().check_runs;
+    assert!(cache.contains_key(&current), "current attempt is retained");
+    assert!(!cache.contains_key(&stale), "another generation is dropped");
+    assert!(
+        cache.contains_key(&legacy),
+        "a pre-attempt identity stays while its head is live"
+    );
+}
+
+#[test]
 fn webhook_hint_is_only_a_hint_and_dedupes() {
     let mut coordinator = coordinator();
     coordinator.on_webhook_hint(10, WebhookHint::PullRequest { number: 1 });
@@ -406,6 +566,7 @@ fn persisted_candidate_hint_fences_both_checkpoints_and_revocation_precedes_urge
             accepted_sha: None,
             gate_may_be_green: false,
             deadline_skipped_put: false,
+            attempt_check_identity: true,
         },
     );
     let candidate_signal = || Signal::Checks(candidate_sha.clone());
@@ -558,6 +719,7 @@ pub(crate) fn record_merge_intent(queue: &mut Coordinator, merge: &Command) {
             accepted_sha: None,
             gate_may_be_green: false,
             deadline_skipped_put: false,
+            attempt_check_identity: true,
         },
     );
 }
@@ -819,13 +981,17 @@ fn completed_histories_and_check_ids_leave_checkpoint_without_reusing_cursors() 
         };
         let result = match command.action {
             Action::CleanupCandidate { .. } => CommandOutcome::CandidateCleaned,
-            Action::PublishCheckRun { .. } => CommandOutcome::Completed,
+            Action::PublishCheckRun { .. } | Action::Comment { .. } => CommandOutcome::Completed,
             _ => panic!("unexpected command"),
         };
         queue.apply_work(200, work.key, settle(result)).unwrap();
     }
     assert!(queue.state.core.pull_requests.is_empty());
     assert!(queue.session().check_runs.is_empty());
+    assert!(
+        queue.state.core.status_evidence.is_empty(),
+        "status evidence is pruned with the settled record it explains"
+    );
     let old_seq = queue.state.next_seq;
     let old_command = queue.state.core.next_command_id;
     let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
@@ -871,11 +1037,16 @@ fn merge_retry_backs_off_then_recovers() {
     let retry_at = coordinator.state.outbox[&command.id].next_attempt_at_ms;
     assert!(retry_at > 300);
 
-    // Drain the unrelated display command that was also queued.
+    // Drain the unrelated display commands that were also queued.
     let (display_work, display) = next_command(&mut coordinator, 300);
     assert!(matches!(display.action, Action::PublishCheckRun { .. }));
     coordinator
         .apply_work(300, display_work.key, settle(CommandOutcome::Completed))
+        .unwrap();
+    let (status_work, status) = next_command(&mut coordinator, 300);
+    assert!(matches!(status.action, Action::Comment { .. }));
+    coordinator
+        .apply_work(300, status_work.key, settle(CommandOutcome::Completed))
         .unwrap();
 
     assert!(coordinator.on_alarm(300).is_none());
@@ -1001,6 +1172,14 @@ fn blocked_check_read_retries_without_pausing() {
             other => panic!("unexpected command {other:?}"),
         }
     }
+
+    // The status publication is display-only and stays outside the read's
+    // backoff. Drain it before asserting the next wakeup.
+    let (status_work, status) = next_command(&mut coordinator, 500);
+    assert!(matches!(status.action, Action::Comment { .. }));
+    coordinator
+        .apply_work(500, status_work.key, settle(CommandOutcome::Completed))
+        .unwrap();
 
     assert!(!coordinator.is_blocked());
     let entry = coordinator

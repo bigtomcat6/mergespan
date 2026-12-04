@@ -641,6 +641,60 @@ mod tests {
     }
 
     #[test]
+    fn update_patch_carries_state_output_and_clears_stale_details() {
+        let desired = CreateCheckRun {
+            name: "mergespan".into(),
+            head_sha: "a".repeat(40),
+            details_url: None,
+            external_id: Some("mergespan:42:7:3:aaaa".into()),
+            status: CheckStatus::Completed,
+            started_at: None,
+            conclusion: Some(CheckConclusion::Success),
+            output: Some(crate::model::CheckRunOutput {
+                title: "Success".into(),
+                summary: "Validation passed; merge pending".into(),
+                text: None,
+            }),
+        };
+        let CheckRunUpsert::Update { update, .. } =
+            plan_check_run_upsert(Some(7001), &desired).unwrap()
+        else {
+            panic!("expected update");
+        };
+        let body = serde_json::to_value(&update).unwrap();
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["conclusion"], "success");
+        assert_eq!(body["output"]["title"], "Success");
+        assert_eq!(
+            body["output"]["summary"],
+            "Validation passed; merge pending"
+        );
+        assert!(
+            body.get("details_url").is_some(),
+            "a stale link is cleared with an explicit null: {body}"
+        );
+        assert!(body["details_url"].is_null());
+
+        let mut failed = desired;
+        failed.details_url = Some("https://ci.example/run/1".into());
+        failed.conclusion = Some(CheckConclusion::Failure);
+        failed.output = Some(crate::model::CheckRunOutput {
+            title: "Failure".into(),
+            summary: "required check `build` failed".into(),
+            text: None,
+        });
+        let CheckRunUpsert::Update { update, .. } =
+            plan_check_run_upsert(Some(7001), &failed).unwrap()
+        else {
+            panic!("expected update");
+        };
+        let body = serde_json::to_value(&update).unwrap();
+        assert_eq!(body["conclusion"], "failure");
+        assert_eq!(body["details_url"], "https://ci.example/run/1");
+        assert_eq!(body["output"]["summary"], "required check `build` failed");
+    }
+
+    #[test]
     fn reconcile_identifies_one_or_many() {
         let mut runs = vec![run(
             1,
