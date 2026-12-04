@@ -166,6 +166,16 @@ pub struct Snapshot {
     /// Older checkpoints omit the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_installation: Option<u64>,
+    /// Monotonic lifecycle fence. Dormancy and every wake bump it so a slice,
+    /// settlement or squash checkpoint selected under an older lifecycle can
+    /// never re-arm the queue or apply its result as current.
+    #[serde(default)]
+    pub lifecycle_generation: u64,
+    /// A dormant queue holds one comment-auth probe. It may run a slice to
+    /// verify the App mention and actor write permission before the queue is
+    /// allowed to wake; failures leave it dormant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub comment_probe: bool,
     /// Consecutive slices whose last connect was refused as not-installed.
     /// Only these count toward [`DORMANT_AFTER_FAILURES`], so unrelated
     /// failures cannot make a first lost-installation refusal go dormant.
@@ -225,6 +235,8 @@ impl Snapshot {
             dormant: false,
             dormant_reason: None,
             pending_installation: None,
+            lifecycle_generation: 0,
+            comment_probe: false,
             uninstalled_failures: 0,
         }
     }
@@ -237,7 +249,9 @@ impl Snapshot {
         if self.dormant {
             self.dormant = false;
             self.dormant_reason = None;
+            self.comment_probe = false;
             self.retry_at = 0;
+            self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
         }
     }
 
@@ -247,6 +261,7 @@ impl Snapshot {
     pub fn dormant(&mut self, reason: DormantReason) {
         self.dormant = true;
         self.dormant_reason = Some(reason);
+        self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
     }
 
     /// Folds every signal accepted during the slice into the coordinator.
@@ -288,6 +303,9 @@ impl Snapshot {
             }
         } else {
             self.uninstalled_failures = 0;
+            if self.dormant {
+                self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
+            }
             self.dormant = false;
             self.dormant_reason = None;
         }
@@ -299,14 +317,18 @@ impl Snapshot {
 /// Whether one accepted hint is allowed to wake a dormant queue.
 ///
 /// Only a queue/urgent label event for the effective configuration (or the
-/// documented default labels before the first coordinator exists), a parsed
-/// comment command, and a base-branch move may wake it. A generic pull-request
-/// activity, check run or workflow run stays a harmless recorded hint: it can
-/// never make a repository whose installation is gone start calling GitHub
-/// again. Console writes are handled by [`Durable::panel`], not this list.
+/// documented default labels before the first coordinator exists) and a
+/// base-branch move may wake it. A generic pull-request activity, check run or
+/// workflow run stays a harmless recorded hint: it can never make a repository
+/// whose installation is gone start calling GitHub again. A comment is instead
+/// handled by the one-shot `comment_probe`, which must prove the App mention
+/// and actor write permission first. Console writes are handled by
+/// [`Durable::panel`], not this list.
 pub fn signal_wakes_dormant(snapshot: &Snapshot, signal: &Signal) -> bool {
     match signal {
-        Signal::Comment(_) | Signal::Reconcile => true,
+        // A comment is only allowed to wake after its probe proves both the
+        // App mention and the actor's write permission; see `comment_probe`.
+        Signal::Reconcile => true,
         Signal::PullLabel { activity, .. } => {
             let (queue, urgent) = snapshot
                 .coordinator
@@ -326,7 +348,7 @@ pub fn signal_wakes_dormant(snapshot: &Snapshot, signal: &Signal) -> bool {
                 .as_deref()
                 .is_some_and(|label| label == queue || label == urgent)
         }
-        Signal::Pull(_) | Signal::Checks(_) | Signal::Removal { .. } => false,
+        Signal::Pull(_) | Signal::Checks(_) | Signal::Comment(_) | Signal::Removal { .. } => false,
     }
 }
 
@@ -448,6 +470,8 @@ pub enum ConnectError {
     InvalidRepository,
     InvalidStoredConfig,
     BaseConfigurationUnavailable,
+    /// A planned bootstrap outcome that cannot heal by retrying.
+    TerminalBootstrap,
     SameRepoOnlyRequired,
 }
 
@@ -462,8 +486,25 @@ impl ConnectError {
             Self::InvalidAppId
                 | Self::InvalidRepository
                 | Self::InvalidStoredConfig
+                | Self::TerminalBootstrap
                 | Self::SameRepoOnlyRequired
         )
+    }
+
+    /// Classify a failed bootstrap. Planned terminal outcomes are invalid
+    /// TOML, a base mismatch, a proven-absent file whose rules supply no usable
+    /// check, and a repository/base that authoritatively does not exist.
+    /// Unproven reads, ambiguous 404s, and transport failures stay transient.
+    fn from_bootstrap(error: crate::queue_api::QueueError) -> Self {
+        use crate::queue_api::QueueError as Queue;
+        match error {
+            Queue::Config(_)
+            | Queue::ConfigMissing
+            | Queue::ConfigMismatch { .. }
+            | Queue::ConfigInference(_) => Self::TerminalBootstrap,
+            Queue::GitHub(error) if error.is_not_found() => Self::TerminalBootstrap,
+            _ => Self::BaseConfigurationUnavailable,
+        }
     }
 
     pub fn message(self) -> &'static str {
@@ -475,6 +516,7 @@ impl ConnectError {
             Self::InvalidRepository => "invalid repository",
             Self::InvalidStoredConfig => "invalid stored configuration",
             Self::BaseConfigurationUnavailable => "base configuration unavailable",
+            Self::TerminalBootstrap => "repository bootstrap is terminal",
             Self::SameRepoOnlyRequired => "same_repo_only must be true",
         }
     }
@@ -537,7 +579,7 @@ pub async fn connect<C: Connector>(
         let (session, base) =
             QueueSession::load(api, &snapshot.identity.repo, app_id, DEFAULT_BASE, &auth)
                 .await
-                .map_err(|_| ConnectError::BaseConfigurationUnavailable)?;
+                .map_err(ConnectError::from_bootstrap)?;
         let coordinator = Coordinator::new_with_source(
             &snapshot.identity.repo,
             base.config,
@@ -1065,6 +1107,54 @@ mod tests {
         {
             Poll::Ready(result) => result,
             Poll::Pending => panic!("test transport yielded"),
+        }
+    }
+
+    #[test]
+    fn bootstrap_failures_are_classified_as_terminal_or_transient() {
+        use crate::queue_api::QueueError;
+        use mergespan_github::error::ApiError;
+
+        let api = |status, kind| {
+            QueueError::GitHub(mergespan_github::Error::Api(ApiError {
+                status,
+                kind,
+                message: "synthetic".into(),
+                documentation_url: None,
+                retry_after_seconds: None,
+                rate_limit_reset: None,
+            }))
+        };
+        for terminal in [
+            QueueError::Config(mergespan_core::config::ConfigError::Invalid(
+                "bad toml".into(),
+            )),
+            QueueError::ConfigMissing,
+            QueueError::ConfigInference("no usable check".into()),
+            QueueError::ConfigMismatch {
+                declared: "main".into(),
+                expected: "trunk".into(),
+            },
+            api(404, mergespan_github::ApiErrorKind::NotFound),
+        ] {
+            assert_eq!(
+                ConnectError::from_bootstrap(terminal),
+                ConnectError::TerminalBootstrap
+            );
+        }
+        for transient in [
+            QueueError::ConfigInferenceAmbiguous("tree read failed".into()),
+            QueueError::Invalid("base branch does not exist".into()),
+            api(422, mergespan_github::ApiErrorKind::Unprocessable),
+            api(500, mergespan_github::ApiErrorKind::Server),
+            QueueError::GitHub(mergespan_github::Error::Transport(
+                mergespan_github::error::TransportError::new("offline"),
+            )),
+        ] {
+            assert_eq!(
+                ConnectError::from_bootstrap(transient),
+                ConnectError::BaseConfigurationUnavailable
+            );
         }
     }
 

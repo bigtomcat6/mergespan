@@ -83,6 +83,9 @@ pub enum QueueError {
     /// The file is absent and the branch rules cannot supply a safe
     /// configuration. The reason is safe to show to an operator.
     ConfigInference(String),
+    /// A read could not prove whether the file exists. This stays transient
+    /// instead of being mistaken for a terminal inference failure.
+    ConfigInferenceAmbiguous(String),
     /// The configuration targets a different base branch than this session.
     ConfigMismatch { declared: String, expected: String },
     /// A command or persisted context value is not usable.
@@ -103,6 +106,10 @@ impl fmt::Display for QueueError {
                 formatter,
                 ".github/mergespan.toml is absent and the configuration could not be inferred: \
                  {message}"
+            ),
+            Self::ConfigInferenceAmbiguous(message) => write!(
+                formatter,
+                ".github/mergespan.toml absence could not be proven: {message}"
             ),
             Self::ConfigMismatch { declared, expected } => write!(
                 formatter,
@@ -3714,7 +3721,7 @@ async fn load_effective_config_at<T: Transport, S: Signer>(
                     return Err(error.into());
                 }
                 Err(error) => {
-                    return Err(QueueError::ConfigInference(format!(
+                    return Err(QueueError::ConfigInferenceAmbiguous(format!(
                         "the exact commit tree did not prove the file absent: {}",
                         github_status_reason(&error)
                     )));
@@ -3843,6 +3850,7 @@ pub(crate) fn is_transient_queue(error: &QueueError) -> bool {
         QueueError::Config(_)
         | QueueError::ConfigMissing
         | QueueError::ConfigInference(_)
+        | QueueError::ConfigInferenceAmbiguous(_)
         | QueueError::ConfigMismatch { .. }
         | QueueError::Invalid(_)
         | QueueError::Ambiguous(_) => false,
@@ -7079,7 +7087,6 @@ mod tests {
             TreeProof::Malformed,
             TreeProof::Truncated,
             TreeProof::NonDirectory,
-            TreeProof::Present,
         ] {
             let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let result = run_ready(QueueSession::load(
@@ -7098,7 +7105,7 @@ mod tests {
                 &auth,
             ));
             assert!(
-                matches!(result, Err(QueueError::ConfigInference(_))),
+                matches!(result, Err(QueueError::ConfigInferenceAmbiguous(_))),
                 "{proof:?}: an unproven contents 404 must not infer"
             );
             assert!(
@@ -7106,6 +7113,25 @@ mod tests {
                 "{proof:?}: rules must not be read without proof of absence"
             );
         }
+
+        // A proved regular-directory path with the file absent is a terminal
+        // 'not a regular file' inference failure, not an ambiguous read.
+        let result = run_ready(QueueSession::load(
+            GitHubApi::new(
+                ConfigDriftTransport {
+                    file: std::cell::RefCell::new(None),
+                    rules: std::cell::RefCell::new(vec!["build"]),
+                    calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                    proof: TreeProof::Present,
+                },
+                NeverSign,
+            ),
+            "acme/demo",
+            5,
+            "main",
+            &auth,
+        ));
+        assert!(matches!(result, Err(QueueError::ConfigInference(_))));
     }
 
     #[test]

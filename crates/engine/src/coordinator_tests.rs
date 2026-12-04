@@ -2604,6 +2604,25 @@ fn idle_reconciles_back_off_from_one_minute_to_thirty_minutes_and_cap() {
 }
 
 #[test]
+fn accepted_work_shortens_the_armed_idle_rescan_deadline() {
+    let mut queue = coordinator();
+    queue.state.idle_rescans = 6;
+    queue.state.next_reconcile_at_ms = 2_000_000;
+    queue.on_webhook_hint(1_000_000, WebhookHint::PullRequest { number: 9 });
+    assert_eq!(queue.state.idle_rescans, 0);
+    assert_eq!(
+        queue.state.next_reconcile_at_ms,
+        1_000_000 + FULL_RECONCILE_MS,
+        "the outstanding 30-minute scan is shortened to the normal cadence"
+    );
+    let hint = queue
+        .on_alarm(1_000_000)
+        .expect("the queued hint runs before the shortened scan");
+    assert!(matches!(hint.op, WorkOp::ObservePullRequest { number: 9 }));
+    assert_eq!(queue.state.next_reconcile_at_ms, 1_060_000);
+}
+
+#[test]
 fn accepted_hint_resets_idle_backoff() {
     let mut queue = coordinator();
     queue.state.next_reconcile_at_ms = 0;
@@ -2690,6 +2709,28 @@ fn old_coordinator_state_without_idle_rescans_still_decodes() {
     assert!(!serde_json::to_string(&coordinator().state())
         .unwrap()
         .contains("idle_rescans"));
+}
+
+#[test]
+fn a_dormant_comment_probe_only_runs_the_comment_work() {
+    let mut queue = coordinator();
+    queue.state.next_reconcile_at_ms = 0;
+    queue.on_webhook_hint(
+        500,
+        WebhookHint::Comment(CommentCommand {
+            comment_id: 9,
+            number: 7,
+            login: "alice".into(),
+            user_id: 1,
+            mention: "mergespan".into(),
+            command: "queue".into(),
+        }),
+    );
+    let work = queue
+        .on_comment_probe_alarm(500)
+        .expect("probe selects the comment work");
+    assert_eq!(work.key, WorkKey::Comment(9));
+    assert!(matches!(work.op, WorkOp::Comment { comment_id: 9 }));
 }
 
 #[test]

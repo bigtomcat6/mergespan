@@ -438,6 +438,9 @@ pub struct DiagnosticsView {
     pub outbox: Vec<OutboxView>,
     pub reconcile: ReconcileView,
     pub snapshot: SnapshotView,
+    /// `running`, `idle` or `paused`; empty on old payloads.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
     /// Independent manual holds. Omitted when absent for old readers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_pause: Option<ManualHoldView>,
@@ -485,6 +488,12 @@ pub fn diagnostics_view_with_dormant(
                 .then(|| next_reconcile(state, now_ms))
                 .flatten(),
         },
+        status: match (pause_view(state).is_some(), state.core.active.is_some()) {
+            (true, _) => "paused",
+            (false, true) => "running",
+            (false, false) => "idle",
+        }
+        .to_owned(),
         snapshot: SnapshotView {
             generation: state.core.next_generation,
             pending_cleanup: state.core.pending_cleanup.len(),

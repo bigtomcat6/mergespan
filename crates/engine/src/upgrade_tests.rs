@@ -28,6 +28,8 @@ fn historical_v1_checkpoint_reads_and_preserves_pending_work() {
     assert!(snapshot.pending.contains(&Signal::Pull(7)));
     assert!(!snapshot.dormant);
     assert_eq!(snapshot.dormant_reason, None);
+    assert_eq!(snapshot.lifecycle_generation, 0);
+    assert!(!snapshot.comment_probe);
 
     let state = snapshot
         .coordinator

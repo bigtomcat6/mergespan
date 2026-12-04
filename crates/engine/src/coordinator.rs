@@ -161,6 +161,9 @@ pub const PANEL_ECHO_TTL_MS: u64 = 15 * 60 * 1000;
 pub const APP_IDENTITY_CACHE_MS: u64 = 5 * 60 * 1000;
 /// Maximum accepted comment commands awaiting execution.
 pub const MAX_PENDING_COMMENTS: usize = 64;
+/// Comment verbs the coordinator recognizes in the command line. A dormant
+/// queue may only be woken by one of these after authorization.
+pub const KNOWN_COMMENT_COMMANDS: [&str; 5] = ["queue", "urgent", "dequeue", "refresh", "help"];
 /// Maximum dashboard request receipts retained per repository, oldest evicted
 /// first. Replays return the original outcome without acting twice.
 pub(crate) const MAX_PANEL_REQUESTS: usize = 256;
@@ -1493,7 +1496,7 @@ impl Coordinator {
     /// authoritative state change.
     pub fn on_webhook_hint(&mut self, now_ms: u64, hint: WebhookHint) {
         if !matches!(hint, WebhookHint::Ignored) {
-            self.state.idle_rescans = 0;
+            self.reset_idle_backoff(now_ms);
         }
         match hint {
             WebhookHint::PullRequest { number } => {
@@ -1756,7 +1759,7 @@ impl Coordinator {
         if !request.permission.allows(&request.action) {
             return PanelOutcome::rejected(PanelRejection::PermissionDenied);
         }
-        self.state.idle_rescans = 0;
+        self.reset_idle_backoff(now_ms);
         match request.action.clone() {
             PanelAction::Urgent => self.panel_urgent(now_ms, &request),
             PanelAction::Dequeue => self.panel_dequeue(now_ms, &request),
@@ -2658,6 +2661,13 @@ impl Coordinator {
         self.next_reconcile_work(now_ms)
     }
 
+    /// Work for one dormant comment-authorization probe. A dormant queue
+    /// must not start other hints, polls or reconciliation while it only
+    /// needs to verify whether a comment command may wake it.
+    pub fn on_comment_probe_alarm(&mut self, now_ms: u64) -> Option<Work> {
+        self.next_comment_work(now_ms)
+    }
+
     /// Earliest instant at which [`Self::on_alarm`] should run again.
     ///
     /// `None` while a hard block has neither an operator gate revocation, one
@@ -3240,6 +3250,18 @@ impl Coordinator {
     /// True only when a completed rescan found no active candidate, no queued
     /// pull request and no outstanding work. A manual hold or safety pause is
     /// not idle: its existing wakeup contract stays in charge.
+    /// Accepted work invalidates the idle counter and shortens the already
+    /// armed rescan to the normal one-minute cadence. Without the deadline
+    /// change the queue would keep sleeping for the old capped interval while
+    /// claiming a fresh counter.
+    fn reset_idle_backoff(&mut self, now_ms: u64) {
+        self.state.idle_rescans = 0;
+        let normal = now_ms.saturating_add(FULL_RECONCILE_MS);
+        if self.state.next_reconcile_at_ms > normal {
+            self.state.next_reconcile_at_ms = normal;
+        }
+    }
+
     fn idle_for_backoff(&self) -> bool {
         self.state.core.active.is_none()
             && self.state.core.queue.is_empty()

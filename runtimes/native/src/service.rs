@@ -1389,6 +1389,8 @@ mod tests {
             dormant: false,
             dormant_reason: None,
             pending_installation: None,
+            lifecycle_generation: 0,
+            comment_probe: false,
             uninstalled_failures: 0,
         };
         (snapshot, "seed")
