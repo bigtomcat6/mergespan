@@ -20,8 +20,8 @@ use crate::model::{
     BranchRule, CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage,
     CreateInstallationTokenRequest, FileContent, GITHUB_ACTIONS_APP_ID, GitCommit, GitTree,
     InstallationToken, MergeBranchRequest, MergeCommitResponse, MergeOutcome, MergePullRequest,
-    MergePullResult, PullRequest, Repo, SquashExpectation, SquashReconciliation, WorkflowJob,
-    WorkflowJobsPage, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
+    MergePullResult, PullRequest, PullRequestCommit, Repo, SquashExpectation, SquashReconciliation,
+    User, WorkflowJob, WorkflowJobsPage, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
 };
 use crate::validate::{is_git_sha, validate_ref_path};
 
@@ -921,6 +921,49 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
             });
         }
         Ok(SquashReconciliation::Verified { merge_commit_sha })
+    }
+
+    /// Resolve one GitHub user by login.
+    ///
+    /// Bot logins end in `[bot]`. The returned login is checked against the
+    /// requested one so a canonical redirect cannot silently swap identities.
+    pub async fn get_user(&self, login: &str, auth: &Auth) -> Result<User, Error> {
+        let user = self
+            .send::<User>(endpoints::get_user(login)?, auth)
+            .await?
+            .body;
+        if !user.login.eq_ignore_ascii_case(login) {
+            return Err(Error::UnexpectedResponse(
+                "GitHub returned a different user than requested".into(),
+            ));
+        }
+        if user.id.is_none_or(|id| id == 0) {
+            return Err(Error::UnexpectedResponse(
+                "GitHub user response is missing its numeric id".into(),
+            ));
+        }
+        Ok(user)
+    }
+
+    /// List every commit on a pull request, oldest first.
+    ///
+    /// The route is paginated and documented to return at most 250 commits.
+    /// Callers compare the length with the pull request's `commits` count
+    /// before using the list to rebuild a squash message.
+    pub async fn list_pull_request_commits(
+        &self,
+        repo: &Repo,
+        pull_number: u64,
+        auth: &Auth,
+    ) -> Result<Vec<PullRequestCommit>, Error> {
+        if pull_number == 0 {
+            return Err(Error::InvalidRequest("pull request number is zero".into()));
+        }
+        let request = endpoints::list_pull_request_commits(repo, pull_number)?;
+        self.paginate::<Vec<PullRequestCommit>, _, _>(request, auth, MAX_PAGINATION_PAGES, |page| {
+            page
+        })
+        .await
     }
 
     /// Cancel an exact workflow run ID.

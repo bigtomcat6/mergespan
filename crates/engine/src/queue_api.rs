@@ -47,6 +47,7 @@ use mergespan_core::{
 use mergespan_github::api::{
     ApiRequest, GitHubApi, Transport, TransportRequest, TransportResponse,
 };
+use mergespan_github::attribution::{build_squash_attribution, BotIdentity};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::{
     evaluate_required_checks, infer_required_checks, plan_check_run_upsert, RequiredCheckState,
@@ -301,6 +302,21 @@ pub struct SessionContext {
     /// runtime restarts.
     #[serde(default)]
     pub squash_refusals: BTreeMap<String, SquashRefusal>,
+    /// Verified App bot identity for squash co-author attribution. Cached
+    /// per App with the same five-minute success TTL as `/app`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_identity: Option<CachedBotIdentity>,
+}
+
+/// One verified bot identity returned by `GET /users/<slug>[bot]`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedBotIdentity {
+    /// Numeric App ID that resolved this identity.
+    pub app_id: u64,
+    /// Bot user identity.
+    pub identity: BotIdentity,
+    /// Time the identity was verified, in runtime milliseconds.
+    pub verified_at_ms: u64,
 }
 
 /// One authoritative pull request read plus its display data.
@@ -504,6 +520,135 @@ impl<T, S> QueueSession<T, S> {
             }
             Err(error) if error.is_not_found() => Ok(CommentPermission::Unknown),
             Err(error) => Err(QueueError::GitHub(error)),
+        }
+    }
+}
+
+impl<T, S> QueueSession<T, S> {
+    /// Resolve this App's bot user identity for squash co-author attribution.
+    ///
+    /// Uses the configured numeric App ID through `GET /app` (App JWT) and
+    /// then `GET /users/<slug>[bot]` with the installation token. The bot's
+    /// numeric user id is distinct from the App id.
+    pub async fn resolve_bot_identity(&self, auth: &Auth) -> Result<BotIdentity, QueueError>
+    where
+        T: Transport,
+        S: Signer,
+    {
+        let app = self.app_identity().await?;
+        let user = self.api.get_user(&app.login, auth).await?;
+        let user_id = user
+            .id
+            .filter(|id| *id > 0)
+            .ok_or_else(|| QueueError::Invalid("GitHub bot user id is missing".into()))?;
+        Ok(BotIdentity::new(user_id, &app.slug)?)
+    }
+
+    /// Return the cached bot identity for this App, or resolve and cache it.
+    ///
+    /// A failure never evicts a still-valid cache entry. The cache is stored
+    /// in the durable session context so retried merge commands do not spend
+    /// the same identity reads again.
+    async fn cached_bot_identity(
+        &self,
+        auth: &Auth,
+        context: &mut SessionContext,
+    ) -> Result<BotIdentity, QueueError>
+    where
+        T: Transport,
+        S: Signer,
+    {
+        let now = now_ms().ok_or_else(|| QueueError::Invalid("clock unavailable".into()))?;
+        if let Some(cached) = &context.bot_identity {
+            if cached.app_id == self.app_id
+                && now.saturating_sub(cached.verified_at_ms)
+                    < crate::coordinator::APP_IDENTITY_CACHE_MS
+            {
+                return Ok(cached.identity.clone());
+            }
+        }
+        let identity = self.resolve_bot_identity(auth).await?;
+        context.bot_identity = Some(CachedBotIdentity {
+            app_id: self.app_id,
+            identity: identity.clone(),
+            verified_at_ms: now,
+        });
+        Ok(identity)
+    }
+
+    /// Build a squash body with the GitHub-equivalent commit listing and this
+    /// App's bot co-author trailer.
+    ///
+    /// Best-effort: any failure is logged with a sanitized detail and returns
+    /// `None`, so the caller sends the normal merge body. No queue decision
+    /// reads this result.
+    async fn prepare_squash_body(
+        &self,
+        auth: &Auth,
+        pull: &PullRequest,
+        head_sha: &str,
+        context: &mut SessionContext,
+    ) -> Option<MergePullRequest>
+    where
+        T: Transport,
+        S: Signer,
+    {
+        let bot = match self.cached_bot_identity(auth, context).await {
+            Ok(bot) => bot,
+            Err(error) => {
+                log_attribution_failure(pull.number, "identity", &error, auth.bearer());
+                return None;
+            }
+        };
+        let commits = match self
+            .api
+            .list_pull_request_commits(&self.repo, pull.number, auth)
+            .await
+        {
+            Ok(commits) => commits,
+            Err(error) => {
+                log_attribution_failure(pull.number, "commits", &error, auth.bearer());
+                return None;
+            }
+        };
+        if pull.commits > 0 {
+            if commits.len() as u64 != pull.commits {
+                log_attribution_failure(
+                    pull.number,
+                    "commits",
+                    &format!(
+                        "received {} commits but GitHub reported {}",
+                        commits.len(),
+                        pull.commits
+                    ),
+                    auth.bearer(),
+                );
+                return None;
+            }
+        } else if commits.len() >= 250 {
+            // The pull-request commits route is documented to cap at 250. A
+            // full 250-commit page without a count cannot prove completeness.
+            log_attribution_failure(
+                pull.number,
+                "commits",
+                "commit list reached the endpoint cap without a count",
+                auth.bearer(),
+            );
+            return None;
+        }
+        match build_squash_attribution(pull.number, &pull.title, pull.user.as_ref(), &commits, &bot)
+        {
+            Ok(Some(attribution)) => {
+                let mut body = MergePullRequest::squash(head_sha).ok()?;
+                body.commit_title = Some(attribution.title);
+                body.commit_message = Some(attribution.message);
+                Some(body)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                log_attribution_failure(pull.number, "message", &error, auth.bearer());
+                None
+            }
         }
     }
 }
@@ -1841,6 +1986,12 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 )));
             }
         }
+        // Best-effort co-author attribution is resolved before the merge gate
+        // PATCH. The gate remains the last GitHub call before the guarded PUT;
+        // a failure here only loses the new trailer, never the merge.
+        let attributed_body = self
+            .prepare_squash_body(auth, &pull, head_sha, context)
+            .await;
         // Green is only ever a PATCH of a known ID, so restart can revoke the
         // exact check even when the PATCH response never arrives.
         let external_id = check_external_id(self.app_id, command.pr, head_sha);
@@ -1940,7 +2091,10 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         // The absolute validation window is owned by the core. Never start a
         // squash after it; a definitive earlier refusal keeps its saved
         // sanitized message for the final failure.
-        let body = MergePullRequest::squash(head_sha)?;
+        let body = match attributed_body {
+            Some(body) => body,
+            None => MergePullRequest::squash(head_sha)?,
+        };
         let expired_before_handoff = expired();
         if !expired_before_handoff {
             if !checkpoint(SquashCheckpoint::Handoff, context).await {
@@ -3002,6 +3156,28 @@ fn github_detail(error: &GitHubError, secret: &str) -> String {
     }
 }
 
+/// Record a best-effort attribution failure without exposing credentials.
+///
+/// The merge must stay fail-open: a missing `/app`, bot user, commit list, or
+/// malformed message only loses the new trailer, never the merge.
+fn log_attribution_failure(
+    pr: PrNumber,
+    stage: &'static str,
+    error: &(impl fmt::Display + ?Sized),
+    secret: &str,
+) {
+    let detail = sanitize_detail_with_secret(&error.to_string(), Some(secret));
+    emit_log(
+        serde_json::json!({
+            "event": "squash_attribution_unavailable",
+            "pr": pr,
+            "stage": stage,
+            "detail": detail,
+        })
+        .to_string(),
+    );
+}
+
 const MAX_LOG_DETAIL_CHARS: usize = 300;
 
 /// Conservative single-line text for check summaries, PR comments and logs.
@@ -3921,6 +4097,16 @@ mod tests {
         }
     }
 
+    /// A merge fixture that needs a real RS256 signature for the App JWT used
+    /// by `GET /app`. The bytes are synthetic; nothing verifies them.
+    struct TestMergeSign;
+
+    impl Signer for TestMergeSign {
+        async fn sign_rs256(&self, _: &[u8]) -> Result<Vec<u8>, SignerError> {
+            Ok(vec![0x5a; 256])
+        }
+    }
+
     fn run_ready<F: std::future::Future>(future: F) -> F::Output {
         use std::task::{Context, Poll, Waker};
         let mut future = std::pin::pin!(future);
@@ -4404,6 +4590,14 @@ mod tests {
         candidate_conclusion: Option<&'static str>,
         /// Captured `PUT /pulls/7/merge` bodies for expected-head assertions.
         merge_puts: std::cell::RefCell<Vec<serde_json::Value>>,
+        /// Optional failures for the best-effort attribution reads.
+        app_status: Option<u16>,
+        user_status: Option<u16>,
+        commits_status: Option<u16>,
+        /// Pull request `commits` count; defaults to the single fixture commit.
+        pr_commit_count: Option<u64>,
+        /// Ordered labels for guard/attribution/PUT assertions.
+        sequence: std::cell::RefCell<Vec<&'static str>>,
     }
 
     impl Transport for MergeFixture {
@@ -4419,6 +4613,77 @@ mod tests {
                 return Ok(TransportResponse {
                     status: 404,
                     body: br#"{"message":"Not Found"}"#.to_vec(),
+                    headers: vec![],
+                });
+            }
+            if url.ends_with("/app") {
+                self.sequence.borrow_mut().push("app");
+                if let Some(status) = self.app_status {
+                    return Ok(TransportResponse {
+                        status,
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "message": "app lookup failed"
+                        }))
+                        .unwrap(),
+                        headers: vec![],
+                    });
+                }
+                return Ok(TransportResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "id": 5,
+                        "slug": "mergespan"
+                    }))
+                    .unwrap(),
+                    headers: vec![],
+                });
+            }
+            if url.ends_with("/users/mergespan%5Bbot%5D") {
+                self.sequence.borrow_mut().push("user");
+                if let Some(status) = self.user_status {
+                    return Ok(TransportResponse {
+                        status,
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "message": "user lookup failed"
+                        }))
+                        .unwrap(),
+                        headers: vec![],
+                    });
+                }
+                return Ok(TransportResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "id": 4242,
+                        "login": "mergespan[bot]"
+                    }))
+                    .unwrap(),
+                    headers: vec![],
+                });
+            }
+            if url.ends_with("/pulls/7/commits") {
+                self.sequence.borrow_mut().push("commits");
+                if let Some(status) = self.commits_status {
+                    return Ok(TransportResponse {
+                        status,
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "message": "commit list lookup failed"
+                        }))
+                        .unwrap(),
+                        headers: vec![],
+                    });
+                }
+                return Ok(TransportResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!([{
+                        "sha": "b".repeat(40),
+                        "parents": [{"sha": "a".repeat(40)}],
+                        "author": {"login": "alice", "id": 1},
+                        "commit": {
+                            "author": {"name": "Alice", "email": "alice@example.com"},
+                            "message": "Test PR\n\nTest body"
+                        }
+                    }]))
+                    .unwrap(),
                     headers: vec![],
                 });
             }
@@ -4507,6 +4772,7 @@ mod tests {
             }
             let body = if request.method == Method::Put {
                 assert!(url.ends_with("/pulls/7/merge"));
+                self.sequence.borrow_mut().push("put");
                 let put: serde_json::Value =
                     serde_json::from_slice(request.body.as_deref().unwrap_or_default()).unwrap();
                 self.merge_puts.borrow_mut().push(put);
@@ -4535,6 +4801,11 @@ mod tests {
                 if expect_revoke {
                     assert_eq!(conclusion, "failure");
                 }
+                self.sequence.borrow_mut().push(if conclusion == "success" {
+                    "gate:success"
+                } else {
+                    "gate:failure"
+                });
                 self.gate_writes.borrow_mut().push(conclusion.to_owned());
                 if conclusion == "success" && self.crash_after_green {
                     std::future::pending::<()>().await;
@@ -4572,6 +4843,8 @@ mod tests {
                 serde_json::json!({"number": 7, "state": if base.is_some() { "closed" } else { "open" },
                     "merged": base.is_some(), "merge_commit_sha": base.map(|_| &merge),
                     "mergeable": self.mergeable,
+                    "title": "Test PR", "commits": self.pr_commit_count.unwrap_or(1),
+                    "user": {"login": "alice", "id": 1},
                     "labels": [{"name": "queue"}], "head": {"sha": head, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
                     "base": {"sha": a, "ref": base.unwrap_or("main"), "repo": {"id": 1, "full_name": "acme/demo"}}})
             } else if url.ends_with("/branches/main") {
@@ -4653,14 +4926,14 @@ mod tests {
     fn merge_fixture(
         transport: MergeFixture,
     ) -> (
-        QueueSession<MergeFixture, NeverSign>,
+        QueueSession<MergeFixture, TestMergeSign>,
         Command,
         SessionContext,
     ) {
         let config =
             Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
         let session = QueueSession::new(
-            GitHubApi::new(transport, NeverSign),
+            GitHubApi::new(transport, TestMergeSign),
             mergespan_github::model::Repo::new("acme", "demo").unwrap(),
             5,
             config,
@@ -4875,7 +5148,7 @@ mod tests {
     fn merge_session(
         command: &Command,
         fixture: MergeFixture,
-    ) -> (QueueSession<MergeFixture, NeverSign>, SessionContext) {
+    ) -> (QueueSession<MergeFixture, TestMergeSign>, SessionContext) {
         let config =
             Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
         merge_session_with_source(command, fixture, config, ConfigSource::File)
@@ -4886,9 +5159,9 @@ mod tests {
         fixture: MergeFixture,
         config: Config,
         config_source: ConfigSource,
-    ) -> (QueueSession<MergeFixture, NeverSign>, SessionContext) {
+    ) -> (QueueSession<MergeFixture, TestMergeSign>, SessionContext) {
         let session = QueueSession::new_with_source(
-            GitHubApi::new(fixture, NeverSign),
+            GitHubApi::new(fixture, TestMergeSign),
             mergespan_github::model::Repo::new("acme", "demo").unwrap(),
             5,
             config,
@@ -5280,6 +5553,265 @@ mod tests {
         assert!(requests.iter().all(|(method, _)| *method != Method::Put));
         drop(requests);
         set_test_now(None);
+    }
+
+    #[test]
+    fn squash_merge_attributes_the_bot_after_the_attribution_reads_and_gate() {
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            merged_base: Some("main"),
+            ..Default::default()
+        });
+        let auth = Auth::installation_token("test-only");
+        let _ = take_test_logs();
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
+            ),
+            "{outcome:?}"
+        );
+        let transport = session.api.transport();
+        assert_eq!(transport.sent.get(), 1);
+        let puts = transport.merge_puts.borrow();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0]["merge_method"], "squash");
+        assert_eq!(puts[0]["sha"], "b".repeat(40));
+        assert_eq!(puts[0]["commit_title"], "Test PR (#7)");
+        assert_eq!(
+            puts[0]["commit_message"],
+            "Test body\n\n---------\n\nCo-authored-by: mergespan[bot] \
+             <4242+mergespan[bot]@users.noreply.github.com>"
+        );
+        drop(puts);
+
+        let sequence = transport.sequence.borrow();
+        let position = |label: &str| {
+            sequence
+                .iter()
+                .position(|candidate| *candidate == label)
+                .unwrap_or_else(|| panic!("missing {label}: {sequence:?}"))
+        };
+        let app = position("app");
+        let user = position("user");
+        let commits = position("commits");
+        let gate = position("gate:success");
+        let put = position("put");
+        assert!(
+            app < user && user < commits && commits < gate && gate < put,
+            "attribution must finish before the gate and PUT: {sequence:?}"
+        );
+        assert!(
+            sequence[gate..]
+                .iter()
+                .all(|label| !matches!(*label, "app" | "user" | "commits")),
+            "no attribution read may follow the green gate: {sequence:?}"
+        );
+        assert!(
+            context.bot_identity.is_some(),
+            "the verified bot identity must be cached in the durable context"
+        );
+        let logs = take_test_logs();
+        assert!(
+            logs.iter()
+                .all(|line| !line.contains("squash_attribution_unavailable")),
+            "no attribution failure is expected: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn attribution_identity_failure_logs_and_merges_without_a_custom_body() {
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            merged_base: Some("main"),
+            app_status: Some(500),
+            ..Default::default()
+        });
+        let auth = Auth::installation_token("test-only");
+        let _ = take_test_logs();
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
+            ),
+            "{outcome:?}"
+        );
+        let transport = session.api.transport();
+        assert_eq!(transport.sent.get(), 1);
+        let puts = transport.merge_puts.borrow();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].get("commit_title").is_none(), "{:?}", puts[0]);
+        assert!(puts[0].get("commit_message").is_none(), "{:?}", puts[0]);
+        drop(puts);
+        assert!(
+            transport
+                .sequence
+                .borrow()
+                .iter()
+                .all(|label| *label != "user"),
+            "a failed App lookup must not continue to the bot user read"
+        );
+
+        let logs: Vec<serde_json::Value> = take_test_logs()
+            .iter()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let failure = logs
+            .iter()
+            .find(|log| log["event"] == "squash_attribution_unavailable")
+            .unwrap_or_else(|| panic!("missing attribution failure log: {logs:?}"));
+        assert_eq!(failure["stage"], "identity");
+        assert_eq!(failure["pr"], 7);
+        let detail = failure["detail"].as_str().unwrap();
+        assert!(detail.contains("app lookup failed"), "{detail}");
+        assert!(!detail.contains("test-only"), "the token must be redacted");
+    }
+
+    #[test]
+    fn attribution_commit_failure_logs_and_merges_without_a_custom_body() {
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            merged_base: Some("main"),
+            commits_status: Some(500),
+            ..Default::default()
+        });
+        let auth = Auth::installation_token("test-only");
+        let _ = take_test_logs();
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
+            ),
+            "{outcome:?}"
+        );
+        let transport = session.api.transport();
+        assert_eq!(transport.sent.get(), 1);
+        let puts = transport.merge_puts.borrow();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].get("commit_title").is_none(), "{:?}", puts[0]);
+        assert!(puts[0].get("commit_message").is_none(), "{:?}", puts[0]);
+        drop(puts);
+
+        let failure = take_test_logs()
+            .iter()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|log| log["event"] == "squash_attribution_unavailable")
+            .unwrap_or_else(|| panic!("missing attribution failure log"));
+        assert_eq!(failure["stage"], "commits");
+        assert!(failure["detail"]
+            .as_str()
+            .unwrap()
+            .contains("commit list lookup failed"));
+    }
+
+    #[test]
+    fn incomplete_commit_list_fails_open_without_discarding_the_commit_body() {
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            attempt: 1,
+            merged_base: Some("main"),
+            pr_commit_count: Some(2),
+            ..Default::default()
+        });
+        let auth = Auth::installation_token("test-only");
+        let _ = take_test_logs();
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
+            ),
+            "{outcome:?}"
+        );
+        let transport = session.api.transport();
+        assert_eq!(transport.sent.get(), 1);
+        let puts = transport.merge_puts.borrow();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].get("commit_title").is_none(), "{:?}", puts[0]);
+        assert!(puts[0].get("commit_message").is_none(), "{:?}", puts[0]);
+        drop(puts);
+
+        let failure = take_test_logs()
+            .iter()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|log| log["event"] == "squash_attribution_unavailable")
+            .unwrap_or_else(|| panic!("missing attribution failure log"));
+        assert_eq!(failure["stage"], "commits");
+        assert!(
+            failure["detail"]
+                .as_str()
+                .unwrap()
+                .contains("received 1 commits but GitHub reported 2"),
+            "{failure:?}"
+        );
+    }
+
+    #[test]
+    fn cached_bot_identity_is_scoped_to_the_app_id() {
+        let (session, _command, mut context) = merge_fixture(MergeFixture::default());
+        let auth = Auth::installation_token("test-only");
+        let first = run_ready(session.cached_bot_identity(&auth, &mut context)).unwrap();
+        assert_eq!(first.login(), "mergespan[bot]");
+        assert_eq!(
+            first.email(),
+            "4242+mergespan[bot]@users.noreply.github.com"
+        );
+        assert_eq!(
+            context.bot_identity.as_ref().unwrap().app_id,
+            5,
+            "cache is keyed by the configured App id"
+        );
+        assert_eq!(session.api.transport().sequence.borrow().len(), 2);
+        let second = run_ready(session.cached_bot_identity(&auth, &mut context)).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            session.api.transport().sequence.borrow().len(),
+            2,
+            "a fresh cache hit must not read GitHub again"
+        );
+        context.bot_identity.as_mut().unwrap().app_id = 6;
+        let third = run_ready(session.cached_bot_identity(&auth, &mut context)).unwrap();
+        assert_eq!(first, third);
+        assert_eq!(
+            session.api.transport().sequence.borrow().len(),
+            4,
+            "an identity cached for another App id must be re-resolved"
+        );
+        assert_eq!(context.bot_identity.as_ref().unwrap().app_id, 5);
     }
 
     #[test]
@@ -5973,7 +6505,7 @@ mod tests {
     }
 
     fn next_merge_command(
-        session: &QueueSession<MergeFixture, NeverSign>,
+        session: &QueueSession<MergeFixture, TestMergeSign>,
         command: &Command,
         context: &mut SessionContext,
         id: CommandId,
@@ -7591,7 +8123,7 @@ mod tests {
     fn evidence_fixture(
         mode: BaseEvidenceMode,
     ) -> (
-        QueueSession<ChecksEvidenceFixture, NeverSign>,
+        QueueSession<ChecksEvidenceFixture, TestMergeSign>,
         Command,
         SessionContext,
         String,
@@ -7603,7 +8135,7 @@ mod tests {
             requests: std::cell::RefCell::new(Vec::new()),
         };
         let session = QueueSession::new(
-            GitHubApi::new(transport, NeverSign),
+            GitHubApi::new(transport, TestMergeSign),
             mergespan_github::model::Repo::new("acme", "demo").unwrap(),
             5,
             config,
@@ -7918,14 +8450,14 @@ mod tests {
         c: &str,
         tree: &str,
     ) -> (
-        QueueSession<MergeFixture, NeverSign>,
+        QueueSession<MergeFixture, TestMergeSign>,
         Command,
         SessionContext,
     ) {
         let config =
             Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
         let session = QueueSession::new(
-            GitHubApi::new(transport, NeverSign),
+            GitHubApi::new(transport, TestMergeSign),
             mergespan_github::model::Repo::new("acme", "demo").unwrap(),
             5,
             config,

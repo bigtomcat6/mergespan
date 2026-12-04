@@ -32,6 +32,39 @@ pub fn get_pull_request(repo: &crate::model::Repo, number: u64) -> Result<ApiReq
     ApiRequest::get(format!("{}/pulls/{}", repo_path(repo)?, number))
 }
 
+/// `GET /repos/{owner}/{repo}/pulls/{number}/commits`.
+///
+/// The endpoint returns the pull request's commits oldest first. Callers must
+/// follow every page; the route is documented to cap a response at 250
+/// commits, so the caller compares the result with the pull request's commit
+/// count before rebuilding a squash message.
+pub fn list_pull_request_commits(
+    repo: &crate::model::Repo,
+    number: u64,
+) -> Result<ApiRequest, Error> {
+    if number == 0 {
+        return Err(Error::InvalidRequest("pull request number is zero".into()));
+    }
+    ApiRequest::get(format!("{}/pulls/{}/commits", repo_path(repo)?, number))?
+        .with_query("per_page", "100")
+}
+
+/// `GET /users/{login}`.
+///
+/// App bot accounts have a `[bot]` suffix, so the login is validated to allow
+/// that exact syntax and is always percent-encoded as one path segment.
+pub fn get_user(login: &str) -> Result<ApiRequest, Error> {
+    if login.is_empty()
+        || login.len() > 100
+        || !login
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'[' | b']'))
+    {
+        return Err(Error::InvalidRequest("user login is invalid".into()));
+    }
+    ApiRequest::get(format!("/users/{}", encode_path_component(login)?))
+}
+
 /// `GET /repos/{owner}/{repo}/pulls` for open pull requests on a base branch.
 ///
 /// The pulls API has no label filter, so callers filter labels from the
@@ -463,5 +496,27 @@ mod tests {
         let request = merge_pull_request(&repo, 9, &body).unwrap();
         let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
         assert_eq!(body["merge_method"], "squash");
+    }
+
+    #[test]
+    fn pull_request_commits_are_paginated_one_hundred_at_a_time() {
+        let repo = crate::model::Repo::new("acme", "demo").unwrap();
+        let request = list_pull_request_commits(&repo, 42).unwrap();
+        assert_eq!(
+            request.url().unwrap(),
+            "https://api.github.com/repos/acme/demo/pulls/42/commits?per_page=100"
+        );
+        assert!(list_pull_request_commits(&repo, 0).is_err());
+    }
+
+    #[test]
+    fn bot_login_is_encoded_as_one_user_path_segment() {
+        let request = get_user("mergespan[bot]").unwrap();
+        assert_eq!(
+            request.url().unwrap(),
+            "https://api.github.com/users/mergespan%5Bbot%5D"
+        );
+        assert!(get_user("").is_err());
+        assert!(get_user("bad/login").is_err());
     }
 }
