@@ -1364,6 +1364,8 @@ mod tests {
             retry_at: 0,
             failures: 0,
             bootstrap_panel_requests: Default::default(),
+            dormant: false,
+            uninstalled_failures: 0,
         };
         (snapshot, "seed")
     }

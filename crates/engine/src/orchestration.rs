@@ -129,6 +129,34 @@ pub struct Snapshot {
     /// the field and deserialize as empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bootstrap_panel_requests: BTreeMap<String, PanelRecord>,
+    /// Set when GitHub keeps refusing an installation token with 404, the
+    /// definitive "installation or repository is gone" answer. The queue then
+    /// retries once per [`DORMANT_RETRY_MS`] instead of every five minutes; an
+    /// accepted webhook or console write wakes it at once. A 422 is treated as
+    /// an ordinary failure because it also means validation/spam. Older
+    /// checkpoints omit the field and deserialize as awake.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dormant: bool,
+    /// Consecutive slices whose last connect was refused as not-installed.
+    /// Only these count toward [`DORMANT_AFTER_FAILURES`], so unrelated
+    /// failures cannot make a first lost-installation refusal go dormant.
+    /// Older checkpoints omit the field and deserialize as zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uninstalled_failures: u32,
+}
+
+/// Consecutive not-installed refusals before a queue goes dormant. The normal
+/// backoff reaches its five-minute cap first, so a token refusal that clears
+/// within about ten minutes (for example right after the App is installed)
+/// never sends a queue dormant. Only consecutive refusals count, so unrelated
+/// failures cannot make a first lost-installation refusal go dormant.
+pub const DORMANT_AFTER_FAILURES: u32 = 7;
+
+/// Retry interval of a dormant queue.
+pub const DORMANT_RETRY_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl Snapshot {
@@ -140,6 +168,19 @@ impl Snapshot {
             retry_at: 0,
             failures: 0,
             bootstrap_panel_requests: BTreeMap::new(),
+            dormant: false,
+            uninstalled_failures: 0,
+        }
+    }
+
+    /// Ends dormancy so newly accepted work runs at the next slice. The
+    /// failure count is kept: if the App still does not cover the repository,
+    /// the next refusal makes the queue dormant again without another ten
+    /// minutes of retries. An ordinary backoff is left untouched.
+    pub fn wake(&mut self) {
+        if self.dormant {
+            self.dormant = false;
+            self.retry_at = 0;
         }
     }
 
@@ -162,9 +203,25 @@ impl Snapshot {
     }
 
     /// Exponential failure backoff, capped at five minutes and never earlier
-    /// than the budget's rate-limit retry instant.
-    pub fn delay(&mut self, now_ms: u64, retry_at: u64) {
+    /// than the retained or server retry deadline. A run of not-installed
+    /// refusals reaching [`DORMANT_AFTER_FAILURES`] makes the queue dormant
+    /// instead, retrying after [`DORMANT_RETRY_MS`]. Any other failure clears
+    /// dormancy and keeps the computed retry instant, so a later accepted
+    /// webhook cannot erase GitHub's rate-limit deadline.
+    pub fn delay(&mut self, now_ms: u64, retry_at: u64, not_installed: bool) {
+        let retry_at = retry_at.max(self.retry_at);
         self.failures = self.failures.saturating_add(1);
+        if not_installed {
+            self.uninstalled_failures = self.uninstalled_failures.saturating_add(1);
+            if self.uninstalled_failures >= DORMANT_AFTER_FAILURES {
+                self.dormant = true;
+                self.retry_at = retry_at.max(now_ms.saturating_add(DORMANT_RETRY_MS));
+                return;
+            }
+        } else {
+            self.uninstalled_failures = 0;
+            self.dormant = false;
+        }
         let seconds = (10_u64 << self.failures.saturating_sub(1).min(6)).min(300);
         self.retry_at = retry_at.max(now_ms.saturating_add(seconds * 1000));
     }
@@ -282,6 +339,9 @@ pub enum ConnectError {
     InvalidAppId,
     ApiUnavailable,
     InstallationTokenUnavailable,
+    /// GitHub refused the installation token with 404: the installation or
+    /// repository is definitely gone. Other statuses stay ordinary failures.
+    NotInstalled,
     InvalidRepository,
     InvalidStoredConfig,
     BaseConfigurationUnavailable,
@@ -294,6 +354,7 @@ impl ConnectError {
             Self::InvalidAppId => "invalid App ID",
             Self::ApiUnavailable => "App signing unavailable",
             Self::InstallationTokenUnavailable => "installation token unavailable",
+            Self::NotInstalled => "App not installed on the repository",
             Self::InvalidRepository => "invalid repository",
             Self::InvalidStoredConfig => "invalid stored configuration",
             Self::BaseConfigurationUnavailable => "base configuration unavailable",
@@ -334,7 +395,14 @@ pub async fn connect<C: Connector>(
             time_ms / 1000,
         )
         .await
-        .map_err(|_| ConnectError::InstallationTokenUnavailable)?;
+        .map_err(|error| match error {
+            mergespan_github::Error::Api(error)
+                if error.kind == mergespan_github::ApiErrorKind::NotFound =>
+            {
+                ConnectError::NotInstalled
+            }
+            _ => ConnectError::InstallationTokenUnavailable,
+        })?;
     let auth = Auth::InstallationToken(token.token);
     let (session, coordinator) = if let Some(state) = &snapshot.coordinator {
         let repo = Repo::from_full_name(&snapshot.identity.repo)
@@ -1442,5 +1510,12 @@ mod tests {
             "coordinator":null,"pending":[],"retry_at":0,"failures":0}"#;
         let snapshot: Snapshot = serde_json::from_str(json).unwrap();
         assert!(snapshot.bootstrap_panel_requests.is_empty());
+        assert!(!snapshot.dormant);
+        // An awake snapshot is written exactly as before, so a rollback to a
+        // build without the field reads it unchanged.
+        let written = serde_json::to_string(&snapshot).unwrap();
+        assert!(!written.contains("dormant"));
+        assert!(!written.contains("bootstrap_panel_requests"));
+        assert!(!written.contains("uninstalled_failures"));
     }
 }

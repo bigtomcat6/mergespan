@@ -1073,6 +1073,8 @@ async fn interrupted_squash_restarts_read_first_without_a_second_put() {
                     retry_at: 0,
                     failures: 0,
                     bootstrap_panel_requests: Default::default(),
+                    dormant: false,
+                    uninstalled_failures: 0,
                 };
                 store
                     .commit_inbound(InboundCommit {
