@@ -21,6 +21,8 @@
 //!
 //! The commit title is always `<pull request title> (#<number>)`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
@@ -135,7 +137,7 @@ pub fn build_squash_attribution(
         let excluded = AuthorExclusion::from(author);
         identities.retain(|identity| !excluded.matches(identity));
     }
-    dedup_identities(&mut identities);
+    dedup_identities(&mut identities, commits);
     // An exact copied bot trailer, or the bot's own commit authorship, must not
     // duplicate the canonical line that is always appended last.
     identities.retain(|identity| !identity_matches_bot_identity(identity, bot));
@@ -297,29 +299,30 @@ impl From<&User> for AuthorExclusion {
     }
 }
 
-/// Remove identities already represented by a linked account or by an email
-/// address, keeping the first occurrence.
-///
-/// GitHub links co-authors by the no-reply address, but explicit trailers
-/// often omit the numeric prefix. Comparing both the linked login and the
-/// email therefore collapses the same person discovered as a commit author and
-/// later as an explicit trailer.
-fn dedup_identities(identities: &mut Vec<Identity>) {
-    let mut seen_logins = std::collections::BTreeSet::new();
-    let mut seen_emails = std::collections::BTreeSet::new();
+/// Dedup the exact no-reply aliases of GitHub-linked authors by login, and
+/// all other addresses by normalized email, keeping the first occurrence.
+fn dedup_identities(identities: &mut Vec<Identity>, commits: &[PullRequestCommit]) {
+    let mut aliases = BTreeMap::new();
+    for author in commits.iter().filter_map(|commit| commit.author.as_ref()) {
+        let Some(id) = author.id.filter(|id| *id > 0) else {
+            continue;
+        };
+        let login = author.login.to_ascii_lowercase();
+        let stem = login.strip_suffix("[bot]").unwrap_or(&login);
+        if stem.is_empty()
+            || !stem
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            continue;
+        }
+        aliases.insert(noreply_email(id, &login), login.clone());
+        aliases.insert(format!("{login}@users.noreply.github.com"), login);
+    }
+    let mut seen = BTreeSet::new();
     identities.retain(|identity| {
         let email = identity.email.to_ascii_lowercase();
-        if email.is_empty() || seen_emails.contains(&email) {
-            return false;
-        }
-        if let Some(login) = &identity.login {
-            let login = login.to_ascii_lowercase();
-            if !seen_logins.insert(login) {
-                return false;
-            }
-        }
-        seen_emails.insert(email);
-        true
+        !email.is_empty() && seen.insert(aliases.get(&email).cloned().unwrap_or(email))
     });
 }
 
@@ -360,20 +363,34 @@ pub fn parse_coauthor_trailers(message: &str) -> Vec<(String, String)> {
     let Some(block) = trailer_block(&message) else {
         return trailers;
     };
-    for line in block.lines() {
+    let mut lines = block.lines().peekable();
+    while let Some(line) = lines.next() {
         // An indented line continues the previous trailer; it is never a new
         // trailer key, even when it looks like `Co-authored-by:`.
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if is_trailer_continuation(line) {
             continue;
         }
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        if !key.trim().eq_ignore_ascii_case("Co-authored-by") {
+        if !is_coauthor_key(key) {
             continue;
         }
-        if let Some((name, email)) = trailer_identity(value) {
-            trailers.push((name, email));
+        let mut unfolded = value.trim().to_owned();
+        let mut lookalike = false;
+        while lines
+            .peek()
+            .is_some_and(|line| is_trailer_continuation(line))
+        {
+            let continuation = lines.next().unwrap().trim();
+            lookalike |= continuation
+                .split_once(':')
+                .is_some_and(|(key, _)| is_coauthor_key(key));
+            unfolded.push(' ');
+            unfolded.push_str(continuation);
+        }
+        if !lookalike && let Some(identity) = trailer_identity(&unfolded) {
+            trailers.push(identity);
         }
     }
     trailers
@@ -394,7 +411,7 @@ fn trailer_block(message: &str) -> Option<&str> {
     let mut saw_trailer = false;
     let mut continuation_allowed = false;
     for line in block.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if is_trailer_continuation(line) {
             if !continuation_allowed {
                 return None;
             }
@@ -406,6 +423,14 @@ fn trailer_block(message: &str) -> Option<&str> {
         }
     }
     saw_trailer.then_some(block)
+}
+
+fn is_trailer_continuation(line: &str) -> bool {
+    line.starts_with([' ', '\t'])
+}
+
+fn is_coauthor_key(key: &str) -> bool {
+    key.trim().eq_ignore_ascii_case("Co-authored-by")
 }
 
 fn is_trailer_line(line: &str) -> bool {
@@ -447,7 +472,7 @@ fn strip_coauthor_trailers(message: &str) -> String {
     let mut skip_continuation = false;
     let mut removed = false;
     for line in block.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if is_trailer_continuation(line) {
             if skip_continuation {
                 removed = true;
                 continue;
@@ -457,7 +482,7 @@ fn strip_coauthor_trailers(message: &str) -> String {
         }
         let is_coauthor = line
             .split_once(':')
-            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Co-authored-by"));
+            .is_some_and(|(key, _)| is_coauthor_key(key));
         if is_coauthor {
             skip_continuation = true;
             removed = true;
@@ -636,6 +661,42 @@ mod tests {
     }
 
     #[test]
+    fn only_verified_github_noreply_aliases_dedup_by_linked_login() {
+        let mut bob = commit("second: two", 1);
+        bob.author = Some(user("bob", 42));
+        bob.commit.author.as_mut().unwrap().name = Some("Bob".into());
+        bob.commit.author.as_mut().unwrap().email = Some("42+bob@users.noreply.github.com".into());
+        let explicit = commit(
+            "third: three\n\nCo-authored-by: Bob <BOB@users.noreply.github.com>\n\
+             Co-authored-by: Other ID <43+bob@users.noreply.github.com>\n\
+             Co-authored-by: Other Domain <bob@example.com>\n\
+             Co-authored-by: Unlinked <eve@users.noreply.github.com>\n\
+             Co-authored-by: Unlinked with ID <99+eve@users.noreply.github.com>",
+            1,
+        );
+        let attribution = build_squash_attribution(
+            10,
+            "bundle",
+            Some(&user("alice", 11)),
+            &[bob, explicit],
+            &bot(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            trailer_lines(&attribution.message),
+            [
+                "Co-authored-by: Bob <42+bob@users.noreply.github.com>",
+                "Co-authored-by: Other ID <43+bob@users.noreply.github.com>",
+                "Co-authored-by: Other Domain <bob@example.com>",
+                "Co-authored-by: Unlinked <eve@users.noreply.github.com>",
+                "Co-authored-by: Unlinked with ID <99+eve@users.noreply.github.com>",
+                bot_trailer().as_str(),
+            ]
+        );
+    }
+
+    #[test]
     fn a_merge_only_pull_request_keeps_the_only_commit_body() {
         let commits = vec![commit("Merge branch 'main'\n\nKept body.", 2)];
         let attribution =
@@ -738,12 +799,38 @@ mod tests {
     #[test]
     fn indented_lookalikes_are_never_promoted_to_trailers() {
         let trailers = parse_coauthor_trailers(
-            "subject\n\nBody\n\nCo-authored-by: Real <real@example.com>\n    \
-             Co-authored-by: Indented <indented@example.com>",
+            "subject\n\nBody\n\nCo-authored-by: Real <real@example.com>\n\
+             Signed-off-by: Alice <alice@example.com>\n Co-authored-by: Indented <indented@example.com>",
         );
         assert_eq!(
             trailers,
             vec![("Real".to_owned(), "real@example.com".to_owned())]
+        );
+        assert!(parse_coauthor_trailers(
+            "subject\n\nCo-authored-by: Incomplete\n\tCo-authored-by: Indented <indented@example.com>",
+        ).is_empty());
+    }
+
+    #[test]
+    fn folded_git_coauthor_is_reemitted_and_other_trailers_stay_folded() {
+        // `git interpret-trailers --parse` reads Bob <bob@example.com>.
+        let fixture = "subject\n\nBody.\n\nCo-authored-by: Bob\n <bob@example.com>\n\
+                       Signed-off-by: Alice\n <alice@example.com>";
+        let attribution = build_squash_attribution(
+            7,
+            "squash",
+            Some(&user("alice", 11)),
+            &[commit(fixture, 1)],
+            &bot(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            attribution.message,
+            format!(
+                "Body.\n\nSigned-off-by: Alice\n <alice@example.com>\n\n---------\n\nCo-authored-by: Bob <bob@example.com>\n{}",
+                bot_trailer()
+            )
         );
     }
 

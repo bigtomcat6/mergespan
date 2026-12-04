@@ -318,6 +318,14 @@ pub struct SessionContext {
     pub bot_identity: Option<CachedBotIdentity>,
 }
 
+impl SessionContext {
+    pub(crate) fn remember_bot_identity(&mut self, app_id: u64, entry: &CachedBotIdentity) {
+        if entry.app_id == app_id && entry.can_replace(self.bot_identity.as_ref()) {
+            self.bot_identity = Some(entry.clone());
+        }
+    }
+}
+
 /// One verified bot identity returned by `GET /users/<slug>[bot]`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedBotIdentity {
@@ -327,6 +335,14 @@ pub struct CachedBotIdentity {
     pub identity: BotIdentity,
     /// Time the identity was verified, in runtime milliseconds.
     pub verified_at_ms: u64,
+}
+
+impl CachedBotIdentity {
+    fn can_replace(&self, existing: Option<&Self>) -> bool {
+        existing.is_none_or(|cached| {
+            cached.app_id != self.app_id || cached.verified_at_ms < self.verified_at_ms
+        })
+    }
 }
 
 /// Deployment-wide cache of verified App bot identities, keyed by App ID.
@@ -360,7 +376,10 @@ impl BotIdentityCache {
     /// Remember a verified identity. Only a successful resolution calls this,
     /// so an error never evicts a valid entry.
     pub fn put(&self, entry: CachedBotIdentity) {
-        self.entries.borrow_mut().insert(entry.app_id, entry);
+        let mut entries = self.entries.borrow_mut();
+        if entry.can_replace(entries.get(&entry.app_id)) {
+            entries.insert(entry.app_id, entry);
+        }
     }
 }
 
@@ -465,9 +484,7 @@ impl<T, S> QueueSession<T, S> {
     /// Resolve the configured App's verified identity from `GET /app`.
     ///
     /// Only the configured numeric App ID is accepted. The dynamic slug is
-    /// never hard-coded and never fetched by the ingress. This is an advisory
-    /// attribution read for squash co-author: a rate limit must not spend the
-    /// merge's call budget or set its retry deadline.
+    /// never hard-coded and never fetched by the ingress.
     pub async fn app_identity(&self) -> Result<crate::coordinator::AppIdentity, QueueError>
     where
         T: Transport,
@@ -484,6 +501,18 @@ impl<T, S> QueueSession<T, S> {
         T: Transport,
         S: Signer,
     {
+        Self::request_app_identity(api, app_id, false).await
+    }
+
+    async fn request_app_identity(
+        api: &GitHubApi<T, S>,
+        app_id: u64,
+        advisory: bool,
+    ) -> Result<crate::coordinator::AppIdentity, QueueError>
+    where
+        T: Transport,
+        S: Signer,
+    {
         #[derive(serde::Deserialize)]
         struct App {
             id: u64,
@@ -491,9 +520,12 @@ impl<T, S> QueueSession<T, S> {
         }
         let now = now_ms().ok_or_else(|| QueueError::Invalid("clock unavailable".into()))?;
         let jwt = api.create_app_jwt(app_id, now / 1000).await?;
-        let request = ApiRequest::get("/app")
-            .expect("static GitHub endpoint")
-            .observe_only();
+        let request = ApiRequest::get("/app").expect("static GitHub endpoint");
+        let request = if advisory {
+            request.observe_only()
+        } else {
+            request
+        };
         let response = api.send::<App>(request, &Auth::app_jwt(jwt)).await?;
         if response.body.id != app_id {
             return Err(QueueError::Invalid(
@@ -620,7 +652,8 @@ impl<T, S> QueueSession<T, S> {
         T: Transport,
         S: Signer,
     {
-        let app = self.app_identity().await?;
+        // Only attribution may bypass the shared budget and backoff for `/app`.
+        let app = Self::request_app_identity(&self.api, self.app_id, true).await?;
         let user = self.api.get_user(&app.login, auth).await?;
         let user_id = user
             .id
@@ -631,7 +664,7 @@ impl<T, S> QueueSession<T, S> {
 
     /// Return the cached bot identity for this App, or resolve and cache it.
     ///
-    /// Cache layers, freshest first:
+    /// Prefer the newest verified entry from either cache layer:
     ///
     /// 1. the runtime's deployment-wide [`BotIdentityCache`], shared by every
     ///    repository in a native process (per isolate on Workers);
@@ -650,14 +683,12 @@ impl<T, S> QueueSession<T, S> {
         S: Signer,
     {
         let now = now_ms().ok_or_else(|| QueueError::Invalid("clock unavailable".into()))?;
-        if let Some(cache) = &self.bot_identity_cache {
-            if let Some(cached) = cache.get(self.app_id, now) {
-                // Refresh the durable entry too so a later slice without the
-                // shared cache (restart, other runtime) still hits locally
-                // without extending the verified instant.
-                context.bot_identity = Some(cached.clone());
-                return Ok(cached.identity);
-            }
+        if let Some(cached) = self
+            .bot_identity_cache
+            .as_ref()
+            .and_then(|cache| cache.get(self.app_id, now))
+        {
+            context.remember_bot_identity(self.app_id, &cached);
         }
         if let Some(cached) = &context.bot_identity {
             if cached.app_id == self.app_id
@@ -673,10 +704,10 @@ impl<T, S> QueueSession<T, S> {
             identity: identity.clone(),
             verified_at_ms: now,
         };
+        context.remember_bot_identity(self.app_id, &entry);
         if let Some(cache) = &self.bot_identity_cache {
-            cache.put(entry.clone());
+            cache.put(entry);
         }
-        context.bot_identity = Some(entry);
         Ok(identity)
     }
 
@@ -5794,6 +5825,32 @@ mod tests {
                 .all(|label| !matches!(*label, "app" | "user" | "commits")),
             "no attribution read may follow the green gate: {sequence:?}"
         );
+        let requests = transport.requests.borrow();
+        let patch = requests
+            .iter()
+            .position(|(method, _)| *method == Method::Patch)
+            .unwrap();
+        let put = requests
+            .iter()
+            .position(|(method, _)| *method == Method::Put)
+            .unwrap();
+        assert_eq!(
+            requests[patch..=put]
+                .iter()
+                .map(|(method, url)| (
+                    *method,
+                    url.strip_prefix("https://api.github.com/repos/acme/demo")
+                        .unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (Method::Patch, "/check-runs/99"),
+                (Method::Get, "/pulls/7"),
+                (Method::Get, "/branches/mergespan%2Fqueue%2F7"),
+                (Method::Get, "/branches/main"),
+                (Method::Put, "/pulls/7/merge"),
+            ]
+        );
         assert!(
             context.bot_identity.is_some(),
             "the verified bot identity must be cached in the durable context"
@@ -5804,6 +5861,27 @@ mod tests {
                 .all(|line| !line.contains("squash_attribution_unavailable")),
             "no attribution failure is expected: {logs:?}"
         );
+    }
+
+    #[test]
+    fn shared_app_identity_429_sets_the_slice_backoff() {
+        let budget = Rc::new(crate::orchestration::Budget::default());
+        let fixture = Rc::new(MergeFixture {
+            app_status: Some(429),
+            ..Default::default()
+        });
+        let (session, _, _) = merge_fixture_with(crate::orchestration::Budgeted::new(
+            budget.clone(),
+            SharedFixture(fixture.clone()),
+        ));
+        set_test_now(Some(1_000));
+        let error = run_ready(session.app_identity()).unwrap_err();
+        set_test_now(None);
+        assert!(matches!(error, QueueError::GitHub(error) if error.is_rate_limited()));
+        assert_eq!(budget.retry_at(), 61_000);
+        assert_eq!(budget.calls(), 1);
+        assert!(budget.exhausted());
+        assert_eq!(fixture.advisory_requests.get(), 0);
     }
 
     #[test]
@@ -6142,6 +6220,7 @@ mod tests {
         let (mut second_session, _command, mut second_context) =
             merge_fixture(MergeFixture::default());
         second_session.set_bot_identity_cache(Some(cache.clone()));
+        set_test_now(Some(1_001));
         let second =
             run_ready(second_session.cached_bot_identity(&auth, &mut second_context)).unwrap();
         assert_eq!(first, second);
@@ -6151,6 +6230,20 @@ mod tests {
             1_000,
             "a shared hit must not extend or reset the TTL"
         );
+
+        let newer = CachedBotIdentity {
+            app_id: 5,
+            identity: BotIdentity::new(4747, "newer-app-slug").unwrap(),
+            verified_at_ms: 1_001,
+        };
+        second_context.bot_identity = Some(newer.clone());
+        assert_eq!(
+            run_ready(second_session.cached_bot_identity(&auth, &mut second_context)).unwrap(),
+            newer.identity,
+            "an older shared hit cannot overwrite the verified durable entry"
+        );
+        assert_eq!(second_context.bot_identity, Some(newer));
+        assert!(second_session.api.transport().sequence.borrow().is_empty());
 
         // At the five-minute TTL boundary the shared entry is stale.
         set_test_now(Some(1_000 + crate::coordinator::APP_IDENTITY_CACHE_MS));
