@@ -394,6 +394,15 @@ pub fn create_installation_token(
     )
 }
 
+/// `GET /repos/{owner}/{repo}/installation`.
+///
+/// Returns the installation that currently covers the repository, or 404 if
+/// the App is not installed on this repository.
+pub fn repository_installation(repo: &crate::model::Repo) -> Result<ApiRequest, Error> {
+    let path = format!("{}/installation", repo_path(repo)?);
+    ApiRequest::get(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +415,17 @@ mod tests {
             request.url().unwrap(),
             "https://api.github.com/repos/acme/demo/pulls/42"
         );
+    }
+
+    #[test]
+    fn repository_installation_reads_the_repository_scoped_installation() {
+        let repo = crate::model::Repo::new("acme", "demo").unwrap();
+        let request = repository_installation(&repo).unwrap();
+        assert_eq!(
+            request.url().unwrap(),
+            "https://api.github.com/repos/acme/demo/installation"
+        );
+        assert_eq!(request.method(), crate::api::Method::Get);
     }
 
     #[test]

@@ -183,6 +183,16 @@ pub struct Snapshot {
     /// Older checkpoints omit the field and deserialize as zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub uninstalled_failures: u32,
+    /// First instant this repository's retained state may be deleted, or
+    /// `None` while it is not awaiting deletion. A matched signed removal or
+    /// the seventh definitive not-installed refusal starts the fixed
+    /// [`RETENTION_WINDOW_MS`] window once; later removals never extend it.
+    /// A fresh accepted delivery or a verified installation cancels it. While
+    /// set, the queue stays armed for a low-frequency installation recheck so
+    /// a restoration is noticed and the final deletion only runs on an
+    /// authoritative absent answer. Older checkpoints omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_deadline_ms: Option<u64>,
 }
 
 /// Why the runtime stopped scheduling a repository. Persisted so diagnostics
@@ -220,6 +230,17 @@ impl DormantReason {
 /// failures cannot make a first lost-installation refusal go dormant.
 pub const DORMANT_AFTER_FAILURES: u32 = 7;
 
+/// Fixed window after which a removed (or definitively not-installed)
+/// repository's retained state is deleted. Deliberately not configurable: a
+/// shorter window could erase state a delayed redelivery still needs, and a
+/// per-repository knob would make the guarantee hard to reason about.
+pub const RETENTION_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// How often a dormant repository awaiting deletion rechecks whether the App
+/// sees it again. Keeps a reinstall from waiting out the whole window without
+/// turning a dead repository into a busy timer.
+pub const RETENTION_CHECK_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }
@@ -240,6 +261,7 @@ impl Snapshot {
             comment_probes: BTreeSet::new(),
             comment_probe: false,
             uninstalled_failures: 0,
+            retention_deadline_ms: None,
         }
     }
 
@@ -267,7 +289,40 @@ impl Snapshot {
     }
 
     pub fn needs_alarm(&self) -> bool {
-        !self.dormant || !self.comment_probes.is_empty()
+        !self.dormant || !self.comment_probes.is_empty() || self.retention_deadline_ms.is_some()
+    }
+
+    /// Starts the fixed retention window once. A repeat removal or a later
+    /// not-installed refusal during the same episode never moves the deadline:
+    /// a repository cannot be kept alive by redelivering the evidence that
+    /// retired it. A cancellation clears the field, so a genuinely new episode
+    /// starts a fresh window.
+    pub fn start_retention(&mut self, now_ms: u64) {
+        if self.retention_deadline_ms.is_none() {
+            self.retention_deadline_ms = Some(now_ms.saturating_add(RETENTION_WINDOW_MS));
+        }
+    }
+
+    /// Cancels a pending deletion. Bumps the lifecycle fence so a slice that
+    /// already decided to purge under the old lifecycle cannot delete state
+    /// that newer evidence has re-admitted.
+    pub fn cancel_retention(&mut self) {
+        if self.retention_deadline_ms.take().is_some() {
+            self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
+        }
+    }
+
+    /// Next instant a dormant retained queue must wake. Before the deadline it
+    /// wakes at the low-frequency recheck interval; at or after the deadline a
+    /// completed check waits one more interval rather than spinning.
+    pub fn retention_wake_at(&self, now_ms: u64) -> Option<u64> {
+        self.retention_deadline_ms.map(|deadline| {
+            if now_ms >= deadline {
+                now_ms.saturating_add(RETENTION_CHECK_INTERVAL_MS)
+            } else {
+                deadline.min(now_ms.saturating_add(RETENTION_CHECK_INTERVAL_MS))
+            }
+        })
     }
 
     pub(crate) fn migrate_comment_probes(&mut self) {
@@ -326,6 +381,9 @@ impl Snapshot {
             if self.uninstalled_failures >= DORMANT_AFTER_FAILURES {
                 self.dormant(DormantReason::NotInstalled);
                 self.retry_at = 0;
+                // Seven definitive refusals are enough to schedule deletion,
+                // but the window starts only once per episode.
+                self.start_retention(now_ms);
                 return;
             }
         } else {
@@ -605,6 +663,47 @@ pub(crate) async fn authenticate<C: Connector, F: Fn() -> bool>(
             _ => ConnectError::InstallationTokenUnavailable,
         })?;
     Ok((api, Auth::InstallationToken(token.token), app_id))
+}
+
+/// The authoritative answer to "is the App installed on this repository?".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallationStatus {
+    /// GitHub named the installation that currently covers the repository.
+    Installed(u64),
+    /// GitHub answered 404: the repository is not installed.
+    Absent,
+    /// Any other outcome (transport, auth, rate limit, server error). The
+    /// caller must defer destructive work and keep the original deadline.
+    Unknown,
+}
+
+/// Ask GitHub, with an App JWT, which installation covers this repository.
+///
+/// This is a read-only installation lookup, so an installation that was
+/// removed can still be distinguished from an unavailable API. It never
+/// treats a failure as evidence of absence.
+pub async fn installation_status<C: Connector>(
+    connector: &C,
+    identity: &Identity,
+    time_ms: u64,
+) -> InstallationStatus {
+    let Some(app_id) = connector.app_id() else {
+        return InstallationStatus::Unknown;
+    };
+    let Ok(api) = connector.api().await else {
+        return InstallationStatus::Unknown;
+    };
+    let Ok(repo) = Repo::from_full_name(identity.repo()) else {
+        return InstallationStatus::Unknown;
+    };
+    match api
+        .repository_installation(app_id, &repo, time_ms / 1000)
+        .await
+    {
+        Ok(installation) => InstallationStatus::Installed(installation.id),
+        Err(error) if error.is_not_found() => InstallationStatus::Absent,
+        Err(_) => InstallationStatus::Unknown,
+    }
 }
 
 /// Build an active session, bootstrapping the coordinator if necessary.

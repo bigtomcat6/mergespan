@@ -72,8 +72,8 @@ pub use model::{
     GitTreeEntry, IssueComment, IssueCommentRequest, Label, MERGESPAN_CONFIG_PATH,
     MergeBranchRequest, MergeCommitDetails, MergeCommitResponse, MergeMethod, MergeOutcome,
     MergePullRequest, MergePullResult, PermissionLevel, PullRequest, PullRequestBranch, Repo,
-    RepositorySummary, SquashExpectation, SquashReconciliation, UpdateCheckRun, User, WorkflowRun,
-    WorkflowRunQuery, WorkflowRunsPage,
+    RepositoryInstallation, RepositorySummary, SquashExpectation, SquashReconciliation,
+    UpdateCheckRun, User, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
 };
 pub use webhook::{
     CheckRunHint, CheckSuiteHint, HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256, PingHint,

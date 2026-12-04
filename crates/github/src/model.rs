@@ -1259,6 +1259,17 @@ impl CreateInstallationTokenRequest {
     }
 }
 
+/// The App installation that currently covers one repository.
+///
+/// Returned by `GET /repos/{owner}/{repo}/installation`. Only the ID is
+/// needed: it distinguishes "still installed" from "removed", and lets a
+/// retention recheck notice a reinstall under a different installation.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RepositoryInstallation {
+    /// Installation ID.
+    pub id: u64,
+}
+
 /// An installation access token.
 ///
 /// The token is held in a [`SecretString`](crate::auth::SecretString), is not

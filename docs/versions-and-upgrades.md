@@ -575,6 +575,14 @@ It never adopts, overwrites, or migrates these files. This is a deliberate safet
 
 `SqlStore::open` applies idempotent schema migrations via `MIGRATION_COLUMNS` (`crates/engine/src/store.rs`). These are additive column additions only; they do not change semantics or drop data. They run on every open and are safe to re-run.
 
+### Retention state and upgrades
+
+The snapshot carries an optional absolute retention deadline (`retention_deadline_ms`). It is additive: a checkpoint written before this field exists deserializes with no pending deletion, and the key is omitted while no deletion is pending, so an older reader ignores it. A downgrade keeps running the queue and does not delete; re-upgrading reads the recorded deadline again.
+
+Because there is no global repository index, a repository that is already dormant when this release is first deployed has no recorded deadline and no alarm. Cloudflare cannot arm an alarm for an object that is not running, and native startup only schedules queues whose stored state asks for one. Such a repository is scheduled when it next wakes — a relevant event, an accepted comment probe, or a console action — and its retained state is not deleted before then.
+
+The deadline covers only MergeSpan's own logical store (Durable Object storage, or the repository's SQLite rows). Cloudflare/provider request logs, analytics, backups and any GitHub-side objects are outside it; this feature never deletes them.
+
 ## Upgrade procedure
 
 These steps apply whether you deploy a verified release asset or, for a non-production target, a pinned commit. Because there is no automatic schema migration in v0.1:

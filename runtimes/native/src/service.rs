@@ -181,6 +181,14 @@ impl Alarm for NativeAlarm {
         self.wake.notify_one();
         Ok(())
     }
+
+    async fn purge_store(&self) -> Result<(), ServiceError> {
+        // The engine already deleted every repository row in one transaction.
+        // The native runtime owns no extra storage, so only the timer remains.
+        self.clear();
+        self.wake.notify_one();
+        Ok(())
+    }
 }
 
 /// Transport selected at build time. The test variant exists only in test
@@ -1429,6 +1437,7 @@ mod tests {
             comment_probes: Default::default(),
             comment_probe: false,
             uninstalled_failures: 0,
+            retention_deadline_ms: None,
         };
         (snapshot, "seed")
     }
@@ -1517,6 +1526,48 @@ mod tests {
             assert!(reopened.durable().load().unwrap().unwrap().1.dormant);
             assert_eq!(reopened.alarm.armed_at(), None);
         });
+    }
+
+    #[test]
+    fn startup_rearms_a_retained_dormant_repository_for_its_recheck() {
+        install_adapters();
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("repos").join("repo-1.sqlite3");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let mut snapshot = pending_snapshot(1);
+        snapshot.dormant = true;
+        snapshot.dormant_reason = Some(mergespan_engine::orchestration::DormantReason::Removed);
+        snapshot.retry_at = 0;
+        snapshot.retention_deadline_ms = Some(
+            platform::now_ms().unwrap() + mergespan_engine::orchestration::RETENTION_WINDOW_MS,
+        );
+        let backend = SqliteBackend::open(&database).unwrap();
+        let store = SqlStore::open(backend).unwrap();
+        store
+            .commit_inbound(mergespan_engine::store::InboundCommit {
+                delivery_id: "retained-seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        drop(store);
+
+        let core = open_repository_core(
+            directory.path(),
+            1,
+            42,
+            SigningKey::from_pem(&test_key_pem()).unwrap(),
+            RuntimeTransport::Test(Rc::new(TestTransport::default())),
+            SliceProbe::default(),
+        )
+        .unwrap();
+        assert!(
+            core.alarm.armed_at().is_some(),
+            "a retained dormant repository must wake for its low-frequency recheck"
+        );
     }
 
     #[tokio::test]

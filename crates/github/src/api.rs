@@ -20,8 +20,9 @@ use crate::model::{
     BranchRule, CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage,
     CreateInstallationTokenRequest, FileContent, GITHUB_ACTIONS_APP_ID, GitCommit, GitTree,
     InstallationToken, MergeBranchRequest, MergeCommitResponse, MergeOutcome, MergePullRequest,
-    MergePullResult, PullRequest, Repo, SquashExpectation, SquashReconciliation, WorkflowJob,
-    WorkflowJobsPage, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
+    MergePullResult, PullRequest, Repo, RepositoryInstallation, SquashExpectation,
+    SquashReconciliation, WorkflowJob, WorkflowJobsPage, WorkflowRun, WorkflowRunQuery,
+    WorkflowRunsPage,
 };
 use crate::validate::{is_git_sha, validate_ref_path};
 
@@ -467,6 +468,22 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
                 "installation token is empty".into(),
             ));
         }
+        Ok(response.body)
+    }
+
+    /// Read the installation that currently covers one repository, using an
+    /// App JWT. A 404 means the App is not installed on this repository.
+    pub async fn repository_installation(
+        &self,
+        app_id: u64,
+        repo: &Repo,
+        now_unix: u64,
+    ) -> Result<RepositoryInstallation, Error> {
+        let jwt = self.create_app_jwt(app_id, now_unix).await?;
+        let request = endpoints::repository_installation(repo)?;
+        let response = self
+            .send::<RepositoryInstallation>(request, &Auth::app_jwt(jwt))
+            .await?;
         Ok(response.body)
     }
 

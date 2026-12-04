@@ -30,6 +30,10 @@ fn historical_v1_checkpoint_reads_and_preserves_pending_work() {
     assert_eq!(snapshot.dormant_reason, None);
     assert_eq!(snapshot.lifecycle_generation, 0);
     assert!(!snapshot.comment_probe);
+    assert_eq!(
+        snapshot.retention_deadline_ms, None,
+        "a checkpoint from before retention has no pending deletion"
+    );
 
     let state = snapshot
         .coordinator

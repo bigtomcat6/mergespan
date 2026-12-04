@@ -140,9 +140,37 @@ A queue becomes **dormant** when retrying cannot help:
 - the stored configuration, App ID or repository identity is terminally invalid;
 - a verified installation removal matches the stored installation binding.
 
-A dormant queue has no periodic alarm. It keeps its coordinator state, pending hints, outbox and history. It wakes for label activity on the configured `queue` or `urgent` label (or the documented defaults before the first coordinator), a base-branch move, or a console **Reconcile**. Each accepted recognized comment command gets one durable authorization probe, even before configuration is loaded. It can wake the queue only after the App mention and the actor's write permission are verified. Wrong mentions, unknown verbs, the App's own bot, read-only authors and failed permission reads leave it asleep. Ordinary pull-request activity, check runs, workflow runs and unrelated labels stay recorded but do not wake it. An installation removal is a no-op when the stored binding is missing or names a different installation, and duplicate deliveries are deduplicated per repository.
+A dormant queue keeps its coordinator state, pending hints, outbox and history. It normally has no periodic alarm; the exception is a queue awaiting retention deletion (see [Repository retention](#repository-retention)). It wakes for label activity on the configured `queue` or `urgent` label (or the documented defaults before the first coordinator), a base-branch move, or a console **Reconcile**. Each accepted recognized comment command gets one durable authorization probe, even before configuration is loaded. It can wake the queue only after the App mention and the actor's write permission are verified. Wrong mentions, unknown verbs, the App's own bot, read-only authors and failed permission reads leave it asleep. Ordinary pull-request activity, check runs, workflow runs and unrelated labels stay recorded but do not wake it. An installation removal is a no-op when the stored binding is missing or names a different installation, and duplicate deliveries are deduplicated per repository.
 
-An installation removal never deletes the queue. A removal whose installation ID matches the stored binding puts the queue to sleep with reason `removed`; every other removal is ignored. The ingress fans out at most 100 repositories per delivery and marks the rest `truncated`; a repository not named by the signed payload is never guessed. A request already sent to GitHub when the removal arrives is not recalled; the queue fences its result so it cannot re-arm or resume. Reinstalling the App with a **new** installation ID does not rebind it either: a normal verified webhook only records the candidate ID, the stored binding stays protected, and the identity changes only after a slice mints a repository-scoped token under the new ID successfully. A removal from the old installation therefore cannot erase the newer binding.
+An installation removal never deletes the queue immediately. A removal whose installation ID matches the stored binding puts the queue to sleep with reason `removed` and starts the retention window described below; every other removal is ignored. The ingress fans out at most 100 repositories per delivery and marks the rest `truncated`; a repository not named by the signed payload is never guessed. A request already sent to GitHub when the removal arrives is not recalled; the queue fences its result so it cannot re-arm or resume. Reinstalling the App with a **new** installation ID does not rebind it either: a normal verified webhook only records the candidate ID, the stored binding stays protected, and the identity changes only after a slice mints a repository-scoped token under the new ID successfully. A removal from the old installation therefore cannot erase the newer binding.
+
+## Repository retention
+
+A repository whose App access is definitively gone keeps its durable queue state for a fixed **30 days**, then deletes it. The window is not configurable.
+
+The window starts once, when either event first proves the repository is gone:
+
+- a matched, signed installation removal (`installation` deleted or `installation_repositories` removed) names this repository and the stored installation;
+- the seventh consecutive installation-token refusal with 404.
+
+The deadline is persisted with the queue state. Repeating the removal, replaying its delivery, or failing more not-installed retries during the same episode never extends it. A removal that names no explicit repository list is never expanded to every repository and starts no window.
+
+Evidence that the repository is live again cancels the window:
+
+- any fresh, accepted delivery for this repository — a duplicate replay does not count;
+- an authoritative `GET /repos/{owner}/{repo}/installation` answer from an App JWT that the App still covers it.
+
+A retained dormant queue keeps a low-frequency timer: one prompt validation right after the removal, then at most one installation check per day, and the queue remains asleep for ordinary work. There is no global repository index; each repository's own Durable Object or native per-repository database owns its timer. A queue that entered dormancy before this feature shipped has no recorded deadline and no timer. It cannot be re-armed from outside and only receives a deadline when it next wakes, for example through a relevant label event, an accepted comment probe, or a console action.
+
+At the deadline MergeSpan performs one final installation check:
+
+- **absent** — delete the repository's durable queue state: on Cloudflare the Durable Object storage (`deleteAll`) and its alarm; on native every row in one transaction, then cancel the timer. The next delivery for that repository starts a fresh queue with no history.
+- **live** — cancel the deletion and resume the queue. A reinstall with a different installation ID is still only a rebind candidate until a repository-scoped token minted under it succeeds.
+- **unknown** — defer, keep the original deadline, and check again later. A transport error, rate limit or unexpected status is never treated as absence.
+
+The final check and the deletion are serialized with every delivery and slice. A fresh delivery accepted while the final check is in flight wins and abandons the deletion. If the deletion wins, the next delivery starts fresh.
+
+Only MergeSpan's own logical state is deleted. Cloudflare/provider request logs, analytics, backups and telemetry outside the Durable Object remain; GitHub pull requests, branches, check runs and comments are never touched. The native runtime leaves an empty SQLite file in place because the logical store, not the file, is what is purged.
 
 ## Manual controls
 

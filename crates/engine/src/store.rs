@@ -292,17 +292,41 @@ pub struct SqlStore<B> {
 impl<B: SqlExecutor> SqlStore<B> {
     /// Opens (or reopens) the store and applies idempotent schema migrations.
     pub fn open(backend: B) -> Result<Self, StoreError> {
+        let store = Self { backend };
+        store.ensure_schema()?;
+        Ok(store)
+    }
+
+    /// Applies the idempotent schema. Exposed so a runtime that drops the whole
+    /// store (Cloudflare `deleteAll`) can leave empty tables behind for the
+    /// next request instead of a transient missing-table error.
+    pub fn ensure_schema(&self) -> Result<(), StoreError> {
         for statement in SCHEMA {
-            backend.execute(statement, &[])?;
+            self.backend.execute(statement, &[])?;
         }
         for (table, column, declaration) in MIGRATION_COLUMNS {
-            add_column_if_missing(&backend, table, column, declaration)?;
+            add_column_if_missing(&self.backend, table, column, declaration)?;
         }
-        Ok(Self { backend })
+        Ok(())
     }
 
     /// Returns the persisted snapshot, or `None` before the first commit.
+    ///
+    /// A Cloudflare retention purge deletes the Durable Object's whole
+    /// storage, which also drops the SQL tables. Recreate the idempotent
+    /// schema once on a read failure so the next delivery starts a fresh
+    /// repository instead of failing on a missing table.
     pub fn load_state(&self) -> Result<Option<StateRecord>, StoreError> {
+        match self.query_state() {
+            Ok(state) => Ok(state),
+            Err(_) => {
+                self.ensure_schema()?;
+                self.query_state()
+            }
+        }
+    }
+
+    fn query_state(&self) -> Result<Option<StateRecord>, StoreError> {
         let rows = self.backend.query(
             "SELECT generation, state_json, updated_at_ms \
              FROM repository_state WHERE singleton = 1",
@@ -774,6 +798,21 @@ impl<B: SqlExecutor> SqlStore<B> {
             // Receipts are the dedupe source of truth and are not history: a
             // receipt is never deleted by this maintenance pass.
             Ok((events + attempts) as u64)
+        })
+    }
+
+    /// Removes all repository data in one transaction. Used at the retention
+    /// deadline when an authoritative check confirms the App is absent. After
+    /// this call, `load_state()` returns `None` and a fresh event will
+    /// initialize a new snapshot.
+    pub fn purge_repository(&self) -> Result<(), StoreError> {
+        self.backend.transaction(&mut |tx| {
+            tx.execute("DELETE FROM outbox", &[])?;
+            tx.execute("DELETE FROM queue_events", &[])?;
+            tx.execute("DELETE FROM delivery_attempts", &[])?;
+            tx.execute("DELETE FROM delivery_receipts", &[])?;
+            tx.execute("DELETE FROM repository_state", &[])?;
+            Ok(())
         })
     }
 }
@@ -1812,6 +1851,117 @@ mod tests {
             .unwrap();
         assert_eq!(attempts[0].integer(0).unwrap(), 0);
         assert_eq!(store.prune_history(10_000, 10_000, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn purge_removes_every_row_and_a_later_delivery_starts_fresh() {
+        let store = SqlStore::open(TestDb::memory()).unwrap();
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "before-purge".into(),
+                received_at_ms: 100,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: "{\"n\":1}".into(),
+                outbox: vec![transition("cmd-1", 100)],
+            })
+            .unwrap();
+        store
+            .record_delivery_attempt(DeliveryAttempt {
+                delivery_id: "ignored-1".into(),
+                at_ms: 100,
+                event: None,
+                action: None,
+                result: "ignored".into(),
+            })
+            .unwrap();
+        store
+            .checkpoint_with_events(
+                StateRecord {
+                    generation: 2,
+                    state_json: "{\"n\":2}".into(),
+                    updated_at_ms: 200,
+                },
+                &[QueueEventRow {
+                    at_ms: 200,
+                    kind: "enqueued".into(),
+                    pr: Some(7),
+                    generation: Some(1),
+                    source: "system".into(),
+                    actor: None,
+                    request_id: None,
+                    a: None,
+                    b: None,
+                    c: None,
+                    s: None,
+                    detail_json: "{}".into(),
+                }],
+            )
+            .unwrap();
+
+        store.purge_repository().unwrap();
+        assert_eq!(store.load_state().unwrap(), None);
+        assert_eq!(store.pending_count().unwrap(), 0);
+        for table in [
+            "delivery_receipts",
+            "delivery_attempts",
+            "queue_events",
+            "outbox",
+            "repository_state",
+        ] {
+            let rows = store
+                .backend
+                .query(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                .unwrap();
+            assert_eq!(rows[0].integer(0).unwrap(), 0, "{table} must be empty");
+        }
+
+        // The same store accepts a first-ever delivery with no stale fence.
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "after-purge".into(),
+                received_at_ms: 300,
+                expected_generation: Some(0),
+                new_generation: 1,
+                state_json: "{\"n\":3}".into(),
+                outbox: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            store.load_state().unwrap(),
+            Some(state(1, "{\"n\":3}", 300))
+        );
+    }
+
+    #[test]
+    fn a_missing_schema_is_recreated_on_the_next_state_read() {
+        let store = SqlStore::open(TestDb::memory()).unwrap();
+        // A Cloudflare `deleteAll` purge drops the tables as well as the rows.
+        for table in [
+            "outbox",
+            "queue_events",
+            "delivery_attempts",
+            "delivery_receipts",
+            "repository_state",
+        ] {
+            store
+                .backend
+                .execute(&format!("DROP TABLE {table}"), &[])
+                .unwrap();
+        }
+        assert_eq!(store.load_state().unwrap(), None);
+        // The read recreated the schema, so a fresh commit works.
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "fresh".into(),
+                received_at_ms: 10,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: "{}".into(),
+                outbox: vec![],
+            })
+            .unwrap();
+        assert_eq!(store.load_state().unwrap(), Some(state(1, "{}", 10)));
     }
 
     #[test]

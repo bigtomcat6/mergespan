@@ -1080,6 +1080,7 @@ async fn interrupted_squash_restarts_read_first_without_a_second_put() {
                     comment_probes: Default::default(),
                     comment_probe: false,
                     uninstalled_failures: 0,
+                    retention_deadline_ms: None,
                 };
                 store
                     .commit_inbound(InboundCommit {
