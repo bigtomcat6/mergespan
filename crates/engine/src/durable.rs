@@ -16,15 +16,21 @@
 use std::future::Future;
 
 use mergespan_core::{Action, BaseCheckFailure, EventDetail, EventKind, QueueEvent};
+use mergespan_github::model::Repo;
 
 use crate::coordinator::{
-    insert_panel_record, Coordinator, LabelActivity, PanelRecord, Signal, Work, WorkKey, WorkOp,
-    WorkResult, MAX_PENDING_COMMENTS,
+    insert_panel_record, CommentCommand, Coordinator, LabelActivity, PanelRecord, Signal, Work,
+    WorkKey, WorkOp, WorkResult, MAX_PENDING_COMMENTS,
 };
 use crate::hint::{HintData, HintEnvelope};
-use crate::orchestration::{connect, execute, ConnectError, Connector, Identity, Snapshot};
+use crate::orchestration::{
+    authenticate, connect, execute, is_probe_command, ConnectError, Connector, DormantReason,
+    Identity, Snapshot,
+};
 use crate::platform;
-use crate::queue_api::{CommandExecution, SessionContext, SquashCheckpoint};
+use crate::queue_api::{
+    CommandExecution, CommentPermission, QueueSession, SessionContext, SquashCheckpoint,
+};
 use crate::store::{InboundCommit, ReceiptMeta, SqlExecutor, SqlStore, StateRecord, StoreError};
 
 /// Alarm backstop armed before every network call.
@@ -33,9 +39,21 @@ pub const BACKSTOP_MS: u64 = 120_000;
 /// cannot spin the isolate.
 pub const SLICE_MS: u64 = 1_000;
 
+fn pending_comment(snapshot: &Snapshot, comment_id: u64) -> Option<&CommentCommand> {
+    snapshot
+        .coordinator
+        .as_ref()
+        .and_then(|state| state.pending_comments.get(&comment_id))
+        .map(|pending| &pending.command)
+        .or_else(|| {
+            snapshot.pending.iter().find_map(|signal| match signal {
+                Signal::Comment(command) if command.comment_id == comment_id => Some(command),
+                _ => None,
+            })
+        })
+}
+
 /// A runtime error category that can be rebuilt from a static message.
-/// Implementations must keep every message stable: the messages are part of
-/// the observable failure contract.
 pub trait RuntimeError: Sized {
     fn from_static(message: &'static str) -> Self;
 }
@@ -61,6 +79,14 @@ pub trait Alarm {
     type Error: RuntimeError;
 
     fn arm(&self, at_ms: u64, only_earlier: bool) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// Removes any armed wakeup. Used only when a repository becomes
+    /// dormant: a terminal failure or a matched installation removal must
+    /// stop the timer entirely, not push it a day out. Runtimes that cannot
+    /// cancel (or tests that do not care) keep this no-op default.
+    fn disarm(&self) -> impl Future<Output = Result<(), Self::Error>> {
+        async { Ok(()) }
+    }
 }
 
 /// Result of accepting one internal delivery.
@@ -106,11 +132,44 @@ where
             .load_state()
             .map_err(|_| G::Error::from_static("SQLite checkpoint read failed"))?
             .map(|row| {
-                let snapshot = serde_json::from_str::<Snapshot>(&row.state_json)
+                let mut snapshot = serde_json::from_str::<Snapshot>(&row.state_json)
                     .map_err(|_| G::Error::from_static("invalid stored queue"))?;
+                snapshot.migrate_comment_probes();
                 Ok((row.generation, snapshot))
             })
             .transpose()
+    }
+
+    fn lifecycle_matches(&self, expected: u64) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Fence {
+            #[serde(default)]
+            lifecycle_generation: u64,
+        }
+        self.store
+            .load_state()
+            .ok()
+            .flatten()
+            .and_then(|row| serde_json::from_str::<Fence>(&row.state_json).ok())
+            .is_some_and(|fence| fence.lifecycle_generation == expected)
+    }
+
+    /// Cloudflare consumed an alarm while a prior slice is still running.
+    pub async fn backstop_overlap(&self, now_ms: u64) -> Result<(), G::Error> {
+        self.gate
+            .exclusive(async || {
+                if self
+                    .load()?
+                    .is_some_and(|(_, snapshot)| !snapshot.needs_alarm())
+                {
+                    self.alarm.disarm().await
+                } else {
+                    self.alarm
+                        .arm(now_ms.saturating_add(BACKSTOP_MS), true)
+                        .await
+                }
+            })
+            .await
     }
 
     /// Writes the snapshot at the next generation.
@@ -258,15 +317,9 @@ where
     ) -> Result<AcceptOutcome, G::Error> {
         let delivery_id = delivery_id.to_owned();
         let meta = meta.clone();
+        let is_removal = matches!(&signal, Some(Signal::Removal { .. }));
         self.gate
             .exclusive(async || {
-                let (revision, mut snapshot) = match self.load()? {
-                    Some((revision, snapshot)) if snapshot.identity == identity => {
-                        (revision, snapshot)
-                    }
-                    Some(_) => return Ok(AcceptOutcome::IdentityMismatch),
-                    None => (0, Snapshot::new(identity)),
-                };
                 let attempt = |result: &str| crate::store::DeliveryAttempt {
                     delivery_id: delivery_id.clone(),
                     at_ms: time_ms as i64,
@@ -274,85 +327,193 @@ where
                     action: meta.action.clone(),
                     result: result.to_owned(),
                 };
+                let mut pending_installation = None;
+                let (revision, mut snapshot) = match self.load()? {
+                    Some((revision, snapshot)) if snapshot.identity == identity => {
+                        (revision, snapshot)
+                    }
+                    Some((revision, snapshot))
+                        if !is_removal && snapshot.identity.same_repository(&identity) =>
+                    {
+                        // A reinstall assigns a new installation ID for the
+                        // same repository. Protect the stored binding and only
+                        // record the new ID; a later slice proves access before
+                        // the identity changes.
+                        pending_installation = Some(identity.installation());
+                        (revision, snapshot)
+                    }
+                    Some(_) if is_removal => {
+                        // Removal evidence names an installation this object
+                        // no longer binds. Matching the current binding only:
+                        // an old or duplicated removal is a durable no-op.
+                        self.store
+                            .record_delivery_attempt(attempt("ignored"))
+                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
+                        return Ok(AcceptOutcome::Ignored);
+                    }
+                    Some(_) => return Ok(AcceptOutcome::IdentityMismatch),
+                    None if is_removal => {
+                        // No stored queue means no binding to remove. Never
+                        // create a snapshot just to record an absence.
+                        self.store
+                            .record_delivery_attempt(attempt("ignored"))
+                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
+                        return Ok(AcceptOutcome::Ignored);
+                    }
+                    None => (0, Snapshot::new(identity)),
+                };
+                if let Some(installation) = pending_installation {
+                    snapshot.pending_installation = Some(installation);
+                }
                 let Some(signal) = signal else {
                     self.store
                         .record_delivery_attempt(attempt("ignored"))
                         .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
                     return Ok(AcceptOutcome::Ignored);
                 };
-                if matches!(&signal, Signal::Comment(_)) {
-                    // A replay of an already-committed comment stays
-                    // idempotent even when the bounded queue is full.
-                    if self
-                        .store
-                        .delivery_receipt_exists(&delivery_id)
-                        .map_err(|_| G::Error::from_static("SQLite receipt read failed"))?
-                    {
+                if let Signal::Removal { installation } = &signal {
+                    if *installation != snapshot.identity.installation() {
                         self.store
-                            .record_delivery_attempt(attempt("duplicate"))
+                            .record_delivery_attempt(attempt("ignored"))
                             .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
-                        return Ok(AcceptOutcome::Accepted);
+                        return Ok(AcceptOutcome::Ignored);
                     }
-                    // Count both stages: signals still folded in this
-                    // snapshot and commands already handed to the
-                    // coordinator. Reject before inserting a signal or
-                    // receipt so the ingress can leave it for redelivery.
-                    let pending_comments = snapshot
-                        .pending
-                        .iter()
-                        .filter(|signal| matches!(signal, Signal::Comment(_)))
-                        .count()
-                        + snapshot
-                            .coordinator
-                            .as_ref()
-                            .map_or(0, |coordinator| coordinator.pending_comments.len());
-                    if pending_comments >= MAX_PENDING_COMMENTS {
-                        self.store
-                            .record_delivery_attempt(attempt("busy"))
-                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
-                        return Ok(AcceptOutcome::Busy);
+                    snapshot.dormant(DormantReason::Removed);
+                    snapshot.comment_probes.clear();
+                    snapshot.retry_at = 0;
+                    let state_json = serde_json::to_string(&snapshot)
+                        .map_err(|_| G::Error::from_static("invalid stored queue"))?;
+                    let receipt = ReceiptMeta {
+                        event: meta.event.clone(),
+                        action: meta.action.clone(),
+                    };
+                    match self.store.commit_inbound_meta(
+                        InboundCommit {
+                            delivery_id: delivery_id.clone(),
+                            received_at_ms: time_ms as i64,
+                            expected_generation: Some(revision),
+                            new_generation: revision + 1,
+                            state_json,
+                            outbox: Vec::new(),
+                        },
+                        &receipt,
+                    ) {
+                        Ok(_) => {
+                            // Commit first, then physically remove the alarm:
+                            // a crash between them leaves a dormant snapshot
+                            // that the next stray alarm disarms.
+                            self.alarm.disarm().await?;
+                            Ok(AcceptOutcome::Accepted)
+                        }
+                        Err(StoreError::DuplicateDelivery) => {
+                            self.store
+                                .record_delivery_attempt(attempt("duplicate"))
+                                .map_err(|_| {
+                                    G::Error::from_static("SQLite delivery attempt failed")
+                                })?;
+                            Ok(AcceptOutcome::Accepted)
+                        }
+                        Err(_) => Err(G::Error::from_static("SQLite delivery commit failed")),
                     }
-                }
-                snapshot.pending.insert(signal);
-                // New work for a dormant queue is evidence the App may cover
-                // the repository again: retry at the next slice.
-                snapshot.wake();
-                // Acknowledged receipts always have a durable wakeup, even
-                // if this isolate dies before returning the HTTP response.
-                self.alarm
-                    .arm(
-                        snapshot.retry_at.max(time_ms.saturating_add(SLICE_MS)),
-                        true,
-                    )
-                    .await?;
-                let state_json = serde_json::to_string(&snapshot)
-                    .map_err(|_| G::Error::from_static("invalid stored queue"))?;
-                let receipt = ReceiptMeta {
-                    event: meta.event.clone(),
-                    action: meta.action.clone(),
-                };
-                match self.store.commit_inbound_meta(
-                    InboundCommit {
-                        delivery_id: delivery_id.clone(),
-                        received_at_ms: time_ms as i64,
-                        expected_generation: Some(revision),
-                        new_generation: revision + 1,
-                        state_json,
-                        outbox: Vec::new(), // Commands live only in the coordinator document.
-                    },
-                    &receipt,
-                ) {
-                    Ok(_) => Ok(AcceptOutcome::Accepted),
-                    Err(StoreError::DuplicateDelivery) => {
-                        // A replay never overwrites the original acceptance
-                        // or re-applies its actor. Only the diagnostic attempt
-                        // log records the replay.
-                        self.store
-                            .record_delivery_attempt(attempt("duplicate"))
-                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
-                        Ok(AcceptOutcome::Accepted)
+                } else {
+                    if matches!(&signal, Signal::Comment(_)) {
+                        // A replay of an already-committed comment stays
+                        // idempotent even when the bounded queue is full.
+                        if self
+                            .store
+                            .delivery_receipt_exists(&delivery_id)
+                            .map_err(|_| G::Error::from_static("SQLite receipt read failed"))?
+                        {
+                            self.store
+                                .record_delivery_attempt(attempt("duplicate"))
+                                .map_err(|_| {
+                                    G::Error::from_static("SQLite delivery attempt failed")
+                                })?;
+                            return Ok(AcceptOutcome::Accepted);
+                        }
+                        // Count both stages: signals still folded in this
+                        // snapshot and commands already handed to the
+                        // coordinator. Reject before inserting a signal or
+                        // receipt so the ingress can leave it for redelivery.
+                        let pending_comments = snapshot
+                            .pending
+                            .iter()
+                            .filter(|signal| matches!(signal, Signal::Comment(_)))
+                            .count()
+                            + snapshot
+                                .coordinator
+                                .as_ref()
+                                .map_or(0, |coordinator| coordinator.pending_comments.len());
+                        if pending_comments >= MAX_PENDING_COMMENTS {
+                            self.store
+                                .record_delivery_attempt(attempt("busy"))
+                                .map_err(|_| {
+                                    G::Error::from_static("SQLite delivery attempt failed")
+                                })?;
+                            return Ok(AcceptOutcome::Busy);
+                        }
                     }
-                    Err(_) => Err(G::Error::from_static("SQLite delivery commit failed")),
+                    // Only work that can actually make a dormant repository runnable
+                    // may wake it. Unrelated hints stay durable but keep the queue
+                    // asleep, so a removed installation is never re-probed by a
+                    // check-run or an ordinary pull-request event. A comment gets
+                    // one auth probe: it must prove the App mention and write
+                    // permission before the queue is allowed to wake.
+                    if let Signal::Comment(command) = &signal {
+                        if snapshot.dormant && is_probe_command(command) {
+                            if snapshot.comment_probes.is_empty() {
+                                snapshot.retry_at = 0;
+                            }
+                            snapshot.comment_probes.insert(command.comment_id);
+                        }
+                    }
+                    let wake = !snapshot.dormant
+                        || crate::orchestration::signal_wakes_dormant(&snapshot, &signal);
+                    snapshot.pending.insert(signal);
+                    if wake {
+                        snapshot.wake();
+                    }
+                    // Acknowledged receipts always have a durable wakeup, even
+                    // if this isolate dies before returning the HTTP response.
+                    if snapshot.needs_alarm() {
+                        self.alarm
+                            .arm(
+                                snapshot.retry_at.max(time_ms.saturating_add(SLICE_MS)),
+                                true,
+                            )
+                            .await?;
+                    }
+                    let state_json = serde_json::to_string(&snapshot)
+                        .map_err(|_| G::Error::from_static("invalid stored queue"))?;
+                    let receipt = ReceiptMeta {
+                        event: meta.event.clone(),
+                        action: meta.action.clone(),
+                    };
+                    match self.store.commit_inbound_meta(
+                        InboundCommit {
+                            delivery_id: delivery_id.clone(),
+                            received_at_ms: time_ms as i64,
+                            expected_generation: Some(revision),
+                            new_generation: revision + 1,
+                            state_json,
+                            outbox: Vec::new(), // Commands live only in the coordinator document.
+                        },
+                        &receipt,
+                    ) {
+                        Ok(_) => Ok(AcceptOutcome::Accepted),
+                        Err(StoreError::DuplicateDelivery) => {
+                            // A replay never overwrites the original acceptance
+                            // or re-applies its actor. Only the diagnostic attempt
+                            // log records the replay.
+                            self.store
+                                .record_delivery_attempt(attempt("duplicate"))
+                                .map_err(|_| {
+                                    G::Error::from_static("SQLite delivery attempt failed")
+                                })?;
+                            Ok(AcceptOutcome::Accepted)
+                        }
+                        Err(_) => Err(G::Error::from_static("SQLite delivery commit failed")),
+                    }
                 }
             })
             .await
@@ -365,6 +526,7 @@ where
         stage: SquashCheckpoint,
         context: &SessionContext,
         app_id: u64,
+        expected_lifecycle: u64,
     ) -> Result<bool, G::Error> {
         let WorkKey::Command(id) = work.key else {
             return Ok(false);
@@ -381,6 +543,15 @@ where
                 let (revision, mut latest) = self
                     .load()?
                     .ok_or_else(|| G::Error::from_static("queue missing"))?;
+                if latest.lifecycle_generation != expected_lifecycle {
+                    // A removal or wake won the race with a pending squash
+                    // continuation. Never checkpoint a new request on top of
+                    // it; the already-sent request is not recalled.
+                    if !latest.needs_alarm() {
+                        self.alarm.disarm().await?;
+                    }
+                    return Ok(false);
+                }
                 let state = latest
                     .coordinator
                     .take()
@@ -415,40 +586,154 @@ where
             .await
     }
 
+    /// A probe proves eligibility to wake, not permission to execute a command
+    /// later. Leave authorized commands for the ordinary ordered comment path.
+    async fn run_comment_probe<C: Connector>(
+        &self,
+        connector: &C,
+        snapshot: &Snapshot,
+        identity: &Identity,
+        time_ms: u64,
+    ) -> Result<(), G::Error> {
+        let Some(&id) = snapshot.comment_probes.first() else {
+            return Ok(());
+        };
+        let lifecycle = snapshot.lifecycle_generation;
+        let permission = async {
+            let Some(command) = pending_comment(snapshot, id).filter(|c| is_probe_command(c))
+            else {
+                return Some(CommentPermission::Invalid);
+            };
+            let (api, auth, app_id) = authenticate(connector, identity, time_ms, || {
+                self.lifecycle_matches(lifecycle)
+            })
+            .await
+            .ok()?;
+            let app = QueueSession::read_app_identity(&api, app_id).await.ok()?;
+            if command.login.eq_ignore_ascii_case(&app.login)
+                || !command.mention.eq_ignore_ascii_case(&app.slug)
+            {
+                return Some(CommentPermission::Invalid);
+            }
+            let repo = Repo::from_full_name(identity.repo()).ok()?;
+            QueueSession::read_comment_permission(
+                &api,
+                &repo,
+                &auth,
+                &command.login,
+                command.user_id,
+            )
+            .await
+            .ok()
+        }
+        .await;
+
+        self.gate
+            .exclusive(async || {
+                let (revision, mut latest) = self
+                    .load()?
+                    .ok_or_else(|| G::Error::from_static("queue missing"))?;
+                if latest.lifecycle_generation != lifecycle || !latest.comment_probes.remove(&id) {
+                    return Ok(());
+                }
+                match permission {
+                    Some(CommentPermission::Allowed) => latest.wake(),
+                    Some(CommentPermission::Denied | CommentPermission::Invalid) => {
+                        // Conclusive rejection is finished; an unavailable check
+                        // only consumes the dormant probe, not the accepted command.
+                        latest.pending.retain(
+                            |signal| !matches!(signal, Signal::Comment(c) if c.comment_id == id),
+                        );
+                        if let Some(state) = &mut latest.coordinator {
+                            state.pending_comments.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+                let now =
+                    platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+                latest.retry_at = latest.retry_at.max(connector.retry_at());
+                if latest.needs_alarm() {
+                    self.alarm
+                        .arm(latest.retry_at.max(now.saturating_add(SLICE_MS)), false)
+                        .await?;
+                }
+                self.checkpoint(revision, &latest, now)?;
+                if !latest.needs_alarm() {
+                    self.alarm.disarm().await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// Runs exactly one alarm slice.
     pub async fn run_slice<C: Connector>(&self, connector: &C) -> Result<(), G::Error> {
         let time_ms =
             platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
-        let slice =
-            self.gate
-                .exclusive(async || {
-                    let Some((revision, snapshot)) = self.load()? else {
-                        return Ok(None::<(u64, Snapshot)>);
-                    };
-                    if snapshot.retry_at > time_ms {
-                        self.alarm.arm(snapshot.retry_at, false).await?;
-                        return Ok(None::<(u64, Snapshot)>);
-                    }
-                    if snapshot.coordinator.as_ref().is_some_and(|state| {
+        let slice = self
+            .gate
+            .exclusive(async || {
+                let Some((revision, snapshot)) = self.load()? else {
+                    return Ok(None::<(u64, Snapshot)>);
+                };
+                if !snapshot.needs_alarm() {
+                    // A stray alarm after dormancy must not make GitHub
+                    // calls or leave a retry loop armed. Only a relevant
+                    // accepted delivery, an authorized comment probe or a
+                    // console Reconcile may wake this repository.
+                    self.alarm.disarm().await?;
+                    return Ok(None::<(u64, Snapshot)>);
+                }
+                if snapshot.retry_at > time_ms {
+                    self.alarm.arm(snapshot.retry_at, false).await?;
+                    return Ok(None::<(u64, Snapshot)>);
+                }
+                if !snapshot.dormant
+                    && snapshot.coordinator.as_ref().is_some_and(|state| {
                         state.is_hard_blocked() && !state.has_blocked_feedback()
-                    }) {
-                        // A plain fail-closed block sleeps until an operator
-                        // resume. A block that is waiting for the exact App gate
-                        // revocation or one append-only command reply must keep
-                        // running only that command.
-                        return Ok(None::<(u64, Snapshot)>);
-                    }
-                    self.alarm
-                        .arm(time_ms.saturating_add(BACKSTOP_MS), false)
-                        .await?;
-                    Ok(Some((revision, snapshot)))
-                })
-                .await?;
+                    })
+                {
+                    // A plain fail-closed block sleeps until an operator
+                    // resume. A block that is waiting for the exact App gate
+                    // revocation or one append-only command reply must keep
+                    // running only that command.
+                    return Ok(None::<(u64, Snapshot)>);
+                }
+                self.alarm
+                    .arm(time_ms.saturating_add(BACKSTOP_MS), false)
+                    .await?;
+                Ok(Some((revision, snapshot)))
+            })
+            .await?;
         let Some((slice_revision, snapshot)) = slice else {
             return Ok(());
         };
+        let slice_lifecycle = snapshot.lifecycle_generation;
 
-        let connected = connect(connector, &snapshot, time_ms).await;
+        // A pending installation is used only for this slice's token attempt.
+        // A successful token is the verified access that allows the binding to
+        // change; every failure keeps the stored identity.
+        let mut connect_snapshot = snapshot.clone();
+        let connecting_installation = snapshot.pending_installation;
+        if let Some(installation) = connecting_installation {
+            connect_snapshot.identity = connect_snapshot.identity.with_installation(installation);
+        }
+        if snapshot.dormant {
+            return self
+                .run_comment_probe(connector, &snapshot, &connect_snapshot.identity, time_ms)
+                .await;
+        }
+        let connected = async {
+            let (api, auth, app_id) =
+                authenticate(connector, &connect_snapshot.identity, time_ms, || {
+                    self.lifecycle_matches(slice_lifecycle)
+                })
+                .await?;
+            let (session, coordinator) = connect(api, &auth, app_id, &connect_snapshot).await?;
+            Ok::<_, ConnectError>((session, auth, coordinator))
+        }
+        .await;
         let (session, auth, new_coordinator) = match connected {
             Ok(connected) => connected,
             Err(error) => {
@@ -460,6 +745,15 @@ where
                         let time_ms = platform::now_ms()
                             .ok_or_else(|| G::Error::from_static("clock unavailable"))?;
                         let not_installed = error == ConnectError::NotInstalled;
+                        if latest.lifecycle_generation != slice_lifecycle {
+                            // A removal or wake happened while this slice was
+                            // connecting. Never let its late failure re-arm a
+                            // dormant queue or bury the newer lifecycle.
+                            if !latest.needs_alarm() {
+                                self.alarm.disarm().await?;
+                            }
+                            return Ok(());
+                        }
                         if not_installed && revision != slice_revision {
                             // A stale 404 must not put newly accepted work back to sleep.
                             return self
@@ -467,7 +761,39 @@ where
                                 .arm(latest.retry_at.max(time_ms.saturating_add(SLICE_MS)), false)
                                 .await;
                         }
-                        latest.delay(time_ms, connector.retry_at(), not_installed);
+                        if error.is_terminal_configuration() {
+                            latest.dormant(DormantReason::TerminalConfiguration);
+                            latest.retry_at = 0;
+                            self.checkpoint(revision, &latest, time_ms)?;
+                            self.alarm.disarm().await?;
+                            return Ok(());
+                        }
+                        if not_installed && latest.coordinator.is_none() {
+                            // A repository that never initialized has no state
+                            // to protect and no work to retry. The existing
+                            // streak threshold only applies to an established
+                            // queue.
+                            latest.dormant(DormantReason::NotInstalled);
+                            latest.retry_at = 0;
+                            self.checkpoint(revision, &latest, time_ms)?;
+                            self.alarm.disarm().await?;
+                            return Ok(());
+                        }
+                        if not_installed && latest.pending_installation.take().is_some() {
+                            // The candidate reinstall could not prove access.
+                            // Keep the existing binding untouched and do not
+                            // punish it for the failed candidate: the next
+                            // slice retries under the stored installation.
+                            latest.uninstalled_failures = 0;
+                            latest.delay(time_ms, connector.retry_at(), false);
+                        } else {
+                            latest.delay(time_ms, connector.retry_at(), not_installed);
+                        }
+                        if latest.dormant {
+                            self.checkpoint(revision, &latest, time_ms)?;
+                            self.alarm.disarm().await?;
+                            return Ok(());
+                        }
                         self.alarm.arm(latest.retry_at, false).await?;
                         self.checkpoint(revision, &latest, time_ms)?;
                         Ok(())
@@ -477,12 +803,22 @@ where
             }
         };
 
-        let (mut coordinator, work, intent_error) = self
+        let Some((mut coordinator, work, intent_error)) = self
             .gate
             .exclusive(async || {
                 let (revision, mut latest) = self
                     .load()?
                     .ok_or_else(|| G::Error::from_static("queue missing"))?;
+                if latest.lifecycle_generation != slice_lifecycle {
+                    // A removal or wake happened after this slice connected.
+                    // The selected work belongs to the old lifecycle: never
+                    // issue its writes or rebuild its alarm. An already-sent
+                    // request is not recalled; the wake keeps its own alarm.
+                    if !latest.needs_alarm() {
+                        self.alarm.disarm().await?;
+                    }
+                    return Ok(None);
+                }
                 let time_ms =
                     platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
                 let mut coordinator = match latest.coordinator.take() {
@@ -514,9 +850,12 @@ where
                 latest.coordinator = Some(coordinator.state().clone());
                 let events = coordinator.take_events();
                 self.checkpoint_events(revision, &latest, &events, time_ms)?;
-                Ok((coordinator, work, intent_error))
+                Ok(Some((coordinator, work, intent_error)))
             })
-            .await?;
+            .await?
+        else {
+            return Ok(());
+        };
 
         let result = if let Some(work) = &work {
             Some(
@@ -527,9 +866,15 @@ where
                     work,
                     intent_error,
                     async |stage, context| {
-                        self.checkpoint_squash(work, stage, context, session.app_id())
-                            .await
-                            .unwrap_or(false)
+                        self.checkpoint_squash(
+                            work,
+                            stage,
+                            context,
+                            session.app_id(),
+                            slice_lifecycle,
+                        )
+                        .await
+                        .unwrap_or(false)
                     },
                 )
                 .await,
@@ -543,6 +888,15 @@ where
                 let (revision, mut latest) = self
                     .load()?
                     .ok_or_else(|| G::Error::from_static("queue missing"))?;
+                if latest.lifecycle_generation != slice_lifecycle {
+                    // Fence the in-flight continuation: the result may already
+                    // have reached GitHub, but the queue must not apply a
+                    // stale settlement or re-arm over the newer lifecycle.
+                    if !latest.needs_alarm() {
+                        self.alarm.disarm().await?;
+                    }
+                    return Ok(());
+                }
                 let time_ms =
                     platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
                 let state = latest
@@ -576,7 +930,18 @@ where
                 latest.apply_signals(&mut coordinator, time_ms);
                 latest.failures = 0;
                 latest.uninstalled_failures = 0;
-                latest.dormant = false;
+                latest.dormant_reason = None;
+                // A successful slice under a pending installation is the
+                // verified access that binds the new ID. The stored identity
+                // was protected until this point. If newer work recorded a
+                // different candidate during the network call, keep it: that
+                // candidate has not been verified yet.
+                if connecting_installation.is_some()
+                    && latest.pending_installation == connecting_installation
+                {
+                    latest.identity = connect_snapshot.identity.clone();
+                    latest.pending_installation = None;
+                }
                 latest.retry_at = connector.retry_at();
                 if let Some(next) = coordinator.next_alarm_at_ms(time_ms) {
                     self.alarm
@@ -732,14 +1097,15 @@ where
                         true
                     });
                 }
+                let reconcile = matches!(request.action, crate::panel::PanelAction::Reconcile);
                 let outcome = coordinator.apply_panel_request(now_ms, request);
                 if matches!(&outcome, crate::panel::PanelOutcome::Accepted(accepted) if !accepted.duplicate) {
-                    latest.wake();
-                    // The label command and the audit event are durable before
-                    // the 202 response; arm the alarm so they run promptly.
-                    self.alarm
-                        .arm(now_ms.saturating_add(SLICE_MS), true)
-                        .await?;
+                    if reconcile {
+                        latest.wake();
+                    }
+                    if !latest.dormant {
+                        self.alarm.arm(now_ms.saturating_add(SLICE_MS), true).await?;
+                    }
                     let events = coordinator.take_events();
                     latest.coordinator = Some(coordinator.state().clone());
                     let time_ms = platform::now_ms()
@@ -853,10 +1219,16 @@ where
         let Some((_, snapshot)) = self.load()? else {
             return Ok(None);
         };
-        Ok(snapshot
-            .coordinator
-            .as_ref()
-            .map(|state| crate::read_model::state_view(state, permission, now_ms)))
+        let dormant = dormant_reason(&snapshot);
+        match snapshot.coordinator.as_ref() {
+            Some(state) => Ok(Some(crate::read_model::state_view_with_dormant(
+                state, permission, now_ms, dormant,
+            ))),
+            None if dormant.is_some() => {
+                Ok(Some(crate::read_model::idle_view(permission, dormant)))
+            }
+            None => Ok(None),
+        }
     }
 
     /// One cursor-paginated event page.
@@ -917,16 +1289,43 @@ where
         let Some((_, snapshot)) = self.load()? else {
             return Ok(None);
         };
-        let Some(state) = snapshot.coordinator.as_ref() else {
-            return Ok(None);
-        };
+        let dormant = dormant_reason(&snapshot);
         let deliveries = crate::events::load_deliveries(self.store, crate::events::MAX_DELIVERIES)
             .map_err(|_| G::Error::from_static("delivery history unavailable"))?;
         let _ = permission;
-        Ok(Some(crate::read_model::diagnostics_view(
-            state, deliveries, now_ms,
-        )))
+        match snapshot.coordinator.as_ref() {
+            Some(state) => Ok(Some(crate::read_model::diagnostics_view_with_dormant(
+                state, deliveries, now_ms, dormant,
+            ))),
+            None if dormant.is_some() => Ok(Some(crate::read_model::DiagnosticsView {
+                deliveries,
+                reconcile: crate::read_model::ReconcileView {
+                    last_at_ms: None,
+                    last_result: None,
+                    next_at_ms: None,
+                },
+                status: "dormant".to_owned(),
+                snapshot: crate::read_model::SnapshotView {
+                    generation: 0,
+                    pending_cleanup: 0,
+                },
+                outbox: Vec::new(),
+                manual_pause: None,
+                freeze: None,
+                dormant_reason: dormant,
+            })),
+            None => Ok(None),
+        }
     }
+}
+
+fn dormant_reason(snapshot: &Snapshot) -> Option<String> {
+    snapshot.dormant.then(|| {
+        snapshot
+            .dormant_reason
+            .map_or("unknown", DormantReason::as_str)
+            .to_owned()
+    })
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -993,6 +1392,11 @@ mod tests {
 
         async fn arm(&self, at_ms: u64, _: bool) -> Result<(), Self::Error> {
             self.0.set(Some(at_ms));
+            Ok(())
+        }
+
+        async fn disarm(&self) -> Result<(), Self::Error> {
+            self.0.set(None);
             Ok(())
         }
     }
@@ -1611,6 +2015,11 @@ mod tests {
             failures: 0,
             bootstrap_panel_requests: Default::default(),
             dormant: false,
+            dormant_reason: None,
+            pending_installation: None,
+            lifecycle_generation: 0,
+            comment_probes: Default::default(),
+            comment_probe: false,
             uninstalled_failures: 0,
         };
         store
@@ -2623,7 +3032,8 @@ mod tests {
                     &work,
                     stage,
                     executed.session(),
-                    app_id
+                    app_id,
+                    snapshot.lifecycle_generation,
                 ))
                 .unwrap());
             }
@@ -2651,14 +3061,16 @@ mod tests {
                     &wrong_work,
                     SquashCheckpoint::Refused,
                     executed.session(),
-                    app_id
+                    app_id,
+                    snapshot.lifecycle_generation,
                 ))
                 .unwrap());
                 assert!(futures_lite_block_on(durable.checkpoint_squash(
                     &work,
                     SquashCheckpoint::Refused,
                     executed.session(),
-                    app_id
+                    app_id,
+                    snapshot.lifecycle_generation,
                 ))
                 .unwrap());
                 CommandOutcome::SquashRefused {
@@ -2957,16 +3369,28 @@ mod tests {
             crate::platform::set_test_now(Some(now));
             futures_lite_block_on(durable.run_slice(&connector)).unwrap();
             let (_, snapshot) = durable.load().unwrap().unwrap();
-            assert_eq!(
-                alarm.at_ms(),
-                Some(snapshot.retry_at),
-                "a failed slice must arm exactly its retry instant"
-            );
+            if snapshot.dormant {
+                assert_eq!(alarm.at_ms(), None, "a dormant queue has no alarm");
+            } else {
+                assert_eq!(
+                    alarm.at_ms(),
+                    Some(snapshot.retry_at),
+                    "a failed slice must arm exactly its retry instant"
+                );
+            }
             after.push((now, snapshot.clone()));
-            now = snapshot.retry_at;
+            now = snapshot.retry_at.max(now + 1);
         }
         crate::platform::set_test_now(None);
         after
+    }
+
+    fn awake_dormant_snapshot(with_coordinator: bool) -> Snapshot {
+        let mut snapshot = dormant_snapshot(with_coordinator);
+        snapshot.dormant = false;
+        snapshot.dormant_reason = None;
+        snapshot.retry_at = 0;
+        snapshot
     }
 
     fn dormant_snapshot(with_coordinator: bool) -> Snapshot {
@@ -2977,6 +3401,7 @@ mod tests {
             snapshot.coordinator = Some(coordinator.state().clone());
         }
         snapshot.dormant = true;
+        snapshot.dormant_reason = Some(DormantReason::NotInstalled);
         snapshot.failures = crate::orchestration::DORMANT_AFTER_FAILURES;
         snapshot.uninstalled_failures = crate::orchestration::DORMANT_AFTER_FAILURES;
         snapshot.retry_at = 50_000_000;
@@ -2996,10 +3421,8 @@ mod tests {
                     assert!(snapshot.retry_at <= now + 300_000);
                 } else {
                     assert!(snapshot.dormant, "status {status} must end dormant");
-                    assert_eq!(
-                        snapshot.retry_at,
-                        now + crate::orchestration::DORMANT_RETRY_MS
-                    );
+                    assert_eq!(snapshot.retry_at, 0, "dormant queues keep no retry");
+                    assert_eq!(snapshot.dormant_reason, Some(DormantReason::NotInstalled));
                 }
             }
         }
@@ -3017,8 +3440,9 @@ mod tests {
     #[test]
     fn earlier_unrelated_failures_do_not_dormant_a_first_lost_installation() {
         let threshold = crate::orchestration::DORMANT_AFTER_FAILURES;
-        let mut snapshot = Snapshot::new(identity());
+        let mut snapshot = awake_dormant_snapshot(true);
         snapshot.failures = threshold;
+        snapshot.uninstalled_failures = 0;
         let store = store_with_snapshot(snapshot);
         let gate = Gate;
         let alarm = RecordingAlarm::default();
@@ -3078,7 +3502,9 @@ mod tests {
         coordinator.on_webhook_hint(1, WebhookHint::Reconcile);
         let mut snapshot = Snapshot::new(identity());
         snapshot.coordinator = Some(coordinator.state().clone());
-        snapshot.dormant = true;
+        snapshot.dormant = false;
+        snapshot.dormant_reason = None;
+        snapshot.retry_at = 0;
         snapshot.failures = crate::orchestration::DORMANT_AFTER_FAILURES;
         snapshot.uninstalled_failures = crate::orchestration::DORMANT_AFTER_FAILURES;
         let store = store_with_snapshot(snapshot);
@@ -3120,7 +3546,20 @@ mod tests {
             assert!(request.url.ends_with("/access_tokens"));
             assert_eq!(
                 self.durable
-                    .accept(identity(), "race-wake", Some(Signal::Pull(7)), RACE_NOW_MS)
+                    .accept(
+                        identity(),
+                        "race-wake",
+                        Some(Signal::PullLabel {
+                            number: 7,
+                            activity: LabelActivity {
+                                login: Some("alice".into()),
+                                added: true,
+                                head_sha: "b".repeat(40),
+                                label: Some("queue".into()),
+                            },
+                        }),
+                        RACE_NOW_MS,
+                    )
                     .await,
                 Ok(AcceptOutcome::Accepted)
             );
@@ -3173,13 +3612,17 @@ mod tests {
         futures_lite_block_on(durable.run_slice(&connector)).unwrap();
         crate::platform::set_test_now(None);
         let (_, after) = durable.load().unwrap().unwrap();
-        assert!(after.pending.contains(&Signal::Pull(7)));
+        assert!(after.pending.iter().any(|signal| matches!(
+            signal,
+            Signal::PullLabel { number: 7, activity }
+                if activity.label.as_deref() == Some("queue")
+        )));
         (after, alarm.at_ms())
     }
 
     #[test]
     fn accepted_work_while_a_slice_is_pending_is_not_buried_by_the_refusal() {
-        let (after, alarm_at) = raced_token_failure(dormant_snapshot(true), 404);
+        let (after, alarm_at) = raced_token_failure(awake_dormant_snapshot(true), 404);
         assert!(!after.dormant);
         assert_eq!(after.retry_at, 0, "the accepted wake must survive");
         assert_eq!(
@@ -3222,7 +3665,12 @@ mod tests {
             alarm: &alarm,
         };
         assert_eq!(
-            futures_lite_block_on(durable.accept_hint(identity(), &comment_hint("wake"), 500)),
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "wake",
+                Some(label_signal("queue")),
+                500,
+            )),
             Ok(AcceptOutcome::Accepted)
         );
         let (_, after) = durable.load().unwrap().unwrap();
@@ -3270,10 +3718,9 @@ mod tests {
         crate::platform::set_test_now(None);
         let (_, after) = durable.load().unwrap().unwrap();
         assert!(after.dormant);
-        assert_eq!(
-            after.retry_at,
-            2_000 + crate::orchestration::DORMANT_RETRY_MS
-        );
+        assert_eq!(after.dormant_reason, Some(DormantReason::NotInstalled));
+        assert_eq!(after.retry_at, 0);
+        assert_eq!(alarm.at_ms(), None);
     }
 
     #[test]
@@ -3291,6 +3738,1252 @@ mod tests {
         assert!(after.dormant);
         assert_eq!(after.retry_at, 50_000_000);
         assert_eq!(alarm.at_ms(), None);
+    }
+
+    #[test]
+    fn state_and_diagnostics_explain_dormancy_before_the_first_coordinator() {
+        let mut snapshot = Snapshot::new(identity());
+        snapshot.dormant(DormantReason::Removed);
+        let store = store_with_snapshot(snapshot);
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let view = durable.state_view(Permission::Read, 500).unwrap().unwrap();
+        assert_eq!(view.status, crate::read_model::Status::Idle);
+        assert_eq!(view.dormant_reason.as_deref(), Some("removed"));
+        assert_eq!(view.next_reconcile_at_ms, None);
+
+        let diagnostics = durable.diagnostics(Permission::Read, 500).unwrap().unwrap();
+        assert_eq!(diagnostics.dormant_reason.as_deref(), Some("removed"));
+        assert_eq!(diagnostics.reconcile.next_at_ms, None);
+        assert_eq!(diagnostics.snapshot.generation, 0);
+        assert_eq!(alarm.at_ms(), None);
+    }
+
+    fn accept_signal_into_dormant(snapshot: Snapshot, signal: Signal) -> (Snapshot, Option<u64>) {
+        let store = store_with_snapshot(snapshot);
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "wake-probe",
+                Some(signal.clone()),
+                500,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert!(after.pending.contains(&signal));
+        (after, alarm.at_ms())
+    }
+
+    fn label_signal(label: &str) -> Signal {
+        Signal::PullLabel {
+            number: 7,
+            activity: LabelActivity {
+                login: Some("alice".into()),
+                added: true,
+                head_sha: "b".repeat(40),
+                label: Some(label.into()),
+            },
+        }
+    }
+
+    #[test]
+    fn only_relevant_hints_wake_a_dormant_queue() {
+        for signal in [label_signal("queue"), label_signal("urgent")] {
+            let (after, alarm_at) = accept_signal_into_dormant(dormant_snapshot(true), signal);
+            assert!(!after.dormant);
+            assert_eq!(after.dormant_reason, None);
+            assert_eq!(alarm_at, Some(500 + SLICE_MS));
+        }
+
+        for signal in [
+            Signal::Pull(7),
+            Signal::Checks("b".repeat(40)),
+            label_signal("docs"),
+        ] {
+            let (after, alarm_at) =
+                accept_signal_into_dormant(dormant_snapshot(true), signal.clone());
+            assert!(after.dormant, "{signal:?} must not wake");
+            assert_eq!(after.dormant_reason, Some(DormantReason::NotInstalled));
+            assert_eq!(alarm_at, None, "{signal:?} must not arm");
+        }
+
+        // Before the first coordinator exists, the documented defaults decide.
+        let (after, alarm_at) =
+            accept_signal_into_dormant(dormant_snapshot(false), label_signal("urgent"));
+        assert!(!after.dormant);
+        assert_eq!(alarm_at, Some(500 + SLICE_MS));
+        let (after, alarm_at) =
+            accept_signal_into_dormant(dormant_snapshot(false), label_signal("docs"));
+        assert!(after.dormant);
+        assert_eq!(alarm_at, None);
+
+        // A comment command and a base-branch move still wake.
+        let (after, alarm_at) =
+            accept_signal_into_dormant(dormant_snapshot(true), Signal::Reconcile);
+        assert!(!after.dormant);
+        assert_eq!(alarm_at, Some(500 + SLICE_MS));
+        // A recognized command does not wake on the delivery alone: it gets
+        // one authorization probe and wakes only after verification.
+        let (after, alarm_at) = accept_signal_into_dormant(
+            dormant_snapshot(true),
+            comment_signal("queue", "mergespan"),
+        );
+        assert!(after.dormant);
+        assert!(!after.comment_probes.is_empty());
+        assert_eq!(alarm_at, Some(500 + SLICE_MS));
+    }
+
+    #[test]
+    fn terminal_configuration_goes_dormant_without_an_alarm() {
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.dormant = false;
+        snapshot.dormant_reason = None;
+        snapshot.retry_at = 0;
+        let mut state = snapshot.coordinator.take().unwrap();
+        state.config.queue_label.clear();
+        snapshot.coordinator = Some(state);
+        let store = store_with_snapshot(snapshot);
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let connector = SliceConnector {
+            requests: requests.clone(),
+            budget: Rc::new(Budget::default()),
+            failure: None,
+        };
+        crate::platform::set_test_now(Some(1_000_000));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert!(after.dormant);
+        assert_eq!(
+            after.dormant_reason,
+            Some(DormantReason::TerminalConfiguration)
+        );
+        assert_eq!(after.retry_at, 0);
+        assert_eq!(alarm.at_ms(), None);
+        assert_eq!(
+            requests.borrow().len(),
+            1,
+            "only the installation-token request may run before the terminal decode"
+        );
+    }
+
+    #[derive(Clone)]
+    struct RemovalRacingConnector<'a> {
+        durable: &'a Durable<'a, Connection, Gate, RecordingAlarm>,
+        budget: Rc<Budget>,
+    }
+
+    impl Transport for RemovalRacingConnector<'_> {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            assert!(request.url.ends_with("/access_tokens"));
+            assert_eq!(
+                self.durable
+                    .accept(
+                        identity(),
+                        "race-removal",
+                        Some(Signal::Removal { installation: 456 }),
+                        RACE_NOW_MS,
+                    )
+                    .await,
+                Ok(AcceptOutcome::Accepted)
+            );
+            Ok(json_response(
+                201,
+                serde_json::json!({"token": "synthetic-token", "expires_at": "2099-01-01T00:00:00Z"}),
+            ))
+        }
+    }
+
+    impl Connector for RemovalRacingConnector<'_> {
+        type Error = ();
+        type Transport = Budgeted<Self>;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self::Transport, Self::Signer>, Self::Error> {
+            Ok(GitHubApi::new(
+                Budgeted::new(self.budget.clone(), self.clone()),
+                SliceSigner,
+            ))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            self.budget.retry_at()
+        }
+    }
+
+    #[test]
+    fn a_mid_slice_removal_fences_the_continuation_and_rearms_nothing() {
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.dormant = false;
+        snapshot.dormant_reason = None;
+        snapshot.retry_at = 0;
+        let store = store_with_snapshot(snapshot);
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let connector = RemovalRacingConnector {
+            durable: &durable,
+            budget: Rc::new(Budget::default()),
+        };
+        crate::platform::set_test_now(Some(RACE_NOW_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert!(after.dormant);
+        assert_eq!(after.dormant_reason, Some(DormantReason::Removed));
+        assert_eq!(alarm.at_ms(), None, "the removal must win the re-arm race");
+    }
+
+    #[test]
+    fn a_stray_alarm_on_a_dormant_queue_disarms_without_network_io() {
+        let store = store_with_snapshot(dormant_snapshot(true));
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        alarm.0.set(Some(50_000_000));
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let connector = SliceConnector {
+            requests: requests.clone(),
+            budget: Rc::new(Budget::default()),
+            failure: None,
+        };
+        crate::platform::set_test_now(Some(1_000_000));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(alarm.at_ms(), None);
+        assert!(requests.borrow().is_empty());
+    }
+
+    #[test]
+    fn dormant_snapshot_round_trips_and_old_readers_ignore_the_additive_fields() {
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.dormant_reason = Some(DormantReason::Removed);
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(json.contains("\"dormant_reason\":\"removed\""));
+        let parsed: Snapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, snapshot);
+
+        let mut older = serde_json::to_value(&snapshot).unwrap();
+        older.as_object_mut().unwrap().remove("dormant_reason");
+        let parsed: Snapshot = serde_json::from_value(older).unwrap();
+        assert_eq!(parsed.dormant_reason, None);
+        assert!(parsed.dormant);
+        assert_eq!(parsed.coordinator, snapshot.coordinator);
+        assert_eq!(parsed.pending, snapshot.pending);
+
+        // The old reader's shape: dormant is still a bool and the new key is
+        // simply unknown to it.
+        let mut old_reader = serde_json::to_value(&snapshot).unwrap();
+        old_reader.as_object_mut().unwrap().remove("dormant_reason");
+        assert_eq!(old_reader["dormant"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn a_new_installation_is_recorded_but_not_bound_until_access_is_verified() {
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.dormant = false;
+        snapshot.dormant_reason = None;
+        snapshot.retry_at = 0;
+        let old_identity = snapshot.identity.clone();
+        let store = store_with_snapshot(snapshot);
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let new_identity = old_identity.with_installation(999);
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                new_identity.clone(),
+                "reinstall-hint",
+                Some(Signal::Pull(7)),
+                500,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, recorded) = durable.load().unwrap().unwrap();
+        assert_eq!(recorded.identity, old_identity, "the binding is protected");
+        assert_eq!(recorded.pending_installation, Some(999));
+        assert_eq!(alarm.at_ms(), Some(500 + SLICE_MS));
+
+        // A different repository is still refused outright.
+        let wrong_repo = Identity::from_parts(999, 999, "acme", "other").unwrap();
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                wrong_repo,
+                "wrong-repo",
+                Some(Signal::Pull(7)),
+                501,
+            )),
+            Ok(AcceptOutcome::IdentityMismatch)
+        );
+
+        // A successful token under the pending ID is the verified access that
+        // binds it.
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let connector = SliceConnector {
+            requests: requests.clone(),
+            budget: Rc::new(Budget::default()),
+            failure: None,
+        };
+        crate::platform::set_test_now(Some(1_000_000));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, bound) = durable.load().unwrap().unwrap();
+        assert_eq!(bound.identity, new_identity);
+        assert_eq!(bound.pending_installation, None);
+        assert_eq!(
+            requests.borrow().first().map(String::as_str),
+            Some("https://api.github.com/app/installations/999/access_tokens"),
+            "the pending installation proves itself with its own token"
+        );
+    }
+
+    #[test]
+    fn a_pending_installation_that_cannot_access_keeps_the_existing_binding() {
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.dormant = false;
+        snapshot.dormant_reason = None;
+        snapshot.retry_at = 0;
+        snapshot.pending_installation = Some(999);
+        let store = store_with_snapshot(snapshot);
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(1_000_000));
+        futures_lite_block_on(durable.run_slice(&RefusingConnector(404))).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert!(!after.dormant, "the stored binding must not be punished");
+        assert_eq!(after.pending_installation, None);
+        assert_eq!(after.uninstalled_failures, 0);
+        assert_eq!(after.identity, identity(), "the old binding is kept");
+        assert_eq!(alarm.at_ms(), Some(after.retry_at));
+    }
+
+    fn accept_removal(
+        snapshot: Option<Snapshot>,
+        installation: u64,
+    ) -> (Option<Snapshot>, AcceptOutcome, Option<u64>) {
+        let store = match snapshot {
+            Some(snapshot) => store_with_snapshot(snapshot),
+            None => SqlStore::open(Connection::open_in_memory().unwrap()).unwrap(),
+        };
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        alarm.0.set(Some(77));
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let outcome = futures_lite_block_on(durable.accept(
+            identity(),
+            "removal-1",
+            Some(Signal::Removal { installation }),
+            500,
+        ))
+        .unwrap();
+        (
+            durable.load().unwrap().map(|(_, snapshot)| snapshot),
+            outcome,
+            alarm.at_ms(),
+        )
+    }
+
+    #[test]
+    fn matched_removal_sleeps_without_losing_queue_state() {
+        let mut before = dormant_snapshot(true);
+        before.dormant = false;
+        before.dormant_reason = None;
+        before.retry_at = 0;
+        before.pending.insert(Signal::Checks("c".repeat(40)));
+        let saved = before.clone();
+        let (after, outcome, alarm_at) = accept_removal(Some(before), 456);
+        assert_eq!(outcome, AcceptOutcome::Accepted);
+        let after = after.unwrap();
+        assert!(after.dormant);
+        assert_eq!(after.dormant_reason, Some(DormantReason::Removed));
+        assert_eq!(after.retry_at, 0);
+        assert_eq!(alarm_at, None, "the physical alarm is deleted");
+        assert_eq!(after.coordinator, saved.coordinator);
+        assert_eq!(after.pending, saved.pending);
+        assert_eq!(
+            after.bootstrap_panel_requests,
+            saved.bootstrap_panel_requests
+        );
+
+        // A repeat delivery is a receipt duplicate and changes nothing.
+        let store = store_with_snapshot(saved.clone());
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let first = futures_lite_block_on(durable.accept(
+            identity(),
+            "removal-dup",
+            Some(Signal::Removal { installation: 456 }),
+            500,
+        ));
+        assert_eq!(first, Ok(AcceptOutcome::Accepted));
+        let second = futures_lite_block_on(durable.accept(
+            identity(),
+            "removal-dup",
+            Some(Signal::Removal { installation: 456 }),
+            501,
+        ));
+        assert_eq!(second, Ok(AcceptOutcome::Accepted));
+        assert_eq!(alarm.at_ms(), None);
+    }
+
+    #[test]
+    fn mismatched_missing_and_duplicate_removals_are_noops() {
+        // Different installation: the stored binding wins.
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.dormant = false;
+        snapshot.dormant_reason = None;
+        let (after, outcome, _) = accept_removal(Some(snapshot.clone()), 99);
+        assert_eq!(outcome, AcceptOutcome::Ignored);
+        let after = after.unwrap();
+        assert!(!after.dormant);
+        assert_eq!(after.coordinator, snapshot.coordinator);
+
+        // No state: a removal must not create a binding.
+        let (after, outcome, alarm_at) = accept_removal(None, 2);
+        assert_eq!(outcome, AcceptOutcome::Ignored);
+        assert!(after.is_none());
+        assert_eq!(
+            alarm_at,
+            Some(77),
+            "an ignored removal leaves the alarm alone"
+        );
+    }
+
+    #[test]
+    fn a_removed_queue_only_wakes_for_a_relevant_event_and_keeps_its_queue() {
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.dormant = false;
+        snapshot.dormant_reason = None;
+        let (after, _, _) = accept_removal(Some(snapshot), 456);
+        let mut snapshot = after.unwrap();
+
+        // Unrelated hints stay recorded but asleep.
+        let store = store_with_snapshot(snapshot.clone());
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "after-removal-checks",
+                Some(Signal::Checks("c".repeat(40))),
+                600,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, still) = durable.load().unwrap().unwrap();
+        assert!(still.dormant);
+        assert_eq!(alarm.at_ms(), None);
+
+        // A queue label event wakes it and preserves the queue document.
+        let saved = still.coordinator.clone();
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "after-removal-label",
+                Some(Signal::PullLabel {
+                    number: 7,
+                    activity: LabelActivity {
+                        login: Some("alice".into()),
+                        added: true,
+                        head_sha: "b".repeat(40),
+                        label: Some("queue".into()),
+                    },
+                }),
+                601,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, awake) = durable.load().unwrap().unwrap();
+        assert!(!awake.dormant);
+        assert_eq!(awake.dormant_reason, None);
+        assert_eq!(awake.coordinator, saved);
+        assert_eq!(alarm.at_ms(), Some(601 + SLICE_MS));
+        snapshot = awake;
+        assert!(snapshot
+            .pending
+            .iter()
+            .any(|signal| matches!(signal, Signal::PullLabel { number: 7, .. })));
+    }
+
+    fn comment_signal(command: &str, mention: &str) -> Signal {
+        Signal::Comment(crate::coordinator::CommentCommand {
+            comment_id: 9,
+            number: 7,
+            login: "alice".into(),
+            user_id: 1,
+            mention: mention.into(),
+            command: command.into(),
+        })
+    }
+
+    fn probe_snapshot(command: &str) -> Snapshot {
+        let mut snapshot = dormant_snapshot(true);
+        let state = snapshot.coordinator.as_mut().unwrap();
+        state.pending_comments.insert(
+            9,
+            crate::coordinator::PendingComment {
+                command: match comment_signal(command, "mergespan") {
+                    Signal::Comment(command) => command,
+                    _ => unreachable!(),
+                },
+                received_at_ms: 500,
+                attempts: 0,
+                next_attempt_at_ms: 500,
+                in_flight: false,
+                last_error: None,
+                superseded_labels: Default::default(),
+            },
+        );
+        snapshot.comment_probes.insert(9);
+        snapshot
+    }
+
+    #[test]
+    fn dormant_comment_gets_one_probe_and_only_a_recognized_verb_starts_it() {
+        for (verb, expect_probe) in [
+            ("queue", true),
+            ("urgent", true),
+            ("dequeue", true),
+            ("refresh", true),
+            ("help", true),
+            ("bogus", false),
+        ] {
+            let mut snapshot = dormant_snapshot(true);
+            snapshot.dormant_reason = Some(DormantReason::Removed);
+            let store = store_with_snapshot(snapshot);
+            let gate = Gate;
+            let alarm = RecordingAlarm::default();
+            let durable = Durable {
+                store: &store,
+                gate: &gate,
+                alarm: &alarm,
+            };
+            assert_eq!(
+                futures_lite_block_on(durable.accept(
+                    identity(),
+                    "probe-verb",
+                    Some(comment_signal(verb, "mergespan")),
+                    500,
+                )),
+                Ok(AcceptOutcome::Accepted)
+            );
+            let (_, after) = durable.load().unwrap().unwrap();
+            assert!(
+                after.dormant,
+                "{verb}: still asleep until the probe proves auth"
+            );
+            assert_eq!(after.comment_probes.contains(&9), expect_probe, "{verb}");
+            assert_eq!(
+                alarm.at_ms(),
+                expect_probe.then_some(500 + SLICE_MS),
+                "{verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_comment_probe_stays_dormant_without_an_alarm() {
+        let mut snapshot = probe_snapshot("queue");
+        snapshot.pending.clear();
+        snapshot.retry_at = 0;
+        let store = store_with_snapshot(snapshot);
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let seeded = durable.load().unwrap().unwrap().1;
+        assert!(seeded.comment_probes.contains(&9), "probe must persist");
+        assert!(seeded.dormant, "dormant must persist");
+        crate::platform::set_test_now(Some(1_000_000));
+        futures_lite_block_on(durable.run_slice(&RefusingConnector(503))).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert!(after.dormant);
+        assert_eq!(after.dormant_reason, Some(DormantReason::NotInstalled));
+        assert!(after.comment_probes.is_empty());
+        assert_eq!(alarm.at_ms(), None);
+        assert!(
+            after
+                .coordinator
+                .as_ref()
+                .is_some_and(|state| state.pending_comments.contains_key(&9)),
+            "the command stays recorded but never wakes the queue"
+        );
+    }
+
+    #[test]
+    fn overlap_backstop_respects_dormancy() {
+        let store = store_with_snapshot(dormant_snapshot(false));
+        let alarm = RecordingAlarm(Cell::new(Some(100)));
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        futures_lite_block_on(durable.backstop_overlap(100)).unwrap();
+        assert_eq!(alarm.at_ms(), None);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum LifecycleRace {
+        RemoveThen404,
+        RemoveThen503,
+        RemoveThenWakeThenSuccess,
+    }
+
+    #[derive(Clone)]
+    struct LifecycleRacingConnector<'a> {
+        durable: &'a Durable<'a, Connection, Gate, RecordingAlarm>,
+        race: LifecycleRace,
+        budget: Rc<Budget>,
+        requests: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Transport for LifecycleRacingConnector<'_> {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            self.requests.borrow_mut().push(request.url.clone());
+            assert!(request.url.ends_with("/access_tokens"));
+            assert_eq!(
+                self.durable
+                    .accept(
+                        identity(),
+                        "race-removal",
+                        Some(Signal::Removal { installation: 456 }),
+                        RACE_NOW_MS,
+                    )
+                    .await,
+                Ok(AcceptOutcome::Accepted)
+            );
+            if matches!(self.race, LifecycleRace::RemoveThenWakeThenSuccess) {
+                assert_eq!(
+                    self.durable
+                        .accept(
+                            identity(),
+                            "race-wake",
+                            Some(Signal::PullLabel {
+                                number: 7,
+                                activity: LabelActivity {
+                                    login: Some("alice".into()),
+                                    added: true,
+                                    head_sha: "b".repeat(40),
+                                    label: Some("queue".into()),
+                                },
+                            }),
+                            RACE_NOW_MS + 1,
+                        )
+                        .await,
+                    Ok(AcceptOutcome::Accepted)
+                );
+            }
+            match self.race {
+                LifecycleRace::RemoveThen404 => Ok(json_response(
+                    404,
+                    serde_json::json!({"message": "not found"}),
+                )),
+                LifecycleRace::RemoveThen503 => Ok(json_response(
+                    503,
+                    serde_json::json!({"message": "unavailable"}),
+                )),
+                LifecycleRace::RemoveThenWakeThenSuccess => Ok(json_response(
+                    201,
+                    serde_json::json!({"token": "synthetic", "expires_at": "2099-01-01T00:00:00Z"}),
+                )),
+            }
+        }
+    }
+
+    impl Connector for LifecycleRacingConnector<'_> {
+        type Error = ();
+        type Transport = Budgeted<Self>;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self::Transport, Self::Signer>, Self::Error> {
+            Ok(GitHubApi::new(
+                Budgeted::new(self.budget.clone(), self.clone()),
+                SliceSigner,
+            ))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            self.budget.retry_at()
+        }
+    }
+
+    fn lifecycle_race(race: LifecycleRace) -> (Snapshot, Option<u64>, Rc<RefCell<Vec<String>>>) {
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.dormant = false;
+        snapshot.dormant_reason = None;
+        snapshot.retry_at = 0;
+        snapshot.coordinator.as_mut().unwrap().next_reconcile_at_ms = 0;
+        let store = store_with_snapshot(snapshot);
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let connector = LifecycleRacingConnector {
+            durable: &durable,
+            race,
+            budget: Rc::new(Budget::default()),
+            requests: requests.clone(),
+        };
+        crate::platform::set_test_now(Some(RACE_NOW_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        (after, alarm.at_ms(), requests)
+    }
+
+    #[test]
+    fn a_removal_during_connect_fences_late_404_and_503_without_rearming() {
+        for race in [LifecycleRace::RemoveThen404, LifecycleRace::RemoveThen503] {
+            let (after, alarm_at, requests) = lifecycle_race(race);
+            assert!(after.dormant, "{race:?}");
+            assert_eq!(after.dormant_reason, Some(DormantReason::Removed));
+            assert_eq!(alarm_at, None, "{race:?} must not re-arm");
+            assert_eq!(requests.borrow().len(), 1, "{race:?}: only the token");
+        }
+    }
+
+    #[test]
+    fn a_wake_after_removal_fences_the_stale_selection_and_keeps_its_alarm() {
+        let (after, alarm_at, requests) = lifecycle_race(LifecycleRace::RemoveThenWakeThenSuccess);
+        assert!(!after.dormant);
+        assert_eq!(
+            alarm_at,
+            Some(RACE_NOW_MS + 1 + SLICE_MS),
+            "the valid wake keeps its own alarm"
+        );
+        assert_eq!(
+            requests.borrow().len(),
+            1,
+            "the selected work never issues its writes"
+        );
+        assert!(
+            after
+                .pending
+                .iter()
+                .any(|signal| matches!(signal, Signal::PullLabel { number: 7, .. })),
+            "the wake signal remains durable for the next lifecycle"
+        );
+        assert_eq!(
+            after.coordinator.as_ref().unwrap().last_reconcile_ms,
+            None,
+            "the stale slice did not run the selected full scan"
+        );
+    }
+
+    struct Scenario<F>(F, Rc<Budget>);
+
+    #[derive(Clone, Copy)]
+    struct ScenarioTransport<F>(F);
+
+    impl<F: AsyncFn(TransportRequest) -> TransportResponse> Transport for ScenarioTransport<F> {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            Ok((self.0)(request).await)
+        }
+    }
+
+    impl<F: Copy + AsyncFn(TransportRequest) -> TransportResponse> Connector for Scenario<F> {
+        type Error = ();
+        type Transport = Budgeted<ScenarioTransport<F>>;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self::Transport, Self::Signer>, Self::Error> {
+            Ok(GitHubApi::new(
+                Budgeted::new(self.1.clone(), ScenarioTransport(self.0)),
+                SliceSigner,
+            ))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            self.1.retry_at()
+        }
+    }
+
+    #[test]
+    fn lifecycle_regression_initialized_pause_does_not_wake_but_reconcile_does() {
+        let store = store_with_snapshot(dormant_snapshot(true));
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            alarm: &alarm,
+            gate: &Gate,
+        };
+        let mut pause = panel("pause-dormant");
+        pause.action = PanelAction::Pause {
+            reason: "maintenance".into(),
+        };
+        assert!(matches!(
+            futures_lite_block_on(durable.panel(500, identity(), pause)).unwrap(),
+            PanelOutcome::Accepted(_)
+        ));
+        assert!(durable.load().unwrap().unwrap().1.dormant);
+        assert_eq!(alarm.at_ms(), None);
+        assert!(matches!(
+            futures_lite_block_on(durable.panel(501, identity(), panel("wake"))).unwrap(),
+            PanelOutcome::Accepted(_)
+        ));
+        let (_, awake) = durable.load().unwrap().unwrap();
+        assert!(!awake.dormant);
+        assert!(awake.coordinator.unwrap().core.manual_pause.is_some());
+        assert_eq!(alarm.at_ms(), Some(501 + SLICE_MS));
+    }
+
+    #[test]
+    fn lifecycle_regression_pending_comment_probes_survive_overlap_duplicate_and_busy() {
+        let store = store_with_snapshot(dormant_snapshot(true));
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            alarm: &alarm,
+            gate: &Gate,
+        };
+        let mut valid = comment_signal("refresh", "mergespan");
+        if let Signal::Comment(command) = &mut valid {
+            command.comment_id = 10;
+        }
+        for (name, signal) in [
+            ("wrong", comment_signal("queue", "another-app")),
+            ("valid", valid.clone()),
+        ] {
+            assert_eq!(
+                futures_lite_block_on(durable.accept(
+                    identity(),
+                    name,
+                    Some(signal),
+                    RACE_NOW_MS - SLICE_MS
+                )),
+                Ok(AcceptOutcome::Accepted)
+            );
+        }
+        for id in 11..(11 + MAX_PENDING_COMMENTS as u64 - 2) {
+            let Signal::Comment(mut unrelated) = comment_signal("bogus", "mergespan") else {
+                unreachable!()
+            };
+            unrelated.comment_id = id;
+            assert_eq!(
+                futures_lite_block_on(durable.accept(
+                    identity(),
+                    &format!("comment-{id}"),
+                    Some(Signal::Comment(unrelated)),
+                    RACE_NOW_MS - SLICE_MS
+                )),
+                Ok(AcceptOutcome::Accepted)
+            );
+        }
+        let Signal::Comment(mut busy) = comment_signal("queue", "mergespan") else {
+            unreachable!()
+        };
+        busy.comment_id = 1000;
+        let busy = Signal::Comment(busy);
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "busy",
+                Some(busy.clone()),
+                RACE_NOW_MS
+            )),
+            Ok(AcceptOutcome::Busy)
+        );
+        let requests = RefCell::new(Vec::new());
+        let connector = Scenario(
+            &async |request: TransportRequest| {
+                assert!(
+                    durable.load().unwrap().unwrap().1.dormant,
+                    "authorization must not temporarily wake the queue"
+                );
+                requests.borrow_mut().push(request.url.clone());
+                if request.url.ends_with("/access_tokens") {
+                    alarm.0.set(None); // CF consumed an alarm while this request was in flight.
+                    let time = crate::platform::now_ms().unwrap();
+                    durable.backstop_overlap(time).await.unwrap();
+                    assert_eq!(
+                        alarm.at_ms(),
+                        Some(time + BACKSTOP_MS),
+                        "overlap must keep a backstop for pending probes"
+                    );
+                    assert_eq!(
+                        durable
+                            .accept(identity(), "valid", Some(valid.clone()), RACE_NOW_MS)
+                            .await,
+                        Ok(AcceptOutcome::Accepted)
+                    );
+                    return json_response(
+                        201,
+                        serde_json::json!({"token": "synthetic", "expires_at": "2099-01-01T00:00:00Z"}),
+                    );
+                }
+                if request.url.ends_with("/app") {
+                    return json_response(200, serde_json::json!({"id": 42, "slug": "mergespan"}));
+                }
+                if request.url.ends_with("/collaborators/alice/permission") {
+                    return json_response(
+                        200,
+                        serde_json::json!({"permission": "write", "user": {"id": 1}}),
+                    );
+                }
+                panic!("unexpected work while dormant: {}", request.url);
+            },
+            Rc::default(),
+        );
+        crate::platform::set_test_now(Some(RACE_NOW_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        assert!(durable.load().unwrap().unwrap().1.dormant);
+        let next = alarm
+            .at_ms()
+            .expect("wrong mention must leave the newer probe scheduled");
+        assert!(!requests
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/collaborators/")));
+        assert_eq!(
+            futures_lite_block_on(durable.accept(identity(), "busy", Some(busy), RACE_NOW_MS)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        crate::platform::set_test_now(Some(next));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert!(!durable.load().unwrap().unwrap().1.dormant);
+        assert_eq!(
+            requests
+                .borrow()
+                .iter()
+                .filter(|url| url.contains("/collaborators/"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn lifecycle_regression_cold_dormant_authorizes_without_reading_config() {
+        for (permission, returned_user, awake) in
+            [("read", 1, false), ("write", 2, false), ("write", 1, true)]
+        {
+            let store = store_with_snapshot(dormant_snapshot(false));
+            let alarm = RecordingAlarm::default();
+            let durable = Durable {
+                store: &store,
+                alarm: &alarm,
+                gate: &Gate,
+            };
+            assert_eq!(
+                futures_lite_block_on(durable.accept(
+                    identity(),
+                    "cold",
+                    Some(comment_signal("queue", "mergespan")),
+                    RACE_NOW_MS - SLICE_MS
+                )),
+                Ok(AcceptOutcome::Accepted)
+            );
+            let calls = RefCell::new(Vec::new());
+            let connector = Scenario(
+                &async |request: TransportRequest| {
+                    assert!(durable.load().unwrap().unwrap().1.dormant);
+                    calls.borrow_mut().push(request.url.clone());
+                    if request.url.ends_with("/access_tokens") {
+                        json_response(
+                            201,
+                            serde_json::json!({"token": "synthetic", "expires_at": "2099-01-01T00:00:00Z"}),
+                        )
+                    } else if request.url.ends_with("/app") {
+                        json_response(200, serde_json::json!({"id": 42, "slug": "mergespan"}))
+                    } else if request.url.ends_with("/collaborators/alice/permission") {
+                        json_response(
+                            200,
+                            serde_json::json!({"permission": permission, "user": {"id": returned_user}}),
+                        )
+                    } else {
+                        panic!("dormant authorization must not bootstrap: {}", request.url);
+                    }
+                },
+                Rc::default(),
+            );
+            crate::platform::set_test_now(Some(RACE_NOW_MS));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            let (_, after) = durable.load().unwrap().unwrap();
+            assert_eq!(after.dormant, !awake);
+            assert!(after.coordinator.is_none());
+            assert_eq!(alarm.at_ms(), awake.then_some(RACE_NOW_MS + SLICE_MS));
+            if !awake {
+                futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            }
+            crate::platform::set_test_now(None);
+            assert_eq!(calls.into_inner().len(), 3);
+        }
+    }
+
+    #[test]
+    fn lifecycle_regression_bootstrap_dormancy_needs_positive_evidence() {
+        for (branch_status, rules_status, rules_body, file, dormant) in [
+            (404, 200, "[]", None, false),
+            (200, 404, r#"{"message":"Not Found"}"#, None, false),
+            (200, 422, r#"{"message":"Validation Failed"}"#, None, false),
+            (200, 503, r#"{"message":"Unavailable"}"#, None, false),
+            (200, 200, "[]", None, true),
+            (
+                200,
+                200,
+                r#"[{"type":"required_status_checks","parameters":{}}]"#,
+                None,
+                false,
+            ),
+            (
+                200,
+                200,
+                r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"mergespan"}]}}]"#,
+                None,
+                true,
+            ),
+            (200, 200, "[]", Some("Ww=="), true), // invalid TOML: [
+            (
+                200,
+                200,
+                "[]",
+                Some("YmFzZT0nb3RoZXInCnJlcXVpcmVkX2NoZWNrcz1bJ2J1aWxkJ10="),
+                true,
+            ),
+        ] {
+            let store = store_with_snapshot(Snapshot::new(identity()));
+            let alarm = RecordingAlarm::default();
+            let durable = Durable {
+                store: &store,
+                alarm: &alarm,
+                gate: &Gate,
+            };
+            let fallback = SliceTransport {
+                requests: Rc::default(),
+                failure: None,
+            };
+            let a = "a".repeat(40);
+            let tree = "f".repeat(40);
+            let connector = Scenario(
+                &async |request: TransportRequest| {
+                    let path = request.url.split('?').next().unwrap();
+                    if path.ends_with("/rules/branches/main") {
+                        return json_response(
+                            rules_status,
+                            serde_json::from_str(rules_body).unwrap(),
+                        );
+                    }
+                    if path.ends_with("/branches/main") && branch_status != 200 {
+                        return json_response(
+                            branch_status,
+                            serde_json::json!({"message": "Not Found"}),
+                        );
+                    }
+                    if path.ends_with("/contents/.github/mergespan.toml") {
+                        return match file {
+                            Some(content) => json_response(
+                                200,
+                                serde_json::json!({"type": "file", "encoding": "base64", "content": content, "sha": tree, "path": ".github/mergespan.toml", "size": 20}),
+                            ),
+                            None => json_response(404, serde_json::json!({"message": "Not Found"})),
+                        };
+                    }
+                    if path.ends_with(&format!("/git/trees/{a}")) {
+                        return json_response(
+                            200,
+                            serde_json::json!({"sha": a, "tree": [], "truncated": false}),
+                        );
+                    }
+                    fallback.send(request).await.unwrap()
+                },
+                Rc::default(),
+            );
+            crate::platform::set_test_now(Some(RACE_NOW_MS));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            crate::platform::set_test_now(None);
+            let (_, after) = durable.load().unwrap().unwrap();
+            assert_eq!(
+                after.dormant, dormant,
+                "branch={branch_status} rules={rules_status} {rules_body} file={file:?}"
+            );
+            assert_eq!(alarm.at_ms().is_none(), dormant);
+        }
+    }
+
+    #[test]
+    fn lifecycle_regression_candidate_dispatch_stops_after_removal_even_if_reawakened() {
+        use crate::coordinator::{PullRequestFetch, WebhookHint};
+        use mergespan_core::{HeadActor, PrState, PullRequestObservation};
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        for wake in [false, true] {
+            let config = mergespan_core::config::Config::from_toml(
+                "required_checks = ['build']\nsame_repo_only = true",
+            )
+            .unwrap();
+            let mut queue = Coordinator::new("acme/demo", config, Some(a.clone()));
+            queue.on_webhook_hint(RACE_NOW_MS, WebhookHint::PullRequest { number: 7 });
+            let work = queue.on_alarm(RACE_NOW_MS).unwrap();
+            queue
+                .apply_work(
+                    RACE_NOW_MS,
+                    work.key,
+                    WorkResult::PullRequest(PullRequestFetch::Found(PullRequestObservation {
+                        number: 7,
+                        state: PrState::Open,
+                        draft: false,
+                        base_ref: "main".into(),
+                        base_repo_full_name: "acme/demo".into(),
+                        head_repo_full_name: "acme/demo".into(),
+                        head_sha: b.clone(),
+                        base_sha: a.clone(),
+                        labels: ["queue".into()].into(),
+                        head_actor: HeadActor::External,
+                        seq: work.seq,
+                    })),
+                )
+                .unwrap();
+            let mut snapshot = Snapshot::new(identity());
+            snapshot.coordinator = Some(queue.state().clone());
+            let store = store_with_snapshot(snapshot);
+            let alarm = RecordingAlarm::default();
+            let durable = Durable {
+                store: &store,
+                alarm: &alarm,
+                gate: &Gate,
+            };
+            let requests = RefCell::new(Vec::new());
+            let fallback = SliceTransport {
+                requests: Rc::default(),
+                failure: None,
+            };
+            let connector = Scenario(
+                &async |request: TransportRequest| {
+                    let path = request.url.split('?').next().unwrap();
+                    requests
+                        .borrow_mut()
+                        .push((request.method, path.to_owned()));
+                    if path.ends_with("/pulls/7") {
+                        return json_response(
+                            200,
+                            serde_json::json!({"number": 7, "state": "open", "draft": false, "merged": false, "labels": [{"name": "queue"}], "head": {"sha": b, "ref": "topic", "repo": {"id": 123, "full_name": "acme/demo"}}, "base": {"sha": a, "ref": "main", "repo": {"id": 123, "full_name": "acme/demo"}}}),
+                        );
+                    }
+                    if path.ends_with("/branches/mergespan%2Fqueue%2F7") {
+                        assert_eq!(
+                            durable
+                                .accept(
+                                    identity(),
+                                    "during-ref-read",
+                                    Some(Signal::Removal { installation: 456 }),
+                                    RACE_NOW_MS
+                                )
+                                .await,
+                            Ok(AcceptOutcome::Accepted)
+                        );
+                        if wake {
+                            assert_eq!(
+                                durable
+                                    .accept(
+                                        identity(),
+                                        "after-ref-removal",
+                                        Some(Signal::Reconcile),
+                                        RACE_NOW_MS + 1
+                                    )
+                                    .await,
+                                Ok(AcceptOutcome::Accepted)
+                            );
+                        }
+                        return json_response(404, serde_json::json!({"message": "Not Found"}));
+                    }
+                    fallback.send(request).await.unwrap()
+                },
+                Rc::default(),
+            );
+            crate::platform::set_test_now(Some(RACE_NOW_MS));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            crate::platform::set_test_now(None);
+            let requests = requests.into_inner();
+            assert!(
+                requests
+                    .last()
+                    .is_some_and(|(_, path)| path.ends_with("/branches/mergespan%2Fqueue%2F7")),
+                "no dispatch after the ref lookup: {requests:?}"
+            );
+            assert_eq!(durable.load().unwrap().unwrap().1.dormant, !wake);
+            assert_eq!(alarm.at_ms(), wake.then_some(RACE_NOW_MS + 1 + SLICE_MS));
+        }
     }
 
     /// Minimal block-on for futures that never await a real reactor.

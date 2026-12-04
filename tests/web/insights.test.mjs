@@ -61,6 +61,9 @@ const charts = await import(
 const diagnostics = await import(
   new URL("../../web/js/views/diagnostics.js", import.meta.url).href
 );
+const home = await import(
+  new URL("../../web/js/views/home.js", import.meta.url).href
+);
 
 const { setLocale } = i18n;
 
@@ -160,4 +163,45 @@ test("outbox kinds and delivery results translate known values and keep unknown 
     "eye",
     "mystery",
   ]);
+});
+
+test("dormant reasons translate known values and keep unknown strings", () => {
+  assert.equal(
+    diagnostics.dormantReasonLabel("not_installed"),
+    "App not installed",
+  );
+  assert.equal(
+    diagnostics.dormantReasonLabel("terminal_configuration"),
+    "Terminal configuration error",
+  );
+  assert.equal(
+    diagnostics.dormantReasonLabel("removed"),
+    "Installation removed",
+  );
+  assert.equal(diagnostics.dormantReasonLabel("mystery"), "mystery");
+  assert.equal(diagnostics.dormantReasonLabel(""), "Dormant reason");
+  setLocale("zh-CN");
+  assert.equal(
+    diagnostics.dormantReasonLabel("not_installed"),
+    "App 未安装",
+  );
+  assert.equal(diagnostics.dormantReasonLabel("mystery"), "mystery");
+});
+
+test("dormant reasons use the API top-level field and legacy dormant boolean", () => {
+  assert.equal(
+    diagnostics.dormantReasonOf({ dormant_reason: "removed" }),
+    "removed",
+  );
+  assert.equal(diagnostics.dormantReasonOf({ dormant: true }), "unknown");
+  assert.equal(
+    diagnostics.dormantReasonOf({
+      reconcile: { dormant_reason: "not_installed" },
+    }),
+    null,
+  );
+  assert.equal(diagnostics.dormantReasonOf(null), null);
+  assert.equal(home.dormantNotice({ dormant_reason: "removed" }).label, "Installation removed");
+  assert.equal(home.dormantNotice({ dormant: true }).label, "dormant");
+  assert.equal(home.dormantNotice({ active: { pr: 1 } }), null);
 });

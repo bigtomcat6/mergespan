@@ -175,6 +175,12 @@ impl Alarm for NativeAlarm {
         self.wake.notify_one();
         Ok(())
     }
+
+    async fn disarm(&self) -> Result<(), ServiceError> {
+        self.clear();
+        self.wake.notify_one();
+        Ok(())
+    }
 }
 
 /// Transport selected at build time. The test variant exists only in test
@@ -337,8 +343,11 @@ fn open_repository_core(
                 "repository database identity does not match its file",
             ));
         }
-        // Rediscover every persisted queue and re-arm it independently.
-        core.alarm.armed.set(Some(platform::now_ms().unwrap_or(1)));
+        // Rediscover awake queues and any accepted dormant probes, not
+        // dormant repositories with no runnable work.
+        if snapshot.needs_alarm() {
+            core.alarm.armed.set(Some(platform::now_ms().unwrap_or(1)));
+        }
     }
     Ok(core)
 }
@@ -945,8 +954,20 @@ async fn run_slice(core: Rc<Core>) {
                 "message": error.message(),
             }));
             if core.alarm.armed_at().is_none() {
-                let now = platform::now_ms().unwrap_or(0);
-                let _ = Alarm::arm(&core.alarm, now.saturating_add(DRIVER_RETRY_MS), false).await;
+                // Never resurrect a wakeup for a repository that entered
+                // dormancy during the failed slice.
+                let needs_alarm = core
+                    .durable()
+                    .load()
+                    .ok()
+                    .flatten()
+                    .map(|(_, snapshot)| snapshot.needs_alarm())
+                    .unwrap_or(true);
+                if needs_alarm {
+                    let now = platform::now_ms().unwrap_or(0);
+                    let _ =
+                        Alarm::arm(&core.alarm, now.saturating_add(DRIVER_RETRY_MS), false).await;
+                }
             }
         }
     }
@@ -973,7 +994,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
-    async fn dashboard_api_replays_one_checkpoint_and_rejects_a_conflicting_request_id() {
+    async fn lifecycle_regression_dashboard_api_exposes_queue_status_and_suppresses_legacy_scan() {
         use axum::{
             body::{Body, to_bytes},
             http::{Request, StatusCode},
@@ -1018,6 +1039,21 @@ mod tests {
             }).unwrap();
             drop(store);
 
+            let legacy_path = repo_database_path(dir.path(), 43);
+            let mut legacy = Snapshot::new(Identity::from_hint(&{
+                let mut hint = hint_for(43, "legacy");
+                hint.repository_name = "legacy".into();
+                hint
+            }).unwrap());
+            legacy.dormant = true; // legacy snapshot has no reason
+            legacy.coordinator = Some(Coordinator::new("acme/legacy", test_config(), None).state().clone());
+            let store = SqlStore::open(SqliteBackend::open(&legacy_path).unwrap()).unwrap();
+            store.commit_inbound(mergespan_engine::store::InboundCommit {
+                delivery_id: "legacy".into(), received_at_ms: 1, expected_generation: None,
+                new_generation: 1, state_json: serde_json::to_string(&legacy).unwrap(), outbox: vec![],
+            }).unwrap();
+            drop(store);
+
             let (stop_tx, stop) = watch::channel(false);
             let (commands, inbox) = mpsc::channel(64);
             let (release, latch) = oneshot::channel();
@@ -1044,7 +1080,9 @@ mod tests {
             };
             let gateway = StubGateway::new().allow_grant(
                 UserIdentity { id: 7, login: "alice".into() }, grant.clone(),
-            ).with_grants(vec![grant]);
+            ).allow_grant(UserIdentity { id: 7, login: "alice".into() }, RepoGrant {
+                repository_id: 43, repo: RepoRef::new("acme", "legacy"), ..grant.clone()
+            }).with_grants(vec![grant]);
             let secret = [0x5a; 32];
             let origin = "https://dashboard.example.com";
             let config = DashboardConfig::new(origin, "synthetic-client-id", "synthetic-secret", secret).unwrap();
@@ -1086,6 +1124,16 @@ mod tests {
             let response = request("GET", "/api/v1/repos/acme/demo/diagnostics", "", "").await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let diagnostics = json(response).await;
+            assert_eq!(diagnostics["status"], "running");
+            let response = request("GET", "/api/v1/repos/acme/legacy/diagnostics", "", "").await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let legacy = json(response).await;
+            assert_eq!(legacy["status"], "dormant");
+            assert!(legacy["reconcile"]["next_at_ms"].is_null());
+            let response = request("GET", "/api/v1/repos/acme/legacy/state", "", "").await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let legacy = json(response).await;
+            assert!(legacy["next_reconcile_at_ms"].is_null());
             assert_eq!(diagnostics["version"], env!("CARGO_PKG_VERSION"));
             assert_eq!(
                 diagnostics["commit"],
@@ -1218,6 +1266,12 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::OK);
                 assert_eq!(json(response).await["status"], "idle");
                 assert!(!repo_database_path(dir.path(), 42).exists());
+                let response = request("GET", "/api/v1/repos/acme/demo/diagnostics", "", "")
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(json(response).await["status"], "idle");
+                assert!(!repo_database_path(dir.path(), 42).exists());
 
                 // A non-reconcile write with no snapshot is an actionable 409.
                 let response = request("POST", "/api/v1/repos/acme/demo/prs/7/urgent", "req-1", "")
@@ -1284,9 +1338,13 @@ mod tests {
     /// Generate a synthetic 1024-bit key at test time; no key material is
     /// committed to the repository.
     fn test_key_pem() -> String {
+        test_key_pem_with_bits(1024)
+    }
+
+    fn test_key_pem_with_bits(bits: usize) -> String {
         use rsa::pkcs8::{EncodePrivateKey, LineEnding};
         let mut rng = rand::thread_rng();
-        let key = rsa::RsaPrivateKey::new(&mut rng, 1024).expect("generate synthetic key");
+        let key = rsa::RsaPrivateKey::new(&mut rng, bits).expect("generate synthetic key");
         key.to_pkcs8_pem(LineEnding::LF)
             .expect("encode synthetic key")
             .to_string()
@@ -1365,9 +1423,100 @@ mod tests {
             failures: 0,
             bootstrap_panel_requests: Default::default(),
             dormant: false,
+            dormant_reason: None,
+            pending_installation: None,
+            lifecycle_generation: 0,
+            comment_probes: Default::default(),
+            comment_probe: false,
             uninstalled_failures: 0,
         };
         (snapshot, "seed")
+    }
+
+    #[test]
+    fn lifecycle_regression_startup_rearms_only_dormant_repositories_with_pending_probes() {
+        install_adapters();
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("repos").join("repo-1.sqlite3");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let mut snapshot = pending_snapshot(1);
+        snapshot.dormant = true;
+        snapshot.dormant_reason = Some(mergespan_engine::orchestration::DormantReason::Removed);
+        snapshot.retry_at = 0;
+        let backend = SqliteBackend::open(&database).unwrap();
+        let store = SqlStore::open(backend).unwrap();
+        store
+            .commit_inbound(mergespan_engine::store::InboundCommit {
+                delivery_id: "dormant-seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        drop(store);
+
+        let core = open_repository_core(
+            directory.path(),
+            1,
+            42,
+            SigningKey::from_pem(&test_key_pem()).unwrap(),
+            RuntimeTransport::Test(Rc::new(TestTransport::default())),
+            SliceProbe::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            core.alarm.armed_at(),
+            None,
+            "startup must not turn dormant into a polling loop"
+        );
+        let mut hint = hint_for(1, "restart-comment");
+        hint.event = "issue_comment".into();
+        hint.action = Some("created".into());
+        hint.data = mergespan_engine::hint::HintData::IssueComment {
+            number: 7,
+            comment_id: 9,
+            user_login: "alice".into(),
+            user_id: 7,
+            mention: Some("mergespan".into()),
+            command: "queue".into(),
+        };
+        let transport = Rc::new(TestTransport::default());
+        let identity = Identity::from_hint(&hint).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert_eq!(
+                core.durable()
+                    .accept_hint(identity, &hint, platform::now_ms().unwrap())
+                    .await
+                    .unwrap(),
+                AcceptOutcome::Accepted
+            );
+            assert!(core.alarm.armed_at().is_some());
+            drop(core);
+            let reopened = open_repository_core(
+                directory.path(),
+                1,
+                42,
+                SigningKey::from_pem(&test_key_pem_with_bits(2048)).unwrap(),
+                RuntimeTransport::Test(transport.clone()),
+                SliceProbe::default(),
+            )
+            .unwrap();
+            assert!(
+                reopened.alarm.armed_at().is_some(),
+                "startup must recover the accepted probe"
+            );
+            reopened.alarm.clear();
+            run_slice(reopened.clone()).await;
+            assert_eq!(transport.requests.get(), 1);
+            assert!(reopened.durable().load().unwrap().unwrap().1.dormant);
+            assert_eq!(reopened.alarm.armed_at(), None);
+        });
     }
 
     #[tokio::test]

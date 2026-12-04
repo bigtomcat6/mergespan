@@ -12,9 +12,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use mergespan_engine::hint::{HintData, MAX_INSTALLATION_FANOUT};
 use mergespan_engine::internal::InternalSigner;
 use mergespan_github::webhook::webhook_signature_256;
-use mergespan_runtime_cloudflare::ingress::{verified_hint, Unrouted};
+use mergespan_runtime_cloudflare::ingress::{verified_hint, verified_hints, Unrouted};
 use serde::Deserialize;
 
 const MAX_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
@@ -201,7 +202,7 @@ fn outcome(case: &Case, vectors: &Vectors) -> Outcome {
                 object_name: None,
             };
         }
-        Err(Unrouted::Unsupported) => {
+        Err(Unrouted::Unsupported) | Err(Unrouted::IgnoreEmpty) => {
             return Outcome {
                 status: 202,
                 body: String::new(),
@@ -299,6 +300,89 @@ fn shared_webhook_vectors_match_rust_contract() {
             case.name
         );
     }
+}
+
+#[test]
+fn installation_removals_fan_out_to_explicit_repositories_and_truncate() {
+    let secret = b"fanout-secret";
+    let repositories: Vec<_> = (0..101)
+        .map(|index| {
+            serde_json::json!({
+                "id": 1000 + index,
+                "full_name": format!("acme/repo-{index}"),
+                "name": format!("repo-{index}"),
+                "owner": {"login": "acme"}
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "action": "deleted",
+        "installation": {"id": 456},
+        "sender": {"login": "alice"},
+        "repositories": repositories
+    });
+    let raw = serde_json::to_vec(&body).unwrap();
+    let signature = webhook_signature_256(secret, &raw).unwrap();
+    let hints =
+        verified_hints(secret, "installation", "delivery-fanout", &signature, &raw).unwrap();
+    assert_eq!(hints.len(), MAX_INSTALLATION_FANOUT);
+    assert!(hints
+        .iter()
+        .all(|hint| matches!(hint.data, HintData::Removal { truncated: true })));
+    assert_eq!(hints[0].repository_id, 1000);
+    assert_eq!(hints[0].delivery_id, "delivery-fanout:1000");
+    assert_eq!(hints[99].repository_id, 1099);
+    assert!(matches!(
+        mergespan_engine::coordinator::Signal::from_hint(&hints[0]),
+        Some(mergespan_engine::coordinator::Signal::Removal { installation: 456 })
+    ));
+
+    // A single-repository removal remains the ordinary one-hint shape.
+    let body = serde_json::json!({
+        "action": "removed",
+        "installation": {"id": 456},
+        "sender": {"login": "alice"},
+        "repositories_added": [
+            {"id": 200, "full_name": "acme/new", "name": "new", "owner": {"login": "acme"}}
+        ],
+        "repositories_removed": [
+            {"id": 123, "full_name": "acme/demo", "name": "demo", "owner": {"login": "acme"}}
+        ]
+    });
+    let raw = serde_json::to_vec(&body).unwrap();
+    let signature = webhook_signature_256(secret, &raw).unwrap();
+    let hints = verified_hints(
+        secret,
+        "installation_repositories",
+        "delivery-one",
+        &signature,
+        &raw,
+    )
+    .unwrap();
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].repository_id, 123);
+    assert!(matches!(
+        hints[0].data,
+        HintData::Removal { truncated: false }
+    ));
+
+    // Empty explicit lists produce no Durable Object call at all.
+    let body = serde_json::json!({
+        "action": "deleted",
+        "installation": {"id": 456},
+        "sender": {"login": "alice"}
+    });
+    let raw = serde_json::to_vec(&body).unwrap();
+    let signature = webhook_signature_256(secret, &raw).unwrap();
+    assert!(
+        verified_hints(secret, "installation", "delivery-empty", &signature, &raw)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        verified_hint(secret, "installation", "delivery-empty", &signature, &raw),
+        Err(Unrouted::IgnoreEmpty)
+    ));
 }
 
 #[test]
