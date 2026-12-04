@@ -334,8 +334,10 @@ pub struct BotIdentityCache {
 }
 
 impl BotIdentityCache {
-    /// Fresh identity for `app_id`, if one was verified inside the TTL.
-    pub fn get(&self, app_id: u64, now_ms: u64) -> Option<BotIdentity> {
+    /// Fresh entry for `app_id`, if one was verified inside the TTL. The
+    /// entry's verification time travels with it so a caller refreshing a
+    /// durable per-repository copy keeps the same TTL.
+    pub fn get(&self, app_id: u64, now_ms: u64) -> Option<CachedBotIdentity> {
         self.entries
             .borrow()
             .get(&app_id)
@@ -344,7 +346,7 @@ impl BotIdentityCache {
                     && now_ms.saturating_sub(cached.verified_at_ms)
                         < crate::coordinator::APP_IDENTITY_CACHE_MS
             })
-            .map(|cached| cached.identity.clone())
+            .cloned()
     }
 
     /// Remember a verified identity. Only a successful resolution calls this,
@@ -616,15 +618,12 @@ impl<T, S> QueueSession<T, S> {
     {
         let now = now_ms().ok_or_else(|| QueueError::Invalid("clock unavailable".into()))?;
         if let Some(cache) = &self.bot_identity_cache {
-            if let Some(identity) = cache.get(self.app_id, now) {
+            if let Some(cached) = cache.get(self.app_id, now) {
                 // Refresh the durable entry too so a later slice without the
-                // shared cache (restart, other runtime) still hits locally.
-                context.bot_identity = Some(CachedBotIdentity {
-                    app_id: self.app_id,
-                    identity: identity.clone(),
-                    verified_at_ms: now,
-                });
-                return Ok(identity);
+                // shared cache (restart, other runtime) still hits locally
+                // without extending the verified instant.
+                context.bot_identity = Some(cached.clone());
+                return Ok(cached.identity);
             }
         }
         if let Some(cached) = &context.bot_identity {
@@ -6093,6 +6092,11 @@ mod tests {
         let first =
             run_ready(first_session.cached_bot_identity(&auth, &mut first_context)).unwrap();
         assert_eq!(first_session.api.transport().sequence.borrow().len(), 2);
+        assert_eq!(
+            first_context.bot_identity.as_ref().unwrap().verified_at_ms,
+            1_000,
+            "the durable copy keeps the shared verification instant"
+        );
 
         // Another repository in the same deployment hits the shared entry and
         // spends no `/app` or `/users` read.
@@ -6103,6 +6107,11 @@ mod tests {
             run_ready(second_session.cached_bot_identity(&auth, &mut second_context)).unwrap();
         assert_eq!(first, second);
         assert_eq!(second_session.api.transport().sequence.borrow().len(), 0);
+        assert_eq!(
+            second_context.bot_identity.as_ref().unwrap().verified_at_ms,
+            1_000,
+            "a shared hit must not extend or reset the TTL"
+        );
 
         // At the five-minute TTL boundary the shared entry is stale.
         set_test_now(Some(1_000 + crate::coordinator::APP_IDENTITY_CACHE_MS));
