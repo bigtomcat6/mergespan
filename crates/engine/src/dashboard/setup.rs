@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mergespan_core::{config::DEFAULT_BASE, Config, CHECK_NAME};
+use mergespan_core::{config::DEFAULT_BASE, CiMode, Config, CHECK_NAME};
 use mergespan_github::api::{ApiRequest, GitHubApi, Transport, MAX_PAGINATION_PAGES};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::infer_required_checks;
@@ -242,20 +242,24 @@ pub fn local_checks(
             PASSED,
             format!(
                 "Inferred configuration (no .github/mergespan.toml at the base commit): base `{}`, \
-                 {} required check(s) from active branch rules, same_repo_only={}.",
+                 {} required check(s) from active branch rules, same_repo_only={}, \
+                 ci_mode={} (default for an absent file).",
                 state.config.base,
                 state.config.required_checks.len(),
-                state.config.same_repo_only
+                state.config.same_repo_only,
+                state.config.ci_mode
             ),
             "Add .github/mergespan.toml to pin these values. An existing file always wins.",
         ),
         Some(state) => (
             PASSED,
             format!(
-                "Loaded configuration: base `{}`, {} required check(s), same_repo_only={}.",
+                "Loaded configuration: base `{}`, {} required check(s), same_repo_only={}, \
+                 ci_mode={}.",
                 state.config.base,
                 state.config.required_checks.len(),
-                state.config.same_repo_only
+                state.config.same_repo_only,
+                state.config.ci_mode
             ),
             "No action needed.",
         ),
@@ -704,6 +708,16 @@ where
         repo_body.as_ref().and_then(|body| body.allow_squash_merge),
         app_id,
     ));
+    if remote_config
+        .as_ref()
+        .is_some_and(|config| config.valid && config.config.ci_mode == CiMode::QueueOnly)
+    {
+        if let Some(rules) = branch_rules.as_deref() {
+            if !rules.is_empty() {
+                checks.push(queue_only_ci_check(rules));
+            }
+        }
+    }
 
     let rulesets = api
         .paginate::<Vec<RulesetSummary>, _, _>(
@@ -933,7 +947,7 @@ struct ConfigOutcome {
     valid: bool,
     inferred: bool,
     config: Config,
-    reason: &'static str,
+    reason: String,
 }
 
 impl ConfigOutcome {
@@ -943,7 +957,7 @@ impl ConfigOutcome {
                 valid: false,
                 inferred: false,
                 config: fallback_config(),
-                reason: "configuration is not UTF-8",
+                reason: "configuration is not UTF-8".into(),
             };
         };
         match Config::from_toml(source) {
@@ -951,13 +965,13 @@ impl ConfigOutcome {
                 valid: true,
                 inferred: false,
                 config,
-                reason: "",
+                reason: String::new(),
             },
-            Err(_) => Self {
+            Err(error) => Self {
                 valid: false,
                 inferred: false,
                 config: fallback_config(),
-                reason: "configuration is missing fields or is invalid",
+                reason: format!("{}", error),
             },
         }
     }
@@ -967,7 +981,7 @@ impl ConfigOutcome {
             valid: true,
             inferred: true,
             config: Config::inferred(branch, required_checks),
-            reason: "",
+            reason: String::new(),
         }
     }
 }
@@ -980,6 +994,7 @@ fn fallback_config() -> Config {
         required_checks: Vec::new(),
         timeout_minutes: 60,
         same_repo_only: false,
+        ci_mode: CiMode::PrAndQueue,
     }
 }
 
@@ -1018,10 +1033,12 @@ fn config_check(config: Option<&ConfigOutcome>) -> SetupCheck {
             PASSED,
             format!(
                 ".github/mergespan.toml is absent; inferred base `{}` from active branch rules \
-                 (rulesets applying to the base branch) with {} required check(s): {}.",
+                 (rulesets applying to the base branch) with {} required check(s): {}; \
+                 ci_mode={} (default for an absent file).",
                 config.config.base,
                 config.config.required_checks.len(),
-                config.config.required_checks.join(", ")
+                config.config.required_checks.join(", "),
+                config.config.ci_mode
             ),
             "Optional: add .github/mergespan.toml to pin these values. An existing file always wins.",
         ),
@@ -1030,9 +1047,11 @@ fn config_check(config: Option<&ConfigOutcome>) -> SetupCheck {
             "Base configuration",
             PASSED,
             format!(
-                "Base `{}` configuration is valid: {} required check(s), same_repo_only=true.",
+                "Base `{}` configuration is valid: {} required check(s), same_repo_only=true, \
+                 ci_mode={}.",
                 config.config.base,
-                config.config.required_checks.len()
+                config.config.required_checks.len(),
+                config.config.ci_mode
             ),
             "No action needed.",
         ),
@@ -1396,6 +1415,51 @@ fn base_rules_check(rules: Option<&[Rule]>, squash: Option<bool>, app_id: u64) -
             "No action needed.",
         )
     }
+}
+
+/// Queue-only CI mode requires the base branch to require no status check
+/// other than `mergespan`. Candidate CI runs from .github/mergespan.toml and is
+/// not checked against source-PR check provenance here.
+fn queue_only_ci_check(rules: &[Rule]) -> SetupCheck {
+    let mut extra = BTreeSet::new();
+    for rule in rules.iter().filter(|r| r.kind == "required_status_checks") {
+        if let Some(checks) = rule
+            .parameters
+            .get("required_status_checks")
+            .and_then(Value::as_array)
+        {
+            for check in checks {
+                if let Some(context) = check.get("context").and_then(Value::as_str) {
+                    if context != "mergespan" {
+                        extra.insert(context.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if extra.is_empty() {
+        return SetupCheck::new(
+            "queue_only_required_checks",
+            "Queue-only CI required checks",
+            PASSED,
+            "ci_mode is `queue_only`; the base branch requires no status check other than `mergespan`.",
+            "No action needed.",
+        );
+    }
+    let names = extra.clone().into_iter().collect::<Vec<_>>().join(", ");
+    SetupCheck::new(
+        "queue_only_required_checks",
+        "Queue-only CI required checks",
+        FAILED,
+        format!(
+            "ci_mode is `queue_only`, but the base branch requires {} status check(s) other than `mergespan`: {}.",
+            extra.len(),
+            names
+        ),
+        format!(
+            "In queue_only ci_mode, the base branch must require only the `mergespan` status check. Remove the additional check(s) ({names}). Keep candidate checks in .github/mergespan.toml required_checks and keep strict_required_status_checks_policy off.",
+        ),
+    )
 }
 
 fn queue_rules_check(
@@ -2139,6 +2203,176 @@ mod tests {
             }
         }
         assert_eq!(base_rules_check(None, Some(false), 42).status, FAILED);
+    }
+
+    #[test]
+    fn queue_only_rules_flag_every_required_status_other_than_mergespan() {
+        let rule = |kind: &str, parameters: Value| Rule {
+            kind: kind.into(),
+            parameters,
+        };
+        let only_mergespan = vec![rule(
+            "required_status_checks",
+            serde_json::json!({
+                "required_status_checks": [
+                    {"context": "mergespan", "integration_id": 42},
+                    {"context": "mergespan", "integration_id": 42}
+                ],
+                "strict_required_status_checks_policy": false
+            }),
+        )];
+        let good = queue_only_ci_check(&only_mergespan);
+        assert_eq!(good.status, PASSED, "{}", good.detail);
+        assert!(good.detail.contains("queue_only"));
+        assert!(good.detail.contains("mergespan"));
+
+        let with_extras = vec![
+            rule(
+                "required_status_checks",
+                serde_json::json!({
+                    "required_status_checks": [
+                        {"context": "mergespan", "integration_id": 42},
+                        {"context": "build", "integration_id": 15368},
+                        {"context": "test (ubuntu)", "integration_id": 15368}
+                    ],
+                    "strict_required_status_checks_policy": false
+                }),
+            ),
+            rule(
+                "required_status_checks",
+                serde_json::json!({
+                    "required_status_checks": [
+                        {"context": "lint", "integration_id": 15368}
+                    ],
+                    "strict_required_status_checks_policy": false
+                }),
+            ),
+        ];
+        let bad = queue_only_ci_check(&with_extras);
+        assert_eq!(bad.status, FAILED, "{}", bad.detail);
+        for name in ["build", "test (ubuntu)", "lint"] {
+            assert!(bad.detail.contains(name), "{}", bad.detail);
+            assert!(bad.remediation.contains(name), "{}", bad.remediation);
+        }
+        assert!(!bad.detail.contains("mergespan,"), "{}", bad.detail);
+        assert!(bad.remediation.contains("required_checks"));
+        assert!(bad
+            .remediation
+            .contains("strict_required_status_checks_policy off"));
+        assert!(bad.remediation.contains("only"));
+    }
+
+    const QUEUE_ONLY_CONFIG: &str =
+        "required_checks = [\"verify / fast\"]\nci_mode = \"queue_only\"\nsame_repo_only = true\n";
+
+    #[test]
+    fn queue_only_setup_warns_about_extra_base_required_checks() {
+        let checks = run_setup_checks(FakeTransport {
+            config_content: Some(encode_config(QUEUE_ONLY_CONFIG)),
+            inferred_check: Some("verify / fast"),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, PASSED, "{}", config.detail);
+        assert!(
+            config.detail.contains("ci_mode=queue_only"),
+            "{}",
+            config.detail
+        );
+        assert_eq!(
+            check_status(&checks, "base_rules"),
+            PASSED,
+            "queue_only must not change base_rules_check"
+        );
+        let warning = checks
+            .iter()
+            .find(|check| check.id == "queue_only_required_checks")
+            .expect("queue_only mode must evaluate extra base rules");
+        assert_eq!(warning.status, FAILED, "{}", warning.detail);
+        assert!(
+            warning.detail.contains("verify / fast"),
+            "{}",
+            warning.detail
+        );
+        assert!(
+            warning
+                .remediation
+                .contains(".github/mergespan.toml required_checks"),
+            "{}",
+            warning.remediation
+        );
+        assert!(
+            warning
+                .remediation
+                .contains("strict_required_status_checks_policy off"),
+            "{}",
+            warning.remediation
+        );
+    }
+
+    #[test]
+    fn queue_only_setup_accepts_a_mergespan_only_base_ruleset() {
+        let checks = run_setup_checks(FakeTransport {
+            config_content: Some(encode_config(QUEUE_ONLY_CONFIG)),
+            ..Default::default()
+        });
+        assert_eq!(
+            check_status(&checks, "base_rules"),
+            PASSED,
+            "the default fake ruleset is valid"
+        );
+        let check = checks
+            .iter()
+            .find(|check| check.id == "queue_only_required_checks")
+            .expect("queue_only mode must evaluate base rules");
+        assert_eq!(check.status, PASSED, "{}", check.detail);
+        assert!(check.detail.contains("mergespan"));
+        assert_eq!(check.remediation, "No action needed.");
+    }
+
+    #[test]
+    fn pr_and_queue_setup_does_not_flag_extra_base_required_checks() {
+        let checks = run_setup_checks(FakeTransport {
+            inferred_check: Some("verify / fast"),
+            ..Default::default()
+        });
+        assert_eq!(check_status(&checks, "base_rules"), PASSED);
+        assert!(
+            !checks
+                .iter()
+                .any(|check| check.id == "queue_only_required_checks"),
+            "pr_and_queue must not add the queue-only check"
+        );
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert!(
+            config.detail.contains("ci_mode=pr_and_queue"),
+            "{}",
+            config.detail
+        );
+    }
+
+    #[test]
+    fn invalid_ci_mode_is_rendered_in_the_setup_diagnostic() {
+        let checks = run_setup_checks(FakeTransport {
+            config_content: Some(encode_config(
+                "required_checks = [\"verify / fast\"]\nci_mode = \"queue-only\"\n",
+            )),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, FAILED, "{}", config.detail);
+        for expected in ["ci_mode", "queue-only", "pr_and_queue", "queue_only"] {
+            assert!(config.detail.contains(expected), "{}", config.detail);
+        }
     }
 
     fn ref_conditions(include: &[&str]) -> RulesetConditions {
@@ -3062,12 +3296,40 @@ mod tests {
         );
     }
 
+    fn encode_config(source: &str) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = source.as_bytes();
+        let mut encoded = String::new();
+        for chunk in bytes.chunks(3) {
+            let first = chunk[0] as u32;
+            let second = chunk.get(1).copied().unwrap_or(0) as u32;
+            let third = chunk.get(2).copied().unwrap_or(0) as u32;
+            let value = (first << 16) | (second << 8) | third;
+            encoded.push(TABLE[((value >> 18) & 63) as usize] as char);
+            encoded.push(TABLE[((value >> 12) & 63) as usize] as char);
+            encoded.push(if chunk.len() > 1 {
+                TABLE[((value >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            encoded.push(if chunk.len() > 2 {
+                TABLE[(value & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        encoded
+    }
+
+    const DEFAULT_CONFIG_CONTENT: &str = "YmFzZSA9ICJtYWluIgpxdWV1ZV9sYWJlbCA9ICJxdWV1ZSIKdXJnZW50X2xhYmVsID0gInVyZ2VudCIKcmVxdWlyZWRfY2hlY2tzID0gWyJ2ZXJpZnkgLyBmYXN0Il0KdGltZW91dF9taW51dGVzID0gNjAKc2FtZV9yZXBvX29ubHkgPSB0cnVlCg==";
+
     #[derive(Default)]
     struct FakeTransport {
         inherited_rule_on_next_page: bool,
         metadata_status: Option<u16>,
         config_status: Option<u16>,
-        config_content: Option<&'static str>,
+        config_content: Option<String>,
         ruleset_status: Option<u16>,
         rules_branch_status: Option<u16>,
         inferred_check: Option<&'static str>,
@@ -3178,7 +3440,7 @@ mod tests {
                 serde_json::json!({
                     "type": "file",
                     "encoding": "base64",
-                    "content": self.config_content.unwrap_or("YmFzZSA9ICJtYWluIgpxdWV1ZV9sYWJlbCA9ICJxdWV1ZSIKdXJnZW50X2xhYmVsID0gInVyZ2VudCIKcmVxdWlyZWRfY2hlY2tzID0gWyJ2ZXJpZnkgLyBmYXN0Il0KdGltZW91dF9taW51dGVzID0gNjAKc2FtZV9yZXBvX29ubHkgPSB0cnVlCg=="),
+                    "content": self.config_content.as_deref().unwrap_or(DEFAULT_CONFIG_CONTENT),
                     "sha": "file-sha",
                     "path": ".github/mergespan.toml",
                     "size": 1
@@ -3336,7 +3598,7 @@ mod tests {
             ),
             (
                 FakeTransport {
-                    config_content: Some("bm90IHRvbWwK"),
+                    config_content: Some("bm90IHRvbWwK".into()),
                     ..Default::default()
                 },
                 "failed",
