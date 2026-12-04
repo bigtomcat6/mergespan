@@ -85,6 +85,10 @@ gh pr checks <number> --watch --fail-fast --interval 30
 - A check fails because of your change: fix it, push, wait again.
 - A check fails for a reason unrelated to your change: report it to the user
   and stop. Do not queue around it.
+- If this pull request was queued before, an old completed `mergespan` failure
+  may still sit on the same head and make `--fail-fast` stop at once. Read the
+  status (step 6) before treating it as this attempt's failure. If the status
+  says queued or being tested, ignore the old failure and wait.
 
 ## 5. Queue it
 
@@ -95,7 +99,10 @@ gh pr edit <number> --add-label queue
 Commenting `@mergespan queue` does the same thing.
 
 Within about five minutes the pull request should show a `mergespan` check in
-Queued or Validating state, or a 👍 on your comment. If nothing appears:
+Queued or Validating state, a 👍 on your comment, or a status comment that
+describes this attempt. Re-read the status comment (step 6). A failure or
+removal whose `updated_at` predates the label add is from the previous attempt:
+wait for the status to update before acting. If nothing appears:
 
 1. Confirm the label is on the pull request and the pull request is open,
    ready, targets the base and comes from this repository.
@@ -106,13 +113,51 @@ Queued or Validating state, or a 👍 on your comment. If nothing appears:
 
 ## 6. Watch until it is merged
 
-Wait in the background instead of ending your turn. `gh pr checks <number>
---watch --interval 60` returns once the `mergespan` check completes. Set an
-upper bound of roughly (your position in the queue + 1) × the CI duration, and
-never less than `timeout_minutes`. When the bound is hit, report where things
-stand.
+Read the current status before acting on a `mergespan` result. MergeSpan keeps
+one status comment on the pull request, edited in place. Its raw body contains:
 
-Then read the result:
+```text
+<!-- mergespan:status v1 {json} -->
+```
+
+The JSON records the current state, the pull request head it applies to, the
+failed checks and when it was last updated. The visible text says the same
+state for a person. Read the raw comment first:
+
+```sh
+gh api "repos/{owner}/{repo}/issues/<number>/comments?per_page=100" --paginate \
+  --jq '.[] | select(.user.login | endswith("[bot]")) | select(.body | contains("<!-- mergespan:status v1 ")) | .body' \
+  | tail -1
+```
+
+If it has no marker, read the current `mergespan` check output (title and
+summary). If that is not enough, read the newest `mergespan[bot]` comment
+(legacy). `gh pr checks --json description` is empty for check runs; read the
+output from the API:
+
+```sh
+head=$(gh pr view <number> --json headRefOid --jq .headRefOid)
+gh api "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" \
+  --jq '[.check_runs[] | select(.name == "mergespan")] | sort_by(.id) | last | .output'
+```
+
+- The status describes MergeSpan's latest attempt. If its head is not the pull
+  request's current head, do not act on that result: finish any push, then
+  queue the current head.
+- A completed `mergespan` failure can be left on the same head by an earlier
+  attempt. When the status says the pull request is queued or being tested,
+  that failure is stale: keep waiting. A removal whose `updated_at` predates
+  your last queue action is also from an earlier attempt: do not act on it;
+  wait for the status to update.
+
+Wait in the background instead of ending your turn. `gh pr checks <number>
+--watch --interval 60` returns once the `mergespan` check completes. If it
+returns at once with a failure, read the status before concluding: it may be
+the stale failure above. Set an upper bound of roughly (your position in the
+queue + 1) × the CI duration, and never less than `timeout_minutes`. When the
+bound is hit, report where things stand.
+
+Then re-read the status and the pull request:
 
 ```sh
 gh pr view <number> --json state,mergedAt,mergeCommit,labels
@@ -123,7 +168,9 @@ gh pr view <number> --json state,mergedAt,mergeCommit,labels
 - Still open and still labelled `queue`: it is waiting, or its candidate is
   being rebuilt because the base moved or an urgent pull request went first.
   Keep waiting.
-- The `queue` label is gone: read the newest `mergespan[bot]` comment.
+- The `queue` label is gone: act on the status comment for the current
+  attempt. If it has no marker, read the newest `mergespan[bot]` comment
+  (legacy).
   - The same required check also failed on a linked `<base>@<sha>`: open the
     link and report the likely base failure to the user. Wait until the check
     passes on the base branch before adding the configured queue label again.

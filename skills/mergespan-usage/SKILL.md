@@ -95,6 +95,49 @@ Never run `gh pr merge`, with or without `--auto`, on a MergeSpan-enabled
 repository: it bypasses candidate verification. Wait for MergeSpan to merge
 the pull request.
 
+## Reading the current state
+
+Once a pull request has been queued, MergeSpan keeps one status comment on it,
+edited in place as the state changes. The raw comment contains a
+machine-readable marker:
+
+```text
+<!-- mergespan:status v1 {json} -->
+```
+
+The JSON records the current state, a reason code, the pull request head it
+applies to, the candidate commit, the failed checks and their URLs, and when
+it was last updated. The visible text says the same state for a person. The
+`mergespan` check shows the same state in its output title and summary.
+
+Read the raw comment first:
+
+```sh
+gh api "repos/{owner}/{repo}/issues/<number>/comments?per_page=100" --paginate \
+  --jq '.[] | select(.user.login | endswith("[bot]")) | select(.body | contains("<!-- mergespan:status v1 ")) | .body' \
+  | tail -1
+```
+
+If it has no marker, read the current `mergespan` check output (title and
+summary). If that is not enough, read the newest `mergespan[bot]` comment
+(legacy). `gh pr checks --json description` is empty for check runs; read the
+output from the API:
+
+```sh
+head=$(gh pr view <number> --json headRefOid --jq .headRefOid)
+gh api "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" \
+  --jq '[.check_runs[] | select(.name == "mergespan")] | sort_by(.id) | last | .output'
+```
+
+The status comment describes MergeSpan's latest attempt. If its head is not the
+current pull request head, do not act on that result: the attempt is for an
+earlier push.
+A completed `mergespan` failure can be left on the same head by an earlier
+attempt: when the status says the pull request is queued or being tested, that
+failure is stale; wait for the current attempt. A removal whose `updated_at`
+predates your last queue action is also from an earlier attempt; do not act on
+it.
+
 ## Comment commands
 
 Write `@mergespan <command>` as the first non-empty line of a new comment, with
@@ -126,7 +169,7 @@ Labels are the source of truth. Commands only change labels; removing the
 2. The checks listed in `required_checks` run on that candidate push. Find the
    run with `gh run list --branch mergespan/queue/<number>`.
 3. The pull request carries a `mergespan` check: Queued, then Validating, then
-   Success or Failure.
+   Success or Failure. The status comment tracks the same state.
 4. When the candidate passes, MergeSpan re-reads the pull request and the base.
    If neither moved, it squash-merges the pull request through the GitHub API
    and deletes the candidate branch. The squash commit title follows the
@@ -140,12 +183,14 @@ verified. The interrupted pull request stays queued and is rebuilt later.
 
 ## What removes a pull request from the queue
 
-In these cases MergeSpan removes the `queue` label and posts a comment saying
-why:
+In these cases MergeSpan removes the `queue` label and records the reason in
+the status comment (older versions posted a new comment). Read the status
+comment's marker; if it has no marker, read the newest `mergespan[bot]` comment
+(legacy). The reasons are:
 
 | Reason | What to do |
 | --- | --- |
-| The comment links `<base>@<sha>` where the same required check failed | The PR likely did not cause the failure. Wait for the check to pass on the base branch, then add the configured queue label again. |
+| The status comment links `<base>@<sha>` where the same required check failed | The PR likely did not cause the failure. Wait for the check to pass on the base branch, then add the configured queue label again. |
 | A required check failed on the candidate | Open the linked run. Fix it if your change caused it, push, then add `queue` again. |
 | The pull request conflicts with the base | Merge the base into the branch, resolve, push, add `queue` again. |
 | Validation exceeded `timeout_minutes` | Find out why the check was slow before queueing again. |
@@ -158,8 +203,8 @@ once it is eligible again.
 
 ## Paused or frozen queue
 
-The `mergespan` check summary on a queued pull request can say
-`Queue manually paused: <reason>` (no new candidates, no merges) or
+The `mergespan` check summary and the status comment on a queued pull request
+can say `Queue manually paused: <reason>` (no new candidates, no merges) or
 `Queue frozen: <reason>` (candidates are still verified, nothing is merged).
 The pull request keeps its place. Do not remove the label or push to get around
 it. Wait, and tell the user if it blocks your task.
