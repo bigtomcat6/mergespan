@@ -4,7 +4,7 @@
 //! commits. When the merge API receives an explicit `commit_message`, GitHub
 //! uses it verbatim and does not add its own `Co-authored-by` trailers. The
 //! queue therefore rebuilds the parts of GitHub's message that must be kept
-//! and appends this App's bot identity as the last co-author.
+//! and appends this App's bot identity as the canonical last co-author.
 //!
 //! The rebuild follows the observed GitHub defaults:
 //!
@@ -12,9 +12,12 @@
 //!   explicit co-authors still count;
 //! - a one-commit pull request keeps the commit body;
 //! - a multi-commit pull request lists `* <subject>` followed by the body;
-//! - existing `Co-authored-by` trailers are kept;
+//! - existing `Co-authored-by` trailers are recognised only in a legitimate
+//!   final Git trailer block, removed from the copied body and re-emitted once
+//!   in the generated trailer block;
 //! - the pull request author is not repeated as a co-author;
-//! - generated trailers follow a `---------` separator and are deduplicated.
+//! - the App bot is always the last trailer, exactly once, even when the pull
+//!   request was opened by the bot or an exact bot trailer already exists.
 //!
 //! The commit title is always `<pull request title> (#<number>)`.
 
@@ -101,8 +104,11 @@ struct Identity {
     login: Option<String>,
 }
 
-/// Build the attributed squash commit message, or `None` when the default
-/// GitHub message already credits this App.
+/// Build the attributed squash commit message.
+///
+/// The result always carries the canonical App bot trailer as its last line.
+/// The only error is a request/message-shape failure; callers treat it as a
+/// fail-open signal and use the default merge body.
 pub fn build_squash_attribution(
     number: u64,
     pull_title: &str,
@@ -116,37 +122,28 @@ pub fn build_squash_attribution(
     if bot.id == 0 {
         return Err(Error::InvalidRequest("bot user id is zero".into()));
     }
-    // A bot-authored pull request already authors the squash commit.
-    if pull_author.is_some_and(|author| identity_matches_bot(author, bot)) {
-        return Ok(None);
-    }
     let title = commit_title(number, pull_title);
     let body = commit_listing(commits);
     let mut identities = Vec::new();
     for commit in commits {
         collect_commit_identities(commit, &mut identities);
     }
-    let author_exclusions = pull_author.map(AuthorExclusion::from);
-    identities.retain(|identity| {
-        !author_exclusions
-            .as_ref()
-            .is_some_and(|excluded| excluded.matches(identity))
-    });
-    dedup_identities(&mut identities);
-    // GitHub already attributes this App when it authored or co-authored any
-    // commit; do not add a duplicate trailer.
-    if identities
-        .iter()
-        .any(|identity| identity_matches_bot_identity(identity, bot))
-    {
-        return Ok(None);
+    // GitHub's default message does not repeat the pull request author. This
+    // also covers a bot-opened pull request: the bot is removed here and then
+    // re-added once, canonically, as the final trailer.
+    if let Some(author) = pull_author {
+        let excluded = AuthorExclusion::from(author);
+        identities.retain(|identity| !excluded.matches(identity));
     }
+    dedup_identities(&mut identities);
+    // An exact copied bot trailer, or the bot's own commit authorship, must not
+    // duplicate the canonical line that is always appended last.
+    identities.retain(|identity| !identity_matches_bot_identity(identity, bot));
     identities.push(Identity {
         name: bot.login.clone(),
         email: bot.email(),
         login: Some(bot.login.clone()),
     });
-    dedup_identities(&mut identities);
 
     let mut message = body;
     if !message.is_empty() {
@@ -217,8 +214,7 @@ fn commit_listing(commits: &[PullRequestCommit]) -> String {
 }
 
 fn split_commit_message(message: &str) -> (String, String) {
-    let message = message.replace("\r\n", "\n");
-    let message = message.trim_end_matches('\n');
+    let message = strip_coauthor_trailers(message);
     match message.split_once('\n') {
         Some((subject, body)) => (
             subject.trim_end().to_owned(),
@@ -301,16 +297,30 @@ impl From<&User> for AuthorExclusion {
     }
 }
 
+/// Remove identities already represented by a linked account or by an email
+/// address, keeping the first occurrence.
+///
+/// GitHub links co-authors by the no-reply address, but explicit trailers
+/// often omit the numeric prefix. Comparing both the linked login and the
+/// email therefore collapses the same person discovered as a commit author and
+/// later as an explicit trailer.
 fn dedup_identities(identities: &mut Vec<Identity>) {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen_logins = std::collections::BTreeSet::new();
+    let mut seen_emails = std::collections::BTreeSet::new();
     identities.retain(|identity| {
-        let key = identity.email.to_ascii_lowercase();
-        !key.is_empty() && seen.insert(key)
+        let email = identity.email.to_ascii_lowercase();
+        if email.is_empty() || seen_emails.contains(&email) {
+            return false;
+        }
+        if let Some(login) = &identity.login {
+            let login = login.to_ascii_lowercase();
+            if !seen_logins.insert(login) {
+                return false;
+            }
+        }
+        seen_emails.insert(email);
+        true
     });
-}
-
-fn identity_matches_bot(author: &User, bot: &BotIdentity) -> bool {
-    author.login.eq_ignore_ascii_case(bot.login()) || author.id == Some(bot.id())
 }
 
 fn identity_matches_bot_identity(identity: &Identity, bot: &BotIdentity) -> bool {
@@ -335,42 +345,139 @@ fn noreply_email(user_id: u64, login: &str) -> String {
     format!("{user_id}+{login}@users.noreply.github.com")
 }
 
-/// Parse explicit `Co-authored-by` trailers from the final commit-message
-/// paragraph.
+/// Parse explicit `Co-authored-by` trailers from a legitimate final Git
+/// trailer block.
 ///
 /// Git and GitHub only recognize trailers in the message's trailer block, so
-/// lookalike lines quoted in the body are ignored. The key is matched
-/// case-insensitively and the value must end in `<email>`. Malformed lines are
-/// ignored instead of being guessed at.
+/// lookalike lines quoted in the body are ignored. A block is legitimate only
+/// when its final paragraph consists solely of `key: value` trailers and their
+/// indented continuations; indented lookalike prose is never promoted to a
+/// trailer. The key is matched case-insensitively and the value must end in
+/// `<email>`. Malformed lines are ignored instead of being guessed at.
 pub fn parse_coauthor_trailers(message: &str) -> Vec<(String, String)> {
     let mut trailers = Vec::new();
     let message = message.replace("\r\n", "\n");
-    let block = message
-        .trim_end_matches('\n')
-        .rsplit("\n\n")
-        .next()
-        .unwrap_or("");
+    let Some(block) = trailer_block(&message) else {
+        return trailers;
+    };
     for line in block.lines() {
+        // An indented line continues the previous trailer; it is never a new
+        // trailer key, even when it looks like `Co-authored-by:`.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
         if !key.trim().eq_ignore_ascii_case("Co-authored-by") {
             continue;
         }
-        let value = value.trim();
-        let Some(open) = value.rfind('<') else {
-            continue;
-        };
-        if !value.ends_with('>') || open + 1 >= value.len() {
-            continue;
-        }
-        let name = value[..open].trim();
-        let email = &value[open + 1..value.len() - 1];
-        if is_usable_identity(name, email) {
-            trailers.push((name.to_owned(), email.to_owned()));
+        if let Some((name, email)) = trailer_identity(value) {
+            trailers.push((name, email));
         }
     }
     trailers
+}
+
+/// The message's final Git trailer block, if the last paragraph is one.
+///
+/// `git interpret-trailers` only recognises trailers when the final paragraph
+/// is entirely trailers/continuations and is separated from the body by a
+/// blank line. Mirroring that prevents prose such as
+/// `Body\nCo-authored-by: quoted` from being promoted into a real trailer.
+fn trailer_block(message: &str) -> Option<&str> {
+    let trimmed = message.trim_end_matches('\n');
+    let block = trimmed.rsplit("\n\n").next().unwrap_or("");
+    if block.is_empty() {
+        return None;
+    }
+    let mut saw_trailer = false;
+    let mut continuation_allowed = false;
+    for line in block.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !continuation_allowed {
+                return None;
+            }
+        } else if is_trailer_line(line) {
+            saw_trailer = true;
+            continuation_allowed = true;
+        } else {
+            return None;
+        }
+    }
+    saw_trailer.then_some(block)
+}
+
+fn is_trailer_line(line: &str) -> bool {
+    let Some((key, _)) = line.split_once(':') else {
+        return false;
+    };
+    !key.is_empty()
+        && !key.starts_with(' ')
+        && !key.starts_with('\t')
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn trailer_identity(value: &str) -> Option<(String, String)> {
+    let value = value.trim();
+    let open = value.rfind('<')?;
+    if !value.ends_with('>') || open + 1 >= value.len() {
+        return None;
+    }
+    let name = value[..open].trim();
+    let email = &value[open + 1..value.len() - 1];
+    is_usable_identity(name, email).then(|| (name.to_owned(), email.to_owned()))
+}
+
+/// Remove `Co-authored-by` trailers from a legitimate final trailer block.
+///
+/// The copied commit listing must not repeat identities that are collected and
+/// emitted once in the generated trailer block. Other trailers (for example
+/// `Signed-off-by`) stay in place. A block that becomes empty is dropped.
+fn strip_coauthor_trailers(message: &str) -> String {
+    let normalized = message.replace("\r\n", "\n");
+    let trimmed = normalized.trim_end_matches('\n');
+    let Some(block) = trailer_block(trimmed) else {
+        return trimmed.to_owned();
+    };
+    let prefix = &trimmed[..trimmed.len() - block.len()];
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skip_continuation = false;
+    let mut removed = false;
+    for line in block.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if skip_continuation {
+                removed = true;
+                continue;
+            }
+            kept.push(line);
+            continue;
+        }
+        let is_coauthor = line
+            .split_once(':')
+            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Co-authored-by"));
+        if is_coauthor {
+            skip_continuation = true;
+            removed = true;
+        } else {
+            skip_continuation = false;
+            kept.push(line);
+        }
+    }
+    if !removed {
+        return trimmed.to_owned();
+    }
+    let mut out = prefix.to_owned();
+    if kept.is_empty() {
+        while out.ends_with('\n') {
+            out.pop();
+        }
+    } else {
+        out.push_str(&kept.join("\n"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -408,6 +515,17 @@ mod tests {
 
     fn bot() -> BotIdentity {
         BotIdentity::new(4242, "mergespan").unwrap()
+    }
+
+    fn bot_trailer() -> String {
+        "Co-authored-by: mergespan[bot] <4242+mergespan[bot]@users.noreply.github.com>".into()
+    }
+
+    fn trailer_lines(message: &str) -> Vec<&str> {
+        message
+            .lines()
+            .filter(|line| line.starts_with("Co-authored-by:"))
+            .collect()
     }
 
     #[test]
@@ -495,19 +613,26 @@ mod tests {
             .message
             .split_once("---------\n\n")
             .expect("generated trailer block");
-        let trailers: Vec<&str> = trailer_block
-            .lines()
-            .filter(|line| line.starts_with("Co-authored-by:"))
-            .collect();
         assert_eq!(
-            trailers,
+            trailer_lines(trailer_block),
             vec![
                 "Co-authored-by: Bob <bob@example.com>",
                 "Co-authored-by: Carol <carol@example.com>",
                 "Co-authored-by: mergespan[bot] <4242+mergespan[bot]@users.noreply.github.com>",
             ]
         );
-        assert_eq!(trailers.len(), 3, "Bob's explicit trailer is deduplicated");
+        // The copied commit body must not repeat Bob's explicit trailer.
+        assert_eq!(
+            trailer_lines(&attribution.message).len(),
+            3,
+            "{:?}",
+            attribution.message
+        );
+        assert!(
+            !attribution
+                .message
+                .contains("* third: three\n\nCo-authored-by:")
+        );
     }
 
     #[test]
@@ -526,30 +651,48 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_authored_pr_gets_no_custom_message() {
-        let commits = vec![commit("app: work", 1)];
+    fn a_bot_authored_pr_always_gets_the_canonical_bot_trailer_last() {
+        let mut commits = vec![commit("app: work", 1)];
+        commits[0].author = Some(user("mergespan[bot]", 4242));
+        commits[0].commit.author = Some(GitPerson {
+            name: Some("mergespan[bot]".into()),
+            email: Some("4242+mergespan[bot]@users.noreply.github.com".into()),
+            date: None,
+        });
+        let attribution = build_squash_attribution(
+            7,
+            "app: work",
+            Some(&user("mergespan[bot]", 4242)),
+            &commits,
+            &bot(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
-            build_squash_attribution(
-                7,
-                "app: work",
-                Some(&user("mergespan[bot]", 4242)),
-                &commits,
-                &bot()
-            )
-            .unwrap(),
-            None
+            trailer_lines(&attribution.message),
+            vec![bot_trailer().as_str()]
         );
+        assert!(attribution.message.ends_with(&bot_trailer()));
     }
 
     #[test]
-    fn an_existing_bot_trailer_is_not_duplicated() {
-        let mut commits = vec![commit("app: work", 1)];
-        commits[0].commit.message = format!("app: work\n\n{}", bot().trailer());
-        assert_eq!(
+    fn an_existing_bot_trailer_is_deduplicated_and_the_canonical_line_is_last() {
+        let mut commits = vec![commit(
+            "app: work\n\nBody.\n\nCo-authored-by: mergespan[bot] \
+             <4242+mergespan[bot]@users.noreply.github.com>",
+            1,
+        )];
+        commits[0].author = Some(user("alice", 11));
+        let attribution =
             build_squash_attribution(7, "app: work", Some(&user("alice", 11)), &commits, &bot())
-                .unwrap(),
-            None
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            trailer_lines(&attribution.message),
+            vec![bot_trailer().as_str()]
         );
+        assert!(attribution.message.ends_with(&bot_trailer()));
+        assert!(!attribution.message.contains("Body.\nCo-authored-by:"));
     }
 
     #[test]
@@ -570,8 +713,9 @@ mod tests {
     #[test]
     fn malformed_trailers_are_ignored() {
         let trailers = parse_coauthor_trailers(
-            "subject\n\nCo-authored-by: broken\nCo-authored-by: <only@example.com>\n\
-             Co-Authored-By: Real Name <real@example.com>\nnot a trailer",
+            "subject\n\nnot a trailer\n\nCo-authored-by: broken\n\
+             Co-authored-by: <only@example.com>\n\
+             Co-Authored-By: Real Name <real@example.com>",
         );
         assert_eq!(
             trailers,
@@ -589,5 +733,39 @@ mod tests {
             trailers,
             vec![("Real".to_owned(), "real@example.com".to_owned())]
         );
+    }
+
+    #[test]
+    fn indented_lookalikes_are_never_promoted_to_trailers() {
+        let trailers = parse_coauthor_trailers(
+            "subject\n\nBody\n\nCo-authored-by: Real <real@example.com>\n    \
+             Co-authored-by: Indented <indented@example.com>",
+        );
+        assert_eq!(
+            trailers,
+            vec![("Real".to_owned(), "real@example.com".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_prose_final_paragraph_is_not_a_trailer_block() {
+        let trailers = parse_coauthor_trailers(
+            "subject\n\nBody text\nCo-authored-by: NotATrailer <not@example.com>",
+        );
+        assert!(trailers.is_empty());
+    }
+
+    #[test]
+    fn stripping_keeps_other_trailers_and_drops_an_emptied_block() {
+        let stripped = strip_coauthor_trailers(
+            "subject\n\nBody\n\nCo-authored-by: Gone <gone@example.com>\nSigned-off-by: Keep <keep@example.com>",
+        );
+        assert_eq!(
+            stripped,
+            "subject\n\nBody\n\nSigned-off-by: Keep <keep@example.com>"
+        );
+        let emptied =
+            strip_coauthor_trailers("subject\n\nBody\n\nCo-authored-by: Gone <gone@example.com>");
+        assert_eq!(emptied, "subject\n\nBody");
     }
 }

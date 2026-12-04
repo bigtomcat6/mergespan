@@ -1261,7 +1261,12 @@ mod tests {
                     "base": {"sha": a, "ref": "main", "repo": {"id": 123, "full_name": "acme/demo"}}
                 })
             };
-            let (status, body) = if url.ends_with("/access_tokens") {
+            let (status, body) = if url.ends_with("/app") {
+                // Attribution is advisory and fails open. This fixture does not
+                // model the bot identity, so the merge must proceed without a
+                // custom body.
+                (404, json!({"message": "Not Found"}))
+            } else if url.ends_with("/access_tokens") {
                 (
                     201,
                     json!({"token": "synthetic-token", "expires_at": "2099-01-01T00:00:00Z"}),

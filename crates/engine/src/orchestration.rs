@@ -247,6 +247,13 @@ impl Budget {
         self.calls.set(self.calls.get().saturating_add(1));
     }
 
+    /// Calls admitted from the critical budget so far. Advisory reads are not
+    /// counted, so a rate limit on them cannot spend the merge's allowance.
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> u8 {
+        self.calls.get()
+    }
+
     /// Instant at which the slice may resume after a rate-limit response.
     pub fn retry_at(&self) -> u64 {
         self.retry_at.get()
@@ -294,12 +301,20 @@ impl<T> Budgeted<T> {
 
 impl<T: Transport> Transport for Budgeted<T> {
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
-        // One coordinator work item per alarm, with room below the Free limit.
-        if self.budget.exhausted() || request.follow_redirects {
-            return Err(TransportError::new("GitHub slice budget exhausted"));
-        }
-        self.budget.admit();
         let observe_only = request.observe_only;
+        if request.follow_redirects {
+            return Err(TransportError::new("GitHub redirect refused"));
+        }
+        if !observe_only {
+            // One coordinator work item per alarm, with room below the Free
+            // limit. Advisory reads never spend or block on this budget so a
+            // rate limit on them cannot poison the merge gate or squash PUT,
+            // and a 429 they surface never sets the shared retry deadline.
+            if self.budget.exhausted() {
+                return Err(TransportError::new("GitHub slice budget exhausted"));
+            }
+            self.budget.admit();
+        }
         let response = self.inner.send(request).await?;
         if !observe_only {
             self.budget.note(response.status, &response.headers)?;
@@ -331,6 +346,14 @@ pub trait Connector {
 
     /// Rate-limit retry instant recorded by this slice's transport.
     fn retry_at(&self) -> u64;
+
+    /// Deployment-wide verified bot identity cache, when the runtime can share
+    /// one across repositories (native process) or slices (Worker isolate).
+    ///
+    /// Defaulted so existing connectors keep the durable per-repository cache.
+    fn bot_identity_cache(&self) -> Option<Rc<crate::queue_api::BotIdentityCache>> {
+        None
+    }
 }
 
 /// Why [`connect`] could not build a session.
@@ -404,7 +427,7 @@ pub async fn connect<C: Connector>(
             _ => ConnectError::InstallationTokenUnavailable,
         })?;
     let auth = Auth::InstallationToken(token.token);
-    let (session, coordinator) = if let Some(state) = &snapshot.coordinator {
+    let (mut session, coordinator) = if let Some(state) = &snapshot.coordinator {
         let repo = Repo::from_full_name(&snapshot.identity.repo)
             .map_err(|_| ConnectError::InvalidRepository)?;
         let session = QueueSession::new_with_source(
@@ -429,6 +452,7 @@ pub async fn connect<C: Connector>(
         );
         (session, Some(coordinator))
     };
+    session.set_bot_identity_cache(source.bot_identity_cache());
     if !session.config().same_repo_only {
         return Err(ConnectError::SameRepoOnlyRequired);
     }

@@ -275,7 +275,9 @@ pub struct TransportRequest {
     /// Always `false`. Implementations must return a 3xx response instead of
     /// following it, so `Authorization` can never cross hosts.
     pub follow_redirects: bool,
-    /// A best-effort read. It still counts toward the request budget.
+    /// A best-effort read. The slice budget decorator neither spends the
+    /// critical call budget nor records a shared retry deadline for it, so an
+    /// advisory 429 can never starve or postpone the guarded merge.
     pub observe_only: bool,
 }
 
@@ -927,9 +929,11 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
     ///
     /// Bot logins end in `[bot]`. The returned login is checked against the
     /// requested one so a canonical redirect cannot silently swap identities.
+    /// This is an advisory attribution read: a rate limit here must not spend
+    /// the merge's call budget or set its retry deadline.
     pub async fn get_user(&self, login: &str, auth: &Auth) -> Result<User, Error> {
         let user = self
-            .send::<User>(endpoints::get_user(login)?, auth)
+            .send::<User>(endpoints::get_user(login)?.observe_only(), auth)
             .await?
             .body;
         if !user.login.eq_ignore_ascii_case(login) {
@@ -949,7 +953,9 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
     ///
     /// The route is paginated and documented to return at most 250 commits.
     /// Callers compare the length with the pull request's `commits` count
-    /// before using the list to rebuild a squash message.
+    /// before using the list to rebuild a squash message. This is an advisory
+    /// attribution read: an incomplete or rate-limited list never spends the
+    /// merge's call budget or sets its retry deadline.
     pub async fn list_pull_request_commits(
         &self,
         repo: &Repo,
@@ -959,7 +965,7 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         if pull_number == 0 {
             return Err(Error::InvalidRequest("pull request number is zero".into()));
         }
-        let request = endpoints::list_pull_request_commits(repo, pull_number)?;
+        let request = endpoints::list_pull_request_commits(repo, pull_number)?.observe_only();
         self.paginate::<Vec<PullRequestCommit>, _, _>(request, auth, MAX_PAGINATION_PAGES, |page| {
             page
         })
