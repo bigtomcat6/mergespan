@@ -1074,6 +1074,8 @@ async fn interrupted_squash_restarts_read_first_without_a_second_put() {
                     failures: 0,
                     bootstrap_panel_requests: Default::default(),
                     dormant: false,
+                    dormant_reason: None,
+                    pending_installation: None,
                     uninstalled_failures: 0,
                 };
                 store

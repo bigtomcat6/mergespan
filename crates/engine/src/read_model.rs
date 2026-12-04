@@ -113,6 +113,9 @@ pub struct RepoStateView {
     pub active: Option<ActiveView>,
     pub queue: Vec<QueueEntryView>,
     pub blocked: Vec<BlockedView>,
+    /// Why the repository is sleeping. Omitted while awake or on old payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormant_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +135,17 @@ pub struct BlockedView {
 }
 
 pub fn state_view(state: &CoordinatorState, permission: Permission, now_ms: u64) -> RepoStateView {
+    state_view_with_dormant(state, permission, now_ms, None)
+}
+
+/// State view with the runtime snapshot's dormant reason. A sleeping queue
+/// has no next-reconcile instant because no alarm exists.
+pub fn state_view_with_dormant(
+    state: &CoordinatorState,
+    permission: Permission,
+    now_ms: u64,
+    dormant_reason: Option<String>,
+) -> RepoStateView {
     let paused = pause_view(state);
     let status = if paused.is_some() {
         Status::Paused
@@ -144,13 +158,36 @@ pub fn state_view(state: &CoordinatorState, permission: Permission, now_ms: u64)
         status,
         permission,
         last_reconcile_at_ms: state.last_reconcile_ms,
-        next_reconcile_at_ms: next_reconcile(state, now_ms),
+        next_reconcile_at_ms: dormant_reason
+            .is_none()
+            .then(|| next_reconcile(state, now_ms))
+            .flatten(),
         paused,
         manual_pause: state.core.manual_pause.as_ref().map(manual_hold_view),
         freeze: state.core.freeze.as_ref().map(manual_hold_view),
         active: active_view(state),
         queue: queue_views(state, now_ms),
         blocked: blocked_views(state),
+        dormant_reason,
+    }
+}
+
+/// Idle repository view without a coordinator document. Used before the first
+/// successful connect and for a repository that is dormant from terminal
+/// evidence, so diagnostics still explain why nothing is running.
+pub fn idle_view(permission: Permission, dormant_reason: Option<String>) -> RepoStateView {
+    RepoStateView {
+        status: Status::Idle,
+        permission,
+        last_reconcile_at_ms: None,
+        next_reconcile_at_ms: None,
+        paused: None,
+        manual_pause: None,
+        freeze: None,
+        active: None,
+        queue: Vec::new(),
+        blocked: Vec::new(),
+        dormant_reason,
     }
 }
 
@@ -406,12 +443,24 @@ pub struct DiagnosticsView {
     pub manual_pause: Option<ManualHoldView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze: Option<ManualHoldView>,
+    /// Why the repository is sleeping. Omitted while awake or on old payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormant_reason: Option<String>,
 }
 
 pub fn diagnostics_view(
     state: &CoordinatorState,
     deliveries: Vec<DeliveryView>,
     now_ms: u64,
+) -> DiagnosticsView {
+    diagnostics_view_with_dormant(state, deliveries, now_ms, None)
+}
+
+pub fn diagnostics_view_with_dormant(
+    state: &CoordinatorState,
+    deliveries: Vec<DeliveryView>,
+    now_ms: u64,
+    dormant_reason: Option<String>,
 ) -> DiagnosticsView {
     let mut outbox: Vec<OutboxView> = state
         .outbox
@@ -431,7 +480,10 @@ pub fn diagnostics_view(
         reconcile: ReconcileView {
             last_at_ms: state.last_reconcile_ms,
             last_result: state.last_reconcile_result.clone(),
-            next_at_ms: next_reconcile(state, now_ms),
+            next_at_ms: dormant_reason
+                .is_none()
+                .then(|| next_reconcile(state, now_ms))
+                .flatten(),
         },
         snapshot: SnapshotView {
             generation: state.core.next_generation,
@@ -439,6 +491,7 @@ pub fn diagnostics_view(
         },
         manual_pause: state.core.manual_pause.as_ref().map(manual_hold_view),
         freeze: state.core.freeze.as_ref().map(manual_hold_view),
+        dormant_reason,
     }
 }
 

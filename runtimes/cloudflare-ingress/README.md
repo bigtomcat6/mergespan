@@ -45,6 +45,14 @@ its own `/webhook` as the fallback.
   and Unicode checked. The JS entry uses one `JSON.parse` of the verified bytes
   and then validates the used fields' shape and type; it does not re-scan raw
   lexemes.
+- `installation` (`action: deleted`) and `installation_repositories`
+  (`action: removed`) are modeled. They fan out one hint per explicit
+  repository in the signed payload, cap the fan-out at 100 with
+  `data.truncated: true`, and never route `repositories_added` or any other
+  installation action. An empty list is a 202 with no Durable Object call.
+  The per-repository receipt id is `<delivery>:<repository_id>`, so a replay of
+  the same delivery remains idempotent per object.
+
 - Invalid UTF-8 is still a 400. A single leading UTF-8 BOM is stripped by the
   default `TextDecoder` behavior before `JSON.parse`; `serde_json` rejects a
   BOM. This is a deliberate JS-only loosening.

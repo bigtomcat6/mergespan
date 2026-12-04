@@ -161,3 +161,26 @@ test("outbox kinds and delivery results translate known values and keep unknown 
     "mystery",
   ]);
 });
+
+test("dormant reasons translate known values and keep unknown strings", () => {
+  assert.equal(
+    diagnostics.dormantReasonLabel("not_installed"),
+    "App not installed",
+  );
+  assert.equal(
+    diagnostics.dormantReasonLabel("terminal_configuration"),
+    "Terminal configuration error",
+  );
+  assert.equal(
+    diagnostics.dormantReasonLabel("removed"),
+    "Installation removed",
+  );
+  assert.equal(diagnostics.dormantReasonLabel("mystery"), "mystery");
+  assert.equal(diagnostics.dormantReasonLabel(""), "Dormant reason");
+  setLocale("zh-CN");
+  assert.equal(
+    diagnostics.dormantReasonLabel("not_installed"),
+    "App 未安装",
+  );
+  assert.equal(diagnostics.dormantReasonLabel("mystery"), "mystery");
+});

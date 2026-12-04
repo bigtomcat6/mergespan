@@ -129,6 +129,11 @@ pub const ACTIVE_CHECK_POLL_MS: u64 = 30_000;
 /// How often the full labelled set is reconciled when nothing is dirty.
 pub const FULL_RECONCILE_MS: u64 = 60_000;
 
+/// Successive complete successful idle rescans: 1, 2, 4, 8, 16 and 30 minutes.
+/// The last entry repeats forever. Any accepted work, console action or
+/// non-empty queue resets the counter.
+pub const IDLE_RESCAN_MS: [u64; 6] = [60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000];
+
 /// Alarm backstop the platform must arm before every network call.
 pub const INFLIGHT_BACKSTOP_MS: u64 = 60_000;
 
@@ -177,6 +182,10 @@ pub const COMMENT_DENIAL_CACHE_LIMIT: usize = 1000;
 const BACKOFF_BASE_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 60_000;
 const RECONCILE_RETRY_MS: u64 = 5_000;
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
 
 /// Observation/reconcile generation. Distinct from the core's candidate
 /// generation, which fences queue attempts.
@@ -244,6 +253,11 @@ pub struct CoordinatorState {
     /// Result summary of the last completed full reconciliation.
     #[serde(default)]
     pub last_reconcile_result: Option<String>,
+    /// Consecutive complete successful idle rescans. Drives
+    /// [`IDLE_RESCAN_MS`]; `0` is the normal one-minute cadence. Older
+    /// checkpoints omit the field and deserialize as zero.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub idle_rescans: u32,
     #[serde(default)]
     pub next_plan_generation: PlanGeneration,
     /// Fail-closed stop. Set only by a critical command or fatal adapter error.
@@ -764,6 +778,11 @@ pub enum Signal {
     Checks(Sha),
     Reconcile,
     Comment(CommentCommand),
+    /// One repository left the installation. The installation in the signed
+    /// delivery must match the stored binding before the queue sleeps.
+    Removal {
+        installation: u64,
+    },
 }
 
 /// One verified, parsed issue-comment command. Only bounded fields and the
@@ -1011,6 +1030,7 @@ impl Coordinator {
                 last_reconcile_ms: None,
                 reconcile_attempts: 0,
                 last_reconcile_result: None,
+                idle_rescans: 0,
                 next_plan_generation: 0,
                 blocked: None,
                 next_panel_id: PANEL_COMMAND_ID_BASE,
@@ -1398,7 +1418,7 @@ impl Coordinator {
             || pending.iter().any(|signal| match signal {
                 Signal::Pull(_) | Signal::PullLabel { .. } => true,
                 Signal::Checks(sha) => sha == &intent.candidate_sha,
-                Signal::Reconcile | Signal::Comment(_) => false,
+                Signal::Reconcile | Signal::Comment(_) | Signal::Removal { .. } => false,
             })
         {
             return false;
@@ -1472,6 +1492,9 @@ impl Coordinator {
     /// Record a verified, deduplicated webhook hint. No network, no
     /// authoritative state change.
     pub fn on_webhook_hint(&mut self, now_ms: u64, hint: WebhookHint) {
+        if !matches!(hint, WebhookHint::Ignored) {
+            self.state.idle_rescans = 0;
+        }
         match hint {
             WebhookHint::PullRequest { number } => {
                 self.record_pull_hint(now_ms, number, None);
@@ -1562,6 +1585,7 @@ impl Coordinator {
         {
             return;
         }
+        self.state.idle_rescans = 0;
         // Capacity is enforced before the durable delivery claim across both
         // the snapshot's pending signals and this map. Folding must never
         // evict an acknowledged command.
@@ -1732,6 +1756,7 @@ impl Coordinator {
         if !request.permission.allows(&request.action) {
             return PanelOutcome::rejected(PanelRejection::PermissionDenied);
         }
+        self.state.idle_rescans = 0;
         match request.action.clone() {
             PanelAction::Urgent => self.panel_urgent(now_ms, &request),
             PanelAction::Dequeue => self.panel_dequeue(now_ms, &request),
@@ -3195,7 +3220,7 @@ impl Coordinator {
             self.state.last_reconcile_ms = Some(now_ms);
             self.state.last_reconcile_result = Some("ok".to_owned());
             self.state.reconcile_attempts = 0;
-            self.state.next_reconcile_at_ms = now_ms.saturating_add(FULL_RECONCILE_MS);
+            self.schedule_next_reconcile(now_ms);
             return;
         }
 
@@ -3212,6 +3237,39 @@ impl Coordinator {
         });
     }
 
+    /// True only when a completed rescan found no active candidate, no queued
+    /// pull request and no outstanding work. A manual hold or safety pause is
+    /// not idle: its existing wakeup contract stays in charge.
+    fn idle_for_backoff(&self) -> bool {
+        self.state.core.active.is_none()
+            && self.state.core.queue.is_empty()
+            && self.state.outbox.is_empty()
+            && self.state.hints.is_empty()
+            && self.state.pending_comments.is_empty()
+            && self.state.reconcile_requested_at_ms.is_none()
+            && self.state.reconcile.is_none()
+            && self.state.blocked.is_none()
+            && self.state.core.paused.is_none()
+            && self.state.core.manual_pause.is_none()
+            && self.state.core.freeze.is_none()
+    }
+
+    /// Schedules the next full rescan. A run of complete successful idle
+    /// rescans backs off from one to thirty minutes; any other completed scan
+    /// restores the normal one-minute cadence.
+    fn schedule_next_reconcile(&mut self, now_ms: u64) {
+        if self.idle_for_backoff() {
+            let level = usize::try_from(self.state.idle_rescans)
+                .unwrap_or(usize::MAX)
+                .min(IDLE_RESCAN_MS.len() - 1);
+            self.state.next_reconcile_at_ms = now_ms.saturating_add(IDLE_RESCAN_MS[level]);
+            self.state.idle_rescans = self.state.idle_rescans.saturating_add(1);
+        } else {
+            self.state.idle_rescans = 0;
+            self.state.next_reconcile_at_ms = now_ms.saturating_add(FULL_RECONCILE_MS);
+        }
+    }
+
     fn finish_reconcile(&mut self, now_ms: u64) {
         let failed = matches!(
             self.state.reconcile.as_ref(),
@@ -3225,12 +3283,11 @@ impl Coordinator {
             "ok".to_owned()
         });
         self.state.reconcile_attempts = 0;
-        let retry_at = if failed {
-            now_ms.saturating_add(RECONCILE_RETRY_MS)
+        if failed {
+            self.state.next_reconcile_at_ms = now_ms.saturating_add(RECONCILE_RETRY_MS);
         } else {
-            now_ms.saturating_add(FULL_RECONCILE_MS)
-        };
-        self.state.next_reconcile_at_ms = retry_at;
+            self.schedule_next_reconcile(now_ms);
+        }
     }
 
     fn unresolved_merge_pr(&self) -> Option<PrNumber> {

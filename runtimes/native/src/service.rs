@@ -175,6 +175,12 @@ impl Alarm for NativeAlarm {
         self.wake.notify_one();
         Ok(())
     }
+
+    async fn disarm(&self) -> Result<(), ServiceError> {
+        self.clear();
+        self.wake.notify_one();
+        Ok(())
+    }
 }
 
 /// Transport selected at build time. The test variant exists only in test
@@ -337,8 +343,12 @@ fn open_repository_core(
                 "repository database identity does not match its file",
             ));
         }
-        // Rediscover every persisted queue and re-arm it independently.
-        core.alarm.armed.set(Some(platform::now_ms().unwrap_or(1)));
+        // Rediscover every awake persisted queue and re-arm it independently.
+        // A dormant queue stays asleep until a relevant event or console
+        // write wakes it; startup must not turn dormant into polling.
+        if !snapshot.dormant {
+            core.alarm.armed.set(Some(platform::now_ms().unwrap_or(1)));
+        }
     }
     Ok(core)
 }
@@ -945,8 +955,20 @@ async fn run_slice(core: Rc<Core>) {
                 "message": error.message(),
             }));
             if core.alarm.armed_at().is_none() {
-                let now = platform::now_ms().unwrap_or(0);
-                let _ = Alarm::arm(&core.alarm, now.saturating_add(DRIVER_RETRY_MS), false).await;
+                // Never resurrect a wakeup for a repository that entered
+                // dormancy during the failed slice.
+                let dormant = core
+                    .durable()
+                    .load()
+                    .ok()
+                    .flatten()
+                    .map(|(_, snapshot)| snapshot.dormant)
+                    .unwrap_or(false);
+                if !dormant {
+                    let now = platform::now_ms().unwrap_or(0);
+                    let _ =
+                        Alarm::arm(&core.alarm, now.saturating_add(DRIVER_RETRY_MS), false).await;
+                }
             }
         }
     }
@@ -1365,9 +1387,51 @@ mod tests {
             failures: 0,
             bootstrap_panel_requests: Default::default(),
             dormant: false,
+            dormant_reason: None,
+            pending_installation: None,
             uninstalled_failures: 0,
         };
         (snapshot, "seed")
+    }
+
+    #[test]
+    fn startup_does_not_rearm_a_dormant_repository() {
+        install_adapters();
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("repos").join("repo-1.sqlite3");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let mut snapshot = pending_snapshot(1);
+        snapshot.dormant = true;
+        snapshot.dormant_reason = Some(mergespan_engine::orchestration::DormantReason::Removed);
+        snapshot.retry_at = 0;
+        let backend = SqliteBackend::open(&database).unwrap();
+        let store = SqlStore::open(backend).unwrap();
+        store
+            .commit_inbound(mergespan_engine::store::InboundCommit {
+                delivery_id: "dormant-seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        drop(store);
+
+        let core = open_repository_core(
+            directory.path(),
+            1,
+            42,
+            SigningKey::from_pem(&test_key_pem()).unwrap(),
+            RuntimeTransport::Test(Rc::new(TestTransport::default())),
+            SliceProbe::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            core.alarm.armed_at(),
+            None,
+            "startup must not turn dormant into a polling loop"
+        );
     }
 
     #[tokio::test]

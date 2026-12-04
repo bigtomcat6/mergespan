@@ -156,6 +156,9 @@ pub struct StateView {
     /// never a membership source and never an inventory of the base branch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<BlockedEntry>,
+    /// Why the repository is sleeping. Omitted while awake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormant_reason: Option<String>,
 }
 
 /// One observed but ineligible open pull request.
@@ -182,6 +185,7 @@ impl StateView {
             active: None,
             queue: Vec::new(),
             blocked: Vec::new(),
+            dormant_reason: None,
         }
     }
 }
@@ -362,6 +366,9 @@ pub struct DiagnosticsView {
     pub version: String,
     #[serde(default)]
     pub commit: String,
+    /// Why the repository is sleeping. Omitted while awake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormant_reason: Option<String>,
 }
 
 #[cfg(test)]
@@ -394,6 +401,23 @@ mod tests {
         let parsed: DiagnosticsView = serde_json::from_value(value).unwrap();
         assert!(parsed.version.is_empty());
         assert!(parsed.commit.is_empty());
+    }
+
+    #[test]
+    fn dormant_reason_is_optional_in_state_and_diagnostics_payloads() {
+        let idle = StateView::idle(Permission::Write);
+        assert!(idle.dormant_reason.is_none());
+        assert!(!serde_json::to_string(&idle).unwrap().contains("dormant"));
+
+        let mut value = serde_json::to_value(&idle).unwrap();
+        value["dormant_reason"] = serde_json::json!("removed");
+        let parsed: StateView = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.dormant_reason.as_deref(), Some("removed"));
+
+        let mut value = serde_json::to_value(DiagnosticsView::default()).unwrap();
+        value["dormant_reason"] = serde_json::json!("not_installed");
+        let parsed: DiagnosticsView = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.dormant_reason.as_deref(), Some("not_installed"));
     }
 
     #[test]

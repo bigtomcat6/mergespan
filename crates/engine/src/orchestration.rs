@@ -95,6 +95,23 @@ impl Identity {
     pub fn repo(&self) -> &str {
         &self.repo
     }
+
+    /// True when both identities name the same numeric repository and
+    /// canonical `owner/name`, regardless of installation. Binding a new
+    /// installation is allowed only on this match.
+    pub fn same_repository(&self, other: &Self) -> bool {
+        self.id == other.id && self.repo == other.repo
+    }
+
+    /// Copy this identity with a different installation. Used only after the
+    /// new installation has proven access with a successful token.
+    pub fn with_installation(&self, installation: u64) -> Self {
+        Self {
+            id: self.id,
+            installation,
+            repo: self.repo.clone(),
+        }
+    }
 }
 
 /// Why an identity could not be derived. Kept separate from the runtime error
@@ -130,13 +147,25 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bootstrap_panel_requests: BTreeMap<String, PanelRecord>,
     /// Set when GitHub keeps refusing an installation token with 404, the
-    /// definitive "installation or repository is gone" answer. The queue then
-    /// retries once per [`DORMANT_RETRY_MS`] instead of every five minutes; an
-    /// accepted webhook or console write wakes it at once. A 422 is treated as
-    /// an ordinary failure because it also means validation/spam. Older
-    /// checkpoints omit the field and deserialize as awake.
+    /// definitive "installation or repository is gone" answer, or when a
+    /// terminal configuration/removal state makes retries useless. A dormant
+    /// queue has no alarm; only a relevant accepted delivery or console write
+    /// wakes it. A 422 is treated as an ordinary failure because it also means
+    /// validation/spam. Older checkpoints omit the field and deserialize as
+    /// awake.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dormant: bool,
+    /// Why the queue is dormant. Absent in old checkpoints and while awake.
+    /// Kept as an optional additive field so an old reader still decodes the
+    /// snapshot (it ignores the unknown key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormant_reason: Option<DormantReason>,
+    /// A different installation ID that named this exact repository. The
+    /// stored binding is kept until a slice proves the new installation can
+    /// mint a repository-scoped token; only then does it become the identity.
+    /// Older checkpoints omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_installation: Option<u64>,
     /// Consecutive slices whose last connect was refused as not-installed.
     /// Only these count toward [`DORMANT_AFTER_FAILURES`], so unrelated
     /// failures cannot make a first lost-installation refusal go dormant.
@@ -145,15 +174,40 @@ pub struct Snapshot {
     pub uninstalled_failures: u32,
 }
 
+/// Why the runtime stopped scheduling a repository. Persisted so diagnostics
+/// can explain a sleeping queue and so a wake cannot accidentally choose a
+/// different lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DormantReason {
+    /// The installation token was refused as gone after the existing streak.
+    NotInstalled,
+    /// A terminal connection/configuration failure: invalid App ID, unusable
+    /// stored configuration, missing repository or unsupported repository
+    /// shape. These cannot heal by retrying.
+    TerminalConfiguration,
+    /// The installation was removed (webhook evidence) and the stored binding
+    /// matched the removal.
+    Removed,
+}
+
+impl DormantReason {
+    /// Stable lowercase name used by diagnostics and serialized payloads.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "not_installed",
+            Self::TerminalConfiguration => "terminal_configuration",
+            Self::Removed => "removed",
+        }
+    }
+}
+
 /// Consecutive not-installed refusals before a queue goes dormant. The normal
 /// backoff reaches its five-minute cap first, so a token refusal that clears
 /// within about ten minutes (for example right after the App is installed)
 /// never sends a queue dormant. Only consecutive refusals count, so unrelated
 /// failures cannot make a first lost-installation refusal go dormant.
 pub const DORMANT_AFTER_FAILURES: u32 = 7;
-
-/// Retry interval of a dormant queue.
-pub const DORMANT_RETRY_MS: u64 = 24 * 60 * 60 * 1000;
 
 fn is_zero(value: &u32) -> bool {
     *value == 0
@@ -169,6 +223,8 @@ impl Snapshot {
             failures: 0,
             bootstrap_panel_requests: BTreeMap::new(),
             dormant: false,
+            dormant_reason: None,
+            pending_installation: None,
             uninstalled_failures: 0,
         }
     }
@@ -180,8 +236,17 @@ impl Snapshot {
     pub fn wake(&mut self) {
         if self.dormant {
             self.dormant = false;
+            self.dormant_reason = None;
             self.retry_at = 0;
         }
+    }
+
+    /// Enters dormancy without scheduling another alarm. `retry_at` is left
+    /// untouched: no timer is useful while asleep, and the next accepted
+    /// relevant delivery re-arms the queue.
+    pub fn dormant(&mut self, reason: DormantReason) {
+        self.dormant = true;
+        self.dormant_reason = Some(reason);
     }
 
     /// Folds every signal accepted during the slice into the coordinator.
@@ -197,6 +262,9 @@ impl Snapshot {
                 Signal::Checks(head_sha) => WebhookHint::Checks { head_sha },
                 Signal::Reconcile => WebhookHint::Reconcile,
                 Signal::Comment(command) => WebhookHint::Comment(command),
+                // Removal evidence was applied when the delivery was accepted;
+                // it never becomes a coordinator hint.
+                Signal::Removal { .. } => continue,
             };
             coordinator.on_webhook_hint(now_ms, hint);
         }
@@ -205,25 +273,60 @@ impl Snapshot {
     /// Exponential failure backoff, capped at five minutes and never earlier
     /// than the retained or server retry deadline. A run of not-installed
     /// refusals reaching [`DORMANT_AFTER_FAILURES`] makes the queue dormant
-    /// instead, retrying after [`DORMANT_RETRY_MS`]. Any other failure clears
-    /// dormancy and keeps the computed retry instant, so a later accepted
-    /// webhook cannot erase GitHub's rate-limit deadline.
+    /// with no alarm and no retry instant. Any other failure clears dormancy
+    /// and keeps the computed retry instant, so a later accepted webhook
+    /// cannot erase GitHub's rate-limit deadline.
     pub fn delay(&mut self, now_ms: u64, retry_at: u64, not_installed: bool) {
         let retry_at = retry_at.max(self.retry_at);
         self.failures = self.failures.saturating_add(1);
         if not_installed {
             self.uninstalled_failures = self.uninstalled_failures.saturating_add(1);
             if self.uninstalled_failures >= DORMANT_AFTER_FAILURES {
-                self.dormant = true;
-                self.retry_at = retry_at.max(now_ms.saturating_add(DORMANT_RETRY_MS));
+                self.dormant(DormantReason::NotInstalled);
+                self.retry_at = 0;
                 return;
             }
         } else {
             self.uninstalled_failures = 0;
             self.dormant = false;
+            self.dormant_reason = None;
         }
         let seconds = (10_u64 << self.failures.saturating_sub(1).min(6)).min(300);
         self.retry_at = retry_at.max(now_ms.saturating_add(seconds * 1000));
+    }
+}
+
+/// Whether one accepted hint is allowed to wake a dormant queue.
+///
+/// Only a queue/urgent label event for the effective configuration (or the
+/// documented default labels before the first coordinator exists), a parsed
+/// comment command, and a base-branch move may wake it. A generic pull-request
+/// activity, check run or workflow run stays a harmless recorded hint: it can
+/// never make a repository whose installation is gone start calling GitHub
+/// again. Console writes are handled by [`Durable::panel`], not this list.
+pub fn signal_wakes_dormant(snapshot: &Snapshot, signal: &Signal) -> bool {
+    match signal {
+        Signal::Comment(_) | Signal::Reconcile => true,
+        Signal::PullLabel { activity, .. } => {
+            let (queue, urgent) = snapshot
+                .coordinator
+                .as_ref()
+                .map(|state| {
+                    (
+                        state.config.queue_label.as_str(),
+                        state.config.urgent_label.as_str(),
+                    )
+                })
+                .unwrap_or((
+                    mergespan_core::config::DEFAULT_QUEUE_LABEL,
+                    mergespan_core::config::DEFAULT_URGENT_LABEL,
+                ));
+            activity
+                .label
+                .as_deref()
+                .is_some_and(|label| label == queue || label == urgent)
+        }
+        Signal::Pull(_) | Signal::Checks(_) | Signal::Removal { .. } => false,
     }
 }
 
@@ -349,6 +452,20 @@ pub enum ConnectError {
 }
 
 impl ConnectError {
+    /// A failure that cannot heal by retrying: bad App credentials/configuration,
+    /// an invalid stored configuration or repository identity, or a repository
+    /// shape the queue cannot serve. Token refusals stay transient unless the
+    /// existing consecutive-not-installed threshold turns them dormant.
+    pub fn is_terminal_configuration(self) -> bool {
+        matches!(
+            self,
+            Self::InvalidAppId
+                | Self::InvalidRepository
+                | Self::InvalidStoredConfig
+                | Self::SameRepoOnlyRequired
+        )
+    }
+
     pub fn message(self) -> &'static str {
         match self {
             Self::InvalidAppId => "invalid App ID",

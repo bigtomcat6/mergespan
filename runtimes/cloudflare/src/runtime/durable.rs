@@ -75,6 +75,14 @@ impl Alarm for RepositoryObject {
             .await
             .map_err(CfRuntimeError::from)
     }
+
+    async fn disarm(&self) -> Result<(), CfRuntimeError> {
+        self.state
+            .storage()
+            .delete_alarm()
+            .await
+            .map_err(CfRuntimeError::from)
+    }
 }
 
 impl RepositoryObject {
