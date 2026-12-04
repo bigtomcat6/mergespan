@@ -274,6 +274,90 @@ async function runCase(testCase) {
   }
 }
 
+test("installation deletion fans out once per explicit repository", async () => {
+  const body = new TextEncoder().encode(
+    JSON.stringify({
+      action: "deleted",
+      installation: { id: 456 },
+      sender: { login: "alice" },
+      repositories: [
+        { id: 123, full_name: "acme/demo", name: "demo", owner: { login: "acme" } },
+        { id: 124, full_name: "acme/other", name: "other", owner: { login: "acme" } },
+      ],
+    }),
+  );
+  const secret = vectors.secret;
+  const signature = await signature256(secret, body);
+  const repository = new FakeRepository();
+  const env = { GITHUB_WEBHOOK_SECRET: secret, REPOSITORY: repository };
+  const response = await handleRequest(
+    new Request("https://ingress.test/webhook", {
+      method: "POST",
+      headers: {
+        "x-github-event": "installation",
+        "x-github-delivery": "delivery-fanout",
+        "x-hub-signature-256": signature,
+      },
+      body,
+    }),
+    env,
+    () => vectors.timestamp_ms,
+  );
+  assert.equal(response.status, 202);
+  assert.equal(repository.calls.length, 2, "one frozen call per repository");
+  const bodies = repository.calls.map((call) => JSON.parse(call.init.body));
+  assert.deepEqual(
+    bodies.map((hint) => hint.repository_id),
+    [123, 124],
+  );
+  for (const hint of bodies) {
+    assert.equal(hint.event, "installation");
+    assert.equal(hint.action, "deleted");
+    assert.equal(hint.installation_id, 456);
+    assert.deepEqual(hint.data, { kind: "removal" });
+    assert.equal(signalFromHint(hint)?.type, "removal");
+  }
+  assert.equal(repository.calls[0].id.name, "123");
+  assert.equal(repository.calls[1].id.name, "124");
+});
+
+test("installation fanout truncates to the first 100 repositories", async () => {
+  const repositories = Array.from({ length: 101 }, (_, index) => ({
+    id: 1000 + index,
+    full_name: `acme/repo-${index}`,
+    name: `repo-${index}`,
+    owner: { login: "acme" },
+  }));
+  const body = new TextEncoder().encode(
+    JSON.stringify({
+      action: "deleted",
+      installation: { id: 456 },
+      sender: { login: "alice" },
+      repositories,
+    }),
+  );
+  const secret = vectors.secret;
+  const signature = await signature256(secret, body);
+  const repository = new FakeRepository();
+  const env = { GITHUB_WEBHOOK_SECRET: secret, REPOSITORY: repository };
+  const response = await handleRequest(
+    new Request("https://ingress.test/webhook", {
+      method: "POST",
+      headers: {
+        "x-github-event": "installation",
+        "x-github-delivery": "delivery-truncate",
+        "x-hub-signature-256": signature,
+      },
+      body,
+    }),
+    env,
+    () => vectors.timestamp_ms,
+  );
+  assert.equal(response.status, 202);
+  assert.equal(repository.calls.length, 100, "bounded fan-out");
+  assert.equal(JSON.parse(repository.calls.at(-1).init.body).repository_id, 1099);
+});
+
 test("shared vector contract matches the JS entry", () => {
   assert.equal(vectors.contract, "mergespan-cloudflare-ingress-webhook-v1");
   assert.equal(vectors.internal_path, "/internal/notify");

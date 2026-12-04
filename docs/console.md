@@ -47,7 +47,7 @@ Reconcile is the one write that initializes a repository before any webhook arri
 2. On a later slice, the runtime attempts to load `.github/mergespan.toml` from the current base commit, create the coordinator, and scan queue-labeled pull requests through the same path as the first webhook. If another reconcile is already running or a merge is unresolved, the request waits rather than cancelling that work. A failed pass is retried on a backoff; the Diagnostics page records the last result and next scheduled run.
 3. A `reconcile_requested` event is recorded with the actor and request ID.
 
-Reconcile is also used after configuration changes or to re-scan queue labels without waiting for the periodic reconciliation alarm. Reconcile is rejected with HTTP 409 while the queue is safety-blocked; resolve the pause first. Confirm completion from the Diagnostics Reconcile row and the `config_loaded` setup check, not from the 202 response alone.
+Reconcile is also used after configuration changes, to re-scan queue labels without waiting for the periodic reconciliation alarm, or to wake a dormant queue (for example after reinstalling the App with the same installation ID). See [How it works](how-it-works.md#idle-and-dormant-queues). Reconcile is rejected with HTTP 409 while the queue is safety-blocked; resolve the pause first. Confirm completion from the Diagnostics Reconcile row and the `config_loaded` setup check, not from the 202 response alone.
 
 ## Diagnostics
 
@@ -55,7 +55,7 @@ The diagnostics page exposes:
 
 - **Deliveries** — recent webhook delivery attempts with event, action, result, and timestamp.
 - **Outbox** — pending durable commands with phase, attempts, and last error.
-- **Reconcile** — last reconcile time, result, attempt count, and next scheduled run.
+- **Reconcile** — last reconcile time, result, attempt count, next scheduled run, and the dormant reason when the queue is asleep (no next run is shown while dormant).
 - **Build** — running version and compiled full Git commit (`unknown` if the workspace had no Git metadata at build time).
 - **State JSON** — raw coordinator snapshot for advanced debugging.
 

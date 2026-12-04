@@ -224,38 +224,43 @@ pub async fn webhook(State(state): State<AppState>, request: axum::extract::Requ
         return text_response(StatusCode::OK, "pong");
     }
 
-    let Some(hint) = HintEnvelope::from_webhook(webhook).map(|hint| hint.with_verified_label(&raw))
-    else {
-        return text_response(StatusCode::BAD_REQUEST, "invalid webhook");
-    };
+    let hints: Vec<HintEnvelope> = HintEnvelope::from_webhook_all(webhook)
+        .into_iter()
+        .map(|hint| hint.with_verified_label(&raw))
+        .collect();
     // Signature verification and payload validation always run first. A
     // delivery with no routable signal is acknowledged without storage.
-    if Signal::from_hint(&hint).is_none() {
+    if hints.is_empty() || hints.iter().all(|hint| Signal::from_hint(hint).is_none()) {
         return StatusCode::ACCEPTED.into_response();
     }
 
-    let identity = match Identity::from_hint(&hint) {
-        Ok(identity) => identity,
-        Err(_) => return text_response(StatusCode::BAD_REQUEST, "invalid webhook"),
-    };
-
-    // Everything below must complete before the 202 is sent.
+    // Everything below must complete before the 202 is sent. An installation
+    // removal may name several repositories; each gets its own verified
+    // identity and durable receipt before the fan-out acknowledges.
     let runtime = state.runtime.clone();
-    let outcome = runtime.accept(identity, hint).await;
-    match outcome {
-        Ok(AcceptOutcome::Accepted | AcceptOutcome::Duplicate | AcceptOutcome::Ignored) => {
-            // Same as the Worker: no body, and only after the durable commit.
-            StatusCode::ACCEPTED.into_response()
+    for hint in hints {
+        if Signal::from_hint(&hint).is_none() {
+            continue;
         }
-        Ok(AcceptOutcome::IdentityMismatch) => {
-            text_response(StatusCode::FORBIDDEN, "identity mismatch")
+        let Ok(identity) = Identity::from_hint(&hint) else {
+            return text_response(StatusCode::BAD_REQUEST, "invalid webhook");
+        };
+        let outcome = runtime.accept(identity, hint).await;
+        match outcome {
+            Ok(AcceptOutcome::Accepted | AcceptOutcome::Duplicate | AcceptOutcome::Ignored) => {}
+            Ok(AcceptOutcome::IdentityMismatch) => {
+                return text_response(StatusCode::FORBIDDEN, "identity mismatch");
+            }
+            Ok(AcceptOutcome::Busy) => {
+                return text_response(StatusCode::SERVICE_UNAVAILABLE, "queue busy");
+            }
+            Err(error) if error.message() == SHUTTING_DOWN => {
+                return text_response(StatusCode::SERVICE_UNAVAILABLE, SHUTTING_DOWN);
+            }
+            Err(_) => return text_response(StatusCode::BAD_GATEWAY, "queue notification failed"),
         }
-        Ok(AcceptOutcome::Busy) => text_response(StatusCode::SERVICE_UNAVAILABLE, "queue busy"),
-        Err(error) if error.message() == SHUTTING_DOWN => {
-            text_response(StatusCode::SERVICE_UNAVAILABLE, SHUTTING_DOWN)
-        }
-        Err(_) => text_response(StatusCode::BAD_GATEWAY, "queue notification failed"),
     }
+    StatusCode::ACCEPTED.into_response()
 }
 
 /// Dashboard fallback. Every path that is not `/health` or `/webhook` lands

@@ -604,6 +604,13 @@ For the production ingress, run `wrangler deploy -e production` in `runtimes/clo
 
 For native deployments, replace the binary or rebuild the container using the earlier `mergespan-linux-*` artifact. `wrangler rollback [version-id]` restores a previous Worker version, but neither rollback path reverts Durable Object SQLite storage or a deployed storage migration. MergeSpan state, deduplication records and the outbox stay at the newer format. Check code/storage compatibility before rolling back a release that changed Durable Object storage or configuration formats; restore data separately if the older code cannot read the newer storage.
 
+A dormant queue written by this lifecycle still decodes in an older reader: `dormant` remains a boolean and the additive optional `dormant_reason` field is ignored. Rollback behavior differs by runtime:
+
+- **Cloudflare:** a dormant Durable Object without pending authorization probes has had its alarm deleted, and an older reader does not know how to recreate it. After rollback, deliver a relevant event (a configured or default `queue`/`urgent` label activity, a recognized comment command, a base-branch push, or a console Reconcile) to recreate the alarm. A pre-lifecycle reader does not recognize dormant probe IDs; accepted comment commands remain in the queue document.
+- **Native:** the current runtime rediscovers a dormant snapshot on startup and only re-arms it if authorization probes are pending. Rolling back to the **pre-lifecycle v0.1 native reader** does not understand dormancy; its startup rediscovery re-arms every persisted repository, including a dormant one. Treat that rollback as turning a dormant queue back into polling until the old binary is replaced.
+
+No SQL migration is involved; queue, outbox and retained history are preserved.
+
 Downgrading to an older version that expects a lower `SCHEMA_VERSION` will fail on load with `StateError::Schema`. There is no downgrade path in v0.1. If you must downgrade across a schema version, restore from backup.
 
 Rolling a stable release back to the exact RC it was qualified from is a code

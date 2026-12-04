@@ -341,6 +341,99 @@ fn issue_comment_edge_fixtures_keep_the_parser_bounded() {
 }
 
 #[test]
+fn installation_deletion_routes_only_the_explicit_repositories() {
+    let body = serde_json::json!({
+        "action": "deleted",
+        "installation": {"id": 456},
+        "sender": {"login": "alice"},
+        "repositories": [
+            {"id": 123, "full_name": "acme/demo", "name": "demo", "owner": {"login": "acme"}},
+            {"id": 124, "full_name": "acme/other", "name": "other", "owner": {"login": "acme"}}
+        ]
+    });
+    let webhook = parse_webhook(
+        "installation",
+        "delivery-install",
+        &serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(webhook.event, WebhookEvent::Installation);
+    assert_eq!(webhook.action.as_deref(), Some("deleted"));
+    assert_eq!(webhook.installation_id, Some(456));
+    assert_eq!(webhook.repository, None);
+    assert_eq!(
+        webhook
+            .removals
+            .iter()
+            .map(|repo| repo.id)
+            .collect::<Vec<_>>(),
+        vec![123, 124]
+    );
+
+    assert_eq!(webhook.removals[0].full_name, "acme/demo");
+}
+
+#[test]
+fn installation_deletion_without_repositories_is_a_noop() {
+    let body = serde_json::json!({
+        "action": "deleted",
+        "installation": {"id": 456},
+        "sender": {"login": "alice"}
+    });
+    let webhook = parse_webhook(
+        "installation",
+        "delivery-install-empty",
+        &serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    assert!(webhook.removals.is_empty());
+}
+
+#[test]
+fn installation_repositories_removed_routes_removed_only() {
+    let body = serde_json::json!({
+        "action": "removed",
+        "installation": {"id": 456},
+        "sender": {"login": "alice"},
+        "repositories_added": [
+            {"id": 200, "full_name": "acme/new", "name": "new", "owner": {"login": "acme"}}
+        ],
+        "repositories_removed": [
+            {"id": 123, "full_name": "acme/demo", "name": "demo", "owner": {"login": "acme"}}
+        ]
+    });
+    let webhook = parse_webhook(
+        "installation_repositories",
+        "delivery-repos",
+        &serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(webhook.event, WebhookEvent::InstallationRepositories);
+    assert_eq!(webhook.action.as_deref(), Some("removed"));
+    assert_eq!(webhook.removals.len(), 1);
+    assert_eq!(webhook.removals[0].id, 123);
+
+    // Added repositories never create a hint; a new binding only comes from
+    // verified access.
+    let body = serde_json::json!({
+        "action": "added",
+        "installation": {"id": 456},
+        "sender": {"login": "alice"},
+        "repositories_added": [
+            {"id": 200, "full_name": "acme/new", "name": "new", "owner": {"login": "acme"}}
+        ],
+        "repositories_removed": []
+    });
+    let webhook = parse_webhook(
+        "installation_repositories",
+        "delivery-repos-added",
+        &serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    assert!(webhook.removals.is_empty());
+}
+
+#[test]
 fn async_verify_helper_compiles_for_hosts() {
     // This is not a real async API, but ensures test mocks can execute ready
     // futures without a runtime dependency.

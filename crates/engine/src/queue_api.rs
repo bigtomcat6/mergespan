@@ -53,6 +53,7 @@ use mergespan_github::attribution::{build_squash_attribution, BotIdentity};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::{
     evaluate_required_checks, infer_required_checks, plan_check_run_upsert, RequiredCheckState,
+    RequiredChecksInferenceError,
 };
 use mergespan_github::endpoints;
 use mergespan_github::error::{Error as GitHubError, SignerError, TransportError};
@@ -86,6 +87,9 @@ pub enum QueueError {
     /// The file is absent and the branch rules cannot supply a safe
     /// configuration. The reason is safe to show to an operator.
     ConfigInference(String),
+    /// File absence or effective branch rules could not be verified. This is
+    /// not positive evidence of a terminal configuration failure.
+    ConfigInferenceAmbiguous(String),
     /// The configuration targets a different base branch than this session.
     ConfigMismatch { declared: String, expected: String },
     /// A command or persisted context value is not usable.
@@ -106,6 +110,10 @@ impl fmt::Display for QueueError {
                 formatter,
                 ".github/mergespan.toml is absent and the configuration could not be inferred: \
                  {message}"
+            ),
+            Self::ConfigInferenceAmbiguous(message) => write!(
+                formatter,
+                "effective configuration could not be verified: {message}"
             ),
             Self::ConfigMismatch { declared, expected } => write!(
                 formatter,
@@ -465,18 +473,29 @@ impl<T, S> QueueSession<T, S> {
         T: Transport,
         S: Signer,
     {
+        Self::read_app_identity(&self.api, self.app_id).await
+    }
+
+    pub(crate) async fn read_app_identity(
+        api: &GitHubApi<T, S>,
+        app_id: u64,
+    ) -> Result<crate::coordinator::AppIdentity, QueueError>
+    where
+        T: Transport,
+        S: Signer,
+    {
         #[derive(serde::Deserialize)]
         struct App {
             id: u64,
             slug: String,
         }
         let now = now_ms().ok_or_else(|| QueueError::Invalid("clock unavailable".into()))?;
-        let jwt = self.api.create_app_jwt(self.app_id, now / 1000).await?;
+        let jwt = api.create_app_jwt(app_id, now / 1000).await?;
         let request = ApiRequest::get("/app")
             .expect("static GitHub endpoint")
             .observe_only();
-        let response = self.api.send::<App>(request, &Auth::app_jwt(jwt)).await?;
-        if response.body.id != self.app_id {
+        let response = api.send::<App>(request, &Auth::app_jwt(jwt)).await?;
+        if response.body.id != app_id {
             return Err(QueueError::Invalid(
                 "GitHub returned another App identity".into(),
             ));
@@ -491,7 +510,7 @@ impl<T, S> QueueSession<T, S> {
             return Err(QueueError::Invalid("GitHub App slug is invalid".into()));
         }
         Ok(crate::coordinator::AppIdentity {
-            id: self.app_id,
+            id: app_id,
             login: format!("{slug}[bot]"),
             slug,
         })
@@ -527,6 +546,20 @@ impl<T, S> QueueSession<T, S> {
         T: Transport,
         S: Signer,
     {
+        Self::read_comment_permission(&self.api, &self.repo, auth, login, user_id).await
+    }
+
+    pub(crate) async fn read_comment_permission(
+        api: &GitHubApi<T, S>,
+        repo: &mergespan_github::model::Repo,
+        auth: &Auth,
+        login: &str,
+        user_id: u64,
+    ) -> Result<CommentPermission, QueueError>
+    where
+        T: Transport,
+        S: Signer,
+    {
         #[derive(serde::Deserialize)]
         struct User {
             id: u64,
@@ -553,10 +586,10 @@ impl<T, S> QueueSession<T, S> {
         }
         let request = ApiRequest::get(format!(
             "/repos/{}/{}/collaborators/{login}/permission",
-            self.repo.owner(),
-            self.repo.name()
+            repo.owner(),
+            repo.name()
         ))?;
-        match self.api.send::<Body>(request, auth).await {
+        match api.send::<Body>(request, auth).await {
             Ok(response) => {
                 let Some(user) = response.body.user.as_ref() else {
                     return Ok(CommentPermission::Unknown);
@@ -3989,7 +4022,7 @@ async fn load_effective_config_at<T: Transport, S: Signer>(
                     return Err(error.into());
                 }
                 Err(error) => {
-                    return Err(QueueError::ConfigInference(format!(
+                    return Err(QueueError::ConfigInferenceAmbiguous(format!(
                         "the exact commit tree did not prove the file absent: {}",
                         github_status_reason(&error)
                     )));
@@ -3998,8 +4031,8 @@ async fn load_effective_config_at<T: Transport, S: Signer>(
             let rules = match api.list_branch_rules(repo, base_ref, auth).await {
                 Ok(rules) => rules,
                 // Infrastructure failures keep their normal retry/backoff
-                // classification. A malformed or incomplete response is a
-                // permanent inference failure rather than an endless retry.
+                // classification. A failed rules read isn't evidence of an
+                // empty or unusable ruleset, even after proving file absence.
                 Err(error)
                     if is_transient(&error)
                         && !matches!(
@@ -4012,14 +4045,19 @@ async fn load_effective_config_at<T: Transport, S: Signer>(
                     return Err(error.into());
                 }
                 Err(error) => {
-                    return Err(QueueError::ConfigInference(format!(
+                    return Err(QueueError::ConfigInferenceAmbiguous(format!(
                         "branch rules could not be read: {}",
                         github_status_reason(&error)
                     )));
                 }
             };
-            let required_checks = infer_required_checks(&rules, CHECK_NAME)
-                .map_err(|error| QueueError::ConfigInference(error.to_string()))?;
+            let required_checks =
+                infer_required_checks(&rules, CHECK_NAME).map_err(|error| match error {
+                    RequiredChecksInferenceError::Invalid(message) => {
+                        QueueError::ConfigInferenceAmbiguous(message)
+                    }
+                    _ => QueueError::ConfigInference(error.to_string()),
+                })?;
             let config = Config::inferred(base_ref, required_checks);
             config.validate()?;
             Ok((config, ConfigSource::Inferred))
@@ -4118,6 +4156,7 @@ pub(crate) fn is_transient_queue(error: &QueueError) -> bool {
         QueueError::Config(_)
         | QueueError::ConfigMissing
         | QueueError::ConfigInference(_)
+        | QueueError::ConfigInferenceAmbiguous(_)
         | QueueError::ConfigMismatch { .. }
         | QueueError::Invalid(_)
         | QueueError::Ambiguous(_) => false,
@@ -7922,7 +7961,6 @@ mod tests {
             TreeProof::Malformed,
             TreeProof::Truncated,
             TreeProof::NonDirectory,
-            TreeProof::Present,
         ] {
             let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let result = run_ready(QueueSession::load(
@@ -7941,7 +7979,7 @@ mod tests {
                 &auth,
             ));
             assert!(
-                matches!(result, Err(QueueError::ConfigInference(_))),
+                matches!(result, Err(QueueError::ConfigInferenceAmbiguous(_))),
                 "{proof:?}: an unproven contents 404 must not infer"
             );
             assert!(
@@ -7949,6 +7987,25 @@ mod tests {
                 "{proof:?}: rules must not be read without proof of absence"
             );
         }
+
+        // A proved regular-directory path with the file absent is a terminal
+        // 'not a regular file' inference failure, not an ambiguous read.
+        let result = run_ready(QueueSession::load(
+            GitHubApi::new(
+                ConfigDriftTransport {
+                    file: std::cell::RefCell::new(None),
+                    rules: std::cell::RefCell::new(vec!["build"]),
+                    calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                    proof: TreeProof::Present,
+                },
+                NeverSign,
+            ),
+            "acme/demo",
+            5,
+            "main",
+            &auth,
+        ));
+        assert!(matches!(result, Err(QueueError::ConfigInference(_))));
     }
 
     #[test]
