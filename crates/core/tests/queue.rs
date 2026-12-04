@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use mergespan_core::{
     Action, CheckConclusion, CheckObservation, CheckSource, CheckState, CheckStatus,
-    ChecksObservation, Command, CommandId, CommandOutcome, CommandSettlement, Config,
+    ChecksObservation, CiMode, Command, CommandId, CommandOutcome, CommandSettlement, Config,
     DequeueReason, Event, EventDetail, EventKind, EventSource, FailureKind, Generation, HeadActor,
     MergeReadinessObservation, ObservationActor, PrNumber, PrState, PullRequestObservation,
     QueueEvent, Sha, State, reduce,
@@ -18,6 +18,7 @@ fn config() -> Config {
         required_checks: vec!["ci".into()],
         timeout_minutes: 60,
         same_repo_only: false,
+        ci_mode: CiMode::PrAndQueue,
     }
 }
 
@@ -341,6 +342,34 @@ fn config_applies_documented_defaults() {
     assert_eq!(parsed.urgent_label, "urgent");
     assert_eq!(parsed.timeout_minutes, 60);
     assert!(!parsed.same_repo_only);
+    assert_eq!(parsed.ci_mode, CiMode::PrAndQueue);
+}
+
+#[test]
+fn config_parses_both_ci_modes_with_snake_case_values() {
+    let pr_and_queue = Config::from_toml("required_checks = [\"ci\"]\nci_mode = \"pr_and_queue\"")
+        .expect("explicit default mode");
+    assert_eq!(pr_and_queue.ci_mode, CiMode::PrAndQueue);
+
+    let queue_only = Config::from_toml("required_checks = [\"ci\"]\nci_mode = \"queue_only\"")
+        .expect("queue-only mode");
+    assert_eq!(queue_only.ci_mode, CiMode::QueueOnly);
+    assert!(queue_only.validate().is_ok());
+    assert!(Config::from_toml("required_checks = []\nci_mode = \"queue_only\"").is_err());
+}
+
+#[test]
+fn config_rejects_unknown_ci_mode_with_the_allowed_values() {
+    for value in ["queue-only", "QueueOnly", "queue"] {
+        let error = Config::from_toml(&format!(
+            "required_checks = [\"ci\"]\nci_mode = \"{value}\""
+        ))
+        .expect_err("only the documented snake_case values are accepted");
+        let message = error.to_string();
+        assert!(message.contains("ci_mode"), "{message}");
+        assert!(message.contains("pr_and_queue"), "{message}");
+        assert!(message.contains("queue_only"), "{message}");
+    }
 }
 
 #[test]
@@ -352,6 +381,7 @@ fn inferred_config_uses_safe_defaults_and_requires_checks() {
     assert_eq!(inferred.required_checks, vec!["ci"]);
     assert_eq!(inferred.timeout_minutes, 60);
     assert!(inferred.same_repo_only);
+    assert_eq!(inferred.ci_mode, CiMode::PrAndQueue);
     assert!(inferred.validate().is_ok());
     assert!(Config::inferred("main", Vec::new()).validate().is_err());
 }

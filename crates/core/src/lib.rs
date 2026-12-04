@@ -19,7 +19,7 @@ pub mod model;
 pub mod state;
 
 pub use command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
-pub use config::{Config, ConfigError};
+pub use config::{CiMode, Config, ConfigError};
 pub use event::{Event, ManualControl};
 pub use events::{
     DequeueReason, EventDetail, EventKind, EventShas, EventSource, MergeExpectation,

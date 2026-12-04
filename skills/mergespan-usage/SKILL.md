@@ -1,6 +1,6 @@
 ---
 name: mergespan-usage
-description: How the MergeSpan merge queue behaves in a repository that uses it — the queue and urgent labels, @-mention comment commands, the mergespan check, what removes a pull request from the queue and how to recover. Use when a repository's base branch has .github/mergespan.toml or requires a mergespan status check, or a pull request shows a mergespan check, a mergespan[bot] comment or a queue label. If the user asks to enable MergeSpan on a repository with no MergeSpan gate, use mergespan-setup instead.
+description: How the MergeSpan merge queue behaves in a repository that uses it — the queue and urgent labels, @-mention comment commands, the mergespan check, PR-plus-queue versus queue-only CI, what removes a pull request from the queue and how to recover. Use when a repository's base branch has .github/mergespan.toml or requires a mergespan status check, or a pull request shows a mergespan check, a mergespan[bot] comment or a queue label. If the user asks to enable MergeSpan on a repository with no MergeSpan gate, use mergespan-setup instead.
 license: 0BSD
 ---
 
@@ -38,9 +38,9 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   with `gh pr view <number> --json baseRefName`, fetch it, and retry. Report
   failures instead of guessing.
 - The file exists: MergeSpan is in use with that explicit configuration. Read
-  `queue_label`, `urgent_label`, `required_checks`, `timeout_minutes` and
-  `same_repo_only`. If it is invalid, MergeSpan halts instead of falling back;
-  report it.
+  `queue_label`, `urgent_label`, `required_checks`, `timeout_minutes`,
+  `same_repo_only` and `ci_mode`. If it is invalid, MergeSpan halts instead of
+  falling back; report it.
 - `git show` says the path does not exist, and the `gh api` output has a line
   that is exactly `mergespan`: MergeSpan is in use without a file. It uses base
   `main`, labels `queue` and `urgent`, a 60-minute timeout and
@@ -59,6 +59,37 @@ protection. A required check bound to an App other than GitHub Actions makes
 inference fail closed, and the queue does not start.
 
 A `queue` label alone proves nothing: other tools use the same label.
+
+## CI modes
+
+`ci_mode` in `.github/mergespan.toml` says where the repository's required
+checks run. The queue itself is unchanged: it always verifies
+`required_checks` on the candidate.
+
+- `pr_and_queue` (the default, and the only fileless mode): required checks
+  normally run on same-repository pull requests and again on the candidate. You
+  get pre-queue feedback from the pull request run.
+- `queue_only` (explicit file only): required checks run only on the candidate.
+  There is no pull request or `main`-push validation and no pre-queue feedback;
+  the first result arrives after queueing. A failing candidate occupies the
+  queue for one candidate CI run.
+
+Queue-only alignment: `required_checks` must list every candidate check
+exactly; the effective `main` required status checks must require only
+`mergespan`, pinned to the App, with strict up-to-date off; and the
+`mergespan/queue/**` ruleset still restricts candidate refs to the App.
+Queue-only cannot be inferred because fileless inference drops `mergespan` and
+then has no candidate check left.
+
+Base-failure evidence is best effort. In `pr_and_queue`, a dequeue comment can
+link `<base>@<sha>` when the same required check also failed on the base. In
+`queue_only` there is normally no base or pull request run, so no link appears;
+the comment reports the candidate failure only. Absence of a base link is
+expected, not proof that the base is healthy.
+
+Only write `ci_mode` when the running deployment includes this feature. v0.1.0
+and older reject both values as an unknown field; confirm the reported version
+and commit before editing.
 
 The App answers to `@<app-slug>`. For the hosted MergeSpan App that is
 `@mergespan`; its comments come from `mergespan[bot]`. A self-hosted deployment
@@ -87,6 +118,12 @@ Ways to put it in:
 
 - add the label: `gh pr edit <number> --add-label queue`;
 - comment `@mergespan queue`.
+
+Before adding the label, check the mode. In `pr_and_queue`, wait for the pull
+request's own CI first; the queue verifies one pull request at a time, so a
+change that already fails would block the queue for a candidate run. In
+`queue_only`, there is no pull request CI by design: run local checks, finish
+pushes, then queue directly. The first CI result comes from the candidate run.
 
 A labelled pull request that is not eligible (draft, fork, wrong base) is not
 queued. It joins the queue on its own once the reason is fixed.
@@ -124,7 +161,9 @@ Labels are the source of truth. Commands only change labels; removing the
    then pushes the candidate (base plus the pull request) to it. Never push to
    or delete these branches; a ruleset normally restricts them to the App.
 2. The checks listed in `required_checks` run on that candidate push. Find the
-   run with `gh run list --branch mergespan/queue/<number>`.
+   run with `gh run list --branch mergespan/queue/<number>`. In `queue_only`
+   these are the only checks; in `pr_and_queue` the pull request run is separate
+   feedback and does not count as the candidate result.
 3. The pull request carries a `mergespan` check: Queued, then Validating, then
    Success or Failure.
 4. When the candidate passes, MergeSpan re-reads the pull request and the base.
@@ -145,7 +184,7 @@ why:
 
 | Reason | What to do |
 | --- | --- |
-| The comment links `<base>@<sha>` where the same required check failed | The PR likely did not cause the failure. Wait for the check to pass on the base branch, then add the configured queue label again. |
+| `pr_and_queue` only: the comment links `<base>@<sha>` where the same required check failed | The PR likely did not cause the failure. Wait for the check to pass on the base branch, then add the configured queue label again. In `queue_only` this row does not apply; there is no base run to link. |
 | A required check failed on the candidate | Open the linked run. Fix it if your change caused it, push, then add `queue` again. |
 | The pull request conflicts with the base | Merge the base into the branch, resolve, push, add `queue` again. |
 | Validation exceeded `timeout_minutes` | Find out why the check was slow before queueing again. |
