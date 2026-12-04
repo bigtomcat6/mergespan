@@ -312,6 +312,19 @@ impl Snapshot {
         }
     }
 
+    /// Keeps the pending deletion but invalidates any check that was selected
+    /// before newer evidence arrived.
+    ///
+    /// A fresh signed delivery is not proof of restoration, so the deadline
+    /// itself must survive. It is still new evidence that the repository may
+    /// be live, so a final check already in flight must re-verify instead of
+    /// deleting the delivery that just landed.
+    pub fn fence_retention(&mut self) {
+        if self.retention_deadline_ms.is_some() {
+            self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
+        }
+    }
+
     /// Next instant a dormant retained queue must wake. Before the deadline it
     /// wakes at the low-frequency recheck interval; at or after the deadline a
     /// completed check waits one more interval rather than spinning.
@@ -679,9 +692,12 @@ pub enum InstallationStatus {
 
 /// Ask GitHub, with an App JWT, which installation covers this repository.
 ///
-/// This is a read-only installation lookup, so an installation that was
-/// removed can still be distinguished from an unavailable API. It never
-/// treats a failure as evidence of absence.
+/// The lookup is keyed by the immutable numeric repository ID, not the stored
+/// `owner/name`. A rename therefore still finds the same repository, and a new
+/// repository that reused an old name can never supply an answer. This is a
+/// read-only installation lookup, so a removed installation can still be
+/// distinguished from an unavailable API. It never treats a failure as
+/// evidence of absence.
 pub async fn installation_status<C: Connector>(
     connector: &C,
     identity: &Identity,
@@ -693,11 +709,8 @@ pub async fn installation_status<C: Connector>(
     let Ok(api) = connector.api().await else {
         return InstallationStatus::Unknown;
     };
-    let Ok(repo) = Repo::from_full_name(identity.repo()) else {
-        return InstallationStatus::Unknown;
-    };
     match api
-        .repository_installation(app_id, &repo, time_ms / 1000)
+        .repository_installation_by_id(app_id, identity.id(), time_ms / 1000)
         .await
     {
         Ok(installation) => InstallationStatus::Installed(installation.id),

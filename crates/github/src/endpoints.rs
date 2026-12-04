@@ -398,9 +398,26 @@ pub fn create_installation_token(
 ///
 /// Returns the installation that currently covers the repository, or 404 if
 /// the App is not installed on this repository.
+///
+/// This route is name-based. A rename, a transfer, or reuse of the old name
+/// makes a 404 ambiguous, so retention must not use it as deletion evidence.
 pub fn repository_installation(repo: &crate::model::Repo) -> Result<ApiRequest, Error> {
     let path = format!("{}/installation", repo_path(repo)?);
     ApiRequest::get(path)
+}
+
+/// `GET /repositories/{repository_id}/installation`.
+///
+/// Returns the installation that currently covers the repository named by its
+/// immutable numeric ID. Unlike the `owner/name` route, this answer follows a
+/// rename and cannot point at a different repository that reused the old name.
+/// The endpoint is not in the public REST reference but is the documented
+/// GitHub App lookup used by first-party clients; it still requires an App JWT.
+pub fn repository_installation_by_id(repository_id: u64) -> Result<ApiRequest, Error> {
+    if repository_id == 0 {
+        return Err(Error::InvalidRequest("repository id is zero".into()));
+    }
+    ApiRequest::get(format!("/repositories/{repository_id}/installation"))
 }
 
 #[cfg(test)]
@@ -415,6 +432,21 @@ mod tests {
             request.url().unwrap(),
             "https://api.github.com/repos/acme/demo/pulls/42"
         );
+    }
+
+    #[test]
+    fn repository_installation_by_id_uses_the_immutable_numeric_route() {
+        let request = repository_installation_by_id(123).unwrap();
+        assert_eq!(
+            request.url().unwrap(),
+            "https://api.github.com/repositories/123/installation"
+        );
+        assert_eq!(request.method(), crate::api::Method::Get);
+    }
+
+    #[test]
+    fn repository_installation_by_id_rejects_a_zero_id() {
+        assert!(repository_installation_by_id(0).is_err());
     }
 
     #[test]

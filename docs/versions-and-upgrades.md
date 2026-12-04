@@ -579,9 +579,13 @@ It never adopts, overwrites, or migrates these files. This is a deliberate safet
 
 The snapshot carries an optional absolute retention deadline (`retention_deadline_ms`). It is additive: a checkpoint written before this field exists deserializes with no pending deletion, and the key is omitted while no deletion is pending, so an older reader ignores it. A downgrade keeps running the queue and does not delete; re-upgrading reads the recorded deadline again.
 
-Because there is no global repository index, a repository that is already dormant when this release is first deployed has no recorded deadline and no alarm. Cloudflare cannot arm an alarm for an object that is not running, and native startup only schedules queues whose stored state asks for one. Such a repository is scheduled when it next wakes — a relevant event, an accepted comment probe, or a console action — and its retained state is not deleted before then.
+Because there is no global repository index, a repository that is already dormant when this release is first deployed has no recorded deadline and no alarm. Cloudflare cannot arm an alarm for an object that is not running, and native startup only schedules queues whose stored state asks for one (a retention deadline, an accepted dormant probe, or runnable awake work). Such a repository is scheduled when it next wakes — a relevant event, an accepted comment probe, or a console action — and its retained state is not deleted before then.
+
+This also means legacy dormant Cloudflare objects with no alarm are undiscoverable through the Cloudflare API. They remain on Cloudflare indefinitely until they next run; the deployment cannot enumerate or backfill their deadlines. A native deployment can rediscover its per-repository SQLite files, but only schedules the ones whose snapshot asks for a check. Never-initialized receipt databases and hard-blocked queues keep their rows but are not probed while no deadline or wake reason exists.
 
 The deadline covers only MergeSpan's own logical store (Durable Object storage, or the repository's SQLite rows). Cloudflare/provider request logs, analytics, backups and any GitHub-side objects are outside it; this feature never deletes them.
+
+The final check is an access-only numeric lookup (`GET /repositories/{repository_id}/installation`). It follows renames and cannot be satisfied by a different repository that reused the stored name. A signed webhook or receipt is not restoration evidence; only that answer, or a successfully minted repository-scoped token, cancels the window. The queue remains asleep when access returns until a current relevant event wakes it, so retained work is not replayed as if it were fresh. On Cloudflare, the purge is the Durable Object's atomic `deleteAll`, which removes the SQLite checkpoint and the alarm together; a failure leaves both for retry. Native keeps the transactional SQL purge and then cancels its timer.
 
 ## Upgrade procedure
 

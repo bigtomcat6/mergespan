@@ -83,15 +83,12 @@ impl Alarm for RepositoryObject {
     }
 
     async fn purge_store(&self) -> Result<(), CfRuntimeError> {
-        // Cancel first so a crash between the calls cannot leave a timer that
-        // fires on empty storage. `delete_all` drops the repository's SQL
-        // tables too; recreate the empty schema so the same object can serve
+        // `delete_all` is one atomic operation over the object's storage keys
+        // AND its SQLite tables, and it clears the alarm with them. Nothing is
+        // deleted or disarmed beforehand: if this call fails, the checkpoint
+        // and the timer still exist so the next check can retry the purge.
+        // Recreate the empty schema afterwards so the same object can serve
         // the next delivery or dashboard read without a missing-table error.
-        self.state
-            .storage()
-            .delete_alarm()
-            .await
-            .map_err(CfRuntimeError::from)?;
         self.state
             .storage()
             .delete_all()
@@ -100,6 +97,10 @@ impl Alarm for RepositoryObject {
         self.store
             .ensure_schema()
             .map_err(|_| CfRuntimeError::from(unavailable("SQLite schema could not be recreated")))
+    }
+
+    fn purge_owns_store(&self) -> bool {
+        true
     }
 }
 

@@ -487,6 +487,28 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         Ok(response.body)
     }
 
+    /// Read the installation that currently covers one repository by its
+    /// immutable numeric ID, using an App JWT. Unlike the `owner/name` route
+    /// this answer follows a rename and cannot be spoofed by a name reuse, so
+    /// it is the authoritative evidence for retention decisions. A 404 means
+    /// the repository is gone or not installed.
+    pub async fn repository_installation_by_id(
+        &self,
+        app_id: u64,
+        repository_id: u64,
+        now_unix: u64,
+    ) -> Result<RepositoryInstallation, Error> {
+        if repository_id == 0 {
+            return Err(Error::InvalidRequest("repository id is zero".into()));
+        }
+        let jwt = self.create_app_jwt(app_id, now_unix).await?;
+        let request = endpoints::repository_installation_by_id(repository_id)?;
+        let response = self
+            .send::<RepositoryInstallation>(request, &Auth::app_jwt(jwt))
+            .await?;
+        Ok(response.body)
+    }
+
     /// Send a request and parse a JSON body.
     pub async fn send<R: DeserializeOwned>(
         &self,
