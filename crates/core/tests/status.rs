@@ -211,20 +211,29 @@ fn ready(harness: &mut Harness, started: &Started, request_id: CommandId, seq: u
         .expect("merge command")
 }
 
-fn fail_check(harness: &mut Harness, started: &Started, url: &str) -> Vec<Command> {
+fn fail_check_named(
+    harness: &mut Harness,
+    started: &Started,
+    name: &str,
+    url: Option<&str>,
+) -> Vec<Command> {
     harness.apply(Event::ChecksObserved(ChecksObservation {
         pr: started.pr,
         generation: started.generation,
         candidate_sha: started.candidate_sha.clone(),
         checks: vec![check(
-            "ci",
+            name,
             &started.candidate_sha,
             CheckConclusion::Failure,
             10,
-            Some(url),
+            url,
         )],
         seq: 1,
     }))
+}
+
+fn fail_check(harness: &mut Harness, started: &Started, url: &str) -> Vec<Command> {
+    fail_check_named(harness, started, "ci", Some(url))
 }
 
 fn assert_marker_shape(body: &str, expected_json: serde_json::Value) {
@@ -430,7 +439,7 @@ fn removed_status_carries_reason_failing_check_links_and_next_action() {
     assert!(
         status
             .summary()
-            .contains("Fix the failure, then add the `queue` label again.")
+            .contains("Fix the failure, then add the queue label again.")
     );
     let marker = parse_status_marker(&status.comment_body()).expect("marker");
     assert_eq!(marker.state, StatusState::Removed);
@@ -468,7 +477,7 @@ fn removed_status_carries_reason_failing_check_links_and_next_action() {
     assert!(
         status
             .summary()
-            .contains("Wait until `main` is fixed, then add the `queue` label again.")
+            .contains("Wait until main is fixed, then add the queue label again.")
     );
     assert_eq!(
         status.marker().failures,
@@ -568,12 +577,329 @@ fn marker_parser_is_strict_and_requires_the_v1_prefix() {
         .is_none(),
         "unknown fields are rejected"
     );
+    let valid = r#"<!-- mergespan:status v1 {"state":"queued","reason":"queued","head_sha":"b","candidate_sha":null,"failures":[],"updated_at":1} -->"#;
+    assert!(parse_status_marker(valid).is_some());
     assert!(
-        parse_status_marker(
-            r#"<!-- mergespan:status v1 {"state":"queued","reason":"queued","head_sha":"b","candidate_sha":null,"failures":[],"updated_at":1} -->"#
-        )
-        .is_some()
+        parse_status_marker(&format!("visible\n{valid}")).is_some(),
+        "the framed line may follow visible text"
     );
+    assert!(
+        parse_status_marker(&format!("<!-- mergespan:status v1 not-json\n{valid}")).is_some(),
+        "a prefix without the closing frame is ignored"
+    );
+    assert!(
+        parse_status_marker(&format!("{valid}\n{valid}")).is_none(),
+        "multiple framed lines are ambiguous"
+    );
+    assert!(
+        parse_status_marker(&format!("  {valid}")).is_none(),
+        "the marker must be its own unindented line"
+    );
+}
+
+#[test]
+fn hostile_check_names_cannot_close_the_marker_and_links_are_restricted() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 30, "b30", "c30", "t30");
+    let name = "ci --> <script>\nnext";
+    harness.state.config.required_checks = vec![name.into()];
+    fail_check_named(&mut harness, &started, name, Some("javascript:alert(1)"));
+
+    let status = harness.status(30, 10_000);
+    assert_eq!(status.state, StatusState::Removed);
+    assert_eq!(status.failures[0].name, name);
+    assert_eq!(
+        status.failures[0].url.as_deref(),
+        Some("javascript:alert(1)"),
+        "the raw marker value round-trips"
+    );
+
+    let body = status.comment_body();
+    assert_eq!(
+        body.lines()
+            .filter(|line| line.starts_with(STATUS_MARKER_PREFIX))
+            .count(),
+        1,
+        "the escaped marker stays on one line"
+    );
+    assert!(
+        status.marker_json().contains("\\u003e"),
+        "dynamic '>' is escaped inside the JSON frame: {}",
+        status.marker_json()
+    );
+    assert!(
+        !status.marker_json().contains("-->"),
+        "the JSON payload cannot contain a raw comment terminator"
+    );
+    let marker = parse_status_marker(&body).expect("marker still parses");
+    assert_eq!(marker.failures[0].name, name, "round-trip is lossless");
+
+    // Visible Markdown is escaped, and an unusable URL is not rendered.
+    assert!(!status.summary().contains("<script>"));
+    assert!(!status.summary().contains("-->"));
+    assert!(!status.summary().contains("javascript:"));
+    assert!(status.summary().contains("link unavailable"));
+}
+
+#[test]
+fn usable_http_links_render_and_unsafe_links_do_not() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 31, "b31", "c31", "t31");
+    fail_check_named(
+        &mut harness,
+        &started,
+        "ci",
+        Some("https://ci.example/run/31"),
+    );
+    let status = harness.status(31, 10_100);
+    assert!(
+        status.summary().contains("<https://ci.example/run/31>"),
+        "{}",
+        status.summary()
+    );
+
+    let mut unsafe_harness = Harness::new();
+    let started = start_candidate(&mut unsafe_harness, 32, "b32", "c32", "t32");
+    fail_check_named(
+        &mut unsafe_harness,
+        &started,
+        "ci",
+        Some("ftp://ci.example/run/32"),
+    );
+    let status = unsafe_harness.status(32, 10_200);
+    assert!(!status.summary().contains("ftp://"));
+    assert!(status.summary().contains("link unavailable"));
+}
+
+#[test]
+fn removal_keeps_failed_head_a_after_a_later_push_b() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 33, "a33", "c33", "t33");
+    fail_check(&mut harness, &started, "https://ci.example/run/33");
+
+    let removed = harness.status(33, 11_000);
+    assert_eq!(removed.head_sha, "a33");
+    assert_eq!(removed.candidate_sha.as_deref(), Some("c33"));
+
+    // The label removal is still pending, so the push cannot re-enqueue.
+    let pushed = pr_obs(33, "b33", 2);
+    harness.observe(pushed);
+    assert_eq!(harness.state.pull_requests[&33].head_sha, "b33");
+
+    let status = harness.status(33, 11_100);
+    assert_eq!(status.state, StatusState::Removed);
+    assert_eq!(
+        status.head_sha, "a33",
+        "removal evidence keeps the failed head, not the later push"
+    );
+    assert_eq!(status.candidate_sha.as_deref(), Some("c33"));
+    assert_eq!(status.failures[0].name, "ci");
+    assert!(
+        !status.summary().contains("b33"),
+        "stale A evidence must not be presented as B: {}",
+        status.summary()
+    );
+    let marker = parse_status_marker(&status.comment_body()).expect("marker");
+    assert_eq!(marker.head_sha, "a33");
+}
+
+#[test]
+fn external_push_removal_keeps_the_old_head_and_candidate() {
+    let mut harness = Harness::new();
+    start_candidate(&mut harness, 34, "a34", "c34", "t34");
+    let mut pushed = pr_obs(34, "b34", 2);
+    pushed.head_actor = HeadActor::External;
+    harness.observe(pushed);
+
+    let status = harness.status(34, 12_000);
+    assert_eq!(status.state, StatusState::Removed);
+    assert_eq!(status.reason, StatusReason::ExternalPush);
+    assert_eq!(status.head_sha, "a34");
+    assert_eq!(status.candidate_sha.as_deref(), Some("c34"));
+    assert!(status.summary().contains("a34"));
+    assert!(status.summary().contains("b34"));
+    assert!(
+        !status.summary().contains("**PR head:** `b34`"),
+        "the head line must describe the stale candidate attempt, not the push: {}",
+        status.summary()
+    );
+}
+
+#[test]
+fn externally_merged_queued_pr_is_terminal_and_unverified() {
+    let mut harness = Harness::new();
+    start_candidate(&mut harness, 1, "b1", "c1", "t1");
+    harness.observe(pr_obs(35, "b35", 1));
+    assert_eq!(harness.status(35, 13_000).state, StatusState::Queued);
+
+    let mut merged = pr_obs(35, "b35", 2);
+    merged.state = PrState::Merged;
+    harness.observe(merged);
+
+    let status = harness.status(35, 13_100);
+    assert_eq!(status.state, StatusState::Merged);
+    assert!(!status.merge_verified);
+    assert_eq!(status.merge_sha, None);
+    assert_eq!(status.candidate_sha, None);
+    assert_eq!(status.title(), "Merged (unverified)");
+    assert!(status.reason_text().contains("outside MergeSpan"));
+    assert!(status.summary().contains("not verified"));
+    let marker = parse_status_marker(&status.comment_body()).expect("marker");
+    assert_eq!(marker.state, StatusState::Merged);
+    assert_eq!(marker.reason, StatusReason::Merged);
+    assert_eq!(marker.candidate_sha, None);
+
+    // A later read may learn the observed merge commit; that does not make the
+    // merge a MergeSpan-verified merge.
+    assert!(harness.state.set_status_merge_sha(35, "m35".into()));
+    let status = harness.status(35, 13_200);
+    assert_eq!(status.merge_sha.as_deref(), Some("m35"));
+    assert!(!status.merge_verified);
+    assert_eq!(status.title(), "Merged as m35 (unverified)");
+}
+
+#[test]
+fn core_confirmed_post_merge_mismatch_stays_verified() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 39, "b39", "c39", "t39");
+    let request_id = pass_checks(&mut harness, &started, 1);
+    let merge = ready(&mut harness, &started, request_id, 2);
+    harness.settle(
+        merge.id,
+        13_500,
+        CommandOutcome::PostMergeMismatch {
+            message: "target moved".into(),
+        },
+    );
+
+    let status = harness.status(39, 13_600);
+    assert_eq!(status.state, StatusState::Merged);
+    assert!(status.merge_verified, "MergeSpan confirmed the merge");
+    assert_eq!(status.merge_sha, None);
+    assert_eq!(status.title(), "Merged");
+    assert!(
+        status
+            .summary()
+            .contains("post-merge verification failed; queue paused")
+    );
+}
+
+#[test]
+fn removed_pr_that_is_later_reported_merged_gets_terminal_snapshot() {
+    let mut harness = Harness::new();
+    let started = start_candidate(&mut harness, 38, "b38", "c38", "t38");
+    fail_check(&mut harness, &started, "https://ci.example/run/38");
+
+    let mut merged = pr_obs(38, "b38", 2);
+    merged.state = PrState::Merged;
+    harness.observe(merged);
+
+    let status = harness.status(38, 13_400);
+    assert_eq!(status.state, StatusState::Merged);
+    assert!(!status.merge_verified);
+    assert_eq!(status.merge_sha, None);
+    assert_eq!(status.candidate_sha, None);
+    assert_eq!(status.title(), "Merged (unverified)");
+    assert!(!status.summary().contains("required check"));
+}
+
+#[test]
+fn externally_merged_active_pr_is_terminal_and_unverified() {
+    let mut harness = Harness::new();
+    start_candidate(&mut harness, 37, "b37", "c37", "t37");
+
+    let mut merged = pr_obs(37, "b37", 2);
+    merged.state = PrState::Merged;
+    harness.observe(merged);
+
+    assert!(harness.state.active.is_none());
+    let status = harness.status(37, 13_300);
+    assert_eq!(status.state, StatusState::Merged);
+    assert!(!status.merge_verified);
+    assert_eq!(status.merge_sha, None);
+    assert_eq!(status.candidate_sha, None);
+    assert_eq!(status.title(), "Merged (unverified)");
+    assert!(status.reason_text().contains("outside MergeSpan"));
+}
+
+#[test]
+fn pump_drop_after_queue_label_config_change_records_status_only() {
+    let mut harness = Harness::new();
+    start_candidate(&mut harness, 1, "b1", "c1", "t1");
+    harness.observe(pr_obs(36, "b36", 1));
+    assert_eq!(harness.state.queue, vec![36]);
+
+    // The engine can replace the config without a core observation. The pump
+    // drop is unchanged; only a terminal status is recorded.
+    harness.state.config.queue_label = "ready".into();
+    harness.state.active = None;
+    let commands = harness.apply(Event::Timer { now_ms: 14_000 });
+    assert!(
+        commands.is_empty(),
+        "status recording must not emit commands: {commands:?}"
+    );
+    assert!(harness.state.queue.is_empty());
+    assert!(harness.state.active.is_none());
+
+    let status = harness.status(36, 14_000);
+    assert_eq!(status.state, StatusState::Removed);
+    assert_eq!(status.reason, StatusReason::LabelRemoved);
+    assert!(status.summary().contains("Add the ready label again"));
+    assert!(!status.summary().contains("Add the queue label"));
+}
+
+#[test]
+fn ineligible_advice_matches_the_actual_cause() {
+    // Target branch changed while the configured queue label is still present.
+    let mut target = Harness::new();
+    start_candidate(&mut target, 1, "b1", "c1", "t1");
+    target.observe(pr_obs(40, "b40", 1));
+    let mut retargeted = pr_obs(40, "b40", 2);
+    retargeted.base_ref = "release".into();
+    target.observe(retargeted);
+    let status = target.status(40, 15_000);
+    assert_eq!(status.reason, StatusReason::LabelRemoved);
+    assert!(
+        status
+            .summary()
+            .contains("Retarget the pull request to main")
+    );
+    assert!(
+        !status.summary().contains("Add the queue label"),
+        "the label is still present: {}",
+        status.summary()
+    );
+
+    // Draft while the label is still present.
+    let mut draft = Harness::new();
+    start_candidate(&mut draft, 1, "b1", "c1", "t1");
+    draft.observe(pr_obs(41, "b41", 1));
+    let mut marked_draft = pr_obs(41, "b41", 2);
+    marked_draft.draft = true;
+    draft.observe(marked_draft);
+    let status = draft.status(41, 15_100);
+    assert_eq!(status.reason, StatusReason::Draft);
+    assert!(
+        status
+            .summary()
+            .contains("Mark the pull request ready for review")
+    );
+    assert!(
+        !status.summary().contains("Add the queue label"),
+        "the label is still present: {}",
+        status.summary()
+    );
+
+    // The label really was removed.
+    let mut unlabeled = Harness::new();
+    start_candidate(&mut unlabeled, 1, "b1", "c1", "t1");
+    unlabeled.observe(pr_obs(42, "b42", 1));
+    let mut without_label = pr_obs(42, "b42", 2);
+    without_label.labels = labels(&[]);
+    unlabeled.observe(without_label);
+    let status = unlabeled.status(42, 15_200);
+    assert_eq!(status.reason, StatusReason::LabelRemoved);
+    assert!(status.summary().contains("Add the queue label again"));
 }
 
 #[test]

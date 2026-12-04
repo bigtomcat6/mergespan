@@ -127,10 +127,15 @@ pub struct StatusMarker {
 /// Non-derivable facts about a pull request's latest queue episode.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusEvidence {
-    /// True once a merge commit was confirmed by GitHub. The merge SHA itself
-    /// may still be unknown when the runtime only observed a placement mismatch.
+    /// True once a terminal merge has been observed or confirmed. The merge
+    /// SHA itself may still be unknown when the runtime only saw the merged
+    /// state through a pull request read.
     #[serde(default)]
     pub merge_confirmed: bool,
+    /// True only when MergeSpan's merge outcome confirmed the merge. A merge
+    /// observed externally is terminal but never claims this verification.
+    #[serde(default)]
+    pub merge_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_sha: Option<Sha>,
     /// Candidate commit that was validated, kept for the merged snapshot.
@@ -152,12 +157,20 @@ pub struct RemovalEvidence {
     /// Exact reason text already published by the queue, when one exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Head the removal actually applies to. A later push must not make the
+    /// stale candidate/failure evidence look like it belongs to the new head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<Sha>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_sha: Option<Sha>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_failure: Option<CheckFailureNotice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_check_failure: Option<BaseCheckFailure>,
+    /// Cause-specific advice computed where the full pull request context is
+    /// available. Rendering falls back to a generic reason when this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
 }
 
 /// A fully rendered status for one pull request.
@@ -169,6 +182,9 @@ pub struct StatusSnapshot {
     pub head_sha: Sha,
     pub candidate_sha: Option<Sha>,
     pub merge_sha: Option<Sha>,
+    /// True only for a merge confirmed by MergeSpan's own merge outcome. An
+    /// externally observed merged PR is terminal but `false` here.
+    pub merge_verified: bool,
     pub position: Option<usize>,
     pub urgent: bool,
     pub wait_reason: Option<String>,
@@ -207,9 +223,11 @@ impl StatusSnapshot {
                 }
                 _ => "Validating".to_owned(),
             },
-            StatusState::Merged => match &self.merge_sha {
-                Some(sha) => format!("Merged as {sha}"),
-                None => "Merged".to_owned(),
+            StatusState::Merged => match (&self.merge_sha, self.merge_verified) {
+                (Some(sha), true) => format!("Merged as {sha}"),
+                (Some(sha), false) => format!("Merged as {sha} (unverified)"),
+                (None, true) => "Merged".to_owned(),
+                (None, false) => "Merged (unverified)".to_owned(),
             },
             StatusState::Removed => format!("Removed: {}", self.reason_text()),
         }
@@ -247,6 +265,9 @@ impl StatusSnapshot {
                 StatusReason::MergePending => "Validation passed; merge pending".to_owned(),
                 _ => "validating".to_owned(),
             },
+            StatusState::Merged if !self.merge_verified => {
+                "merged outside MergeSpan; the merge commit was not verified".to_owned()
+            }
             StatusState::Merged => "merged".to_owned(),
             StatusState::Removed => match self.reason {
                 StatusReason::CheckFailed => "candidate validation failed".to_owned(),
@@ -267,29 +288,35 @@ impl StatusSnapshot {
     }
 
     /// Visible details shared by the comment and any runtime output summary.
+    ///
+    /// Every dynamic value is escaped before it is embedded in Markdown. Links
+    /// are rendered only when they are usable HTTP(S) URLs.
     pub fn summary(&self) -> String {
-        let mut out = format!("### MergeSpan: {}\n\n", self.title());
+        let mut out = format!("### MergeSpan: {}\n\n", self.escaped_title());
         out.push_str(&format!("- **Pull request:** #{}\n", self.pr));
         out.push_str(&format!("- **State:** {}\n", self.state.as_str()));
-        out.push_str(&format!("- **Reason:** {}\n", self.reason_text()));
-        out.push_str(&format!("- **PR head:** `{}`\n", self.head_sha));
+        out.push_str(&format!(
+            "- **Reason:** {}\n",
+            inline_text(&self.reason_text())
+        ));
+        out.push_str(&format!("- **PR head:** {}\n", code_span(&self.head_sha)));
         if let Some(candidate) = &self.candidate_sha {
-            out.push_str(&format!("- **Candidate:** `{candidate}`\n"));
+            out.push_str(&format!("- **Candidate:** {}\n", code_span(candidate)));
         }
         if let Some(merge_sha) = &self.merge_sha {
-            out.push_str(&format!("- **Merge commit:** `{merge_sha}`\n"));
+            out.push_str(&format!("- **Merge commit:** {}\n", code_span(merge_sha)));
         }
         if let Some(position) = self.position {
             out.push_str(&format!("- **Position:** {position}\n"));
         }
         if let Some(wait_reason) = &self.wait_reason {
-            out.push_str(&format!("- **Wait:** {wait_reason}\n"));
+            out.push_str(&format!("- **Wait:** {}\n", inline_text(wait_reason)));
         }
         if !self.checks.is_empty() {
             let checks = self
                 .checks
                 .iter()
-                .map(|name| format!("`{name}`"))
+                .map(|name| code_span(name))
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!("- **CI:** {checks}\n"));
@@ -297,12 +324,13 @@ impl StatusSnapshot {
         if !self.failures.is_empty() {
             out.push_str("- **Failing checks:**\n");
             for failure in &self.failures {
+                let name = inline_text(&failure.name);
                 match &failure.url {
                     Some(url) => {
-                        out.push_str(&format!("  - `{}` — {url}\n", failure.name));
+                        out.push_str(&format!("  - {name} — {}\n", render_url(url)));
                     }
                     None => {
-                        out.push_str(&format!("  - `{}` — no link\n", failure.name));
+                        out.push_str(&format!("  - {name} — no link\n"));
                     }
                 }
             }
@@ -315,21 +343,27 @@ impl StatusSnapshot {
                 .unwrap_or("the base branch");
             let link = base
                 .details_url
-                .as_ref()
-                .map(|url| format!(" — {url}"))
+                .as_deref()
+                .map(|url| format!(" — {}", render_url(url)))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "- **Base failure:** `{}` also failed on `{base_ref}@{}`{link}\n",
-                base.name, base.base_sha
+                "- **Base failure:** {} also failed on {}{link}\n",
+                inline_text(&base.name),
+                code_span(&format!("{base_ref}@{}", base.base_sha))
             ));
         }
         if let Some(next_action) = &self.next_action {
-            out.push_str(&format!("- **Next:** {next_action}\n"));
+            out.push_str(&format!("- **Next:** {}\n", inline_text(next_action)));
         }
         if let Some(hold) = &self.hold {
-            out.push_str(&format!("- **Hold:** {hold}\n"));
+            out.push_str(&format!("- **Hold:** {}\n", inline_text(hold)));
         }
         out
+    }
+
+    /// Markdown-safe one-line title for the check run and comment heading.
+    pub fn escaped_title(&self) -> String {
+        inline_text(&self.title())
     }
 
     /// Full comment body: visible details plus the hidden strict marker.
@@ -350,8 +384,13 @@ impl StatusSnapshot {
     }
 
     /// Compact JSON inside the marker. Field order is the struct order.
+    ///
+    /// `>` is emitted as the JSON escape `\u003e` so a dynamic check name
+    /// containing `-->` cannot terminate the surrounding HTML comment. The
+    /// escape round-trips losslessly through [`parse_status_marker`].
     pub fn marker_json(&self) -> String {
-        serde_json::to_string(&self.marker()).expect("status marker is serializable")
+        let json = serde_json::to_string(&self.marker()).expect("status marker is serializable");
+        escape_marker_json(&json)
     }
 
     /// The complete hidden marker line.
@@ -373,6 +412,7 @@ impl StatusSnapshot {
             && self.head_sha == other.head_sha
             && self.candidate_sha == other.candidate_sha
             && self.merge_sha == other.merge_sha
+            && self.merge_verified == other.merge_verified
             && self.position == other.position
             && self.urgent == other.urgent
             && self.wait_reason == other.wait_reason
@@ -434,7 +474,24 @@ impl State {
     /// the check line and the status comment heading cannot drift apart.
     pub fn status_check_title(&self, pr: PrNumber, now_ms: u64) -> Option<String> {
         self.status_snapshot(pr, now_ms)
-            .map(|status| status.title())
+            .map(|status| status.escaped_title())
+    }
+
+    /// Attach an observed merge commit to a terminal merge status.
+    ///
+    /// External merges are terminal but unverified; setting the SHA only makes
+    /// the observation more precise. Returns `false` when no merge has been
+    /// recorded for the pull request.
+    pub fn set_status_merge_sha(&mut self, pr: PrNumber, merge_sha: Sha) -> bool {
+        let Some(evidence) = self
+            .status_evidence
+            .get_mut(&pr)
+            .filter(|evidence| evidence.merge_confirmed)
+        else {
+            return false;
+        };
+        evidence.merge_sha = Some(merge_sha);
+        true
     }
 
     /// Drop status evidence for pull requests the runtime no longer tracks.
@@ -518,6 +575,7 @@ impl State {
             head_sha: record.head_sha.clone(),
             candidate_sha: None,
             merge_sha: None,
+            merge_verified: false,
             position,
             urgent: record.queue.is_some_and(|entry| entry.urgent),
             wait_reason,
@@ -556,6 +614,7 @@ impl State {
             head_sha: active.pr_head_sha.clone(),
             candidate_sha: active.candidate_sha.clone(),
             merge_sha: None,
+            merge_verified: false,
             position: None,
             urgent: false,
             wait_reason: None,
@@ -584,6 +643,7 @@ impl State {
             pause.pr == Some(record.number)
                 && pause.reason == crate::state::PauseReason::PostMergeMismatch
         });
+        let verified = evidence.merge_verified;
         StatusSnapshot {
             pr: record.number,
             state: StatusState::Merged,
@@ -591,6 +651,7 @@ impl State {
             head_sha: record.head_sha.clone(),
             candidate_sha: evidence.candidate_sha.clone(),
             merge_sha: evidence.merge_sha.clone(),
+            merge_verified: verified,
             position: None,
             urgent: false,
             wait_reason: post_merge_mismatch
@@ -600,9 +661,13 @@ impl State {
             check_failure: None,
             base_check_failure: None,
             reason_summary: None,
-            next_action: post_merge_mismatch.then(|| {
-                "Investigate the post-merge mismatch before resuming the queue.".to_owned()
-            }),
+            next_action: if verified {
+                post_merge_mismatch.then(|| {
+                    "Investigate the post-merge mismatch before resuming the queue.".to_owned()
+                })
+            } else {
+                Some("No action needed; the pull request is already merged.".to_owned())
+            },
             hold: None,
             updated_at_ms: now_ms,
         }
@@ -626,9 +691,13 @@ impl State {
             pr: record.number,
             state: StatusState::Removed,
             reason: removal.reason,
-            head_sha: record.head_sha.clone(),
+            head_sha: removal
+                .head_sha
+                .clone()
+                .unwrap_or_else(|| record.head_sha.clone()),
             candidate_sha: removal.candidate_sha.clone(),
             merge_sha: None,
+            merge_verified: false,
             position: None,
             urgent: false,
             wait_reason: None,
@@ -656,15 +725,136 @@ impl State {
     }
 }
 
-/// Parse the strict hidden marker from a comment body.
+/// Parse the strict hidden marker from exactly one framed line.
+///
+/// The marker must be its own unindented line and must both start with
+/// [`STATUS_MARKER_PREFIX`] and end with [`STATUS_MARKER_SUFFIX`]. This keeps
+/// a dynamic `-->` inside JSON from being mistaken for the frame terminator.
+/// Multiple framed lines are ambiguous and return `None`.
 pub fn parse_status_marker(body: &str) -> Option<StatusMarker> {
-    let start = body.find(STATUS_MARKER_PREFIX)? + STATUS_MARKER_PREFIX.len();
-    let rest = &body[start..];
-    let end = rest.find(STATUS_MARKER_SUFFIX)?;
-    serde_json::from_str(rest[..end].trim()).ok()
+    let mut payloads = body.lines().filter_map(|line| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let payload = line
+            .strip_prefix(STATUS_MARKER_PREFIX)?
+            .strip_suffix(STATUS_MARKER_SUFFIX)?;
+        Some(payload)
+    });
+    let payload = payloads.next()?;
+    if payloads.next().is_some() {
+        return None;
+    }
+    serde_json::from_str(payload).ok()
+}
+
+fn escape_marker_json(json: &str) -> String {
+    json.replace('>', "\\u003e")
+}
+
+fn inline_text(text: &str) -> String {
+    escape_markdown(&single_line(text))
+}
+
+fn single_line(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '&' {
+            out.push_str("&amp;");
+            continue;
+        }
+        if matches!(
+            c,
+            '\\' | '`'
+                | '*'
+                | '_'
+                | '['
+                | ']'
+                | '<'
+                | '>'
+                | '|'
+                | '~'
+                | '!'
+                | '{'
+                | '}'
+                | '('
+                | ')'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn code_span(text: &str) -> String {
+    let text = single_line(text);
+    let mut longest_run = 0;
+    let mut current_run = 0;
+    for c in text.chars() {
+        if c == '`' {
+            current_run += 1;
+            longest_run = longest_run.max(current_run);
+        } else {
+            current_run = 0;
+        }
+    }
+    let fence = "`".repeat(longest_run + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
+fn render_url(url: &str) -> String {
+    match usable_http_url(url) {
+        Some(url) => format!("<{url}>"),
+        None => "link unavailable".to_owned(),
+    }
+}
+
+fn usable_http_url(url: &str) -> Option<&str> {
+    let url = url.trim();
+    if url.is_empty()
+        || url.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '`' | '"' | '\'' | '\\')
+        })
+    {
+        return None;
+    }
+    let scheme_len = if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        8
+    } else if url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        7
+    } else {
+        return None;
+    };
+    let rest = &url[scheme_len..];
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
+        return None;
+    }
+    Some(url)
 }
 
 fn removal_next_action(config: &Config, removal: &RemovalEvidence) -> Option<String> {
+    if let Some(next_action) = &removal.next_action {
+        return Some(next_action.clone());
+    }
     let label = &config.queue_label;
     match removal.reason {
         StatusReason::CheckFailed => match &removal.base_check_failure {
@@ -677,36 +867,36 @@ fn removal_next_action(config: &Config, removal: &RemovalEvidence) -> Option<Str
                 Some(base_failure_next_action(removal.check_failure.as_ref()?))
             }
             _ => Some(format!(
-                "Fix the failure, then add the `{label}` label again."
+                "Fix the failure, then add the {label} label again."
             )),
         },
         StatusReason::TimedOut => Some(format!(
-            "Resolve the validation failure, then add the `{label}` label again."
+            "Resolve the validation failure, then add the {label} label again."
         )),
         StatusReason::MergeConflict => Some(format!(
-            "Resolve the conflict with `{}`, then add the `{label}` label again.",
+            "Resolve the conflict with {}, then add the {label} label again.",
             config.base
         )),
         StatusReason::ExternalPush => Some(format!(
-            "Revise and finalize the pull request, then add the `{label}` label again."
+            "Revise and finalize the pull request, then add the {label} label again."
         )),
         StatusReason::Closed => Some(format!(
-            "Reopen the pull request, then add the `{label}` label again."
+            "Reopen the pull request, then add the {label} label again."
         )),
         StatusReason::Draft => Some(format!(
-            "Mark the pull request ready for review, then add the `{label}` label again."
+            "Mark the pull request ready for review, then add the {label} label again."
         )),
         StatusReason::LabelRemoved => Some(format!(
-            "Add the `{label}` label again to re-enter the queue."
+            "Add the {label} label again to re-enter the queue."
         )),
-        StatusReason::Panel => Some(format!("Ask an operator or add the `{label}` label again.")),
+        StatusReason::Panel => Some(format!("Ask an operator or add the {label} label again.")),
         _ => None,
     }
 }
 
 fn base_failure_next_action(notice: &CheckFailureNotice) -> String {
     format!(
-        "Wait until `{}` is fixed, then add the `{}` label again.",
+        "Wait until {} is fixed, then add the {} label again.",
         notice.base_ref, notice.queue_label
     )
 }
