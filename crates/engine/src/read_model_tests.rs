@@ -358,7 +358,7 @@ fn diagnostics_api_shape_puts_dormancy_and_status_at_the_top_level() {
     let diagnostics =
         diagnostics_view_with_dormant(&state, Vec::new(), 100, Some("removed".into()));
     let value = serde_json::to_value(&diagnostics).unwrap();
-    assert_eq!(value["status"], "idle");
+    assert_eq!(value["status"], "dormant");
     assert_eq!(value["dormant_reason"], "removed");
     assert!(value["reconcile"]["next_at_ms"].is_null());
     assert!(value["reconcile"].get("dormant_reason").is_none());

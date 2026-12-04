@@ -2661,13 +2661,6 @@ impl Coordinator {
         self.next_reconcile_work(now_ms)
     }
 
-    /// Work for one dormant comment-authorization probe. A dormant queue
-    /// must not start other hints, polls or reconciliation while it only
-    /// needs to verify whether a comment command may wake it.
-    pub fn on_comment_probe_alarm(&mut self, now_ms: u64) -> Option<Work> {
-        self.next_comment_work(now_ms)
-    }
-
     /// Earliest instant at which [`Self::on_alarm`] should run again.
     ///
     /// `None` while a hard block has neither an operator gate revocation, one

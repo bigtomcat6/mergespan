@@ -17,9 +17,7 @@ use mergespan_engine::dashboard::backend::BackendError;
 use mergespan_engine::dashboard::bridge::{self, DashboardOperation as BridgeOperation};
 use mergespan_engine::dashboard::relay::do_relay_signer;
 use mergespan_engine::dashboard::RepoRef;
-use mergespan_engine::durable::{
-    overlap_backstop_ms, AcceptOutcome, Alarm, Durable, Exclusive, RuntimeError, BACKSTOP_MS,
-};
+use mergespan_engine::durable::{AcceptOutcome, Alarm, Durable, Exclusive, RuntimeError};
 use std::cell::Cell;
 use wasm_bindgen::JsValue;
 use worker::{DurableObject, Env, Request, Response, ScheduledTime, State, Storage};
@@ -304,28 +302,10 @@ impl DurableObject for RepositoryObject {
 
     async fn alarm(&self) -> worker::Result<Response> {
         if self.running.replace(true) {
-            let _lock = self.checkpoint_lock.lock().await;
-            let now = now()?;
-            // An overlapping entry must respect a dormancy that landed while
-            // the first slice is still running. It never resurrects the alarm
-            // or applies a stale lifecycle's settlement.
-            let snapshot = self
-                .durable()
-                .load()
-                .map_err(CfRuntimeError::into_inner)?
-                .map(|(_, snapshot)| snapshot);
-            match snapshot
-                .as_ref()
-                .and_then(|snapshot| overlap_backstop_ms(snapshot, now))
-            {
-                Some(at) => arm(&self.state.storage(), at, true).await?,
-                // A missing snapshot cannot be dormant; keep the historical
-                // backstop rather than deleting an unknown alarm.
-                None if snapshot.is_none() => {
-                    arm(&self.state.storage(), now.saturating_add(BACKSTOP_MS), true).await?;
-                }
-                None => self.state.storage().delete_alarm().await?,
-            }
+            self.durable()
+                .backstop_overlap(now()?)
+                .await
+                .map_err(CfRuntimeError::into_inner)?;
             return Response::empty();
         }
         let _running = Running(&self.running);

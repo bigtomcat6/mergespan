@@ -16,17 +16,21 @@
 use std::future::Future;
 
 use mergespan_core::{Action, BaseCheckFailure, EventDetail, EventKind, QueueEvent};
+use mergespan_github::model::Repo;
 
 use crate::coordinator::{
-    insert_panel_record, CommentWork, Coordinator, LabelActivity, PanelRecord, Signal, Work,
+    insert_panel_record, CommentCommand, Coordinator, LabelActivity, PanelRecord, Signal, Work,
     WorkKey, WorkOp, WorkResult, MAX_PENDING_COMMENTS,
 };
 use crate::hint::{HintData, HintEnvelope};
 use crate::orchestration::{
-    connect, execute, ConnectError, Connector, DormantReason, Identity, Snapshot,
+    authenticate, connect, execute, is_probe_command, ConnectError, Connector, DormantReason,
+    Identity, Snapshot,
 };
 use crate::platform;
-use crate::queue_api::{CommandExecution, SessionContext, SquashCheckpoint};
+use crate::queue_api::{
+    CommandExecution, CommentPermission, QueueSession, SessionContext, SquashCheckpoint,
+};
 use crate::store::{InboundCommit, ReceiptMeta, SqlExecutor, SqlStore, StateRecord, StoreError};
 
 /// Alarm backstop armed before every network call.
@@ -35,49 +39,21 @@ pub const BACKSTOP_MS: u64 = 120_000;
 /// cannot spin the isolate.
 pub const SLICE_MS: u64 = 1_000;
 
-/// A runtime error category that can be rebuilt from a static message.
-/// Implementations must keep every message stable: the messages are part of
-/// the observable failure contract.
-/// Backstop an overlapping alarm entry should arm, or `None` when the
-/// repository is dormant and the overlap must not resurrect a timer.
-fn pending_comment_command(snapshot: &Snapshot, comment_id: u64) -> Option<String> {
+fn pending_comment(snapshot: &Snapshot, comment_id: u64) -> Option<&CommentCommand> {
     snapshot
         .coordinator
         .as_ref()
         .and_then(|state| state.pending_comments.get(&comment_id))
-        .map(|pending| pending.command.command.clone())
+        .map(|pending| &pending.command)
+        .or_else(|| {
+            snapshot.pending.iter().find_map(|signal| match signal {
+                Signal::Comment(command) if command.comment_id == comment_id => Some(command),
+                _ => None,
+            })
+        })
 }
 
-/// Whether a completed comment probe proved a recognized command for this
-/// App with write permission. Only then may a dormant queue wake.
-fn authorized_comment_probe(
-    snapshot: &Snapshot,
-    work: Option<&Work>,
-    result: &Option<WorkResult>,
-) -> bool {
-    if !snapshot.dormant || !snapshot.comment_probe {
-        return false;
-    }
-    let (Some(WorkKey::Comment(_)), Some(WorkResult::Comment(Ok(CommentWork::Read { .. })))) =
-        (work.map(|work| &work.key), result)
-    else {
-        return false;
-    };
-    let Some(command) = work.and_then(|work| match &work.op {
-        WorkOp::Comment { comment_id } => pending_comment_command(snapshot, *comment_id),
-        _ => None,
-    }) else {
-        return false;
-    };
-    crate::coordinator::KNOWN_COMMENT_COMMANDS
-        .iter()
-        .any(|known| *known == command)
-}
-
-pub fn overlap_backstop_ms(snapshot: &Snapshot, now_ms: u64) -> Option<u64> {
-    (!snapshot.dormant).then(|| now_ms.saturating_add(BACKSTOP_MS))
-}
-
+/// A runtime error category that can be rebuilt from a static message.
 pub trait RuntimeError: Sized {
     fn from_static(message: &'static str) -> Self;
 }
@@ -156,11 +132,44 @@ where
             .load_state()
             .map_err(|_| G::Error::from_static("SQLite checkpoint read failed"))?
             .map(|row| {
-                let snapshot = serde_json::from_str::<Snapshot>(&row.state_json)
+                let mut snapshot = serde_json::from_str::<Snapshot>(&row.state_json)
                     .map_err(|_| G::Error::from_static("invalid stored queue"))?;
+                snapshot.migrate_comment_probes();
                 Ok((row.generation, snapshot))
             })
             .transpose()
+    }
+
+    fn lifecycle_matches(&self, expected: u64) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Fence {
+            #[serde(default)]
+            lifecycle_generation: u64,
+        }
+        self.store
+            .load_state()
+            .ok()
+            .flatten()
+            .and_then(|row| serde_json::from_str::<Fence>(&row.state_json).ok())
+            .is_some_and(|fence| fence.lifecycle_generation == expected)
+    }
+
+    /// Cloudflare consumed an alarm while a prior slice is still running.
+    pub async fn backstop_overlap(&self, now_ms: u64) -> Result<(), G::Error> {
+        self.gate
+            .exclusive(async || {
+                if self
+                    .load()?
+                    .is_some_and(|(_, snapshot)| !snapshot.needs_alarm())
+                {
+                    self.alarm.disarm().await
+                } else {
+                    self.alarm
+                        .arm(now_ms.saturating_add(BACKSTOP_MS), true)
+                        .await
+                }
+            })
+            .await
     }
 
     /// Writes the snapshot at the next generation.
@@ -370,6 +379,7 @@ where
                         return Ok(AcceptOutcome::Ignored);
                     }
                     snapshot.dormant(DormantReason::Removed);
+                    snapshot.comment_probes.clear();
                     snapshot.retry_at = 0;
                     let state_json = serde_json::to_string(&snapshot)
                         .map_err(|_| G::Error::from_static("invalid stored queue"))?;
@@ -449,25 +459,23 @@ where
                     // check-run or an ordinary pull-request event. A comment gets
                     // one auth probe: it must prove the App mention and write
                     // permission before the queue is allowed to wake.
-                    let comment_probe = snapshot.dormant
-                        && matches!(&signal, Signal::Comment(command)
-                            if crate::coordinator::KNOWN_COMMENT_COMMANDS
-                                .iter()
-                                .any(|known| *known == command.command));
+                    if let Signal::Comment(command) = &signal {
+                        if snapshot.dormant && is_probe_command(command) {
+                            if snapshot.comment_probes.is_empty() {
+                                snapshot.retry_at = 0;
+                            }
+                            snapshot.comment_probes.insert(command.comment_id);
+                        }
+                    }
                     let wake = !snapshot.dormant
                         || crate::orchestration::signal_wakes_dormant(&snapshot, &signal);
                     snapshot.pending.insert(signal);
                     if wake {
                         snapshot.wake();
-                    } else if comment_probe {
-                        snapshot.comment_probe = true;
-                        // A probe starts immediately; an old dormant fixture's
-                        // retry instant must not delay it.
-                        snapshot.retry_at = 0;
                     }
                     // Acknowledged receipts always have a durable wakeup, even
                     // if this isolate dies before returning the HTTP response.
-                    if !snapshot.dormant || snapshot.comment_probe {
+                    if snapshot.needs_alarm() {
                         self.alarm
                             .arm(
                                 snapshot.retry_at.max(time_ms.saturating_add(SLICE_MS)),
@@ -539,7 +547,7 @@ where
                     // A removal or wake won the race with a pending squash
                     // continuation. Never checkpoint a new request on top of
                     // it; the already-sent request is not recalled.
-                    if latest.dormant {
+                    if !latest.needs_alarm() {
                         self.alarm.disarm().await?;
                     }
                     return Ok(false);
@@ -570,43 +578,126 @@ where
             .await
     }
 
+    /// A probe proves eligibility to wake, not permission to execute a command
+    /// later. Leave authorized commands for the ordinary ordered comment path.
+    async fn run_comment_probe<C: Connector>(
+        &self,
+        connector: &C,
+        snapshot: &Snapshot,
+        identity: &Identity,
+        time_ms: u64,
+    ) -> Result<(), G::Error> {
+        let Some(&id) = snapshot.comment_probes.first() else {
+            return Ok(());
+        };
+        let lifecycle = snapshot.lifecycle_generation;
+        let permission = async {
+            let Some(command) = pending_comment(snapshot, id).filter(|c| is_probe_command(c))
+            else {
+                return Some(CommentPermission::Invalid);
+            };
+            let (api, auth, app_id) = authenticate(connector, identity, time_ms, || {
+                self.lifecycle_matches(lifecycle)
+            })
+            .await
+            .ok()?;
+            let app = QueueSession::read_app_identity(&api, app_id).await.ok()?;
+            if command.login.eq_ignore_ascii_case(&app.login)
+                || !command.mention.eq_ignore_ascii_case(&app.slug)
+            {
+                return Some(CommentPermission::Invalid);
+            }
+            let repo = Repo::from_full_name(identity.repo()).ok()?;
+            QueueSession::read_comment_permission(
+                &api,
+                &repo,
+                &auth,
+                &command.login,
+                command.user_id,
+            )
+            .await
+            .ok()
+        }
+        .await;
+
+        self.gate
+            .exclusive(async || {
+                let (revision, mut latest) = self
+                    .load()?
+                    .ok_or_else(|| G::Error::from_static("queue missing"))?;
+                if latest.lifecycle_generation != lifecycle || !latest.comment_probes.remove(&id) {
+                    return Ok(());
+                }
+                match permission {
+                    Some(CommentPermission::Allowed) => latest.wake(),
+                    Some(CommentPermission::Denied | CommentPermission::Invalid) => {
+                        // Conclusive rejection is finished; an unavailable check
+                        // only consumes the dormant probe, not the accepted command.
+                        latest.pending.retain(
+                            |signal| !matches!(signal, Signal::Comment(c) if c.comment_id == id),
+                        );
+                        if let Some(state) = &mut latest.coordinator {
+                            state.pending_comments.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+                let now =
+                    platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+                latest.retry_at = latest.retry_at.max(connector.retry_at());
+                if latest.needs_alarm() {
+                    self.alarm
+                        .arm(latest.retry_at.max(now.saturating_add(SLICE_MS)), false)
+                        .await?;
+                }
+                self.checkpoint(revision, &latest, now)?;
+                if !latest.needs_alarm() {
+                    self.alarm.disarm().await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// Runs exactly one alarm slice.
     pub async fn run_slice<C: Connector>(&self, connector: &C) -> Result<(), G::Error> {
         let time_ms =
             platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
-        let slice =
-            self.gate
-                .exclusive(async || {
-                    let Some((revision, snapshot)) = self.load()? else {
-                        return Ok(None::<(u64, Snapshot)>);
-                    };
-                    if snapshot.dormant && !snapshot.comment_probe {
-                        // A stray alarm after dormancy must not make GitHub
-                        // calls or leave a retry loop armed. Only a relevant
-                        // accepted delivery, an authorized comment probe or a
-                        // console write may wake this repository.
-                        self.alarm.disarm().await?;
-                        return Ok(None::<(u64, Snapshot)>);
-                    }
-                    if snapshot.retry_at > time_ms {
-                        self.alarm.arm(snapshot.retry_at, false).await?;
-                        return Ok(None::<(u64, Snapshot)>);
-                    }
-                    if snapshot.coordinator.as_ref().is_some_and(|state| {
+        let slice = self
+            .gate
+            .exclusive(async || {
+                let Some((revision, snapshot)) = self.load()? else {
+                    return Ok(None::<(u64, Snapshot)>);
+                };
+                if !snapshot.needs_alarm() {
+                    // A stray alarm after dormancy must not make GitHub
+                    // calls or leave a retry loop armed. Only a relevant
+                    // accepted delivery, an authorized comment probe or a
+                    // console Reconcile may wake this repository.
+                    self.alarm.disarm().await?;
+                    return Ok(None::<(u64, Snapshot)>);
+                }
+                if snapshot.retry_at > time_ms {
+                    self.alarm.arm(snapshot.retry_at, false).await?;
+                    return Ok(None::<(u64, Snapshot)>);
+                }
+                if !snapshot.dormant
+                    && snapshot.coordinator.as_ref().is_some_and(|state| {
                         state.is_hard_blocked() && !state.has_blocked_feedback()
-                    }) {
-                        // A plain fail-closed block sleeps until an operator
-                        // resume. A block that is waiting for the exact App gate
-                        // revocation or one append-only command reply must keep
-                        // running only that command.
-                        return Ok(None::<(u64, Snapshot)>);
-                    }
-                    self.alarm
-                        .arm(time_ms.saturating_add(BACKSTOP_MS), false)
-                        .await?;
-                    Ok(Some((revision, snapshot)))
-                })
-                .await?;
+                    })
+                {
+                    // A plain fail-closed block sleeps until an operator
+                    // resume. A block that is waiting for the exact App gate
+                    // revocation or one append-only command reply must keep
+                    // running only that command.
+                    return Ok(None::<(u64, Snapshot)>);
+                }
+                self.alarm
+                    .arm(time_ms.saturating_add(BACKSTOP_MS), false)
+                    .await?;
+                Ok(Some((revision, snapshot)))
+            })
+            .await?;
         let Some((slice_revision, snapshot)) = slice else {
             return Ok(());
         };
@@ -620,7 +711,21 @@ where
         if let Some(installation) = connecting_installation {
             connect_snapshot.identity = connect_snapshot.identity.with_installation(installation);
         }
-        let connected = connect(connector, &connect_snapshot, time_ms).await;
+        if snapshot.dormant {
+            return self
+                .run_comment_probe(connector, &snapshot, &connect_snapshot.identity, time_ms)
+                .await;
+        }
+        let connected = async {
+            let (api, auth, app_id) =
+                authenticate(connector, &connect_snapshot.identity, time_ms, || {
+                    self.lifecycle_matches(slice_lifecycle)
+                })
+                .await?;
+            let (session, coordinator) = connect(api, &auth, app_id, &connect_snapshot).await?;
+            Ok::<_, ConnectError>((session, auth, coordinator))
+        }
+        .await;
         let (session, auth, new_coordinator) = match connected {
             Ok(connected) => connected,
             Err(error) => {
@@ -636,7 +741,7 @@ where
                             // A removal or wake happened while this slice was
                             // connecting. Never let its late failure re-arm a
                             // dormant queue or bury the newer lifecycle.
-                            if latest.dormant {
+                            if !latest.needs_alarm() {
                                 self.alarm.disarm().await?;
                             }
                             return Ok(());
@@ -647,15 +752,6 @@ where
                                 .alarm
                                 .arm(latest.retry_at.max(time_ms.saturating_add(SLICE_MS)), false)
                                 .await;
-                        }
-                        if latest.dormant {
-                            // A dormant queue was only allowed to run the
-                            // comment-auth probe. Any connect failure ends it
-                            // without clearing dormancy or re-arming.
-                            latest.comment_probe = false;
-                            self.checkpoint(revision, &latest, time_ms)?;
-                            self.alarm.disarm().await?;
-                            return Ok(());
                         }
                         if error.is_terminal_configuration() {
                             latest.dormant(DormantReason::TerminalConfiguration);
@@ -705,18 +801,12 @@ where
                 let (revision, mut latest) = self
                     .load()?
                     .ok_or_else(|| G::Error::from_static("queue missing"))?;
-                if latest.dormant && !latest.comment_probe {
-                    // A stray or stale slice for a dormant queue must not make
-                    // GitHub calls or rebuild its alarm.
-                    self.alarm.disarm().await?;
-                    return Ok(None);
-                }
                 if latest.lifecycle_generation != slice_lifecycle {
                     // A removal or wake happened after this slice connected.
                     // The selected work belongs to the old lifecycle: never
                     // issue its writes or rebuild its alarm. An already-sent
                     // request is not recalled; the wake keeps its own alarm.
-                    if latest.dormant {
+                    if !latest.needs_alarm() {
                         self.alarm.disarm().await?;
                     }
                     return Ok(None);
@@ -737,11 +827,7 @@ where
                         .merge_panel_requests(std::mem::take(&mut latest.bootstrap_panel_requests));
                 }
                 latest.apply_signals(&mut coordinator, time_ms);
-                let work = if latest.dormant && latest.comment_probe {
-                    coordinator.on_comment_probe_alarm(time_ms)
-                } else {
-                    coordinator.on_alarm(time_ms)
-                };
+                let work = coordinator.on_alarm(time_ms);
                 let intent_error = if let Some(Work {
                     op: WorkOp::Command(command),
                     ..
@@ -794,20 +880,15 @@ where
                 let (revision, mut latest) = self
                     .load()?
                     .ok_or_else(|| G::Error::from_static("queue missing"))?;
-                if latest.dormant && !latest.comment_probe {
-                    self.alarm.disarm().await?;
-                    return Ok(());
-                }
                 if latest.lifecycle_generation != slice_lifecycle {
                     // Fence the in-flight continuation: the result may already
                     // have reached GitHub, but the queue must not apply a
                     // stale settlement or re-arm over the newer lifecycle.
-                    if latest.dormant {
+                    if !latest.needs_alarm() {
                         self.alarm.disarm().await?;
                     }
                     return Ok(());
                 }
-                let probe_wake = authorized_comment_probe(&latest, work.as_ref(), &result);
                 let time_ms =
                     platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
                 let state = latest
@@ -841,13 +922,7 @@ where
                 latest.apply_signals(&mut coordinator, time_ms);
                 latest.failures = 0;
                 latest.uninstalled_failures = 0;
-                latest.comment_probe = false;
-                if probe_wake {
-                    latest.wake();
-                }
-                if !latest.dormant {
-                    latest.dormant_reason = None;
-                }
+                latest.dormant_reason = None;
                 // A successful slice under a pending installation is the
                 // verified access that binds the new ID. The stored identity
                 // was protected until this point. If newer work recorded a
@@ -860,11 +935,7 @@ where
                     latest.pending_installation = None;
                 }
                 latest.retry_at = connector.retry_at();
-                if latest.dormant {
-                    // A failed or unverified comment probe ends without an
-                    // alarm. The command stays recorded for a later wake.
-                    self.alarm.disarm().await?;
-                } else if let Some(next) = coordinator.next_alarm_at_ms(time_ms) {
+                if let Some(next) = coordinator.next_alarm_at_ms(time_ms) {
                     self.alarm
                         .arm(
                             next.max(latest.retry_at)
@@ -1010,14 +1081,15 @@ where
                         true
                     });
                 }
+                let reconcile = matches!(request.action, crate::panel::PanelAction::Reconcile);
                 let outcome = coordinator.apply_panel_request(now_ms, request);
                 if matches!(&outcome, crate::panel::PanelOutcome::Accepted(accepted) if !accepted.duplicate) {
-                    latest.wake();
-                    // The label command and the audit event are durable before
-                    // the 202 response; arm the alarm so they run promptly.
-                    self.alarm
-                        .arm(now_ms.saturating_add(SLICE_MS), true)
-                        .await?;
+                    if reconcile {
+                        latest.wake();
+                    }
+                    if !latest.dormant {
+                        self.alarm.arm(now_ms.saturating_add(SLICE_MS), true).await?;
+                    }
                     let events = coordinator.take_events();
                     latest.coordinator = Some(coordinator.state().clone());
                     let time_ms = platform::now_ms()
@@ -1131,9 +1203,7 @@ where
         let Some((_, snapshot)) = self.load()? else {
             return Ok(None);
         };
-        let dormant = snapshot
-            .dormant_reason
-            .map(|reason| reason.as_str().to_owned());
+        let dormant = dormant_reason(&snapshot);
         match snapshot.coordinator.as_ref() {
             Some(state) => Ok(Some(crate::read_model::state_view_with_dormant(
                 state, permission, now_ms, dormant,
@@ -1203,9 +1273,7 @@ where
         let Some((_, snapshot)) = self.load()? else {
             return Ok(None);
         };
-        let dormant = snapshot
-            .dormant_reason
-            .map(|reason| reason.as_str().to_owned());
+        let dormant = dormant_reason(&snapshot);
         let deliveries = crate::events::load_deliveries(self.store, crate::events::MAX_DELIVERIES)
             .map_err(|_| G::Error::from_static("delivery history unavailable"))?;
         let _ = permission;
@@ -1220,7 +1288,7 @@ where
                     last_result: None,
                     next_at_ms: None,
                 },
-                status: "idle".to_owned(),
+                status: "dormant".to_owned(),
                 snapshot: crate::read_model::SnapshotView {
                     generation: 0,
                     pending_cleanup: 0,
@@ -1233,6 +1301,15 @@ where
             None => Ok(None),
         }
     }
+}
+
+fn dormant_reason(snapshot: &Snapshot) -> Option<String> {
+    snapshot.dormant.then(|| {
+        snapshot
+            .dormant_reason
+            .map_or("unknown", DormantReason::as_str)
+            .to_owned()
+    })
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1916,6 +1993,7 @@ mod tests {
             dormant_reason: None,
             pending_installation: None,
             lifecycle_generation: 0,
+            comment_probes: Default::default(),
             comment_probe: false,
             uninstalled_failures: 0,
         };
@@ -3720,7 +3798,7 @@ mod tests {
             comment_signal("queue", "mergespan"),
         );
         assert!(after.dormant);
-        assert!(after.comment_probe);
+        assert!(!after.comment_probes.is_empty());
         assert_eq!(alarm_at, Some(500 + SLICE_MS));
     }
 
@@ -4171,7 +4249,7 @@ mod tests {
                 superseded_labels: Default::default(),
             },
         );
-        snapshot.comment_probe = true;
+        snapshot.comment_probes.insert(9);
         snapshot
     }
 
@@ -4209,74 +4287,12 @@ mod tests {
                 after.dormant,
                 "{verb}: still asleep until the probe proves auth"
             );
-            assert_eq!(after.comment_probe, expect_probe, "{verb}");
+            assert_eq!(after.comment_probes.contains(&9), expect_probe, "{verb}");
             assert_eq!(
                 alarm.at_ms(),
                 expect_probe.then_some(500 + SLICE_MS),
                 "{verb}"
             );
-        }
-    }
-
-    #[test]
-    fn only_a_read_verified_recognized_comment_authorizes_a_dormant_wake() {
-        let snapshot = probe_snapshot("queue");
-        let work = Work {
-            key: WorkKey::Comment(9),
-            seq: 5,
-            op: WorkOp::Comment { comment_id: 9 },
-            recovery: false,
-            backstop_at_ms: 100,
-        };
-        let read = WorkResult::Comment(Ok(CommentWork::Read {
-            app: crate::coordinator::AppIdentity {
-                id: 42,
-                slug: "mergespan".into(),
-                login: "mergespan[bot]".into(),
-            },
-            pull: Box::new(crate::coordinator::PullRequestFetch::Failed(
-                "synthetic".into(),
-            )),
-        }));
-        assert!(authorized_comment_probe(
-            &snapshot,
-            Some(&work),
-            &Some(read)
-        ));
-
-        let unknown = probe_snapshot("bogus");
-        assert!(!authorized_comment_probe(
-            &unknown,
-            Some(&work),
-            &Some(WorkResult::Comment(Ok(CommentWork::Read {
-                app: crate::coordinator::AppIdentity {
-                    id: 42,
-                    slug: "mergespan".into(),
-                    login: "mergespan[bot]".into(),
-                },
-                pull: Box::new(crate::coordinator::PullRequestFetch::Failed(
-                    "synthetic".into()
-                )),
-            })))
-        ));
-        for result in [
-            WorkResult::Comment(Ok(CommentWork::Ignored)),
-            WorkResult::Comment(Ok(CommentWork::Denied {
-                app: crate::coordinator::AppIdentity {
-                    id: 42,
-                    slug: "mergespan".into(),
-                    login: "mergespan[bot]".into(),
-                },
-                fresh: true,
-            })),
-            WorkResult::Comment(Ok(CommentWork::PermissionUnavailable)),
-            WorkResult::Comment(Err("verification failed".into())),
-        ] {
-            assert!(!authorized_comment_probe(
-                &snapshot,
-                Some(&work),
-                &Some(result)
-            ));
         }
     }
 
@@ -4294,7 +4310,7 @@ mod tests {
             alarm: &alarm,
         };
         let seeded = durable.load().unwrap().unwrap().1;
-        assert!(seeded.comment_probe, "probe must persist");
+        assert!(seeded.comment_probes.contains(&9), "probe must persist");
         assert!(seeded.dormant, "dormant must persist");
         crate::platform::set_test_now(Some(1_000_000));
         futures_lite_block_on(durable.run_slice(&RefusingConnector(503))).unwrap();
@@ -4302,7 +4318,7 @@ mod tests {
         let (_, after) = durable.load().unwrap().unwrap();
         assert!(after.dormant);
         assert_eq!(after.dormant_reason, Some(DormantReason::NotInstalled));
-        assert!(!after.comment_probe);
+        assert!(after.comment_probes.is_empty());
         assert_eq!(alarm.at_ms(), None);
         assert!(
             after
@@ -4315,10 +4331,15 @@ mod tests {
 
     #[test]
     fn overlap_backstop_respects_dormancy() {
-        let mut snapshot = dormant_snapshot(false);
-        assert_eq!(overlap_backstop_ms(&snapshot, 100), None);
-        snapshot.dormant = false;
-        assert_eq!(overlap_backstop_ms(&snapshot, 100), Some(100 + BACKSTOP_MS));
+        let store = store_with_snapshot(dormant_snapshot(false));
+        let alarm = RecordingAlarm(Cell::new(Some(100)));
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        futures_lite_block_on(durable.backstop_overlap(100)).unwrap();
+        assert_eq!(alarm.at_ms(), None);
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -4478,6 +4499,447 @@ mod tests {
             None,
             "the stale slice did not run the selected full scan"
         );
+    }
+
+    struct Scenario<F>(F, Rc<Budget>);
+
+    #[derive(Clone, Copy)]
+    struct ScenarioTransport<F>(F);
+
+    impl<F: AsyncFn(TransportRequest) -> TransportResponse> Transport for ScenarioTransport<F> {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            Ok((self.0)(request).await)
+        }
+    }
+
+    impl<F: Copy + AsyncFn(TransportRequest) -> TransportResponse> Connector for Scenario<F> {
+        type Error = ();
+        type Transport = Budgeted<ScenarioTransport<F>>;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self::Transport, Self::Signer>, Self::Error> {
+            Ok(GitHubApi::new(
+                Budgeted::new(self.1.clone(), ScenarioTransport(self.0)),
+                SliceSigner,
+            ))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            self.1.retry_at()
+        }
+    }
+
+    #[test]
+    fn lifecycle_regression_initialized_pause_does_not_wake_but_reconcile_does() {
+        let store = store_with_snapshot(dormant_snapshot(true));
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            alarm: &alarm,
+            gate: &Gate,
+        };
+        let mut pause = panel("pause-dormant");
+        pause.action = PanelAction::Pause {
+            reason: "maintenance".into(),
+        };
+        assert!(matches!(
+            futures_lite_block_on(durable.panel(500, identity(), pause)).unwrap(),
+            PanelOutcome::Accepted(_)
+        ));
+        assert!(durable.load().unwrap().unwrap().1.dormant);
+        assert_eq!(alarm.at_ms(), None);
+        assert!(matches!(
+            futures_lite_block_on(durable.panel(501, identity(), panel("wake"))).unwrap(),
+            PanelOutcome::Accepted(_)
+        ));
+        let (_, awake) = durable.load().unwrap().unwrap();
+        assert!(!awake.dormant);
+        assert!(awake.coordinator.unwrap().core.manual_pause.is_some());
+        assert_eq!(alarm.at_ms(), Some(501 + SLICE_MS));
+    }
+
+    #[test]
+    fn lifecycle_regression_pending_comment_probes_survive_overlap_duplicate_and_busy() {
+        let store = store_with_snapshot(dormant_snapshot(true));
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            alarm: &alarm,
+            gate: &Gate,
+        };
+        let mut valid = comment_signal("refresh", "mergespan");
+        if let Signal::Comment(command) = &mut valid {
+            command.comment_id = 10;
+        }
+        for (name, signal) in [
+            ("wrong", comment_signal("queue", "another-app")),
+            ("valid", valid.clone()),
+        ] {
+            assert_eq!(
+                futures_lite_block_on(durable.accept(
+                    identity(),
+                    name,
+                    Some(signal),
+                    RACE_NOW_MS - SLICE_MS
+                )),
+                Ok(AcceptOutcome::Accepted)
+            );
+        }
+        for id in 11..(11 + MAX_PENDING_COMMENTS as u64 - 2) {
+            let Signal::Comment(mut unrelated) = comment_signal("bogus", "mergespan") else {
+                unreachable!()
+            };
+            unrelated.comment_id = id;
+            assert_eq!(
+                futures_lite_block_on(durable.accept(
+                    identity(),
+                    &format!("comment-{id}"),
+                    Some(Signal::Comment(unrelated)),
+                    RACE_NOW_MS - SLICE_MS
+                )),
+                Ok(AcceptOutcome::Accepted)
+            );
+        }
+        let Signal::Comment(mut busy) = comment_signal("queue", "mergespan") else {
+            unreachable!()
+        };
+        busy.comment_id = 1000;
+        let busy = Signal::Comment(busy);
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "busy",
+                Some(busy.clone()),
+                RACE_NOW_MS
+            )),
+            Ok(AcceptOutcome::Busy)
+        );
+        let requests = RefCell::new(Vec::new());
+        let connector = Scenario(
+            &async |request: TransportRequest| {
+                assert!(
+                    durable.load().unwrap().unwrap().1.dormant,
+                    "authorization must not temporarily wake the queue"
+                );
+                requests.borrow_mut().push(request.url.clone());
+                if request.url.ends_with("/access_tokens") {
+                    alarm.0.set(None); // CF consumed an alarm while this request was in flight.
+                    let time = crate::platform::now_ms().unwrap();
+                    durable.backstop_overlap(time).await.unwrap();
+                    assert_eq!(
+                        alarm.at_ms(),
+                        Some(time + BACKSTOP_MS),
+                        "overlap must keep a backstop for pending probes"
+                    );
+                    assert_eq!(
+                        durable
+                            .accept(identity(), "valid", Some(valid.clone()), RACE_NOW_MS)
+                            .await,
+                        Ok(AcceptOutcome::Accepted)
+                    );
+                    return json_response(
+                        201,
+                        serde_json::json!({"token": "synthetic", "expires_at": "2099-01-01T00:00:00Z"}),
+                    );
+                }
+                if request.url.ends_with("/app") {
+                    return json_response(200, serde_json::json!({"id": 42, "slug": "mergespan"}));
+                }
+                if request.url.ends_with("/collaborators/alice/permission") {
+                    return json_response(
+                        200,
+                        serde_json::json!({"permission": "write", "user": {"id": 1}}),
+                    );
+                }
+                panic!("unexpected work while dormant: {}", request.url);
+            },
+            Rc::default(),
+        );
+        crate::platform::set_test_now(Some(RACE_NOW_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        assert!(durable.load().unwrap().unwrap().1.dormant);
+        let next = alarm
+            .at_ms()
+            .expect("wrong mention must leave the newer probe scheduled");
+        assert!(!requests
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/collaborators/")));
+        assert_eq!(
+            futures_lite_block_on(durable.accept(identity(), "busy", Some(busy), RACE_NOW_MS)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        crate::platform::set_test_now(Some(next));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert!(!durable.load().unwrap().unwrap().1.dormant);
+        assert_eq!(
+            requests
+                .borrow()
+                .iter()
+                .filter(|url| url.contains("/collaborators/"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn lifecycle_regression_cold_dormant_authorizes_without_reading_config() {
+        for (permission, returned_user, awake) in
+            [("read", 1, false), ("write", 2, false), ("write", 1, true)]
+        {
+            let store = store_with_snapshot(dormant_snapshot(false));
+            let alarm = RecordingAlarm::default();
+            let durable = Durable {
+                store: &store,
+                alarm: &alarm,
+                gate: &Gate,
+            };
+            assert_eq!(
+                futures_lite_block_on(durable.accept(
+                    identity(),
+                    "cold",
+                    Some(comment_signal("queue", "mergespan")),
+                    RACE_NOW_MS - SLICE_MS
+                )),
+                Ok(AcceptOutcome::Accepted)
+            );
+            let calls = RefCell::new(Vec::new());
+            let connector = Scenario(
+                &async |request: TransportRequest| {
+                    assert!(durable.load().unwrap().unwrap().1.dormant);
+                    calls.borrow_mut().push(request.url.clone());
+                    if request.url.ends_with("/access_tokens") {
+                        json_response(
+                            201,
+                            serde_json::json!({"token": "synthetic", "expires_at": "2099-01-01T00:00:00Z"}),
+                        )
+                    } else if request.url.ends_with("/app") {
+                        json_response(200, serde_json::json!({"id": 42, "slug": "mergespan"}))
+                    } else if request.url.ends_with("/collaborators/alice/permission") {
+                        json_response(
+                            200,
+                            serde_json::json!({"permission": permission, "user": {"id": returned_user}}),
+                        )
+                    } else {
+                        panic!("dormant authorization must not bootstrap: {}", request.url);
+                    }
+                },
+                Rc::default(),
+            );
+            crate::platform::set_test_now(Some(RACE_NOW_MS));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            let (_, after) = durable.load().unwrap().unwrap();
+            assert_eq!(after.dormant, !awake);
+            assert!(after.coordinator.is_none());
+            assert_eq!(alarm.at_ms(), awake.then_some(RACE_NOW_MS + SLICE_MS));
+            if !awake {
+                futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            }
+            crate::platform::set_test_now(None);
+            assert_eq!(calls.into_inner().len(), 3);
+        }
+    }
+
+    #[test]
+    fn lifecycle_regression_bootstrap_dormancy_needs_positive_evidence() {
+        for (branch_status, rules_status, rules_body, file, dormant) in [
+            (404, 200, "[]", None, false),
+            (200, 404, r#"{"message":"Not Found"}"#, None, false),
+            (200, 422, r#"{"message":"Validation Failed"}"#, None, false),
+            (200, 503, r#"{"message":"Unavailable"}"#, None, false),
+            (200, 200, "[]", None, true),
+            (
+                200,
+                200,
+                r#"[{"type":"required_status_checks","parameters":{}}]"#,
+                None,
+                false,
+            ),
+            (
+                200,
+                200,
+                r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"mergespan"}]}}]"#,
+                None,
+                true,
+            ),
+            (200, 200, "[]", Some("Ww=="), true), // invalid TOML: [
+            (
+                200,
+                200,
+                "[]",
+                Some("YmFzZT0nb3RoZXInCnJlcXVpcmVkX2NoZWNrcz1bJ2J1aWxkJ10="),
+                true,
+            ),
+        ] {
+            let store = store_with_snapshot(Snapshot::new(identity()));
+            let alarm = RecordingAlarm::default();
+            let durable = Durable {
+                store: &store,
+                alarm: &alarm,
+                gate: &Gate,
+            };
+            let fallback = SliceTransport {
+                requests: Rc::default(),
+                failure: None,
+            };
+            let a = "a".repeat(40);
+            let tree = "f".repeat(40);
+            let connector = Scenario(
+                &async |request: TransportRequest| {
+                    let path = request.url.split('?').next().unwrap();
+                    if path.ends_with("/rules/branches/main") {
+                        return json_response(
+                            rules_status,
+                            serde_json::from_str(rules_body).unwrap(),
+                        );
+                    }
+                    if path.ends_with("/branches/main") && branch_status != 200 {
+                        return json_response(
+                            branch_status,
+                            serde_json::json!({"message": "Not Found"}),
+                        );
+                    }
+                    if path.ends_with("/contents/.github/mergespan.toml") {
+                        return match file {
+                            Some(content) => json_response(
+                                200,
+                                serde_json::json!({"type": "file", "encoding": "base64", "content": content, "sha": tree, "path": ".github/mergespan.toml", "size": 20}),
+                            ),
+                            None => json_response(404, serde_json::json!({"message": "Not Found"})),
+                        };
+                    }
+                    if path.ends_with(&format!("/git/trees/{a}")) {
+                        return json_response(
+                            200,
+                            serde_json::json!({"sha": a, "tree": [], "truncated": false}),
+                        );
+                    }
+                    fallback.send(request).await.unwrap()
+                },
+                Rc::default(),
+            );
+            crate::platform::set_test_now(Some(RACE_NOW_MS));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            crate::platform::set_test_now(None);
+            let (_, after) = durable.load().unwrap().unwrap();
+            assert_eq!(
+                after.dormant, dormant,
+                "branch={branch_status} rules={rules_status} {rules_body} file={file:?}"
+            );
+            assert_eq!(alarm.at_ms().is_none(), dormant);
+        }
+    }
+
+    #[test]
+    fn lifecycle_regression_candidate_dispatch_stops_after_removal_even_if_reawakened() {
+        use crate::coordinator::{PullRequestFetch, WebhookHint};
+        use mergespan_core::{HeadActor, PrState, PullRequestObservation};
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        for wake in [false, true] {
+            let config = mergespan_core::config::Config::from_toml(
+                "required_checks = ['build']\nsame_repo_only = true",
+            )
+            .unwrap();
+            let mut queue = Coordinator::new("acme/demo", config, Some(a.clone()));
+            queue.on_webhook_hint(RACE_NOW_MS, WebhookHint::PullRequest { number: 7 });
+            let work = queue.on_alarm(RACE_NOW_MS).unwrap();
+            queue
+                .apply_work(
+                    RACE_NOW_MS,
+                    work.key,
+                    WorkResult::PullRequest(PullRequestFetch::Found(PullRequestObservation {
+                        number: 7,
+                        state: PrState::Open,
+                        draft: false,
+                        base_ref: "main".into(),
+                        base_repo_full_name: "acme/demo".into(),
+                        head_repo_full_name: "acme/demo".into(),
+                        head_sha: b.clone(),
+                        base_sha: a.clone(),
+                        labels: ["queue".into()].into(),
+                        head_actor: HeadActor::External,
+                        seq: work.seq,
+                    })),
+                )
+                .unwrap();
+            let mut snapshot = Snapshot::new(identity());
+            snapshot.coordinator = Some(queue.state().clone());
+            let store = store_with_snapshot(snapshot);
+            let alarm = RecordingAlarm::default();
+            let durable = Durable {
+                store: &store,
+                alarm: &alarm,
+                gate: &Gate,
+            };
+            let requests = RefCell::new(Vec::new());
+            let fallback = SliceTransport {
+                requests: Rc::default(),
+                failure: None,
+            };
+            let connector = Scenario(
+                &async |request: TransportRequest| {
+                    let path = request.url.split('?').next().unwrap();
+                    requests
+                        .borrow_mut()
+                        .push((request.method, path.to_owned()));
+                    if path.ends_with("/pulls/7") {
+                        return json_response(
+                            200,
+                            serde_json::json!({"number": 7, "state": "open", "draft": false, "merged": false, "labels": [{"name": "queue"}], "head": {"sha": b, "ref": "topic", "repo": {"id": 123, "full_name": "acme/demo"}}, "base": {"sha": a, "ref": "main", "repo": {"id": 123, "full_name": "acme/demo"}}}),
+                        );
+                    }
+                    if path.ends_with("/branches/mergespan%2Fqueue%2F7") {
+                        assert_eq!(
+                            durable
+                                .accept(
+                                    identity(),
+                                    "during-ref-read",
+                                    Some(Signal::Removal { installation: 456 }),
+                                    RACE_NOW_MS
+                                )
+                                .await,
+                            Ok(AcceptOutcome::Accepted)
+                        );
+                        if wake {
+                            assert_eq!(
+                                durable
+                                    .accept(
+                                        identity(),
+                                        "after-ref-removal",
+                                        Some(Signal::Reconcile),
+                                        RACE_NOW_MS + 1
+                                    )
+                                    .await,
+                                Ok(AcceptOutcome::Accepted)
+                            );
+                        }
+                        return json_response(404, serde_json::json!({"message": "Not Found"}));
+                    }
+                    fallback.send(request).await.unwrap()
+                },
+                Rc::default(),
+            );
+            crate::platform::set_test_now(Some(RACE_NOW_MS));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            crate::platform::set_test_now(None);
+            let requests = requests.into_inner();
+            assert!(
+                requests
+                    .last()
+                    .is_some_and(|(_, path)| path.ends_with("/branches/mergespan%2Fqueue%2F7")),
+                "no dispatch after the ref lookup: {requests:?}"
+            );
+            assert_eq!(durable.load().unwrap().unwrap().1.dormant, !wake);
+            assert_eq!(alarm.at_ms(), wake.then_some(RACE_NOW_MS + 1 + SLICE_MS));
+        }
     }
 
     /// Minimal block-on for futures that never await a real reactor.

@@ -2712,28 +2712,6 @@ fn old_coordinator_state_without_idle_rescans_still_decodes() {
 }
 
 #[test]
-fn a_dormant_comment_probe_only_runs_the_comment_work() {
-    let mut queue = coordinator();
-    queue.state.next_reconcile_at_ms = 0;
-    queue.on_webhook_hint(
-        500,
-        WebhookHint::Comment(CommentCommand {
-            comment_id: 9,
-            number: 7,
-            login: "alice".into(),
-            user_id: 1,
-            mention: "mergespan".into(),
-            command: "queue".into(),
-        }),
-    );
-    let work = queue
-        .on_comment_probe_alarm(500)
-        .expect("probe selects the comment work");
-    assert_eq!(work.key, WorkKey::Comment(9));
-    assert!(matches!(work.op, WorkOp::Comment { comment_id: 9 }));
-}
-
-#[test]
 fn panel_reconcile_schedules_an_immediate_reconcile() {
     let mut coordinator = coordinator();
     let _ = coordinator.take_events();

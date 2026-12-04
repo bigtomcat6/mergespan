@@ -362,6 +362,9 @@ pub struct DiagnosticsView {
     pub outbox: Vec<OutboxView>,
     pub reconcile: ReconcileView,
     pub snapshot: SnapshotView,
+    /// Current queue state. Empty on older backend responses.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
     #[serde(default)]
     pub version: String,
     #[serde(default)]

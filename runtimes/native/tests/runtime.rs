@@ -1077,6 +1077,7 @@ async fn interrupted_squash_restarts_read_first_without_a_second_put() {
                     dormant_reason: None,
                     pending_installation: None,
                     lifecycle_generation: 0,
+                    comment_probes: Default::default(),
                     comment_probe: false,
                     uninstalled_failures: 0,
                 };

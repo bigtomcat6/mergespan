@@ -606,8 +606,8 @@ For native deployments, replace the binary or rebuild the container using the ea
 
 A dormant queue written by this lifecycle still decodes in an older reader: `dormant` remains a boolean and the additive optional `dormant_reason` field is ignored. Rollback behavior differs by runtime:
 
-- **Cloudflare:** a dormant Durable Object has had its alarm deleted, and an older reader does not know how to recreate it. After rollback, deliver one relevant event (a configured or default `queue`/`urgent` label activity, a recognized comment command, a base-branch push, or a console write such as Reconcile) to recreate the alarm. Until that wake the queue stays dormant and makes no GitHub calls.
-- **Native:** the current runtime rediscovers a dormant snapshot on startup and stays asleep until the same wake. Rolling back to the **pre-lifecycle v0.1 native reader** does not understand dormancy; its startup rediscovery re-arms every persisted repository, including a dormant one. Treat that rollback as turning a dormant queue back into polling until the old binary is replaced.
+- **Cloudflare:** a dormant Durable Object without pending authorization probes has had its alarm deleted, and an older reader does not know how to recreate it. After rollback, deliver a relevant event (a configured or default `queue`/`urgent` label activity, a recognized comment command, a base-branch push, or a console Reconcile) to recreate the alarm. A pre-lifecycle reader does not recognize dormant probe IDs; accepted comment commands remain in the queue document.
+- **Native:** the current runtime rediscovers a dormant snapshot on startup and only re-arms it if authorization probes are pending. Rolling back to the **pre-lifecycle v0.1 native reader** does not understand dormancy; its startup rediscovery re-arms every persisted repository, including a dormant one. Treat that rollback as turning a dormant queue back into polling until the old binary is replaced.
 
 No SQL migration is involved; queue, outbox and retained history are preserved.
 

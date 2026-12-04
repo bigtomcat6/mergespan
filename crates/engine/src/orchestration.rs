@@ -149,8 +149,8 @@ pub struct Snapshot {
     /// Set when GitHub keeps refusing an installation token with 404, the
     /// definitive "installation or repository is gone" answer, or when a
     /// terminal configuration/removal state makes retries useless. A dormant
-    /// queue has no alarm; only a relevant accepted delivery or console write
-    /// wakes it. A 422 is treated as an ordinary failure because it also means
+    /// queue has no periodic alarm; only relevant work may wake it. A 422 is
+    /// treated as an ordinary failure because it also means
     /// validation/spam. Older checkpoints omit the field and deserialize as
     /// awake.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -171,10 +171,11 @@ pub struct Snapshot {
     /// never re-arm the queue or apply its result as current.
     #[serde(default)]
     pub lifecycle_generation: u64,
-    /// A dormant queue holds one comment-auth probe. It may run a slice to
-    /// verify the App mention and actor write permission before the queue is
-    /// allowed to wake; failures leave it dormant.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Accepted comments still owed one dormant authorization attempt.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub comment_probes: BTreeSet<u64>,
+    /// Read-only compatibility with snapshots that didn't record probe IDs.
+    #[serde(default, skip_serializing)]
     pub comment_probe: bool,
     /// Consecutive slices whose last connect was refused as not-installed.
     /// Only these count toward [`DORMANT_AFTER_FAILURES`], so unrelated
@@ -236,6 +237,7 @@ impl Snapshot {
             dormant_reason: None,
             pending_installation: None,
             lifecycle_generation: 0,
+            comment_probes: BTreeSet::new(),
             comment_probe: false,
             uninstalled_failures: 0,
         }
@@ -249,7 +251,7 @@ impl Snapshot {
         if self.dormant {
             self.dormant = false;
             self.dormant_reason = None;
-            self.comment_probe = false;
+            self.comment_probes.clear();
             self.retry_at = 0;
             self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
         }
@@ -262,6 +264,31 @@ impl Snapshot {
         self.dormant = true;
         self.dormant_reason = Some(reason);
         self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
+    }
+
+    pub fn needs_alarm(&self) -> bool {
+        !self.dormant || !self.comment_probes.is_empty()
+    }
+
+    pub(crate) fn migrate_comment_probes(&mut self) {
+        if std::mem::take(&mut self.comment_probe) && self.dormant {
+            self.comment_probes.extend(
+                self.pending
+                    .iter()
+                    .filter_map(|signal| match signal {
+                        Signal::Comment(command) => Some(command),
+                        _ => None,
+                    })
+                    .chain(self.coordinator.iter().flat_map(|state| {
+                        state
+                            .pending_comments
+                            .values()
+                            .map(|pending| &pending.command)
+                    }))
+                    .filter(|command| is_probe_command(command))
+                    .map(|command| command.comment_id),
+            );
+        }
     }
 
     /// Folds every signal accepted during the slice into the coordinator.
@@ -321,13 +348,13 @@ impl Snapshot {
 /// base-branch move may wake it. A generic pull-request activity, check run or
 /// workflow run stays a harmless recorded hint: it can never make a repository
 /// whose installation is gone start calling GitHub again. A comment is instead
-/// handled by the one-shot `comment_probe`, which must prove the App mention
+/// handled by a one-shot probe, which must prove the App mention
 /// and actor write permission first. Console writes are handled by
 /// [`Durable::panel`], not this list.
 pub fn signal_wakes_dormant(snapshot: &Snapshot, signal: &Signal) -> bool {
     match signal {
         // A comment is only allowed to wake after its probe proves both the
-        // App mention and the actor's write permission; see `comment_probe`.
+        // App mention and the actor's write permission.
         Signal::Reconcile => true,
         Signal::PullLabel { activity, .. } => {
             let (queue, urgent) = snapshot
@@ -350,6 +377,10 @@ pub fn signal_wakes_dormant(snapshot: &Snapshot, signal: &Signal) -> bool {
         }
         Signal::Pull(_) | Signal::Checks(_) | Signal::Comment(_) | Signal::Removal { .. } => false,
     }
+}
+
+pub(crate) fn is_probe_command(command: &crate::coordinator::CommentCommand) -> bool {
+    crate::coordinator::KNOWN_COMMENT_COMMANDS.contains(&command.command.as_str())
 }
 
 /// Per-slice GitHub call budget. The runtime's transport consults
@@ -433,6 +464,20 @@ impl<T: Transport> Transport for Budgeted<T> {
     }
 }
 
+/// Check the committed lifecycle on the dispatch poll, before starting the
+/// inner transport. The single-threaded runtime cannot interleave a checkpoint
+/// here; once the inner transport starts, its request cannot be recalled.
+pub(crate) struct LifecycleTransport<T, F>(pub T, pub F);
+
+impl<T: Transport, F: Fn() -> bool> Transport for LifecycleTransport<T, F> {
+    async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
+        if !(self.1)() {
+            return Err(TransportError::new("stale queue lifecycle"));
+        }
+        self.0.send(request).await
+    }
+}
+
 /// Supplies the GitHub API client and App ID for one slice.
 ///
 /// Implementations own credential handling: they read the App ID, parse the
@@ -493,16 +538,14 @@ impl ConnectError {
 
     /// Classify a failed bootstrap. Planned terminal outcomes are invalid
     /// TOML, a base mismatch, a proven-absent file whose rules supply no usable
-    /// check, and a repository/base that authoritatively does not exist.
+    /// check.
     /// Unproven reads, ambiguous 404s, and transport failures stay transient.
     fn from_bootstrap(error: crate::queue_api::QueueError) -> Self {
         use crate::queue_api::QueueError as Queue;
         match error {
-            Queue::Config(_)
-            | Queue::ConfigMissing
-            | Queue::ConfigMismatch { .. }
-            | Queue::ConfigInference(_) => Self::TerminalBootstrap,
-            Queue::GitHub(error) if error.is_not_found() => Self::TerminalBootstrap,
+            Queue::Config(_) | Queue::ConfigMismatch { .. } | Queue::ConfigInference(_) => {
+                Self::TerminalBootstrap
+            }
             _ => Self::BaseConfigurationUnavailable,
         }
     }
@@ -522,19 +565,17 @@ impl ConnectError {
     }
 }
 
-/// Builds the per-slice session and, on first discovery, the coordinator.
-///
-/// A stored coordinator keeps its own configuration; a fresh repository reads
-/// the base branch head and `.github/mergespan.toml` at that exact commit.
-pub async fn connect<C: Connector>(
+/// Build the guarded client and mint a repository-scoped token without loading queue configuration.
+pub(crate) async fn authenticate<C: Connector, F: Fn() -> bool>(
     source: &C,
-    snapshot: &Snapshot,
+    identity: &Identity,
     time_ms: u64,
+    current: F,
 ) -> Result<
     (
-        QueueSession<C::Transport, C::Signer>,
+        GitHubApi<LifecycleTransport<C::Transport, F>, C::Signer>,
         Auth,
-        Option<Coordinator>,
+        u64,
     ),
     ConnectError,
 > {
@@ -542,13 +583,14 @@ pub async fn connect<C: Connector>(
     let api = source
         .api()
         .await
-        .map_err(|_| ConnectError::ApiUnavailable)?;
+        .map_err(|_| ConnectError::ApiUnavailable)?
+        .map_transport(|transport| LifecycleTransport(transport, current));
     let token = api
         .create_installation_token(
             app_id,
-            snapshot.identity.installation,
+            identity.installation,
             &CreateInstallationTokenRequest {
-                repository_ids: Some(vec![snapshot.identity.id]),
+                repository_ids: Some(vec![identity.id]),
                 ..Default::default()
             },
             time_ms / 1000,
@@ -562,7 +604,16 @@ pub async fn connect<C: Connector>(
             }
             _ => ConnectError::InstallationTokenUnavailable,
         })?;
-    let auth = Auth::InstallationToken(token.token);
+    Ok((api, Auth::InstallationToken(token.token), app_id))
+}
+
+/// Build an active session, bootstrapping the coordinator if necessary.
+pub(crate) async fn connect<T: Transport, S: Signer>(
+    api: GitHubApi<T, S>,
+    auth: &Auth,
+    app_id: u64,
+    snapshot: &Snapshot,
+) -> Result<(QueueSession<T, S>, Option<Coordinator>), ConnectError> {
     let (session, coordinator) = if let Some(state) = &snapshot.coordinator {
         let repo = Repo::from_full_name(&snapshot.identity.repo)
             .map_err(|_| ConnectError::InvalidRepository)?;
@@ -577,7 +628,7 @@ pub async fn connect<C: Connector>(
         (session, None)
     } else {
         let (session, base) =
-            QueueSession::load(api, &snapshot.identity.repo, app_id, DEFAULT_BASE, &auth)
+            QueueSession::load(api, &snapshot.identity.repo, app_id, DEFAULT_BASE, auth)
                 .await
                 .map_err(ConnectError::from_bootstrap)?;
         let coordinator = Coordinator::new_with_source(
@@ -591,7 +642,7 @@ pub async fn connect<C: Connector>(
     if !session.config().same_repo_only {
         return Err(ConnectError::SameRepoOnlyRequired);
     }
-    Ok((session, auth, coordinator))
+    Ok((session, coordinator))
 }
 
 /// Executes exactly one coordinator [`Work`] and maps it to a [`WorkResult`].
@@ -1129,13 +1180,11 @@ mod tests {
             QueueError::Config(mergespan_core::config::ConfigError::Invalid(
                 "bad toml".into(),
             )),
-            QueueError::ConfigMissing,
             QueueError::ConfigInference("no usable check".into()),
             QueueError::ConfigMismatch {
                 declared: "main".into(),
                 expected: "trunk".into(),
             },
-            api(404, mergespan_github::ApiErrorKind::NotFound),
         ] {
             assert_eq!(
                 ConnectError::from_bootstrap(terminal),
@@ -1143,6 +1192,8 @@ mod tests {
             );
         }
         for transient in [
+            QueueError::ConfigMissing,
+            api(404, mergespan_github::ApiErrorKind::NotFound),
             QueueError::ConfigInferenceAmbiguous("tree read failed".into()),
             QueueError::Invalid("base branch does not exist".into()),
             api(422, mergespan_github::ApiErrorKind::Unprocessable),
