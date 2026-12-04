@@ -30,7 +30,7 @@ git fetch origin
 git rev-parse --verify origin/<base>
 git show origin/<base>:.github/mergespan.toml
 gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
-  --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'
+  --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | {context, integration_id}'
 ```
 
 - Any of these fails (network, permissions, a missing local ref): the answer
@@ -41,18 +41,22 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   `queue_label`, `urgent_label`, `required_checks`, `timeout_minutes` and
   `same_repo_only`. If it is invalid, MergeSpan halts instead of falling back;
   report it.
-- `git show` says the path does not exist, and the `gh api` output has a line
-  that is exactly `mergespan`: MergeSpan is in use without a file. It uses base
-  `main`, labels `queue` and `urgent`, a 60-minute timeout and
+- `git show` says the path does not exist, and the `gh api` output has an entry
+  whose `context` is `mergespan`: MergeSpan is in use without a file. It uses
+  base `main`, labels `queue` and `urgent`, a 60-minute timeout and
   `same_repo_only = true`, and verifies every other context in that output on
   the candidate. If `mergespan` is the only context, there is nothing to
   verify and the queue cannot start: the setup is incomplete; fix it with
   `mergespan-setup`.
-- The file is absent and `mergespan` is not listed: MergeSpan does not gate
-  this repository, even if the App is installed. Follow the repository's
-  normal merge process. If the user wants to enable MergeSpan, use
-  `mergespan-setup`. If a `mergespan` check or a `mergespan[bot]` comment is
+- The file is absent and no entry has `context` `mergespan`: MergeSpan does
+  not gate this repository, even if the App is installed. Follow the
+  repository's normal merge process. If the user wants to enable MergeSpan,
+  use `mergespan-setup`. If a `mergespan` check or a `mergespan[bot]` comment is
   already on a pull request, someone queued it: leave it to MergeSpan.
+
+The `integration_id` on the `mergespan` entry identifies the App that owns the
+gate. Status comments and check runs from any other App are not the gate. When
+the ID is absent, verify the App from the current check run's `.app`.
 
 The inferred check list comes from rulesets only, never from classic branch
 protection. A required check bound to an App other than GitHub Actions makes
@@ -105,38 +109,70 @@ machine-readable marker:
 <!-- mergespan:status v1 {json} -->
 ```
 
-The JSON records the current state, a reason code, the pull request head it
-applies to, the candidate commit, the failed checks and their URLs, and when
-it was last updated. The visible text says the same state for a person. The
-`mergespan` check shows the same state in its output title and summary.
+`state` is the current state, `updated_at` is epoch milliseconds, and the
+visible text has the failure links, base evidence and next steps. The
+`mergespan` check output mirrors the state.
 
-Read the raw comment first:
+Verify the App. The base ruleset's `mergespan` entry has an `integration_id`;
+when present, require it on the comment (`performed_via_github_app.id`) and the
+check run (`.app.id`). When absent, use the current check run's `.app` and its
+login. Never match any `[bot]` or a check name alone.
+
+```sh
+app_id=$(gh api "repos/{owner}/{repo}/rules/branches/<base>" \
+  --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.context == "mergespan")][0].integration_id')
+```
+
+Read the status comment from that App and print the whole body:
 
 ```sh
 gh api "repos/{owner}/{repo}/issues/<number>/comments?per_page=100" --paginate \
-  --jq '.[] | select(.user.login | endswith("[bot]")) | select(.body | contains("<!-- mergespan:status v1 ")) | .body' \
-  | tail -1
+  --jq ".[] | select(.performed_via_github_app.id != null and .performed_via_github_app.id == ${app_id:-null}) | select(.body | contains(\"<!-- mergespan:status v1 \")) | .body"
 ```
 
-If it has no marker, read the current `mergespan` check output (title and
-summary). If that is not enough, read the newest `mergespan[bot]` comment
-(legacy). `gh pr checks --json description` is empty for check runs; read the
-output from the API:
+If there is no status comment, read the current check run from the same App:
 
 ```sh
 head=$(gh pr view <number> --json headRefOid --jq .headRefOid)
 gh api "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" \
-  --jq '[.check_runs[] | select(.name == "mergespan")] | sort_by(.id) | last | .output'
+  --jq "[.check_runs[] | select(.name == \"mergespan\" and (${app_id:-null} == null or .app.id == ${app_id:-null}))] | sort_by(.id) | last | if . == null then null else {app_id:.app.id, login:(.app.slug + \"[bot]\"), output:.output} end"
 ```
 
-The status comment describes MergeSpan's latest attempt. If its head is not the
-current pull request head, do not act on that result: the attempt is for an
-earlier push.
-A completed `mergespan` failure can be left on the same head by an earlier
-attempt: when the status says the pull request is queued or being tested, that
-failure is stale; wait for the current attempt. A removal whose `updated_at`
-predates your last queue action is also from an earlier attempt; do not act on
-it.
+- `gh pr checks --json description` is empty for check runs; use `.output`.
+- If `app_id` is a number, trust only that App. If neither output above appears,
+  the verified App has not acted yet: wait for the queue to publish them; do
+  not use another App's comment.
+- Only when the ruleset has no App ID, use the check run's `login` without
+  `[bot]`, or the deployment's login if there is no run (sandbox/Mux:
+  `mergespan-nightly[bot]`; self-hosted: its `<slug>[bot]`). Read the latest
+  actionable status or removal comment from that exact login, skipping help
+  and replies:
+
+```sh
+slug=mergespan-nightly   # sandbox/Mux; use the verified App slug
+owner=$(gh repo view --json owner --jq .owner.login)
+repo=$(gh repo view --json name --jq .name)
+gh api graphql -f owner="$owner" -f name="$repo" -F number=<number> -f query='
+  query($owner:String!,$name:String!,$number:Int!){
+    repository(owner:$owner,name:$name){
+      pullRequest(number:$number){
+        comments(last:100){nodes{author{login} body createdAt lastEditedAt}}
+      }
+    }
+  }' --jq "(.data.repository.pullRequest.comments.nodes | map(select((.author.login == \"$slug\") or (.author.login == \"$slug[bot]\")) | select((.body | contains(\"<!-- mergespan:status v1 \")) or (.body | contains(\"from the queue because\")))) | sort_by(.lastEditedAt // .createdAt) | last) | .body"
+```
+
+The status describes MergeSpan's latest attempt. If its head is not the current
+pull request head, do not act on it: the attempt is for an earlier push.
+Read the labels with `gh pr view <number> --json labels --jq '.labels[].name'`
+and compare `updated_at` with the `queued_at` recorded when the label was
+added:
+
+- `updated_at` below `queued_at`: previous attempt; wait for the status to
+  update.
+- `updated_at` at or above `queued_at` and `queue` is present: current attempt.
+  A completed `mergespan` failure on the same head is the old run; wait.
+- `updated_at` at or above `queued_at` and `queue` is gone: current removal.
 
 ## Comment commands
 
@@ -183,10 +219,10 @@ verified. The interrupted pull request stays queued and is rebuilt later.
 
 ## What removes a pull request from the queue
 
-In these cases MergeSpan removes the `queue` label and records the reason in
-the status comment (older versions posted a new comment). Read the status
-comment's marker; if it has no marker, read the newest `mergespan[bot]` comment
-(legacy). The reasons are:
+When MergeSpan removes a pull request, it removes the `queue` label and
+records the reason in the status comment. Read that comment from the verified
+App; if it has no marker, use the latest actionable comment from the same exact
+bot login (skip help and replies). The reasons are:
 
 | Reason | What to do |
 | --- | --- |
