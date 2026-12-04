@@ -304,7 +304,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        # The runner has no Docker daemon. The Dockerfile compiles nothing:
+        # CI does not build the image. The Dockerfile compiles nothing:
         # it copies the exact musl binary produced above, so run that binary
         # directly and check the image's runtime identity from the
         # Dockerfile text instead of building/importing an image.
