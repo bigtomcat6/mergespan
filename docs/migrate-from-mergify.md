@@ -72,9 +72,9 @@ Mergify's public documentation describes queue rules, batching, and merge method
 
 ## Which old guards and bypass actors to retire
 
-Mergify's recommended setup asks for a bypass actor with the `exempt` mode on every ruleset that applies to the base or queue branches, because some merge methods update the base branch directly. MergeSpan does **not** need that bypass:
+Mergify's recommended setup asks for a bypass actor with the `exempt` mode on every ruleset that applies to the base or queue branches, because some merge methods update the base branch directly. That works, but it widens the set of actors who can move a base branch directly, and the guard workflows exist only to keep the bypass narrow. MergeSpan does **not** need that bypass:
 
-- **Base branch ruleset**: no bypass actors. MergeSpan merges through the pull request API with the App's `mergespan` check; a human or another App must not bypass the required check.
+- **Base branch ruleset**: no bypass actors. MergeSpan merges through the pull request API with the App's `mergespan` check; a human or another App must not bypass the required check. No guard workflow is needed to enforce the queue gate: the App publishes the check itself, and the required-check rule rejects any merge without it.
 - **`mergespan/queue/**` ruleset**: restrict creations, updates, and deletions to the MergeSpan App. This is an ownership restriction on temporary branches, not a bypass on the base branch.
 - **Remove Mergify's bypass actor** from every ruleset where it was added. If you keep Mergify installed for rollback, disable its queue behavior; do not leave its bypass active while MergeSpan is the queue.
 - **Retire guard workflows** whose only job is to emulate queue serialization or to gate merges for Mergify. If a workflow performs real validation, keep it and list its check name in `required_checks` (or require it on the base ruleset so inference picks it up). If it only waits on a queue label/comment or posts a duplicate status, remove it after MergeSpan is live.
