@@ -19,6 +19,11 @@ use std::hint::black_box;
 use crate::coordinator::Signal;
 use crate::internal::InternalSigner;
 
+/// Hard cap on Durable Object calls made for one installation removal. The
+/// bound keeps a hostile or huge installation from turning one webhook into an
+/// unbounded fan-out; the delivered hints carry `truncated: true`.
+pub const MAX_INSTALLATION_FANOUT: usize = 100;
+
 /// Serialized internal hint posted to the repository Durable Object.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HintEnvelope {
@@ -187,6 +192,14 @@ pub enum HintData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_number: Option<u64>,
     },
+    /// One repository left the installation. The envelope's repository and
+    /// installation IDs decide whether the removal matches the stored binding.
+    Removal {
+        /// More repositories were named than the ingress fan-out bound; only
+        /// the first [`MAX_INSTALLATION_FANOUT`] were routed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+    },
 }
 
 impl HintEnvelope {
@@ -234,8 +247,51 @@ impl HintEnvelope {
     /// delivery that lacks the signed repository or installation context the DO
     /// needs.
     pub fn from_webhook(webhook: Webhook) -> Option<Self> {
-        let repository = webhook.repository?;
-        let installation_id = webhook.installation_id?;
+        let mut hints = Self::from_webhook_all(webhook);
+        if hints.len() == 1 {
+            hints.pop()
+        } else {
+            None
+        }
+    }
+
+    /// Expand one verified delivery into one hint per repository. Ordinary
+    /// events always produce exactly one hint; an installation removal
+    /// produces one per explicit repository in the signed payload and none
+    /// when the payload listed no repositories.
+    pub fn from_webhook_all(webhook: Webhook) -> Vec<Self> {
+        if matches!(
+            &webhook.payload,
+            WebhookPayload::Installation(_) | WebhookPayload::InstallationRepositories(_)
+        ) {
+            let Some(installation_id) = webhook.installation_id else {
+                return Vec::new();
+            };
+            let truncated = webhook.removals.len() > MAX_INSTALLATION_FANOUT;
+            return webhook
+                .removals
+                .into_iter()
+                .take(MAX_INSTALLATION_FANOUT)
+                .map(|repository| Self {
+                    // The same delivery legitimately fans out. A per-repository
+                    // suffix keeps the DO receipt idempotent per object.
+                    delivery_id: format!("{}:{}", webhook.delivery_id, repository.id),
+                    event: webhook.event.as_str().to_owned(),
+                    action: webhook.action.clone(),
+                    repository_id: repository.id,
+                    repository_owner: repository.owner,
+                    repository_name: repository.name,
+                    installation_id,
+                    data: HintData::Removal { truncated },
+                })
+                .collect();
+        }
+        let Some(repository) = webhook.repository.clone() else {
+            return Vec::new();
+        };
+        let Some(installation_id) = webhook.installation_id else {
+            return Vec::new();
+        };
         // The sender is useful only for label activity. It is still a hint:
         // the actor is attributed to the next authoritative pull-request read,
         // never used for a decision.
@@ -246,7 +302,7 @@ impl HintEnvelope {
         };
 
         let data = match webhook.payload {
-            WebhookPayload::Ping(_) => return None,
+            WebhookPayload::Ping(_) => return Vec::new(),
             WebhookPayload::PullRequest(hint) => HintData::PullRequest {
                 number: hint.number,
                 state: hint.state,
@@ -323,9 +379,14 @@ impl HintEnvelope {
                 run_attempt: hint.run_attempt,
                 run_number: hint.run_number,
             },
+            // Handled before this match; keeping the arms makes a future
+            // payload addition fail to compile instead of silently dropping.
+            WebhookPayload::Installation(_) | WebhookPayload::InstallationRepositories(_) => {
+                return Vec::new()
+            }
         };
 
-        Some(Self {
+        vec![Self {
             delivery_id: webhook.delivery_id,
             event: webhook.event.as_str().to_owned(),
             action: webhook.action,
@@ -334,7 +395,7 @@ impl HintEnvelope {
             repository_name: repository.name,
             installation_id,
             data,
-        })
+        }]
     }
 }
 
@@ -368,6 +429,9 @@ impl Signal {
                 ..
             }
             | HintData::WorkflowRun { head_sha, .. } => Some(Self::Checks(head_sha.clone())),
+            HintData::Removal { .. } => Some(Self::Removal {
+                installation: hint.installation_id,
+            }),
             HintData::IssueComment {
                 number,
                 comment_id,
@@ -700,6 +764,99 @@ mod tests {
                 "cccccccccccccccccccccccccccccccccccccccc".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn installation_removals_expand_only_explicit_removed_repositories() {
+        let body = serde_json::json!({
+            "action": "deleted",
+            "installation": {"id": 456},
+            "sender": {"login": "alice"},
+            "repositories": [
+                {"id": 123, "full_name": "acme/demo", "name": "demo", "owner": {"login": "acme"}},
+                {"id": 124, "full_name": "acme/other", "name": "other", "owner": {"login": "acme"}}
+            ]
+        });
+        let webhook = parse_webhook(
+            "installation",
+            "delivery-install",
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        let hints = HintEnvelope::from_webhook_all(webhook);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].delivery_id, "delivery-install:123");
+        assert_eq!(hints[0].repository_id, 123);
+        assert_eq!(hints[0].data, HintData::Removal { truncated: false });
+        assert_eq!(
+            Signal::from_hint(&hints[0]),
+            Some(Signal::Removal { installation: 456 })
+        );
+
+        let body = serde_json::json!({
+            "action": "removed",
+            "installation": {"id": 456},
+            "sender": {"login": "alice"},
+            "repositories_added": [
+                {"id": 200, "full_name": "acme/new", "name": "new", "owner": {"login": "acme"}}
+            ],
+            "repositories_removed": [
+                {"id": 123, "full_name": "acme/demo", "name": "demo", "owner": {"login": "acme"}}
+            ]
+        });
+        let webhook = parse_webhook(
+            "installation_repositories",
+            "delivery-repos",
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        let hints = HintEnvelope::from_webhook_all(webhook);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].repository_id, 123);
+        assert_eq!(hints[0].event, "installation_repositories");
+
+        // Empty lists and non-removal actions produce no hint at all.
+        for (event, body) in [
+            (
+                "installation",
+                serde_json::json!({
+                    "action": "deleted",
+                    "installation": {"id": 456},
+                    "sender": {"login": "alice"}
+                }),
+            ),
+            (
+                "installation",
+                serde_json::json!({
+                    "action": "created",
+                    "installation": {"id": 456},
+                    "sender": {"login": "alice"},
+                    "repositories": [
+                        {"id": 123, "full_name": "acme/demo", "name": "demo", "owner": {"login": "acme"}}
+                    ]
+                }),
+            ),
+            (
+                "installation_repositories",
+                serde_json::json!({
+                    "action": "added",
+                    "installation": {"id": 456},
+                    "sender": {"login": "alice"},
+                    "repositories_added": [
+                        {"id": 123, "full_name": "acme/demo", "name": "demo", "owner": {"login": "acme"}}
+                    ],
+                    "repositories_removed": []
+                }),
+            ),
+        ] {
+            let webhook =
+                parse_webhook(event, "delivery-empty", &serde_json::to_vec(&body).unwrap())
+                    .unwrap();
+            assert!(
+                HintEnvelope::from_webhook_all(webhook).is_empty(),
+                "{event} must not create a binding or removal hint"
+            );
+        }
     }
 
     #[test]

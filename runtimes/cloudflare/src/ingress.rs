@@ -35,6 +35,8 @@ pub enum Unrouted {
     /// production wire shape even though the HTTP handler discards it with a
     /// 202.
     Ignore(Box<HintEnvelope>),
+    /// A signed installation event whose explicit repository list was empty.
+    IgnoreEmpty,
     InvalidSignature,
     InvalidWebhook,
 }
@@ -55,6 +57,29 @@ pub fn verified_hint(
     signature: &str,
     body: &[u8],
 ) -> std::result::Result<HintEnvelope, Unrouted> {
+    let mut hints = verified_hints(secret, event, delivery_id, signature, body)?;
+    if hints.is_empty() {
+        return Err(Unrouted::IgnoreEmpty);
+    }
+    let hint = hints.remove(0);
+    if Signal::from_hint(&hint).is_none() {
+        return Err(Unrouted::Ignore(Box::new(hint)));
+    }
+    Ok(hint)
+}
+
+/// Expand one verified delivery to every repository it explicitly names.
+///
+/// A normal event yields at most one routable hint. An installation deletion
+/// or repository removal yields one per repository in the signed payload;
+/// an empty list yields no hint and therefore no Durable Object call.
+pub fn verified_hints(
+    secret: &[u8],
+    event: &str,
+    delivery_id: &str,
+    signature: &str,
+    body: &[u8],
+) -> std::result::Result<Vec<HintEnvelope>, Unrouted> {
     let webhook =
         verify_and_parse_webhook(secret, event, delivery_id, signature, body).map_err(|error| {
             match error {
@@ -69,15 +94,11 @@ pub fn verified_hint(
     if webhook.event == WebhookEvent::Ping {
         return Err(Unrouted::Ping);
     }
-    let hint = HintEnvelope::from_webhook(webhook)
-        .ok_or(Unrouted::InvalidWebhook)?
-        .with_verified_label(body);
-    // An unroutable delivery must not spend an extra DO subrequest. The
-    // enriched hint is retained in the error for portable vector assertions.
-    if Signal::from_hint(&hint).is_none() {
-        return Err(Unrouted::Ignore(Box::new(hint)));
-    }
-    Ok(hint)
+    let hints: Vec<HintEnvelope> = HintEnvelope::from_webhook_all(webhook)
+        .into_iter()
+        .map(|hint| hint.with_verified_label(body))
+        .collect();
+    Ok(hints)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -109,22 +130,33 @@ pub async fn handle_webhook(req: &mut Request, env: &Env) -> Result<Response> {
         Err(BodyError::Read) => return Response::error("invalid request", 400),
     };
 
-    let hint = match verified_hint(secret.as_bytes(), &event, &delivery_id, &signature, &body) {
-        Ok(hint) => hint,
+    let hints = match verified_hints(secret.as_bytes(), &event, &delivery_id, &signature, &body) {
+        Ok(hints) => hints,
         Err(Unrouted::InvalidSignature) => return Response::error("invalid signature", 401),
         Err(Unrouted::InvalidWebhook) => return Response::error("invalid webhook", 400),
         Err(Unrouted::Ping) => return Response::ok("pong"),
-        Err(Unrouted::Unsupported) | Err(Unrouted::Ignore(_)) => {
+        Err(Unrouted::Unsupported) | Err(Unrouted::Ignore(_)) | Err(Unrouted::IgnoreEmpty) => {
             return Ok(Response::empty()?.with_status(202));
         }
     };
-
-    match notify_queue(env, &hint, &secret).await {
-        Ok(true) => Ok(Response::empty()?.with_status(202)),
-        // Only a 2xx from the Durable Object counts as persisted. Anything else
-        // is surfaced so GitHub can redeliver; the DO deduplicates replays.
-        Ok(false) | Err(_) => Response::error("queue notification failed", 502),
+    if hints.is_empty() {
+        return Ok(Response::empty()?.with_status(202));
     }
+
+    for hint in &hints {
+        // An unroutable hint must not spend a DO subrequest.
+        if Signal::from_hint(hint).is_none() {
+            continue;
+        }
+        match notify_queue(env, hint, &secret).await {
+            Ok(true) => {}
+            // Only a 2xx from the Durable Object counts as persisted. Anything
+            // else is surfaced so GitHub can redeliver; the DO deduplicates
+            // replays and each repository object has its own receipt.
+            Ok(false) | Err(_) => return Response::error("queue notification failed", 502),
+        }
+    }
+    Ok(Response::empty()?.with_status(202))
 }
 
 #[cfg(target_arch = "wasm32")]

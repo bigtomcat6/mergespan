@@ -424,6 +424,15 @@ impl<T, S> GitHubApi<T, S> {
         &self.transport
     }
 
+    /// Decorate an existing transport without changing its signer or client settings.
+    pub fn map_transport<U>(self, map: impl FnOnce(T) -> U) -> GitHubApi<U, S> {
+        GitHubApi {
+            transport: map(self.transport),
+            signer: self.signer,
+            user_agent: self.user_agent,
+        }
+    }
+
     /// Borrow the signer.
     pub fn signer(&self) -> &S {
         &self.signer
