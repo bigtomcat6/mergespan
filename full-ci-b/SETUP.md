@@ -215,7 +215,9 @@ Keep the schedule disabled (`SANDBOX_E2E_ENABLED=false`). Dispatch the workflow
 manually from the default branch only and select suites in this order:
 
 1. `smoke` — must succeed on a runner named `GitHub Actions ...`.
-2. `primary` — S2–S6 must pass or explain themselves.
+2. `primary` — S2–S8 must pass or explain themselves. S8 additionally requires
+   the single App status comment contract in `README.md`; without it S8 is a
+   real product failure, not `not_configured`.
 3. `s7` — infer merges; noinfer shows no candidate/gate/merge. Unless a
    dedicated, redacted Worker delivery record is present in the run state, S7
    is `not_configured`; absence of a candidate is never a green refusal.
