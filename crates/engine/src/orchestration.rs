@@ -17,10 +17,12 @@ use std::rc::Rc;
 use mergespan_core::{
     config::DEFAULT_BASE, Action, CommandOutcome, Event, FailureKind, HeadActor, PrState,
 };
-use mergespan_github::api::{GitHubApi, Transport, TransportRequest, TransportResponse};
+use mergespan_github::api::{
+    ApiRequest, GitHubApi, Transport, TransportRequest, TransportResponse,
+};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::error::TransportError;
-use mergespan_github::model::{CreateInstallationTokenRequest, Repo};
+use mergespan_github::model::{CreateInstallationTokenRequest, Repo, RepositoryInstallation};
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{
@@ -187,12 +189,14 @@ pub struct Snapshot {
     /// `None` while it is not awaiting deletion. A matched signed removal or
     /// the seventh definitive not-installed refusal starts the fixed
     /// [`RETENTION_WINDOW_MS`] window once; later removals never extend it.
-    /// A fresh accepted delivery or a verified installation cancels it. While
-    /// set, the queue stays armed for a low-frequency installation recheck so
-    /// a restoration is noticed and the final deletion only runs on an
-    /// authoritative absent answer. Older checkpoints omit the field.
+    /// Only live access proven and checkpointed before the deadline clears it.
+    /// At expiry the checkpoint stays frozen. Older checkpoints omit the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_deadline_ms: Option<u64>,
+    /// Access-only proof for a store that has not built a coordinator. New
+    /// receipts (including after a purge) do not establish a binding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binding_verified: bool,
 }
 
 /// Why the runtime stopped scheduling a repository. Persisted so diagnostics
@@ -262,7 +266,12 @@ impl Snapshot {
             comment_probe: false,
             uninstalled_failures: 0,
             retention_deadline_ms: None,
+            binding_verified: false,
         }
+    }
+
+    pub(crate) fn provisional_binding(&self) -> bool {
+        !self.binding_verified && self.coordinator.is_none()
     }
 
     /// Ends dormancy so newly accepted work runs at the next slice. The
@@ -270,7 +279,7 @@ impl Snapshot {
     /// the next refusal makes the queue dormant again without another ten
     /// minutes of retries. An ordinary backoff is left untouched.
     pub fn wake(&mut self) {
-        if self.dormant {
+        if self.dormant && self.retention_deadline_ms.is_none() {
             self.dormant = false;
             self.dormant_reason = None;
             self.comment_probes.clear();
@@ -288,8 +297,15 @@ impl Snapshot {
         self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
     }
 
-    pub fn needs_alarm(&self) -> bool {
-        !self.dormant || !self.comment_probes.is_empty() || self.retention_deadline_ms.is_some()
+    pub fn access_only(&self) -> bool {
+        self.retention_deadline_ms.is_some()
+            || if self.dormant {
+                self.comment_probes.is_empty()
+            } else {
+                self.coordinator
+                    .as_ref()
+                    .is_some_and(|state| state.is_hard_blocked() && !state.has_blocked_feedback())
+            }
     }
 
     /// Starts the fixed retention window once. A repeat removal or a later
@@ -306,10 +322,19 @@ impl Snapshot {
     /// Cancels a pending deletion. Bumps the lifecycle fence so a slice that
     /// already decided to purge under the old lifecycle cannot delete state
     /// that newer evidence has re-admitted.
-    pub fn cancel_retention(&mut self) {
-        if self.retention_deadline_ms.take().is_some() {
+    pub fn cancel_retention(&mut self, now_ms: u64) {
+        if self
+            .retention_deadline_ms
+            .is_some_and(|deadline| now_ms < deadline)
+        {
+            self.retention_deadline_ms = None;
             self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
         }
+    }
+
+    pub(crate) fn retention_expired(&self, now_ms: u64) -> bool {
+        self.retention_deadline_ms
+            .is_some_and(|deadline| now_ms >= deadline)
     }
 
     /// Keeps the pending deletion but invalidates any check that was selected
@@ -328,14 +353,11 @@ impl Snapshot {
     /// Next instant a dormant retained queue must wake. Before the deadline it
     /// wakes at the low-frequency recheck interval; at or after the deadline a
     /// completed check waits one more interval rather than spinning.
-    pub fn retention_wake_at(&self, now_ms: u64) -> Option<u64> {
-        self.retention_deadline_ms.map(|deadline| {
-            if now_ms >= deadline {
-                now_ms.saturating_add(RETENTION_CHECK_INTERVAL_MS)
-            } else {
-                deadline.min(now_ms.saturating_add(RETENTION_CHECK_INTERVAL_MS))
-            }
-        })
+    pub fn access_check_at(&self, now_ms: u64) -> u64 {
+        let next = now_ms.saturating_add(RETENTION_CHECK_INTERVAL_MS);
+        self.retention_deadline_ms
+            .filter(|&deadline| now_ms < deadline)
+            .map_or(next, |deadline| deadline.min(next))
     }
 
     pub(crate) fn migrate_comment_probes(&mut self) {
@@ -678,45 +700,120 @@ pub(crate) async fn authenticate<C: Connector, F: Fn() -> bool>(
     Ok((api, Auth::InstallationToken(token.token), app_id))
 }
 
-/// The authoritative answer to "is the App installed on this repository?".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InstallationStatus {
-    /// GitHub named the installation that currently covers the repository.
-    Installed(u64),
-    /// GitHub answered 404: the repository is not installed.
-    Absent,
-    /// Any other outcome (transport, auth, rate limit, server error). The
-    /// caller must defer destructive work and keep the original deadline.
-    Unknown,
+pub(crate) enum InstallationStatus {
+    Live(Identity),
+    // A stored-token refusal counts toward dormancy, never toward purge.
+    Unknown { stored_token_missing: bool },
 }
 
-/// Ask GitHub, with an App JWT, which installation covers this repository.
-///
-/// The lookup is keyed by the immutable numeric repository ID, not the stored
-/// `owner/name`. A rename therefore still finds the same repository, and a new
-/// repository that reused an old name can never supply an answer. This is a
-/// read-only installation lookup, so a removed installation can still be
-/// distinguished from an unavailable API. It never treats a failure as
-/// evidence of absence.
-pub async fn installation_status<C: Connector>(
+/// Positive evidence only. Separate lists do not provide a consistent
+/// repo-ID lookup across installs (a repository can move during the scan).
+pub(crate) async fn installation_status<C: Connector>(
     connector: &C,
-    identity: &Identity,
+    snapshot: &Snapshot,
     time_ms: u64,
 ) -> InstallationStatus {
+    let unknown = |stored_token_missing| InstallationStatus::Unknown {
+        stored_token_missing,
+    };
     let Some(app_id) = connector.app_id() else {
-        return InstallationStatus::Unknown;
+        return unknown(false);
     };
     let Ok(api) = connector.api().await else {
-        return InstallationStatus::Unknown;
+        return unknown(false);
     };
-    match api
-        .repository_installation_by_id(app_id, identity.id(), time_ms / 1000)
+    let repo_id = snapshot.identity.id();
+    let known = snapshot.identity.installation();
+    let token_for = async |installation| {
+        api.create_installation_token(
+            app_id,
+            installation,
+            &CreateInstallationTokenRequest {
+                repository_ids: Some(vec![repo_id]),
+                ..Default::default()
+            },
+            time_ms / 1000,
+        )
+        .await
+    };
+    let installed = async |installation, token: mergespan_github::model::InstallationToken| {
+        #[derive(Deserialize)]
+        struct RepositoryRow {
+            id: u64,
+            full_name: String,
+        }
+        #[derive(Deserialize)]
+        struct RepositoryPage {
+            total_count: u64,
+            repositories: Vec<RepositoryRow>,
+        }
+        let response = api
+            .send::<RepositoryPage>(
+                ApiRequest::get("/installation/repositories").ok()?,
+                &Auth::InstallationToken(token.token),
+            )
+            .await
+            .ok()?;
+        let rows = response.body.repositories;
+        // The token was requested for exactly one repository. A broader,
+        // malformed or incomplete response is not proof of scoped access.
+        if response.status != 200
+            || response.page.next.is_some()
+            || response.page.last.is_some()
+            || response.body.total_count != 1
+            || rows.len() != 1
+            || rows[0].id != repo_id
+        {
+            return None;
+        }
+        let (owner, name) = rows[0].full_name.split_once('/')?;
+        Identity::from_parts(repo_id, installation, owner, name).ok()
+    };
+    let stored_token_missing = match token_for(known).await {
+        Ok(token) => {
+            if let Some(identity) = installed(known, token).await {
+                return InstallationStatus::Live(identity);
+            }
+            return unknown(false);
+        }
+        Err(error) => error.is_not_found(),
+    };
+    let mut tried = BTreeSet::from([known]);
+    if let Some(candidate) = snapshot.pending_installation.filter(|id| tried.insert(*id)) {
+        if let Ok(token) = token_for(candidate).await {
+            if let Some(identity) = installed(candidate, token).await {
+                return InstallationStatus::Live(identity);
+            }
+        }
+    }
+    let Ok(jwt) = api.create_app_jwt(app_id, time_ms / 1000).await else {
+        return unknown(stored_token_missing);
+    };
+    let request = ApiRequest::get("/app/installations")
+        .and_then(|request| request.with_query("per_page", "100"))
+        .expect("fixed App installations route");
+    if let Ok(installations) = api
+        .paginate::<Vec<RepositoryInstallation>, _, _>(
+            request,
+            &Auth::app_jwt(jwt),
+            u32::from(MAX_SLICE_CALLS),
+            |rows| rows,
+        )
         .await
     {
-        Ok(installation) => InstallationStatus::Installed(installation.id),
-        Err(error) if error.is_not_found() => InstallationStatus::Absent,
-        Err(_) => InstallationStatus::Unknown,
+        for installation in installations
+            .into_iter()
+            .map(|row| row.id)
+            .filter(|id| *id != 0 && tried.insert(*id))
+        {
+            if let Ok(token) = token_for(installation).await {
+                if let Some(identity) = installed(installation, token).await {
+                    return InstallationStatus::Live(identity);
+                }
+            }
+        }
     }
+    unknown(stored_token_missing)
 }
 
 /// Build an active session, bootstrapping the coordinator if necessary.

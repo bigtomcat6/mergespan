@@ -351,11 +351,9 @@ fn open_repository_core(
                 "repository database identity does not match its file",
             ));
         }
-        // Rediscover awake queues and any accepted dormant probes, not
-        // dormant repositories with no runnable work.
-        if snapshot.needs_alarm() {
-            core.alarm.armed.set(Some(platform::now_ms().unwrap_or(1)));
-        }
+        // Native already discovers these stores on startup, including ones
+        // that can only run an access probe.
+        core.alarm.armed.set(Some(platform::now_ms().unwrap_or(1)));
     }
     Ok(core)
 }
@@ -961,21 +959,9 @@ async fn run_slice(core: Rc<Core>) {
                 "repository_id": core.repo_id,
                 "message": error.message(),
             }));
-            if core.alarm.armed_at().is_none() {
-                // Never resurrect a wakeup for a repository that entered
-                // dormancy during the failed slice.
-                let needs_alarm = core
-                    .durable()
-                    .load()
-                    .ok()
-                    .flatten()
-                    .map(|(_, snapshot)| snapshot.needs_alarm())
-                    .unwrap_or(true);
-                if needs_alarm {
-                    let now = platform::now_ms().unwrap_or(0);
-                    let _ =
-                        Alarm::arm(&core.alarm, now.saturating_add(DRIVER_RETRY_MS), false).await;
-                }
+            if core.alarm.armed_at().is_none() && !matches!(core.durable().load(), Ok(None)) {
+                let now = platform::now_ms().unwrap_or(0);
+                let _ = Alarm::arm(&core.alarm, now.saturating_add(DRIVER_RETRY_MS), false).await;
             }
         }
     }
@@ -1438,12 +1424,13 @@ mod tests {
             comment_probe: false,
             uninstalled_failures: 0,
             retention_deadline_ms: None,
+            binding_verified: false,
         };
         (snapshot, "seed")
     }
 
     #[test]
-    fn lifecycle_regression_startup_rearms_only_dormant_repositories_with_pending_probes() {
+    fn startup_recovers_legacy_dormant_stores_and_pending_comment_probes() {
         install_adapters();
         let directory = TempDir::new().unwrap();
         let database = directory.path().join("repos").join("repo-1.sqlite3");
@@ -1475,10 +1462,9 @@ mod tests {
             SliceProbe::default(),
         )
         .unwrap();
-        assert_eq!(
-            core.alarm.armed_at(),
-            None,
-            "startup must not turn dormant into a polling loop"
+        assert!(
+            core.alarm.armed_at().is_some(),
+            "startup schedules an access-only check"
         );
         let mut hint = hint_for(1, "restart-comment");
         hint.event = "issue_comment".into();
@@ -1524,7 +1510,10 @@ mod tests {
             run_slice(reopened.clone()).await;
             assert_eq!(transport.requests.get(), 1);
             assert!(reopened.durable().load().unwrap().unwrap().1.dormant);
-            assert_eq!(reopened.alarm.armed_at(), None);
+            assert!(
+                reopened.alarm.armed_at().is_some(),
+                "only the periodic access check remains"
+            );
         });
     }
 
@@ -1581,11 +1570,14 @@ mod tests {
         install_adapters();
         let directory = TempDir::new().unwrap();
         let slice_runs = Rc::new(Cell::new(0));
-        let test_slice_gate = Rc::new(RefCell::new(None));
         let (gate_tx, gate_rx) = oneshot::channel();
-        *test_slice_gate.borrow_mut() = Some(gate_rx);
+        let transport = Rc::new(TestTransport {
+            gate: RefCell::new(Some(gate_rx)),
+            ..Default::default()
+        });
 
-        let (snapshot, _) = blocked_snapshot(1);
+        let (mut snapshot, _) = blocked_snapshot(1);
+        snapshot.start_retention(platform::now_ms().unwrap());
         let database = directory.path().join("repos").join("repo-1.sqlite3");
         std::fs::create_dir_all(database.parent().unwrap()).unwrap();
         let backend = SqliteBackend::open(&database).unwrap();
@@ -1606,11 +1598,11 @@ mod tests {
             directory.path(),
             1,
             42,
-            SigningKey::from_pem(&test_key_pem()).unwrap(),
-            RuntimeTransport::Test(Rc::new(TestTransport::default())),
+            SigningKey::from_pem(&test_key_pem_with_bits(2048)).unwrap(),
+            RuntimeTransport::Test(transport.clone()),
             SliceProbe {
                 runs: slice_runs.clone(),
-                gate: test_slice_gate,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1618,14 +1610,19 @@ mod tests {
         let (stop_tx, stop) = watch::channel(false);
         let handle = tokio::task::spawn_local(actor_loop(core, inbox, stop));
 
-        // The first slice starts and blocks on the latch.
+        // The first retained slice starts and blocks at the access check.
         for _ in 0..100 {
-            if slice_runs.get() == 1 {
+            if transport.requests.get() == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(slice_runs.get(), 1, "the first slice did not start");
+        assert_eq!(
+            transport.requests.get(),
+            1,
+            "the access check did not start"
+        );
 
         // An accept commits and arms an alarm while the slice is still active.
         let (accept, response) = delivery(1, "d-accept");

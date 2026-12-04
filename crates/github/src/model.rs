@@ -1261,9 +1261,8 @@ impl CreateInstallationTokenRequest {
 
 /// The App installation that currently covers one repository.
 ///
-/// Returned by `GET /repos/{owner}/{repo}/installation`. Only the ID is
-/// needed: it distinguishes "still installed" from "removed", and lets a
-/// retention recheck notice a reinstall under a different installation.
+/// Returned by `GET /repos/{owner}/{repo}/installation`. This answer is
+/// name-based, not evidence about a stored numeric repository ID.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct RepositoryInstallation {
     /// Installation ID.
