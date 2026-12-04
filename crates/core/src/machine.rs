@@ -16,6 +16,7 @@ use crate::state::{
     ActiveCandidate, CandidatePhase, CleanupRef, ManualHold, PublishedCheck, QueuePause,
     QueuedPullRequest, State, TrackedPullRequest,
 };
+use crate::status::{RemovalEvidence, StatusReason};
 
 /// Why an active candidate is being returned to the queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,6 +418,7 @@ impl Reducer {
                 interrupted: false,
             });
         }
+        self.clear_status_evidence(pr);
         let position = if urgent {
             self.state.queue.insert(0, pr);
             1
@@ -656,6 +658,24 @@ impl Reducer {
         }
     }
 
+    /// A fresh entry starts a new status episode; nothing from a previous
+    /// removal or merge may leak into the new queued/validating snapshot.
+    fn clear_status_evidence(&mut self, pr: PrNumber) {
+        if let Some(evidence) = self.state.status_evidence.get_mut(&pr) {
+            evidence.removal = None;
+            evidence.merge_confirmed = false;
+            evidence.merge_sha = None;
+            evidence.candidate_sha = None;
+        }
+    }
+
+    fn record_removal(&mut self, pr: PrNumber, removal: RemovalEvidence) {
+        let evidence = self.state.status_evidence.entry(pr).or_default();
+        evidence.removal = Some(removal);
+        evidence.merge_confirmed = false;
+        evidence.merge_sha = None;
+    }
+
     fn remove_queue_label(&mut self, pr: PrNumber) {
         let Some(record) = self.state.pull_requests.get(&pr) else {
             return;
@@ -716,6 +736,12 @@ impl Reducer {
     }
 
     fn external_push_dequeue(&mut self, pr: PrNumber, old_head: &str, new_head: &str) {
+        let candidate_sha = self
+            .state
+            .active
+            .as_ref()
+            .filter(|active| active.pr == pr)
+            .and_then(|active| active.candidate_sha.clone());
         if self
             .state
             .active
@@ -732,6 +758,16 @@ impl Reducer {
         };
         let summary =
             format!("Head moved from {old_head} to {new_head} by someone other than MergeSpan");
+        self.record_removal(
+            pr,
+            RemovalEvidence {
+                reason: StatusReason::ExternalPush,
+                summary: Some(summary.clone()),
+                candidate_sha,
+                check_failure: None,
+                base_check_failure: None,
+            },
+        );
         self.publish_check(
             pr,
             generation,
@@ -794,6 +830,16 @@ impl Reducer {
         self.end_active_with_cleanup();
         self.remove_from_queue(active.pr);
         let summary = "Pull request is no longer eligible for the queue".to_owned();
+        self.record_removal(
+            active.pr,
+            RemovalEvidence {
+                reason: StatusReason::from(reason),
+                summary: Some(summary.clone()),
+                candidate_sha: active.candidate_sha.clone(),
+                check_failure: None,
+                base_check_failure: None,
+            },
+        );
         self.publish_check(
             active.pr,
             active.generation,
@@ -824,6 +870,16 @@ impl Reducer {
         let reason = self.ineligible_reason(&record);
         self.remove_from_queue(pr);
         let summary = "Pull request is no longer eligible for the queue".to_owned();
+        self.record_removal(
+            pr,
+            RemovalEvidence {
+                reason: StatusReason::from(reason),
+                summary: Some(summary.clone()),
+                candidate_sha: None,
+                check_failure: None,
+                base_check_failure: None,
+            },
+        );
         self.publish_check(
             pr,
             record.generation,
@@ -900,8 +956,16 @@ impl Reducer {
         let Some(active) = self.state.active.clone() else {
             return;
         };
+        let removal = RemovalEvidence {
+            reason: StatusReason::from(reason),
+            summary: Some(summary.clone()),
+            candidate_sha: active.candidate_sha.clone(),
+            check_failure: check_failure.clone(),
+            base_check_failure: None,
+        };
         self.end_active_with_cleanup();
         self.remove_from_queue(active.pr);
+        self.record_removal(active.pr, removal);
         self.publish_check(
             active.pr,
             active.generation,
@@ -1404,6 +1468,9 @@ impl Reducer {
         let expected_base = active.base_sha.clone().unwrap_or_default();
         let expected_tree = active.candidate_tree_sha.clone().unwrap_or_default();
         self.finish_merged(&active);
+        if let Some(evidence) = self.state.status_evidence.get_mut(&active.pr) {
+            evidence.merge_sha = Some(merge_sha.clone());
+        }
 
         let is_match = !expected_base.is_empty()
             && !expected_tree.is_empty()
@@ -1461,6 +1528,11 @@ impl Reducer {
             record.state = PrState::Merged;
             record.queue = None;
         }
+        let evidence = self.state.status_evidence.entry(active.pr).or_default();
+        evidence.merge_confirmed = true;
+        evidence.merge_sha = None;
+        evidence.candidate_sha = active.candidate_sha.clone();
+        evidence.removal = None;
     }
 
     fn pause_post_merge(
