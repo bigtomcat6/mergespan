@@ -41,6 +41,10 @@ impl NativeTransport {
             .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            // The durable outbox owns retries. Disable the HTTP/2 transport's
+            // implicit retry (and any future default) so one call can never
+            // bill more than one send under the shared slice cap.
+            .retry(reqwest::retry::never())
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
             .build()

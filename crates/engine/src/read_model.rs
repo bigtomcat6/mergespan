@@ -449,6 +449,9 @@ pub struct DiagnosticsView {
     /// Why the repository is sleeping. Omitted while awake or on old payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dormant_reason: Option<String>,
+    /// Approximate write budget by hour. Older payloads omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_budget: Option<crate::orchestration::WriteBudget>,
 }
 
 pub fn diagnostics_view(
@@ -506,6 +509,7 @@ pub fn diagnostics_view_with_dormant(
         manual_pause: state.core.manual_pause.as_ref().map(manual_hold_view),
         freeze: state.core.freeze.as_ref().map(manual_hold_view),
         dormant_reason,
+        write_budget: None,
     }
 }
 

@@ -151,7 +151,11 @@ pub fn combine(
     }
 }
 
-/// Delivery health from the bounded `delivery_attempts` table.
+/// Delivery health from the legacy `delivery_attempts` table.
+///
+/// The current write-budget runtime does not append a row per delivery (or per
+/// ignored duplicate); doing so cost a write for every irrelevant webhook.
+/// Only pre-upgrade rows remain, so an empty table is unknown, never green.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryHealth {
     pub detail: String,
@@ -191,9 +195,9 @@ pub fn delivery_health<B: SqlExecutor>(
     Ok(DeliveryHealth {
         detail: match last {
             Some((at, result)) => format!(
-                "{attempts} attempts in the last 24h, {failures} failed/ignored; last result `{result}` at {at} ms. Accepted deliveries are not copied into delivery_attempts."
+                "{attempts} legacy attempts in the last 24h, {failures} failed/ignored; last result `{result}` at {at} ms. New deliveries are not copied into delivery_attempts (zero-write duplicates); use queue events for current activity."
             ),
-            None => "No delivery attempts are recorded. delivery_attempts stores only ignored/duplicate/legacy rows, so this is unknown rather than proof that deliveries are healthy.".into(),
+            None => "No delivery attempts are recorded. The current runtime does not write delivery_attempts for new or ignored webhooks, so this is unknown rather than proof that deliveries are healthy; use queue events for current activity.".into(),
         },
         attempts: attempts as u64,
         failures: failures as u64,
@@ -3590,7 +3594,7 @@ mod tests {
     #[test]
     fn missing_delivery_rows_are_unknown_not_green() {
         let delivery = DeliveryHealth {
-            detail: "No delivery attempts are recorded. delivery_attempts stores only ignored/duplicate/legacy rows, so this is unknown rather than proof that deliveries are healthy.".into(),
+            detail: "No delivery attempts are recorded. The current runtime does not write delivery_attempts for new or ignored webhooks, so this is unknown rather than proof that deliveries are healthy; use queue events for current activity.".into(),
             attempts: 0,
             failures: 0,
         };

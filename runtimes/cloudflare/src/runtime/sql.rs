@@ -9,7 +9,7 @@
 
 use crate::store::{SqlExecutor, SqlRow, SqlSession, SqlValue, StoreError};
 use js_sys::{Function, Reflect};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -19,12 +19,20 @@ use worker::{SqlStorage, SqlStorageValue};
 pub struct WorkerSql {
     sql: SqlStorage,
     raw_storage: JsValue,
+    /// Cursor `rowsWritten` summed for this object lifetime. Shared by every
+    /// transaction-scoped clone so the engine can fold real billed write rows
+    /// into a checkpoint it is already making.
+    written: Rc<Cell<u64>>,
 }
 
 impl WorkerSql {
     /// `storage` is `ctx.storage`; `sql` is `ctx.storage.sql`.
     pub fn new(sql: SqlStorage, raw_storage: JsValue) -> Self {
-        Self { sql, raw_storage }
+        Self {
+            sql,
+            raw_storage,
+            written: Rc::new(Cell::new(0)),
+        }
     }
 }
 
@@ -57,7 +65,10 @@ impl SqlSession for WorkerSql {
             .sql
             .exec(sql, Some(bindings(params)))
             .map_err(|error| StoreError::Backend(error.to_string()))?;
-        Ok(cursor.rows_written())
+        let rows = cursor.rows_written();
+        self.written
+            .set(self.written.get().saturating_add(rows as u64));
+        Ok(rows)
     }
 
     fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, StoreError> {
@@ -77,6 +88,10 @@ impl SqlSession for WorkerSql {
 }
 
 impl SqlExecutor for WorkerSql {
+    fn total_changes(&self) -> u64 {
+        self.written.get()
+    }
+
     fn transaction<T>(
         &self,
         body: &mut dyn FnMut(&dyn SqlSession) -> Result<T, StoreError>,
@@ -92,6 +107,7 @@ impl SqlExecutor for WorkerSql {
         let session = WorkerSql {
             sql: self.sql.clone(),
             raw_storage: self.raw_storage.clone(),
+            written: self.written.clone(),
         };
 
         let mut callback = || -> Result<JsValue, JsValue> {
