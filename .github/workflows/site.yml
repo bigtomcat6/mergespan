@@ -12,8 +12,9 @@
 #     same filter so an unrelated backend merge does not rebuild the site.
 #     book.toml and this workflow file are intentionally not pull-request path
 #     filters.
-#   - Same-repository PRs only, matching ci.yml: a private repository runs on
-#     the self-hosted host, so fork code must not execute there.
+#   - Same-repository pull requests only; fork code must not execute here.
+#     The job runs on the fixed GitHub-hosted `ubuntu-24.04` runner and
+#     references no secrets.
 
 name: site
 
@@ -44,7 +45,7 @@ jobs:
   site:
     name: site
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["self-hosted","linux"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check out the commit

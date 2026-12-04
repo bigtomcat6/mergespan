@@ -31,12 +31,11 @@
 # use the PR dry run; after merge, the safest no-tag acceptance is a dispatch
 # build from main followed by a dispatch promotion with the explicit run id.
 #
-# Public repositories use a standard GitHub-hosted runner. Private validation
-# uses the trusted CI runner, but a publishable build and both publish jobs
-# require a dedicated clean release runner. The build job must not restore
-# executable caches, so it calls the shared action with `cache: false`.
-# Only the tag-push publish jobs get contents:write; they only verify built
-# assets and call `gh release create`, and never rebuild or execute an artifact.
+# Every job runs on the fixed GitHub-hosted `ubuntu-24.04` runner. The build
+# job must not restore executable caches, so it calls the shared action with
+# `cache: false`. Only the tag-push publish jobs get contents:write; they only
+# verify built assets and call `gh release create`, and never rebuild or
+# execute an artifact.
 
 name: release
 
@@ -114,46 +113,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Building publishable bytes and publishing releases both require a clean
-  # trusted runner: GitHub-hosted for a public repository, and for a private
-  # repository a dedicated clean runner explicitly set in RELEASE_RUNS_ON.
-  release-runner-check:
-    name: require a clean trusted release runner
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      ready: ${{ steps.gate.outputs.ready }}
-    steps:
-      - name: Evaluate the release runner prerequisite
-        id: gate
-        shell: bash
-        env:
-          VISIBILITY: ${{ github.event.repository.visibility }}
-          RELEASE_RUNS_ON: ${{ vars.RELEASE_RUNS_ON }}
-        run: |
-          set -euo pipefail
-          if [ "$VISIBILITY" = "public" ]; then
-            echo "ready=true" >>"$GITHUB_OUTPUT"
-            echo "Public repository: the standard hosted release runner is available."
-            exit 0
-          fi
-          if [ -n "${RELEASE_RUNS_ON:-}" ]; then
-            echo "ready=true" >>"$GITHUB_OUTPUT"
-            echo "Private repository: dedicated release runner is configured."
-            exit 0
-          fi
-          echo "ready=false" >>"$GITHUB_OUTPUT"
-          echo "BLOCKED: a private tag-push release needs a dedicated clean trusted runner (set repository variable RELEASE_RUNS_ON)."
-          echo "::error title=Release BLOCKED::A private tag-push release must not build or publish on the shared development runner. Set RELEASE_RUNS_ON to a dedicated clean runner. No release was published."
-          exit 1
-
   validate:
     name: validate tag and version
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.mode.outputs.version }}
@@ -370,21 +333,16 @@ jobs:
 
   build:
     name: build, qualify and package
-    needs: [release-runner-check, validate]
-    # always(): the runner gate is skipped for non-push events, which must not
-    # skip the validation build. A push requires the gate to be ready.
+    needs: [validate]
+    # always() lets the build evaluate its condition even when an upstream job
+    # is skipped; validate success and build_required still gate it.
     if: >-
       always() &&
       needs.validate.result == 'success' &&
       needs.validate.outputs.build_required == 'true' &&
-      (github.event_name != 'push' ||
-      (needs.release-runner-check.result == 'success' && needs.release-runner-check.outputs.ready == 'true')) &&
       (github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: >-
-      ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' ||
-      fromJSON(github.event_name == 'push' && vars.RELEASE_RUNS_ON ||
-      github.event_name != 'push' && (vars.CI_RUNS_ON || '["self-hosted","linux"]')) }}
+    runs-on: ubuntu-24.04
     # Shared full checks plus A's 20-minute long suite, both restart smokes,
     # packaging and the previous-release continuation. The release build is
     # uncached so it never restores another run's artifacts.
@@ -400,27 +358,6 @@ jobs:
           ref: ${{ needs.validate.outputs.commit }}
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Confirm a clean trusted release runner
-        if: github.event_name == 'push'
-        shell: bash
-        env:
-          VISIBILITY: ${{ github.event.repository.visibility }}
-          RELEASE_RUNS_ON: ${{ vars.RELEASE_RUNS_ON }}
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          set -euo pipefail
-          if [ "$VISIBILITY" = "public" ]; then
-            [[ $RUNNER_ENVIRONMENT == github-hosted ]] || {
-              echo "::error title=Release BLOCKED::A public release must use a GitHub-hosted runner, not $RUNNER_ENVIRONMENT."
-              exit 1
-            }
-          else
-            test -n "${RELEASE_RUNS_ON:-}" || {
-              echo "::error title=Release BLOCKED::No dedicated clean release runner is configured."
-              exit 1
-            }
-          fi
 
       # The exact CI cache/toolchain/check/build sequence lives in one common
       # composite action used by ci.yml too. Release runs never restore caches
@@ -658,7 +595,7 @@ jobs:
     name: verify bundle and evidence
     needs: [validate, build]
     if: needs.validate.outputs.build_required == 'true'
-    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       VERSION: ${{ needs.validate.outputs.version }}
@@ -721,14 +658,13 @@ jobs:
 
   publish-rc:
     name: publish RC prerelease
-    needs: [release-runner-check, validate, build, verify]
+    needs: [validate, build, verify]
     if: >-
       github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/v') &&
-      needs.release-runner-check.outputs.ready == 'true' &&
       needs.validate.outputs.mode == 'rc' &&
       needs.validate.outputs.tag_verified == 'true'
-    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON(vars.RELEASE_RUNS_ON) }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
@@ -855,14 +791,13 @@ jobs:
 
   publish-stable:
     name: publish stable from verified RC
-    needs: [release-runner-check, validate]
+    needs: [validate]
     if: >-
       github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/v') &&
-      needs.release-runner-check.outputs.ready == 'true' &&
       needs.validate.outputs.mode == 'stable' &&
       needs.validate.outputs.tag_verified == 'true'
-    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON(vars.RELEASE_RUNS_ON) }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
@@ -998,7 +933,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       needs.validate.outputs.mode == 'promote'
-    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux"]') }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: read

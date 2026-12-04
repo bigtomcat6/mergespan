@@ -202,16 +202,10 @@ before Worker packaging so a runner-capacity limit is distinguishable from
 job-tree growth; raising a disk limit or switching runners is an operator
 action, not a workflow fix.
 
-The `release-runner-check` job runs on `ubuntu-latest` and gates both the RC
-tag-push build and the RC and stable publish jobs. A public repository uses the
-standard hosted runner; a private repository requires `RELEASE_RUNS_ON` to select
-a dedicated clean runner. This repository is private and has no `RELEASE_RUNS_ON`,
-so a real RC/stable publish is currently **BLOCKED**. Neither building
-publishable bytes nor publishing can fall back to the shared development
-runner. Private read-only validation uses the trusted `CI_RUNS_ON` runner
-selector (defaulting to `self-hosted` and `linux` if unset). A no-tag run has no
-publish privileges and its output is not publishable evidence. Do not create a
-release tag for a publication you cannot run on a clean trusted runner.
+All jobs run on the fixed GitHub-hosted `ubuntu-24.04` runner. A tag-push
+release no longer requires a dedicated clean runner; the build and both
+publish jobs all use that same hosted runner. A no-tag run has no publish
+privileges and its output is not publishable evidence.
 
 **Old-release continuation.** When a previous stable exists, the upgrade step
 downloads the exact baseline filenames derived from that tag's plain

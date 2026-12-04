@@ -433,8 +433,8 @@ A. Public webhook on an existing host
 
 B. Dedicated App and Docker container in CI
    - Build the distroless image from deploy/Dockerfile with the prebuilt musl
-     binary, then run it on a runner that has a Docker daemon (the current
-     self-hosted host does not).
+      binary, then run it on a runner that has a Docker daemon (a GitHub-hosted
+      runner does not).
    - Use a dedicated App and a fine-grained token; do not reuse the Worker's
      credentials.
    - Expose the container's port through a tunnel for the duration of the run;
