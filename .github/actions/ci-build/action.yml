@@ -115,41 +115,15 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        # Self-hosted mergespan runners may preinstall the pinned Rust
-        # toolchain under /home/runner/ci/tool. Prefer that copy so we skip
-        # rustup downloads: accept either the standard rustup shim layout
-        # (CARGO_HOME/RUSTUP_HOME) or a direct rust prefix. Otherwise use
-        # the hosted runner's rustup.
-        rust_bin=
-        rustup_managed=0
-        if [ -x /home/runner/ci/tool/cargo/bin/rustup ] \
-          && [ -d /home/runner/ci/tool/rustup/toolchains ]; then
-          export CARGO_HOME=/home/runner/ci/tool/cargo
-          export RUSTUP_HOME=/home/runner/ci/tool/rustup
-          printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\n' \
-            "$CARGO_HOME" "$RUSTUP_HOME" >> "$GITHUB_ENV"
-          rust_bin="$CARGO_HOME/bin"
-          rustup_managed=1
-        elif [ -x /home/runner/ci/tool/rust/bin/cargo ] \
-          && [ -x /home/runner/ci/tool/rust/bin/rustc ]; then
-          rust_bin=/home/runner/ci/tool/rust/bin
-        elif command -v rustup >/dev/null 2>&1; then
-          rustup_managed=1
-        fi
-        if [ -n "$rust_bin" ]; then
-          export PATH="$rust_bin:$PATH"
-          echo "$rust_bin" >> "$GITHUB_PATH"
-        fi
-        # rust-toolchain.toml is the single source of truth for the Rust
-        # version and its components/targets. Fail fast if it is missing
-        # rather than silently testing the runner's default toolchain.
+        # GitHub-hosted images ship rustup. rust-toolchain.toml is the single
+        # source of truth for the Rust version and its components/targets, so
+        # let rustup install the pinned toolchain on first use. Fail fast if it
+        # is missing rather than silently testing the runner's default.
         test -f rust-toolchain.toml
-        if [ "$rustup_managed" = 1 ]; then
-          rustup show active-toolchain || rustup toolchain install
-          rustup component add rustfmt clippy
-          rustup target add wasm32-unknown-unknown \
-            x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-        fi
+        rustup show active-toolchain || rustup toolchain install
+        rustup component add rustfmt clippy
+        rustup target add wasm32-unknown-unknown \
+          x86_64-unknown-linux-musl aarch64-unknown-linux-musl
         rustc --version --verbose
         cargo --version
         # The musl binary verification below uses GNU readelf. Fail before
@@ -181,29 +155,18 @@ runs:
         MODE: ${{ inputs.mode }}
       run: |
         set -euo pipefail
-        # The runner image may not expose Node, or may expose an older
-        # major. Prefer a Node that supports module.registerHooks for the
-        # dashboard tests: reuse the actions-runner-provided Node 24 when the
-        # available `node` is too old, matching the ModelRouter verify.yml
-        # PATH pattern; otherwise keep the existing Node so standard hosted
-        # runners are unaffected.
+        # GitHub-hosted images ship a modern Node. The dashboard tests require
+        # Node 22.15+ for module.registerHooks; fail with a clear message if
+        # the runner image's default node is too old.
         node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
         if [ -z "$node_major" ] || [ "$node_major" -lt 20 ]; then
-          if [ -x /home/runner/actions-runner/externals/node24/bin/node ]; then
-            export PATH="/home/runner/actions-runner/externals/node24/bin:$PATH"
-          else
-            echo "::error title=Node 20+ unavailable::No Node >= 20 found and /home/runner/actions-runner/externals/node24/bin is missing."
-            exit 1
-          fi
+          echo "::error title=Node 20+ unavailable::No Node >= 20 found on this runner."
+          exit 1
         fi
         if ! node --input-type=module -e 'import { registerHooks } from "node:module"; if (typeof registerHooks !== "function") process.exit(1);' \
           >/dev/null 2>&1; then
-          if [ -x /home/runner/actions-runner/externals/node24/bin/node ]; then
-            export PATH="/home/runner/actions-runner/externals/node24/bin:$PATH"
-          else
-            echo "::error title=Node 22.15+ unavailable::The dashboard tests use module.registerHooks; install Node 22.15+ or the actions-runner Node 24."
-            exit 1
-          fi
+          echo "::error title=Node 22.15+ unavailable::The dashboard tests use module.registerHooks; runner image must ship Node 22.15+."
+          exit 1
         fi
         node --version
         # The dashboard tests have no npm dependencies and are cheap enough to
@@ -237,9 +200,9 @@ runs:
       run: |
         set -euo pipefail
         # Reuse cargo-zigbuild 0.24.1 + zig 0.15.2 when they are already on
-        # PATH (self-hosted runners); skip installing in that case. Both
-        # versions must match exactly so the PyPI wheel pins never drift;
-        # cargo-zigbuild's clap output is "cargo-zigbuild 0.24.1".
+        # PATH; skip installing in that case. Both versions must match exactly
+        # so the PyPI wheel pins never drift; cargo-zigbuild's clap output is
+        # "cargo-zigbuild 0.24.1".
         if command -v cargo-zigbuild >/dev/null 2>&1 \
           && [ "$(cargo-zigbuild --version 2>/dev/null || true)" = "cargo-zigbuild 0.24.1" ] \
           && command -v zig >/dev/null 2>&1 \
@@ -275,9 +238,8 @@ runs:
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
-        # The self-hosted runner cannot create caches under $HOME/.cache.
-        # Both cargo-zigbuild and Zig default there, so keep this step's
-        # caches inside RUNNER_TEMP.
+        # The runner image does not keep caches under $HOME/.cache across jobs
+        # here, so keep this step's caches inside RUNNER_TEMP.
         CARGO_ZIGBUILD_CACHE_DIR: ${{ runner.temp }}/cargo-zigbuild-cache
         ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
       run: |
@@ -306,11 +268,10 @@ runs:
           bash .github/scripts/reap-job-target.sh "target/$target"
         done
         for binary in "${binaries[@]}"; do
-          # `file` is optional in minimal runner images and was missing on
-          # the self-hosted runner. Capture readelf output in assignments so
-          # a readelf failure aborts under `set -e` instead of being masked
-          # by a grep pipeline, then match the captured text directly so
-          # grep's SIGPIPE cannot hide a result.
+          # `file` is optional in minimal runner images. Capture readelf output
+          # in assignments so a readelf failure aborts under `set -e` instead
+          # of being masked by a grep pipeline, then match the captured text
+          # directly so grep's SIGPIPE cannot hide a result.
           elf_header="$(readelf -h "$binary")"
           case "$elf_header" in
             *"Class:"*"ELF64"*) ;;
@@ -443,11 +404,9 @@ runs:
         set -euo pipefail
         # worker-build 0.9.0 resolves its cache through dirs-next's
         # cache_dir(): XDG_CACHE_HOME when absolute, otherwise ~/.cache.
-        # ~/.cache is not writable on the self-hosted runner, so keep all of
-        # the downloaded tools (wasm-bindgen, wasm-opt, esbuild) in the
-        # runner temp directory, or in the job-local release directory when
-        # the release step selected one. The actions/cache path above mirrors
-        # the default.
+        # Keep all of the downloaded tools (wasm-bindgen, wasm-opt, esbuild)
+        # in the runner temp directory so they do not require a writable
+        # HOME/.cache and survive across this job's steps.
         export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${RUNNER_TEMP}/worker-build-cache}"
         # worker-build --release uses the versions pinned in worker-build
         # 0.9.0's own source: wasm-bindgen from the workspace lockfile

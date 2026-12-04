@@ -3,24 +3,16 @@
 # Triggered by pull requests targeting main. The single `ci` job is intended to
 # be the required status check on main.
 #
-# Runner isolation:
-#   - A public repository always runs `ci` on a fixed, standard GitHub-hosted
-#     `ubuntu-24.04` runner, for same-repository and fork pull requests alike.
-#     A fork never reaches a persistent self-hosted host and receives no
-#     secrets; this workflow references no secrets and grants only
+# Runner:
+#   - A single `ci` job runs on the fixed GitHub-hosted `ubuntu-24.04`
+#     runner. Same-repository pull requests always run; a fork pull request
+#     runs only when the repository is public, exactly as the job-level guard
+#     below states. The job references no secrets and grants only
 #     `contents: read`.
-#   - A private repository keeps same-repository CI on the trusted
-#     `vars.CI_RUNS_ON` target (default `ubuntu-24.04`) and filters out fork
-#     pull requests.
-#   - IMPORTANT: YAML cannot grant or deny a repository access to a runner.
-#     Before making a repository public, an operator must remove that
-#     repository from every persistent self-hosted runner group in GitHub.
-#     Until that repository-settings action is confirmed, public runner
-#     isolation is BLOCKED; this workflow alone does not implement it.
-#   - Public `ci-build` caches are disabled because fork pull requests execute
-#     untrusted workspace code on the same hosted runner class. A cache key is
-#     not a secrecy boundary. Release/publishing jobs must not restore caches
-#     written by untrusted workspace/tool input.
+#   - Public `ci-build` caches are disabled because fork pull requests
+#     execute untrusted workspace code on the same hosted runner class. A
+#     cache key is not a secrecy boundary. Release/publishing jobs must not
+#     restore caches written by untrusted workspace/tool input.
 #
 # Its build/check steps live in .github/actions/ci-build and are shared with
 # the release workflow; the job name, trigger, runner, permissions and check
@@ -39,28 +31,23 @@
 #   - Rust is pinned by rust-toolchain.toml at the repository root (currently
 #     1.91.1, with rustfmt, clippy and wasm32-unknown-unknown). GitHub-hosted
 #     images already ship rustup, which installs the pinned toolchain on first
-#     use. When moving to self-hosted runners (U5), preinstall that toolchain
-#     and its components/targets on the host, plus a C toolchain, pkg-config,
-#     OpenSSL development headers and gzip (worker-build's native-tls build
-#     needs the OpenSSL headers). Set the repository variable CI_RUNS_ON to
-#     ["self-hosted","linux","x64","mergespan"].
-#   - worker-build 0.9.0 is installed by the shared action from crates.io with --locked, so
-#     its transitive dependencies cannot drift. It provisions the exact tool
-#     versions its source pins: wasm-bindgen 0.2.130 (or the Cargo.lock version
-#     within its supported range), wasm-opt from binaryen version_133, and
-#     esbuild 0.28.2. A self-hosted host needs network access to crates.io,
-#     GitHub releases and npmjs.org, or pre-seeded caches for those downloads.
-#   - Node.js 20+ is required for the zero-npm ingress test step, and Node
-#     22.15+ (or the actions-runner Node 24 fallback) for the dashboard tests
-#     that use module.registerHooks. GitHub-hosted images ship Node; self-hosted
-#     hosts must preinstall a suitable version or the actions-runner Node 24.
+#     use.
+#   - worker-build 0.9.0 is installed by the shared action from crates.io with
+#     --locked, so its transitive dependencies cannot drift. It provisions the
+#     exact tool versions its source pins: wasm-bindgen 0.2.130 (or the
+#     Cargo.lock version within its supported range), wasm-opt from binaryen
+#     version_133, and esbuild 0.28.2. The runner image provides network
+#     access to crates.io, GitHub releases and npmjs.org.
+#   - Node.js 20+ is required for the zero-npm ingress test step, and
+#     Node 22.15+ for the dashboard tests that use module.registerHooks.
+#     The runner image ships a suitable Node version.
 #
 # Cache:
 #   - Cargo registry + git fetches live under ~/.cargo/{registry,git}.
 #   - Compiled artifacts live under ./target; worker-build stores downloaded
 #     tools under $XDG_CACHE_HOME/worker-build. The Worker build sets
-#     XDG_CACHE_HOME inside the runner temp dir because the self-hosted
-#     runner's ~/.cache is not writable.
+#     XDG_CACHE_HOME inside the runner temp dir so the downloaded tools stay
+#     job-local.
 #   - Keys include hashes of rust-toolchain.toml and Cargo.lock so a toolchain
 #     or dependency change invalidates the matching cache.
 #
@@ -90,15 +77,13 @@ concurrency:
 jobs:
   ci:
     name: ci
-    # Public repositories always use the fixed hosted runner (including
-    # same-repository PRs); private repositories keep the trusted CI_RUNS_ON
-    # target and filter out fork PRs. The repository-settings prerequisite in
-    # the header must be confirmed before a repository is made public.
+    # Same-repository pull requests always run; a fork pull request runs only
+    # when the repository is public, so fork code never executes on a private
+    # repository's CI. This guard is independent of the runner.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository ||
       github.event.repository.visibility == 'public'
-    runs-on: ${{ github.event.repository.visibility == 'public' &&
-      'ubuntu-24.04' || fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always

@@ -3,9 +3,6 @@
 # command is the documented C/downstream long-test command:
 #
 #   cargo test --locked -p mergespan-engine --lib full_ci -- --ignored
-#
-# It does not touch the persistent self-hosted runner and references no
-# secrets.
 name: full-ci-nightly
 
 on:

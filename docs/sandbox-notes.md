@@ -220,7 +220,7 @@ wrangler secret put GITHUB_WEBHOOK_SECRET    # or: ... < /path/outside/repo/secr
 
 **Check success is not a lock.** Any actor with write/merge permission can merge the PR once the required check is green, and other Apps with `checks: write` can create check runs. MergeSpan verifies check name, source, exact candidate SHA, and candidate generation before merging, and rejects stale events, but it cannot stop another actor from merging first.
 
-**Same-repository code is trusted code.** Candidate C contains the repository's own workflows and scripts. On a self-hosted runner this is code execution with the runner host's credentials and network. `same_repo_only = true` blocks fork heads; it does not sandbox same-repository contributors. Use self-hosted runners only for repositories whose writers are trusted.
+**Same-repository code is trusted code.** Candidate C contains the repository's own workflows and scripts, so running it executes repository-controlled code with the job's credentials and network access. `same_repo_only = true` blocks fork heads; it does not sandbox same-repository contributors. Only rely on it for repositories whose writers are trusted.
 
 **Fail closed.** A moved base requires a new candidate; a stale head or ineligible PR cannot merge. The outbox publishes the App-owned ruleset gate immediately before the guarded squash, then re-reads PR and refs. An unknown squash result permits read-back only; the Worker attempts to revoke the green gate and pauses if the result cannot be confirmed. After merging, a parent/tree mismatch pauses the queue and comments on the PR; it is never reported as success. Failed checks, timeouts, or conflicts dequeue the PR, remove `queue`, and comment with a failing-check link when available.
 
@@ -258,11 +258,25 @@ The native runtime deliberately has no wasm target; the wasm check selects the p
 
 Native static validation additionally runs in CI: `cargo zigbuild --release -p mergespan-runtime-native` for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, then rejects any binary with `PT_INTERP` or `DT_NEEDED`; CI smoke-tests the prebuilt amd64 binary and verifies the distroless Dockerfile definition (the runner has no Docker daemon, so no image is built in CI).
 
-CI runs one job named `ci` on `pull_request` to `main`, with `contents: read`. A private repository keeps same-repository pull requests on the trusted `vars.CI_RUNS_ON` target (default `ubuntu-24.04`) and filters out fork pull requests, because an unpublished private repository does not need to open its forks for CI. A public repository always uses a fixed, standard GitHub-hosted `ubuntu-24.04` runner, including same-repository pull requests; the workflow references no secrets.
+CI runs one job named `ci` on `pull_request` to `main`, with `contents: read`,
+on the fixed GitHub-hosted `ubuntu-24.04` runner. Same-repository pull requests
+always run; a fork pull request runs only when the repository is public. The
+workflow references no secrets.
 
-YAML cannot grant or deny a repository access to a runner. Before making a repository public, an operator must remove that repository from every persistent self-hosted runner group in GitHub and confirm the change in repository settings. Until that is confirmed, public runner isolation is **blocked**; this workflow alone does not implement it. Public repositories also skip the `ci-build` Actions caches, because a fork executes untrusted workspace code on the same hosted runner class and a cache key is not a secrecy boundary. Operators should also expire or purge pre-existing Actions caches if they may have been written from untrusted workspace or tool input; this repository does not perform that cleanup automatically.
+Fork pull requests execute untrusted workspace code on the same hosted runner
+class, so public repositories skip the `ci-build` Actions caches: a cache key
+is not a secrecy boundary. Release/publishing jobs additionally pass
+`cache: false` so no executable artifact comes from a cache writable by another
+run. Operators should still expire or purge pre-existing Actions caches if
+they may have been written from untrusted workspace or tool input; this
+repository does not perform that cleanup automatically.
 
-The cache/toolchain/check/build steps live in `.github/actions/ci-build` and are shared with the release workflow, so the commands cannot drift; the `ci` job name, trigger, runner, permissions and required-check status are unchanged. The job still classifies docs/web/full changes first. It records the compressed Worker size in the job summary and fails above the 1 MB budget — a target, not a measurement. Self-hosted hosts must preinstall the pinned toolchain and targets (U5).
+The cache/toolchain/check/build steps live in `.github/actions/ci-build` and are
+shared with the release workflow, so the commands cannot drift; the `ci` job
+name, trigger, runner, permissions and required-check status are unchanged. The
+job still classifies docs/web/full changes first. It records the compressed
+Worker size in the job summary and fails above the 1 MB budget — a target, not a
+measurement.
 
 The shared `ci-build` action's `cargo test --locked --workspace` step also runs a short seeded merge-queue invariant sample (Full CI A: real coordinator transitions, randomized SHA/checks/base/parent/tree inputs) inside the normal PR budget; there is no separate short-test CI step. The longer sample is `#[ignore]`d so it never runs in the default `cargo test --workspace`; the explicit long command, reused by the scheduled `full-ci-nightly` workflow and by downstream CI workstreams, is:
 

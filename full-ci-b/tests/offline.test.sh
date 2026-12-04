@@ -374,11 +374,11 @@ if full_ci_runner_name_is_hosted "$jobs"; then
 else
     fail "a GitHub-hosted runner is recognized"
 fi
-self_hosted=$(cat "$fixtures/jobs-self-hosted.json")
-if full_ci_runner_name_is_hosted "$self_hosted"; then
-    fail "a self-hosted runner is not reported as hosted"
+custom=$(cat "$fixtures/jobs-custom-runner.json")
+if full_ci_runner_name_is_hosted "$custom"; then
+    fail "a custom runner is not reported as hosted"
 else
-    ok "a self-hosted runner is not reported as hosted"
+    ok "a custom runner is not reported as hosted"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1087,11 +1087,6 @@ grep -q 'SANDBOX_E2E_ENABLED' "$workflow" || fail "the nightly schedule is opt-i
 grep -q 'secrets.SANDBOX_E2E_GH_TOKEN' "$workflow" || fail "the dedicated sandbox token is referenced"
 grep -q 'secrets.GITHUB_TOKEN' "$workflow" && fail "GITHUB_TOKEN must not be used for sandbox writes"
 grep -q 'secrets.5961926' "$workflow" && fail "the development App id is not a secret"
-if grep -q 'CI_RUNS_ON' "$workflow"; then
-    fail "the sandbox workflow must not use the self-hosted runner variable"
-else
-    ok "the sandbox workflow never targets CI_RUNS_ON"
-fi
 
 
 # ---------------------------------------------------------------------------
