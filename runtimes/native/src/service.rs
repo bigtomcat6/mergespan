@@ -46,7 +46,9 @@ use mergespan_engine::dashboard::BackendError;
 use mergespan_engine::dashboard::backend::ConflictReason;
 use mergespan_engine::dashboard::bridge::{self, DashboardOperation};
 use mergespan_engine::dashboard::gateway::RepoGrant;
-use mergespan_engine::durable::{AcceptOutcome, Alarm, Durable, Exclusive, RuntimeError};
+use mergespan_engine::durable::{
+    AcceptOutcome, Alarm, AlarmSchedule, Durable, Exclusive, RuntimeError,
+};
 use mergespan_engine::hint::HintEnvelope;
 use mergespan_engine::orchestration::{Budget, Budgeted, Connector, Identity};
 use mergespan_engine::panel::PanelAction;
@@ -139,6 +141,7 @@ impl Exclusive for NativeExclusive {
 #[derive(Clone, Default)]
 pub struct NativeAlarm {
     armed: Rc<Cell<Option<u64>>>,
+    provisional: Rc<Cell<Option<u64>>>,
     wake: Rc<tokio::sync::Notify>,
 }
 
@@ -152,28 +155,42 @@ impl NativeAlarm {
     /// commit is observed without waiting for the old timer.
     fn clear(&self) {
         self.armed.set(None);
+        self.provisional.set(None);
     }
 
     fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.wake.notified()
+    }
+
+    fn schedule(&self, at_ms: u64, mode: AlarmSchedule) -> Result<(), ServiceError> {
+        if at_ms == 0 {
+            return Err(ServiceError::new("alarm instant is zero"));
+        }
+        let existing = self.armed.get();
+        let (next, owned) = mode.choose(existing, self.provisional.get(), at_ms);
+        self.provisional.set(owned);
+        if existing == Some(next) {
+            return Ok(());
+        }
+        self.armed.set(Some(next));
+        self.wake.notify_one();
+        Ok(())
     }
 }
 
 impl Alarm for NativeAlarm {
     type Error = ServiceError;
 
-    async fn arm(&self, at_ms: u64, only_earlier: bool) -> Result<(), ServiceError> {
-        if at_ms == 0 {
-            return Err(ServiceError::new("alarm instant is zero"));
-        }
-        let next = if only_earlier {
-            self.armed.get().map_or(at_ms, |current| current.min(at_ms))
-        } else {
-            at_ms
-        };
-        self.armed.set(Some(next));
-        self.wake.notify_one();
-        Ok(())
+    async fn arm(&self, at_ms: u64, _: bool) -> Result<(), ServiceError> {
+        self.schedule(at_ms, AlarmSchedule::Earlier)
+    }
+
+    async fn backstop(&self, at_ms: u64) -> Result<(), ServiceError> {
+        self.schedule(at_ms, AlarmSchedule::Backstop)
+    }
+
+    async fn settle(&self, at_ms: u64, retry_floor: u64) -> Result<(), ServiceError> {
+        self.schedule(at_ms, AlarmSchedule::Settle { retry_floor })
     }
 
     async fn disarm(&self) -> Result<(), ServiceError> {
@@ -283,6 +300,10 @@ impl Connector for NativeConnector {
 
     fn retry_at(&self) -> u64 {
         self.budget.retry_at()
+    }
+
+    fn budget_exhausted(&self) -> bool {
+        self.budget.exhausted()
     }
 }
 
@@ -984,6 +1005,7 @@ pub fn install_adapters() {
 mod tests {
     use super::*;
     use mergespan_engine::coordinator::Coordinator;
+    use mergespan_engine::hint::HintData;
     use mergespan_engine::orchestration::Snapshot;
     use tempfile::TempDir;
 
@@ -1316,7 +1338,18 @@ mod tests {
         RepositoryCommand,
         oneshot::Receiver<Result<AcceptOutcome, ServiceError>>,
     ) {
-        let hint = hint_for(repo_id, id);
+        // A relevant queue-label hint, not an advisory check for some other
+        // SHA. An unrelated delivery is deliberately a zero-write 202 and
+        // must not be used to drive the scheduler.
+        let mut hint = hint_for(repo_id, id);
+        hint.event = "pull_request".into();
+        hint.action = Some("labeled".into());
+        hint.data = HintData::PullRequestLabel {
+            number: 7,
+            head_sha: "b".repeat(40),
+            changed_label: "queue".into(),
+            sender_login: Some("alice".into()),
+        };
         let identity = Identity::from_hint(&hint).unwrap();
         let (reply, response) = oneshot::channel();
         (
@@ -1425,6 +1458,10 @@ mod tests {
             uninstalled_failures: 0,
             retention_deadline_ms: None,
             binding_verified: false,
+            terminal_comments: Default::default(),
+            spent_evidence: Default::default(),
+            delivery_log: Default::default(),
+            write_budget: Default::default(),
         };
         (snapshot, "seed")
     }
@@ -1557,6 +1594,23 @@ mod tests {
             core.alarm.armed_at().is_some(),
             "a retained dormant repository must wake for its low-frequency recheck"
         );
+    }
+
+    #[tokio::test]
+    async fn alarm_settlement_replaces_only_the_owned_backstop() {
+        let alarm = NativeAlarm::default();
+        alarm.backstop(120_000).await.unwrap();
+        alarm.settle(1_800_000, 0).await.unwrap();
+        assert_eq!(alarm.armed_at(), Some(1_800_000));
+
+        alarm.clear(); // the scheduler, not the clock, consumes an alarm
+        alarm.backstop(120_000).await.unwrap();
+        alarm.arm(5_000, true).await.unwrap();
+        alarm.settle(1_800_000, 0).await.unwrap();
+        assert_eq!(alarm.armed_at(), Some(5_000));
+
+        alarm.settle(1_800_000, 600_000).await.unwrap();
+        assert_eq!(alarm.armed_at(), Some(600_000));
     }
 
     #[tokio::test]

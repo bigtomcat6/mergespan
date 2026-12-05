@@ -14,6 +14,25 @@ pub const DEFAULT_QUEUE_LABEL: &str = "queue";
 pub const DEFAULT_URGENT_LABEL: &str = "urgent";
 pub const DEFAULT_TIMEOUT_MINUTES: u64 = 60;
 
+/// Which commits run repository CI. `queue_only` runs CI only on queue
+/// candidates; `pr_and_queue` (the default) also runs CI on pull-request heads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiMode {
+    #[default]
+    PrAndQueue,
+    QueueOnly,
+}
+
+impl fmt::Display for CiMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PrAndQueue => formatter.write_str("pr_and_queue"),
+            Self::QueueOnly => formatter.write_str("queue_only"),
+        }
+    }
+}
+
 /// MergeSpan configuration for one repository and one target branch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +55,10 @@ pub struct Config {
     /// are ignored. Defaults to false.
     #[serde(default)]
     pub same_repo_only: bool,
+    /// Which commits run repository CI. Defaults to `pr_and_queue`, including
+    /// for persisted checkpoints that predate this field.
+    #[serde(default)]
+    pub ci_mode: CiMode,
 }
 
 impl Config {
@@ -60,6 +83,7 @@ impl Config {
             required_checks,
             timeout_minutes: default_timeout_minutes(),
             same_repo_only: true,
+            ci_mode: CiMode::default(),
         }
     }
 

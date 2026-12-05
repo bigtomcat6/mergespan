@@ -124,7 +124,12 @@ use crate::queue_api::{refusal_key, CommandExecution, SessionContext, SquashChec
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// How often a validating candidate's checks are re-read while idle.
-pub const ACTIVE_CHECK_POLL_MS: u64 = 30_000;
+/// Fallback only. A matching `check_run`/`check_suite`/`workflow_run` webhook
+/// for the current candidate SHA is the primary authoritative wake and sets
+/// the poll due immediately; this timer exists for a missed or filtered
+/// delivery. Keep it slow enough that an idle validating candidate does not
+/// spend a write every half minute.
+pub const ACTIVE_CHECK_POLL_MS: u64 = 180_000;
 
 /// How often the full labelled set is reconciled when nothing is dirty.
 pub const FULL_RECONCILE_MS: u64 = 60_000;

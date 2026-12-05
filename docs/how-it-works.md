@@ -6,6 +6,8 @@ MergeSpan is a durable queue for one repository and one target branch. Each pull
 labeled with queue → candidate built → required checks pass → merge freshness verified → squash merged → candidate branch deleted
 ```
 
+The queue path is the same in both CI modes: `pr_and_queue` also runs the checks on same-repository pull requests for pre-queue feedback, while `queue_only` runs them only on the candidate. See [CI modes and the verification workflow](#ci-modes-and-the-verification-workflow).
+
 The important design premise: MergeSpan does not trust webhooks to be authoritative. A webhook delivery is only a hint that makes MergeSpan fetch again from GitHub. Observations are the source of truth.
 
 ## Notation
@@ -52,7 +54,7 @@ MergeSpan creates `mergespan/queue/<number>` at the current base commit A, then 
 - Push A: branch creation.
 - Push C: candidate update.
 
-The verification workflow should skip the creation push (`github.event.created == false`) and run only on C. A concurrency group per ref and `created` value prevents a late creation push from cancelling the candidate run. See [Sandbox Notes → Verification workflow](sandbox-notes.md#verification-workflow) for the exact workflow shape.
+The verification workflow should skip the creation push (`github.event.created == false`) and run only on C. A concurrency group per ref and `created` value prevents a late creation push from cancelling the candidate run. See [CI modes and the verification workflow](#ci-modes-and-the-verification-workflow) for both workflow shapes; the sandbox keeps the `pr_and_queue` shape.
 
 On green, expected artifacts are:
 
@@ -71,6 +73,8 @@ MergeSpan reads checks on C. A check counts only when:
 - its status is `Completed` with conclusion `Success`.
 
 Neutral, skipped, cancelled, timed out, stale, action required, or unknown conclusions do not count. If the same check name runs more than once, MergeSpan picks the newest by `started_at_ms`; ties favor a failed observation over success.
+
+In `queue_only`, these candidate runs are the repository's only CI for the change. In `pr_and_queue`, same-repository pull request runs are additional pre-queue feedback bound to a different ref; they do not satisfy the candidate checks.
 
 When all required checks pass, MergeSpan publishes `ChecksPassed` and moves to merge freshness verification.
 
@@ -108,6 +112,30 @@ The `mergespan` check can be green (candidate verified) before the final freshne
 - Cleanup completion releases the ref gate.
 - If the post-merge read mismatches, the queue is paused and the PR is commented; it is never reported as success. Investigate before re-queueing.
 
+## CI modes and the verification workflow
+
+`ci_mode` records where the repository runs its required checks; the queue path above is unchanged. `pr_and_queue` is the default when the key is omitted, and `queue_only` is explicit-file only. In `queue_only`, checks run only on C: there is no pre-queue CI, and a failing candidate occupies the queue for one candidate run. Configuration, exact rules alignment, base-failure evidence, and the version gate are in [Configuration → CI modes](configuration.md#ci-modes).
+
+Both modes need a `push` trigger for `mergespan/queue/**`, the `created == false` gate, and a concurrency group keyed by the ref and `created`. This is the queue-only shape:
+
+```yaml
+on:
+  push:
+    branches: ["mergespan/queue/**"]
+concurrency:
+  group: verify-pr-${{ github.ref }}-${{ github.event.created }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    name: verify
+    if: >-
+      github.event.created == false &&
+      startsWith(github.ref, 'refs/heads/mergespan/queue/')
+    uses: ./.github/workflows/verify.yml
+```
+
+`created == false` excludes the branch-creation push A. Including `created` in the concurrency group gives A its own group, so a late A run cannot cancel the C run; a later C push still cancels the obsolete C run. `pr_and_queue` adds a same-repository `pull_request` run for pre-queue feedback; see [Configuration → Verification workflow requirements](configuration.md#verification-workflow-requirements). Pull request and `main` push runs use different refs and SHAs, are optional for validation, and do not satisfy the candidate checks. Tags, releases, and other workflows are unaffected.
+
 ## Urgent preemption
 
 The `urgent` label moves a pull request to position `1` and interrupts the candidate being verified, unless the active candidate is already in `Merging` phase or belongs to the urgent pull request itself.
@@ -131,7 +159,15 @@ The `urgent` label moves a pull request to position `1` and interrupts the candi
 
 ## Idle and dormant queues
 
-A queue with no active candidate, no queued pull request and no outbox work is idle. After each complete successful idle rescan the next full scan backs off from 1 to 2, 4, 8, 16 and 30 minutes, then stays at 30 minutes. Any accepted relevant webhook hint, recognized comment command, console write or non-empty queue resets the schedule to the normal one-minute cadence. Active candidate check polling keeps its own 30-second schedule, and every network call keeps the ordinary 60-second alarm backstop, independent of the idle cadence.
+A queue with no active candidate, no queued pull request and no outbox work is idle. After each complete successful idle rescan the next full scan backs off from 1 to 2, 4, 8, 16 and 30 minutes, then stays at 30 minutes. Any accepted relevant webhook hint, recognized comment command, console write or non-empty queue resets the schedule to the normal one-minute cadence. A matching `check_run`, `check_suite` or `workflow_run` webhook for the active candidate SHA is the primary wake for check polling; the timer is only a 180-second fallback. The 120-second provisional alarm protects effects and overlapping alarm callbacks; ordinary reads do not pre-arm it.
+
+### Write budget
+
+One alarm batches a serial prefix of strictly replay-safe reads (queue list, single pull-request observations, check polling, comment authorization) in priority order. These reads write no pre-inflight checkpoint: if the isolate dies, the same authoritative read simply runs again. The prefix stops before every effect; an effect still runs alone with its durable write-ahead intent and backstop. The prefix settles with at most one checkpoint and schedules its next alarm; settlement replaces its own provisional backstop without burying earlier work or the retry floor.
+
+One slice shares a cap of **45 actual GitHub sends**, including installation-token exchange, failed sends, pages and retries. Hidden transport retries and redirects are disabled; the durable outbox owns retries. An incomplete read cannot authorize a merge. If even a fresh slice cannot finish a read, the queue fails closed rather than guessing.
+
+Irrelevant webhooks (for example a check event for a SHA that is not the active candidate) are acknowledged with HTTP 202 and zero writes. An exact duplicate already pending in the snapshot changes no bytes and writes nothing. Identical successful observations during validation can advance read cursors in memory; a restart may repeat those reads, never their effects. The diagnostics payload samples actual DML and successful Cloudflare `setAlarm` calls separately at the write. The live tail folds into existing checkpoints; a recreated store starts a new observation lifetime and marks hours where that tail may have been lost.
 
 A queue becomes **dormant** when retrying cannot help:
 
@@ -167,11 +203,11 @@ A paused or frozen queue shows its reason in the `mergespan` check summary or co
 
 | Stage | Failure surface | Source of diagnosis | Action |
 | --- | --- | --- | --- |
-| Configuration load | missing or invalid `.github/mergespan.toml`; `same_repo_only != true`; base mismatch | Console setup check `repository_config`, `config_loaded` | Fix TOML on base branch; re-run Reconcile |
+| Configuration load | missing or invalid `.github/mergespan.toml`; `same_repo_only != true`; unsupported `ci_mode`; base mismatch | Console setup check `repository_config`, `config_loaded` | Fix TOML on base branch; re-run Reconcile |
 | App identity | wrong App ID, missing private key | Console setup `app_permissions` / `app_events` | Restore documented App settings |
 | Candidate creation | branch creation refused, branch head read failure | `mergespan` check Failure; candidate branch missing | Restart queue / Reconcile; verify App contents:write |
-| Checks never appear | candidate branch exists but no check runs | Verification workflow concurrency; `created == false` gate | Fix workflow trigger; see Sandbox Notes |
-| Check failure / timeout | required check missing, neutral, or non-success on C | Linked Actions run; check name, source, exact SHA | Fix CI; re-queue |
+| Checks never appear | candidate branch exists but no check runs | Verification workflow trigger or `created == false` gate; a queue-only job still using a `pull_request`-only trigger | Fix workflow trigger; see Configuration |
+| Check failure / timeout | required check missing, neutral, or non-success on C | Linked Actions run; check name, source, exact SHA. In `queue_only` there is no separate base-run diagnosis | Fix CI; re-queue |
 | Merge freshness mismatch | base moved, head pushed, candidate tree changed | Console events; check `Failure` summary | Re-queue when ready |
 | Squash failure | conflict or refusal from GitHub API | `mergespan` check Failure; merge refusal message | Resolve conflict or investigate; re-queue |
 | Cleanup failure | candidate branch deletion refused | Console outbox / diagnostics | Retry queue action; branch cleanup is best-effort for ref gate release |

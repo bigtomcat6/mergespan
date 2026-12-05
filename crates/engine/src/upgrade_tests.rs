@@ -11,10 +11,14 @@
 //! is the signal to add a documented migration or to require a backup/restore
 //! step in `docs/versions-and-upgrades.md`.
 
+use mergespan_core::CiMode;
+
 use crate::coordinator::{Coordinator, Signal, StateError, SCHEMA_VERSION};
 use crate::orchestration::Snapshot;
 
 const FIXTURE: &str = include_str!("../tests/fixtures/upgrade/checkpoint-v1.json");
+const CLOUDFLARE_MERGE_FIXTURE: &str =
+    include_str!("../../../runtimes/cloudflare/tests/fixtures/upgrade/checkpoint-v1-merge.json");
 
 #[test]
 fn historical_v1_checkpoint_reads_and_preserves_pending_work() {
@@ -53,6 +57,24 @@ fn historical_v1_checkpoint_reads_and_preserves_pending_work() {
         .expect("decoded historical checkpoint must re-encode");
     let decoded = Coordinator::decode(&encoded).expect("re-encoded checkpoint must decode");
     assert_eq!(decoded.state(), coordinator.state());
+}
+
+#[test]
+fn historical_checkpoints_without_ci_mode_default_to_pr_and_queue() {
+    for fixture in [FIXTURE, CLOUDFLARE_MERGE_FIXTURE] {
+        let snapshot: Snapshot =
+            serde_json::from_str(fixture).expect("historical checkpoint fixture must parse");
+        let state = snapshot
+            .coordinator
+            .expect("historical checkpoint must contain a coordinator");
+        assert_eq!(state.config.ci_mode, CiMode::PrAndQueue);
+        assert_eq!(state.core.config.ci_mode, CiMode::PrAndQueue);
+
+        let coordinator =
+            Coordinator::from_state(state).expect("the current release must read a v1 checkpoint");
+        assert_eq!(coordinator.state().config.ci_mode, CiMode::PrAndQueue);
+        assert_eq!(coordinator.state().core.config.ci_mode, CiMode::PrAndQueue);
+    }
 }
 
 #[test]

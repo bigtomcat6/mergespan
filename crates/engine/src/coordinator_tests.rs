@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 
 use mergespan_core::{
     CheckConclusion, CheckObservation, CheckSource, CheckState, CheckStatus, ChecksObservation,
-    CommandOutcome, Event, HeadActor, MergeReadinessObservation, PrState, PullRequestObservation,
+    CiMode, CommandOutcome, Event, HeadActor, MergeReadinessObservation, PrState,
+    PullRequestObservation,
 };
 
 use super::*;
@@ -22,6 +23,7 @@ fn config() -> Config {
         required_checks: vec!["ci".into()],
         timeout_minutes: 60,
         same_repo_only: true,
+        ci_mode: CiMode::PrAndQueue,
     }
 }
 
