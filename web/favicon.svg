@@ -1,9 +1,6 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="8" fill="#17181c"/>
-  <path d="M9 6v5.6a5 5 0 0 0 5 5h4a5 5 0 0 1 5 5V26M23 6v5.6a5 5 0 0 1-5 5h-4a5 5 0 0 0-5 5V26" fill="none" stroke="#f6f6f4" stroke-width="2.2" stroke-linecap="round"/>
-  <circle cx="9" cy="6" r="2" fill="#7c87eb"/>
-  <circle cx="23" cy="6" r="2" fill="#f6f6f4"/>
-  <circle cx="9" cy="26" r="2" fill="#f6f6f4"/>
-  <circle cx="23" cy="26" r="2" fill="#7c87eb"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect x="32" y="32" width="448" height="448" rx="64" fill="#f1e7d5" stroke="none"/>
+  <path fill="#212120" stroke="none" d="M114 165H142Q148.4 165 152.6 169.6L212 234.5L276.6 169.4Q281 165 285.4 165H399A13 13 0 0 1 412 178V203.5A7 7 0 0 1 405 210.5H306Q302 210.5 298 214.5L206 306.5L140 230.5V353Q140 355.5 137 355.5H108A13 13 0 0 1 95.5 342.5V183A18 18 0 0 1 113.5 165Z"/>
+  <path fill="#212120" stroke="none" d="M288 241H381A36 36 0 0 1 417 277V320A36 36 0 0 1 381 356H244A8 8 0 0 1 236 348V319A8 8 0 0 1 244 311H365Q373.5 310.5 373.5 302V293Q373.5 284.5 365 284.5H269Q259 284.5 259 272Z"/>
 </svg>
