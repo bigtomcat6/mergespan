@@ -171,14 +171,25 @@ Irrelevant webhooks (for example a check event for a SHA that is not the active 
 
 A queue becomes **dormant** when retrying cannot help:
 
-- the installation token has been refused with 404 for the existing consecutive-refusal streak;
-- a repository that never completed initialization is refused as not installed;
+- the installation token has been refused with 404 seven times in a row, even if the queue has never finished initializing;
 - the stored configuration, App ID or repository identity is terminally invalid;
 - a verified installation removal matches the stored installation binding.
 
-A dormant queue has no periodic alarm. It keeps its coordinator state, pending hints, outbox and history. It wakes for label activity on the configured `queue` or `urgent` label (or the documented defaults before the first coordinator), a base-branch move, or a console **Reconcile**. Each accepted recognized comment command gets one durable authorization probe, even before configuration is loaded. It can wake the queue only after the App mention and the actor's write permission are verified. Wrong mentions, unknown verbs, the App's own bot, read-only authors and failed permission reads leave it asleep. Ordinary pull-request activity, check runs, workflow runs and unrelated labels stay recorded but do not wake it. An installation removal is a no-op when the stored binding is missing or names a different installation, and duplicate deliveries are deduplicated per repository.
+A dormant queue keeps its coordinator state, pending hints, outbox and history. Its periodic alarm checks App access, not queue work. Without a [retention marker](#repository-retention), it wakes for activity on the configured `queue` or `urgent` label (or the defaults before the first coordinator), a base-branch move, or a console **Reconcile**. A recognized comment can wake it only after the App mention and the actor's write permission are verified. Ordinary pull-request activity, check runs, workflow runs and unrelated labels do not wake it.
 
-An installation removal never deletes the queue. A removal whose installation ID matches the stored binding puts the queue to sleep with reason `removed`; every other removal is ignored. The ingress fans out at most 100 repositories per delivery and marks the rest `truncated`; a repository not named by the signed payload is never guessed. A request already sent to GitHub when the removal arrives is not recalled; the queue fences its result so it cannot re-arm or resume. Reinstalling the App with a **new** installation ID does not rebind it either: a normal verified webhook only records the candidate ID, the stored binding stays protected, and the identity changes only after a slice mints a repository-scoped token under the new ID successfully. A removal from the old installation therefore cannot erase the newer binding.
+An installation removal whose numeric repository and installation IDs match the established binding puts the queue to sleep with reason `removed`; other removals cannot change the binding. Ingress fans out at most 100 explicitly named repositories per delivery and marks the rest `truncated`. A request already sent to GitHub cannot be recalled, but its result cannot resume the old queue. A webhook alone never verifies a replacement installation or a fresh binding in an empty store.
+
+## Repository retention
+
+The fixed **30-day** marker starts on a matched signed removal or the seventh consecutive authenticated 404 from a token request for the stored installation and numeric repository. A repeated removal or refusal never extends the recorded deadline. The marker is evidence about the stored installation, not proof of current absence across installations.
+
+Before expiry, a daily access-only recheck mints a token scoped to the exact numeric repository under the stored installation, or under a pending replacement installation recorded by a newer event. A successful token cancels the marker. The queue stays dormant; only a later qualifying delivery or a console action starts queue work. A receipt or console request is not restoration proof, and console writes are blocked while the marker is set.
+
+At or after expiry, MergeSpan first probes the stored installation with a token scoped to the original numeric repository, regardless of any pending replacement hint. A successful token cancels the marker. Only a definite refusal authorizes the documented `GET /repos/{owner}/{repo}/installation` route, run with an App JWT and at most three same-origin `api.github.com` rename redirects. A 422 from the token endpoint is not enough by itself: it counts only when the same installation's complete documented repository listing also omits the numeric ID, so validation and spam failures can never become absence.
+
+Every 200 from the name route, including the stored installation, immediately gets a second scoped-token attempt for the original numeric repository under the returned installation. A second success cancels the marker and leaves the queue dormant; a second definite refusal deletes MergeSpan's local state; a final name-route 404 also deletes it after the first definite refusal. A different installation is never adopted merely because the name route named it. Auth, permission, rate-limit, transport, redirect, incomplete-listing or any other ambiguous result at either stage keeps the deadline and retries on the next daily check. There is no global installation scan.
+
+Deletion is limited to MergeSpan's own logical store for that numeric repository and its timer. GitHub branches, labels, comments, checks, releases, pull requests and App settings are not touched. A later event or a console **Reconcile** rebuilds the queue from the repository's labels and configuration. See [retention state and upgrades](versions-and-upgrades.md#retention-state-and-upgrades) for discovery and storage limits.
 
 ## Manual controls
 

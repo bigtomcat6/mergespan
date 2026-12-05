@@ -1271,6 +1271,50 @@ impl CreateInstallationTokenRequest {
     }
 }
 
+/// The App installation that currently covers one repository.
+///
+/// Returned by `GET /repos/{owner}/{repo}/installation`. This answer is
+/// name-based, not evidence about a stored numeric repository ID.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RepositoryInstallation {
+    /// Installation ID.
+    pub id: u64,
+}
+
+/// The documented route a repository-installation lookup actually used.
+///
+/// The requested path and the final path differ only after a safe, same-origin
+/// redirect to the same documented route shape. The final path is retained so
+/// callers can notice a canonical rename without trusting an undocumented
+/// route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepositoryInstallationRoute {
+    /// Path requested before any redirect.
+    pub requested_path: String,
+    /// Path that produced the final answer.
+    pub final_path: String,
+    /// Number of validated same-origin redirects followed.
+    pub redirects: u8,
+}
+
+/// Result of `GET /repos/{owner}/{repo}/installation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepositoryInstallationLookup {
+    /// The App covers this repository under the reported installation.
+    Installed {
+        /// Installation returned by GitHub.
+        installation: RepositoryInstallation,
+        /// Route used for the answer.
+        route: RepositoryInstallationRoute,
+    },
+    /// GitHub answered 404 on the documented route. This is a name-based
+    /// negative, not authoritative numeric absence.
+    NotInstalled {
+        /// Route used for the answer.
+        route: RepositoryInstallationRoute,
+    },
+}
+
 /// An installation access token.
 ///
 /// The token is held in a [`SecretString`](crate::auth::SecretString), is not
@@ -1300,6 +1344,18 @@ impl fmt::Debug for InstallationToken {
             .field("repository_selection", &self.repository_selection)
             .finish()
     }
+}
+
+/// Result of probing a repository-scoped installation token.
+///
+/// Only an authenticated 404 maps to [`Self::Unavailable`]. A 422 also means
+/// validation failure or spam and must be treated as unknown, never absence.
+#[derive(Clone, Debug)]
+pub enum InstallationTokenPresence {
+    /// GitHub created a token scoped to the exact numeric repository.
+    Present(InstallationToken),
+    /// GitHub answered 404 for this installation and repository.
+    Unavailable,
 }
 
 /// Request body for creating an issue comment.

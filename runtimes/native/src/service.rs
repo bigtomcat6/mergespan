@@ -50,12 +50,16 @@ use mergespan_engine::durable::{
     AcceptOutcome, Alarm, AlarmSchedule, Durable, Exclusive, RuntimeError,
 };
 use mergespan_engine::hint::HintEnvelope;
-use mergespan_engine::orchestration::{Budget, Budgeted, Connector, Identity};
+use mergespan_engine::orchestration::{
+    Budget, Budgeted, Connector, Identity, InstallationLookup, TokenPresence,
+    probe_repository_token, route_repository_installation,
+};
 use mergespan_engine::panel::PanelAction;
 use mergespan_engine::platform;
 use mergespan_engine::store::SqlStore;
 use mergespan_github::api::{GitHubApi, Transport, TransportRequest, TransportResponse};
 use mergespan_github::error::TransportError;
+use mergespan_github::model::Repo;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -198,6 +202,14 @@ impl Alarm for NativeAlarm {
         self.wake.notify_one();
         Ok(())
     }
+
+    async fn purge_store(&self) -> Result<(), ServiceError> {
+        // The engine already deleted every repository row in one transaction.
+        // The native runtime owns no extra storage, so only the timer remains.
+        self.clear();
+        self.wake.notify_one();
+        Ok(())
+    }
 }
 
 /// Transport selected at build time. The test variant exists only in test
@@ -297,6 +309,31 @@ impl Connector for NativeConnector {
     fn budget_exhausted(&self) -> bool {
         self.budget.exhausted()
     }
+
+    async fn repository_token_presence(
+        &self,
+        app_id: u64,
+        installation_id: u64,
+        repository_id: u64,
+        now_unix: u64,
+    ) -> TokenPresence {
+        let Ok(api) = self.api().await else {
+            return TokenPresence::Unknown;
+        };
+        probe_repository_token(&api, app_id, installation_id, repository_id, now_unix).await
+    }
+
+    async fn repository_installation_lookup(
+        &self,
+        app_id: u64,
+        repo: &Repo,
+        now_unix: u64,
+    ) -> InstallationLookup {
+        let Ok(api) = self.api().await else {
+            return InstallationLookup::Unknown;
+        };
+        route_repository_installation(&api, app_id, repo, now_unix).await
+    }
 }
 
 /// Shared, LocalSet-owned repository state.
@@ -364,11 +401,9 @@ fn open_repository_core(
                 "repository database identity does not match its file",
             ));
         }
-        // Rediscover awake queues and any accepted dormant probes, not
-        // dormant repositories with no runnable work.
-        if snapshot.needs_alarm() {
-            core.alarm.armed.set(Some(platform::now_ms().unwrap_or(1)));
-        }
+        // Native already discovers these stores on startup, including ones
+        // that can only run an access probe.
+        core.alarm.armed.set(Some(platform::now_ms().unwrap_or(1)));
     }
     Ok(core)
 }
@@ -974,21 +1009,9 @@ async fn run_slice(core: Rc<Core>) {
                 "repository_id": core.repo_id,
                 "message": error.message(),
             }));
-            if core.alarm.armed_at().is_none() {
-                // Never resurrect a wakeup for a repository that entered
-                // dormancy during the failed slice.
-                let needs_alarm = core
-                    .durable()
-                    .load()
-                    .ok()
-                    .flatten()
-                    .map(|(_, snapshot)| snapshot.needs_alarm())
-                    .unwrap_or(true);
-                if needs_alarm {
-                    let now = platform::now_ms().unwrap_or(0);
-                    let _ =
-                        Alarm::arm(&core.alarm, now.saturating_add(DRIVER_RETRY_MS), false).await;
-                }
+            if core.alarm.armed_at().is_none() && !matches!(core.durable().load(), Ok(None)) {
+                let now = platform::now_ms().unwrap_or(0);
+                let _ = Alarm::arm(&core.alarm, now.saturating_add(DRIVER_RETRY_MS), false).await;
             }
         }
     }
@@ -1464,6 +1487,8 @@ mod tests {
             comment_probes: Default::default(),
             comment_probe: false,
             uninstalled_failures: 0,
+            retention_deadline_ms: None,
+            binding_verified: false,
             terminal_comments: Default::default(),
             spent_evidence: Default::default(),
             delivery_log: Default::default(),
@@ -1473,7 +1498,7 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_regression_startup_rearms_only_dormant_repositories_with_pending_probes() {
+    fn startup_recovers_legacy_dormant_stores_and_pending_comment_probes() {
         install_adapters();
         let directory = TempDir::new().unwrap();
         let database = directory.path().join("repos").join("repo-1.sqlite3");
@@ -1505,10 +1530,9 @@ mod tests {
             SliceProbe::default(),
         )
         .unwrap();
-        assert_eq!(
-            core.alarm.armed_at(),
-            None,
-            "startup must not turn dormant into a polling loop"
+        assert!(
+            core.alarm.armed_at().is_some(),
+            "startup schedules an access-only check"
         );
         let mut hint = hint_for(1, "restart-comment");
         hint.event = "issue_comment".into();
@@ -1554,7 +1578,132 @@ mod tests {
             run_slice(reopened.clone()).await;
             assert_eq!(transport.requests.get(), 1);
             assert!(reopened.durable().load().unwrap().unwrap().1.dormant);
-            assert_eq!(reopened.alarm.armed_at(), None);
+            assert!(
+                reopened.alarm.armed_at().is_some(),
+                "only the periodic access check remains"
+            );
+        });
+    }
+
+    #[test]
+    fn startup_rearms_a_retained_dormant_repository_for_its_recheck() {
+        install_adapters();
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("repos").join("repo-1.sqlite3");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let mut snapshot = pending_snapshot(1);
+        snapshot.dormant = true;
+        snapshot.dormant_reason = Some(mergespan_engine::orchestration::DormantReason::Removed);
+        snapshot.retry_at = 0;
+        snapshot.retention_deadline_ms = Some(
+            platform::now_ms().unwrap() + mergespan_engine::orchestration::RETENTION_WINDOW_MS,
+        );
+        let backend = SqliteBackend::open(&database).unwrap();
+        let store = SqlStore::open(backend).unwrap();
+        store
+            .commit_inbound(mergespan_engine::store::InboundCommit {
+                delivery_id: "retained-seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        drop(store);
+
+        let core = open_repository_core(
+            directory.path(),
+            1,
+            42,
+            SigningKey::from_pem(&test_key_pem()).unwrap(),
+            RuntimeTransport::Test(Rc::new(TestTransport::default())),
+            SliceProbe::default(),
+        )
+        .unwrap();
+        assert!(
+            core.alarm.armed_at().is_some(),
+            "a retained dormant repository must wake for its low-frequency recheck"
+        );
+    }
+
+    #[test]
+    fn retention_deadline_purges_the_native_store_and_timer() {
+        install_adapters();
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("repos").join("repo-1.sqlite3");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let now = platform::now_ms().unwrap();
+        let mut snapshot = pending_snapshot(1);
+        snapshot.dormant = true;
+        snapshot.dormant_reason = Some(mergespan_engine::orchestration::DormantReason::Removed);
+        snapshot.retry_at = 0;
+        // Test-only short window: the deadline is already past. The real
+        // window is the fixed 30-day constant.
+        snapshot.retention_deadline_ms = Some(now.saturating_sub(1));
+        let backend = SqliteBackend::open(&database).unwrap();
+        let store = SqlStore::open(backend).unwrap();
+        store
+            .commit_inbound(mergespan_engine::store::InboundCommit {
+                delivery_id: "retention-seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        drop(store);
+
+        let transport = Rc::new(TestTransport::default());
+        let core = open_repository_core(
+            directory.path(),
+            1,
+            42,
+            SigningKey::from_pem(&test_key_pem_with_bits(2048)).unwrap(),
+            RuntimeTransport::Test(transport.clone()),
+            SliceProbe::default(),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            run_slice(core.clone()).await;
+            assert_eq!(core.durable().load().unwrap(), None);
+            assert_eq!(core.store.load_state().unwrap(), None);
+            assert_eq!(core.store.pending_count().unwrap(), 0);
+            assert!(
+                !core
+                    .store
+                    .delivery_receipt_exists("retention-seed")
+                    .unwrap()
+            );
+            assert_eq!(
+                core.alarm.armed_at(),
+                None,
+                "the timer disappears with the purged state"
+            );
+
+            // A later delivery starts a completely fresh checkpoint.
+            let hint = hint_for(1, "after-purge");
+            assert_eq!(
+                core.durable()
+                    .accept(
+                        Identity::from_hint(&hint).unwrap(),
+                        &hint.delivery_id,
+                        Some(mergespan_engine::coordinator::Signal::Pull(7)),
+                        platform::now_ms().unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+                AcceptOutcome::Accepted
+            );
+            let (generation, fresh) = core.durable().load().unwrap().unwrap();
+            assert_eq!(generation, 1);
+            assert!(fresh.coordinator.is_none());
+            assert!(!fresh.binding_verified);
         });
     }
 
@@ -1586,11 +1735,14 @@ mod tests {
         install_adapters();
         let directory = TempDir::new().unwrap();
         let slice_runs = Rc::new(Cell::new(0));
-        let test_slice_gate = Rc::new(RefCell::new(None));
         let (gate_tx, gate_rx) = oneshot::channel();
-        *test_slice_gate.borrow_mut() = Some(gate_rx);
+        let transport = Rc::new(TestTransport {
+            gate: RefCell::new(Some(gate_rx)),
+            ..Default::default()
+        });
 
-        let (snapshot, _) = blocked_snapshot(1);
+        let (mut snapshot, _) = blocked_snapshot(1);
+        snapshot.start_retention(platform::now_ms().unwrap());
         let database = directory.path().join("repos").join("repo-1.sqlite3");
         std::fs::create_dir_all(database.parent().unwrap()).unwrap();
         let backend = SqliteBackend::open(&database).unwrap();
@@ -1611,11 +1763,11 @@ mod tests {
             directory.path(),
             1,
             42,
-            SigningKey::from_pem(&test_key_pem()).unwrap(),
-            RuntimeTransport::Test(Rc::new(TestTransport::default())),
+            SigningKey::from_pem(&test_key_pem_with_bits(2048)).unwrap(),
+            RuntimeTransport::Test(transport.clone()),
             SliceProbe {
                 runs: slice_runs.clone(),
-                gate: test_slice_gate,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1623,14 +1775,19 @@ mod tests {
         let (stop_tx, stop) = watch::channel(false);
         let handle = tokio::task::spawn_local(actor_loop(core, inbox, stop));
 
-        // The first slice starts and blocks on the latch.
+        // The first retained slice starts and blocks at the access check.
         for _ in 0..100 {
-            if slice_runs.get() == 1 {
+            if transport.requests.get() == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(slice_runs.get(), 1, "the first slice did not start");
+        assert_eq!(
+            transport.requests.get(),
+            1,
+            "the access check did not start"
+        );
 
         // An accept commits and arms an alarm while the slice is still active.
         let (accept, response) = delivery(1, "d-accept");

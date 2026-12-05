@@ -5,8 +5,8 @@ MergeSpan's repository configuration is optional. It reads `.github/mergespan.to
 The precedence is strict:
 
 1. **Explicit file wins.** If `.github/mergespan.toml` exists at the base commit, every value comes from that file.
-2. **Confirmed absence is inferred.** If the file is confirmed absent at the base commit, MergeSpan uses conservative defaults and infers the required candidate checks from the active branch rulesets on the repository's default branch.
-3. **Invalid file halts.** If the file exists but cannot be parsed or validated, initialization stops. MergeSpan never falls back to inference or defaults for an invalid file; fix the file and re-run Reconcile.
+2. **Confirmed absence is inferred.** If the file is confirmed absent at the base commit, MergeSpan uses conservative defaults and infers the required candidate checks from the active branch rulesets on the repository's actual default branch.
+3. **Invalid file halts.** If the file exists but a known key has an invalid type or value, a required field is missing, or `min_version` cannot be satisfied, initialization stops. MergeSpan never falls back to inference or defaults for an invalid file; fix the file and ask a repository admin to re-run Reconcile (see [Console](console.md#reconcile)). Unrecognized top-level keys are not invalid; they are ignored with warnings (see [Compatibility](#compatibility-and-warnings)).
 
 A 404 for the file is the only result that selects inference. A failed read, an unresolved ref, or an unreadable ruleset is unknown, not proof that the file is absent.
 
@@ -36,7 +36,7 @@ Fileless inference uses the repository's actual default branch and the default `
 
 ## Keys (explicit file)
 
-The parser uses `deny_unknown_fields`. Any key not listed below produces a parse error.
+Every key listed below is validated. An unrecognized top-level key is ignored and reported as a warning instead of failing the file; see [Compatibility](#compatibility-and-warnings).
 
 | Key | Type | Default | Required | Notes |
 | --- | --- | --- | --- | --- |
@@ -45,8 +45,31 @@ The parser uses `deny_unknown_fields`. Any key not listed below produces a parse
 | `urgent_label` | string | `"urgent"` | no | Label that moves a pull request to the front and preempts the active candidate. Must not be empty. Must differ from `queue_label`. |
 | `required_checks` | array[string] | — | **yes in an explicit file** | No default in an explicit file: omitting the key is a TOML `missing field` parse error; `[]` passes parsing but fails validation with "must list at least one check". In a fileless repository this list is inferred instead. Exact GitHub Actions check run names, matched by name, source `GitHubActions`, and exact candidate SHA. Must not contain empty strings or duplicates. |
 | `ci_mode` | string | `"pr_and_queue"` | no | Where the repository runs its required checks. `pr_and_queue` (default) means they may also run on same-repository pull requests; `queue_only` means they run only on the candidate push. Values are case-sensitive. `queue_only` requires an explicit `required_checks` list and aligned base rules; see [CI modes](#ci-modes). It cannot be inferred. |
+| `min_version` | string (strict SemVer) | — | no | Minimum running MergeSpan version, for example `"0.2.0"`. It is checked against the build that parses the file. Invalid syntax and a version newer than the running build fail closed. SemVer build metadata does not affect the comparison. Parse-time only; it is not part of the stored queue configuration. |
 | `timeout_minutes` | integer | `60` | no | Maximum time to wait for all required checks on a candidate. Must be `> 0`. Expressed in minutes; the runtime multiplies by 60,000 ms with saturation. |
 | `same_repo_only` | boolean | `false` (parser) / **required `true` by runtime** | no (parser) / **yes (runtime)** | When `true`, only pull requests whose head branch lives in this repository are queued. The v0.1 runtime rejects any explicit config with `false` or omitted (`SameRepoOnlyRequired`). Inference sets it to `true`. |
+
+## Compatibility and warnings
+
+Unknown top-level keys are ignored for forward compatibility. They do not set a value, override a default, or make the file invalid. Each one is reported as a warning so a misspelled key does not silently leave its intended setting unset.
+
+- The Setup `repository_config` check stays **passed** for an otherwise valid file and appends `Ignored unknown setting(s): ... They do not change queue policy.` to its detail. The setup evidence is returned by `GET /api/v1/repos/<owner>/<repo>/setup`.
+- The diagnostics payload from `GET /api/v1/repos/<owner>/<repo>/diagnostics` also reports the ignored top-level fields and any close-key suggestion, in addition to the Setup detail. It also reports the running build's `version` and `commit`, which is the observable evidence for a `min_version` check.
+- A warning names the unknown key. If the key is one or two edits from a known key, the warning also suggests it, for example `` `requird_checks` (Did you mean `required_checks`?) ``. The suggestion is advisory; MergeSpan does not apply it.
+- Warnings are recomputed from the base file on each read, not stored in queue state.
+
+`min_version` is an optional compatibility gate:
+
+```toml
+min_version = "0.2.0"
+```
+
+- The value must be a complete SemVer string (`MAJOR.MINOR.PATCH`, with optional prerelease and build metadata). A leading `v`, a partial version such as `0.2`, and a non-string value are invalid.
+- The running build must be greater than or equal to `min_version` by SemVer precedence. Build metadata is ignored. A prerelease sorts before its release under normal SemVer rules.
+- An invalid value or a version newer than the running build is a configuration error, not a warning. Initialization stops; MergeSpan does not ignore the key, apply a default, or infer a fileless configuration.
+- With the key absent, there is no version requirement.
+
+v0.1.0 and older do not have this compatibility behavior. They still reject every unknown key, including `min_version` and `ci_mode`, and stop initialization. The v0.1.0 tag predates both `ci_mode` and this compatibility behavior; no later release is tagged in this tree. Add `min_version` only when the running deployment already supports it, and read the running build's `version` and `commit` from the diagnostics payload rather than inferring them from a tag or release notes. When a file relies on a setting introduced in a later release, set `min_version` to the first release that supports that setting; an aware but older deployment then fails closed instead of silently using the default. A deployment that does not know `min_version` rejects the file rather than satisfying the gate. If the running build cannot be determined and no repository admin can supply its version and commit, omit `min_version` and other optional keys.
 
 ## Example explicit file
 
@@ -69,7 +92,7 @@ required_checks = ["ci / fast", "ci / integration"]
 same_repo_only = true
 ```
 
-**Do not write `ci_mode` unless the running deployment includes this feature.** v0.1.0 and older reject both `ci_mode` values as an unknown field and stop initialization. No release that includes the feature is assigned in this tree; confirm the deployment's reported version and commit (or release notes) before adding the key. Queue-only CI is an explicit choice; it also needs the complete candidate check list:
+**Do not write `ci_mode` unless the running deployment includes this feature.** v0.1.0 and older reject both `ci_mode` values as an unknown field and stop initialization. Releases with the compatibility behavior ignore an unknown key and keep the `pr_and_queue` default, so a misspelled `ci_mode` is not queue-only; keep the key exact. The v0.1.0 tag predates the feature, and no later release is tagged in this tree; confirm the running deployment's `version` and `commit` from its diagnostics before adding the key, and do not infer the deployed build from release notes or tags. If the running build is unknown and no repository admin can supply its version and commit, omit `ci_mode` and keep the default. If the running release also supports `min_version`, add it so an aware older build fails closed instead of ignoring the setting. Queue-only CI is an explicit choice; it also needs the complete candidate check list:
 
 ```toml
 ci_mode = "queue_only"
@@ -81,11 +104,10 @@ In queue-only mode the effective base rules must require only `mergespan`, pinne
 
 ## Exact errors (explicit file)
 
-A missing file does not produce these errors; it selects inference. These come from `Config::from_toml` and `Config::validate` when the file exists. Parse errors are wrapped as `invalid mergespan.toml: TOML parse error ...` and include the line and column.
+A missing file does not produce these errors; it selects inference. These come from `Config::from_toml_with_warnings` and `Config::validate` when the file exists. Parse errors are wrapped as `invalid mergespan.toml: TOML parse error ...` and include the line and column. Unknown top-level keys are not in this table: they are ignored and reported as warnings, not errors.
 
 | Trigger | Error message (user-facing) |
 | --- | --- |
-| Unknown key in TOML | TOML parse error containing ``unknown field `<key>`, expected one of `base`, `queue_label`, `urgent_label`, `required_checks`, `timeout_minutes`, `same_repo_only`, `ci_mode` `` |
 | `base` empty or whitespace | ``invalid mergespan.toml: `base` must not be empty`` |
 | `queue_label` empty or whitespace | ``invalid mergespan.toml: `queue_label` must not be empty`` |
 | `urgent_label` empty or whitespace | ``invalid mergespan.toml: `urgent_label` must not be empty`` |
@@ -96,6 +118,9 @@ A missing file does not produce these errors; it selects inference. These come f
 | `required_checks` contains duplicate | ``invalid mergespan.toml: `required_checks` contains `<name>` more than once`` |
 | `ci_mode` is not `pr_and_queue` or `queue_only` | TOML parse error containing ``unknown variant `<value>`, expected `pr_and_queue` or `queue_only` ``; this happens before validation |
 | `timeout_minutes == 0` | ``invalid mergespan.toml: `timeout_minutes` must be greater than zero`` |
+| `min_version` is not a string | ``invalid mergespan.toml: `min_version` must be a string containing a strict SemVer version, for example `0.2.0` `` |
+| `min_version` is not strict SemVer | ``invalid mergespan.toml: `min_version` must be a strict SemVer string, for example `0.2.0`; got `<value>` `` |
+| `min_version` newer than the running build | ``invalid mergespan.toml: `min_version` requires MergeSpan <required> or newer; this build is <running>`` |
 
 ## Runtime bootstrap constraints (additional to parser validation)
 
@@ -106,21 +131,23 @@ A missing file does not produce these errors; it selects inference. These come f
 | `.github/mergespan.toml` confirmed absent at the base commit | inferred configuration, not an error | configuration load |
 | Inference cannot produce a safe check list | hard stop; setup failure and remediation | configuration load / setup |
 | File is not valid UTF-8 | `Invalid("mergespan.toml is not valid UTF-8")` | `load_config_at` |
-| File parse error (above) | propagated from `Config::from_toml`; no inference fallback | `load_config_at` |
+| File parse error (above) | propagated from `Config::from_toml_with_warnings`; no inference fallback | `load_config_at` |
+| `min_version` invalid or newer than the running build | propagated from `Config::from_toml_with_warnings`; no inference fallback | `load_config_at` |
 
-The console setup check `repository_config` reports a fixed diagnostic rather than the parser's full error text:
+The console setup check `repository_config` reports these diagnostics; an invalid file includes the parser or validation error:
 
-- explicit valid file: **passed**, ``Base `main` configuration is valid: N required check(s), same_repo_only=true.``
+- explicit valid file: **passed**, ``Base `main` configuration is valid: N required check(s), same_repo_only=true, ci_mode=<mode>.``
+- explicit valid file with ignored keys: **passed**, with the same detail followed by `Ignored unknown setting(s): <keys>. They do not change queue policy.` An unknown key close to a known one also suggests that key, for example `(Did you mean required_checks?)`.
 - fileless inference succeeded: **passed**. The `Base configuration` row says `.github/mergespan.toml` is absent, that the base was inferred from the active branch rules, and lists the exact required checks. `config_loaded` later reports the inferred configuration with its base and check count, and notes that adding a file would pin it.
 - confirmed missing file with unusable inference: **failed**, `.github/mergespan.toml is absent and the effective configuration could not be inferred from the base branch's GitHub rules: <reason>.` The remediation is either an active base ruleset that requires at least one GitHub Actions check, or a valid explicit file with `required_checks`.
-- invalid or incomplete file: **failed**, `.github/mergespan.toml on the base branch cannot be used: configuration is missing fields or is invalid.`
+- invalid or incomplete file: **failed**, `.github/mergespan.toml on the base branch cannot be used: <parser or validation error>.`
 - explicit parser default left unchanged: ``same_repo_only is false on base `main`; MergeSpan requires true.``
 
-An invalid `ci_mode` is an invalid-file failure, not a silent default: the queue stops until the file is fixed.
+An invalid `ci_mode` or `min_version` is an invalid-file failure, not a silent default: the queue stops until the file is fixed.
 
-`config_loaded` stays UNKNOWN until a durable coordinator snapshot exists. A successful setup row is not proof that the queue initialized; Reconcile is.
+`config_loaded` stays UNKNOWN until a durable coordinator snapshot exists. A successful setup row is not proof that the queue initialized; the diagnostics reconcile result and a passed `config_loaded` check are.
 
-Because branch rules are live and are not part of the base commit, an inferred configuration is re-derived before candidate creation and again immediately before the final merge gate. A changed ruleset therefore makes an in-flight candidate fail closed instead of merging under a stale check list; if inference becomes unusable, the queue blocks. An **explicit** configuration change while a candidate is active is deferred: the old configuration stays effective until the candidate finishes. After changing the file or the rulesets that inference reads, re-run Reconcile and confirm `config_loaded` before queueing more work. A running queue cannot be retargeted in place: its base is bound at bootstrap, so a different `base` is a `ConfigMismatch`, not a live reload. Every reconciliation and every squash re-proves the repository's actual default branch; if it no longer matches the bound base, the queue fails closed and never rebinds. Restoring the default branch clears that hold automatically; unrelated pauses stay.
+Because branch rules are live and are not part of the base commit, an inferred configuration is re-derived before candidate creation and again immediately before the final merge gate. A changed ruleset therefore makes an in-flight candidate fail closed instead of merging under a stale check list; if inference becomes unusable, the queue blocks. An **explicit** configuration change while a candidate is active is deferred: the old configuration stays effective until the candidate finishes. After changing the file or the rulesets that inference reads, ask a repository admin to re-run Reconcile and confirm `config_loaded` before queueing more work. A running queue cannot be retargeted in place: its base is bound at bootstrap, so a different `base` is a `ConfigMismatch`, not a live reload. Every reconciliation and every squash re-proves the repository's actual default branch; if it no longer matches the bound base, the queue fails closed and never rebinds. Restoring the default branch clears that hold automatically; unrelated pauses stay.
 
 ## CI modes
 
@@ -147,9 +174,9 @@ Queue-only moves every candidate check into the file and keeps it off the pull r
 - `required_checks` must list every exact candidate check name. There is no inference fallback in this mode.
 - The effective base required status checks must contain only `mergespan`, pinned to the MergeSpan App. Candidate checks never run on pull request head B, so requiring them on the base would block the App's squash merge. Keep `strict_required_status_checks_policy` `false`; MergeSpan verifies freshness itself.
 - The `mergespan/queue/**` ruleset is unchanged: creation, update and deletion are restricted to the App.
-- To switch modes, edit the file on the base branch and re-run Reconcile. The deferred-configuration rule above still applies while a candidate is active.
+- To switch modes, edit the file on the base branch and ask a repository admin to apply the change (re-run Reconcile). The deferred-configuration rule above still applies while a candidate is active.
 
-**Version gate.** `ci_mode` is not in v0.1.0. MergeSpan v0.1.0 and older parse with `deny_unknown_fields`, so they reject either `ci_mode` value as an unknown field and initialization stops; they do not ignore it. The minimum is the first release that includes the feature, and that release must be running on the deployment or production service that handles this repository before you write the key. No release that includes it is named in this tree; confirm the running version rather than guessing a tag.
+**Version gate.** `ci_mode` is not in v0.1.0. MergeSpan v0.1.0 and older reject either `ci_mode` value as an unknown field and initialization stops; they do not ignore it. The minimum is the first release that includes the feature, and that release must be running on the deployment or production service that handles this repository before you write the key. `ci_mode` and this compatibility behavior are separate changes, so a release that has one is not guaranteed to have the other; a release that includes both also carries `min_version`. No release after v0.1.0 is tagged in this tree, so confirm the running deployment's `version` and `commit` from its diagnostics rather than guessing a tag or relying on release notes. If the deployment supports `min_version`, add it for the first release that includes the key so an aware older build fails closed instead of ignoring it. If the running build is unknown, omit both keys and keep the default `pr_and_queue`. A deployment that predates the compatibility behavior rejects both keys.
 
 ## Verification workflow requirements
 
@@ -208,7 +235,7 @@ See [Sandbox Notes](sandbox-notes.md#verification-workflow) for the exact `pr_an
 
 | Function | File |
 | --- | --- |
-| `Config::from_toml` / `Config::validate` | `crates/core/src/config.rs` |
+| `Config::from_toml_with_warnings` / `Config::validate` / `ConfigWarning` | `crates/core/src/config.rs` |
 | Configuration load and fileless inference | `crates/engine/src/queue_api.rs` |
 | Setup evidence | `crates/engine/src/dashboard/setup.rs` |
 | `Coordinator::new_with_source` / `on_config_with_source` | `crates/engine/src/coordinator.rs` |

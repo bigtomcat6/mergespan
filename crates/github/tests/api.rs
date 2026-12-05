@@ -6,8 +6,9 @@ use base64::Engine as _;
 use common::{MockTransport, block_on, client, empty_response, header, json_response};
 use mergespan_github::{
     ApiErrorKind, Auth, CheckConclusion, CheckRunIdentity, CheckRunUpsert, CheckStatus,
-    CreateCheckRun, CreateInstallationTokenRequest, Error, MergeOutcome, MergePullRequest,
-    PermissionLevel, Repo, SquashExpectation, SquashReconciliation, plan_check_run_upsert,
+    CreateCheckRun, CreateInstallationTokenRequest, Error, InstallationTokenPresence, MergeOutcome,
+    MergePullRequest, PermissionLevel, Repo, RepositoryInstallationLookup, SquashExpectation,
+    SquashReconciliation, plan_check_run_upsert,
 };
 use serde_json::{Value, json};
 
@@ -23,6 +24,12 @@ fn repo() -> Repo {
 
 fn installation_auth() -> Auth {
     Auth::installation_token("ghs_test_token")
+}
+
+fn redirect_response(status: u16, location: &str) -> mergespan_github::TransportResponse {
+    let mut response = empty_response(status);
+    response.headers.push(("location".into(), location.into()));
+    response
 }
 
 fn pr_json(number: u64, head_sha: &str, labels: &[&str]) -> Value {
@@ -244,6 +251,512 @@ fn redirects_are_refused_without_following() {
     .unwrap_err();
     assert_eq!(error, Error::RedirectRefused { status: 302 });
     assert_eq!(transport.requests().len(), 1);
+}
+
+#[test]
+fn repository_installation_compatibility_wrapper_keeps_the_installation_result() {
+    let transport = MockTransport::with_responses(vec![
+        redirect_response(301, "/repos/new-owner/new-name/installation"),
+        json_response(200, json!({"id": 456})),
+    ]);
+    let api = client(transport);
+    let installation = block_on(api.repository_installation(42, &repo(), 1_800_000_000)).unwrap();
+    assert_eq!(installation.id, 456);
+
+    let api = client(MockTransport::with_responses(vec![json_response(
+        404,
+        json!({"message": "Not Found"}),
+    )]));
+    let error = block_on(api.repository_installation(42, &repo(), 1_800_000_000)).unwrap_err();
+    assert!(error.is_not_found());
+}
+
+#[test]
+fn repository_installation_reports_a_direct_installed_answer() {
+    let transport = MockTransport::with_responses(vec![json_response(200, json!({"id": 456}))]);
+    let api = client(transport.clone());
+    let lookup = block_on(api.repository_installation_lookup(42, &repo(), 1_800_000_000)).unwrap();
+    match lookup {
+        RepositoryInstallationLookup::Installed {
+            installation,
+            route,
+        } => {
+            assert_eq!(installation.id, 456);
+            assert_eq!(route.requested_path, "/repos/acme/demo/installation");
+            assert_eq!(route.final_path, "/repos/acme/demo/installation");
+            assert_eq!(route.redirects, 0);
+        }
+        other => panic!("unexpected lookup: {other:?}"),
+    }
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].url,
+        "https://api.github.com/repos/acme/demo/installation"
+    );
+    assert!(
+        header(&requests[0], "authorization")
+            .unwrap()
+            .starts_with("Bearer ey")
+    );
+    assert!(!requests[0].follow_redirects);
+}
+
+#[test]
+fn repository_installation_follows_only_documented_same_origin_redirects() {
+    let transport = MockTransport::with_responses(vec![
+        redirect_response(301, "/repos/new-owner/new-name/installation"),
+        redirect_response(
+            301,
+            "https://api.github.com/repos/final-owner/final-name/installation",
+        ),
+        json_response(200, json!({"id": 456})),
+    ]);
+    let api = client(transport.clone());
+    let lookup = block_on(api.repository_installation_lookup(42, &repo(), 1_800_000_000)).unwrap();
+    match lookup {
+        RepositoryInstallationLookup::Installed {
+            installation,
+            route,
+        } => {
+            assert_eq!(installation.id, 456);
+            assert_eq!(route.requested_path, "/repos/acme/demo/installation");
+            assert_eq!(
+                route.final_path,
+                "/repos/final-owner/final-name/installation"
+            );
+            assert_eq!(route.redirects, 2);
+        }
+        other => panic!("unexpected lookup: {other:?}"),
+    }
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[1].url,
+        "https://api.github.com/repos/new-owner/new-name/installation"
+    );
+    assert_eq!(
+        requests[2].url,
+        "https://api.github.com/repos/final-owner/final-name/installation"
+    );
+    for request in &requests {
+        assert!(
+            header(request, "authorization")
+                .unwrap()
+                .starts_with("Bearer ey")
+        );
+        assert!(!request.follow_redirects);
+    }
+}
+
+#[test]
+fn repository_installation_refuses_unsafe_or_undocumented_redirects() {
+    for location in [
+        "https://evil.example/repos/acme/demo/installation",
+        "https://api.github.com/repositories/123/installation",
+        "https://api.github.com/repos/acme/demo/installation?trace=1",
+        "http://api.github.com/repos/acme/demo/installation",
+        "//evil.example/repos/acme/demo/installation",
+        "https://api.github.com:443/repos/acme/demo/installation",
+        "https://api.github.com/repos/acme/installation",
+        "https://api.github.com/repos/acme%2Fdemo/demo/installation",
+        "https://api.github.com/repos/acme/demo/installation/",
+    ] {
+        let transport = MockTransport::with_responses(vec![redirect_response(301, location)]);
+        let api = client(transport.clone());
+        let error =
+            block_on(api.repository_installation_lookup(42, &repo(), 1_800_000_000)).unwrap_err();
+        assert!(
+            matches!(error, Error::RedirectRefused { status: 301 }),
+            "unexpected error for {location}: {error:?}"
+        );
+        assert_eq!(
+            transport.requests().len(),
+            1,
+            "a refused redirect sent another request for {location}"
+        );
+    }
+
+    let transport = MockTransport::with_responses(vec![empty_response(301)]);
+    let api = client(transport.clone());
+    let error =
+        block_on(api.repository_installation_lookup(42, &repo(), 1_800_000_000)).unwrap_err();
+    assert!(matches!(error, Error::UnexpectedResponse(_)));
+    assert_eq!(transport.requests().len(), 1);
+
+    let transport = MockTransport::with_responses(vec![redirect_response(
+        308,
+        "/repos/acme/demo/installation",
+    )]);
+    let api = client(transport.clone());
+    let error =
+        block_on(api.repository_installation_lookup(42, &repo(), 1_800_000_000)).unwrap_err();
+    assert_eq!(error, Error::RedirectRefused { status: 308 });
+    assert_eq!(transport.requests().len(), 1);
+}
+
+#[test]
+fn repository_installation_redirect_chain_is_bounded() {
+    let responses = (1..=4)
+        .map(|page| {
+            redirect_response(
+                301,
+                &format!("https://api.github.com/repos/acme/page-{page}/installation"),
+            )
+        })
+        .collect();
+    let transport = MockTransport::with_responses(responses);
+    let api = client(transport.clone());
+    let error =
+        block_on(api.repository_installation_lookup(42, &repo(), 1_800_000_000)).unwrap_err();
+    assert!(matches!(error, Error::RedirectRefused { status: 301 }));
+    assert_eq!(transport.requests().len(), 4);
+}
+
+#[test]
+fn repository_installation_404_is_negative_but_transient_answers_are_not() {
+    let transport =
+        MockTransport::with_responses(vec![json_response(404, json!({"message": "Not Found"}))]);
+    let api = client(transport);
+    let lookup = block_on(api.repository_installation_lookup(42, &repo(), 1_800_000_000)).unwrap();
+    match lookup {
+        RepositoryInstallationLookup::NotInstalled { route } => {
+            assert_eq!(route.final_path, "/repos/acme/demo/installation");
+            assert_eq!(route.redirects, 0);
+        }
+        other => panic!("unexpected lookup: {other:?}"),
+    }
+
+    for status in [401, 403, 422, 429, 500, 503] {
+        let transport = MockTransport::with_responses(vec![json_response(
+            status,
+            json!({"message": "not definitive"}),
+        )]);
+        let api = client(transport);
+        let error = block_on(api.repository_installation_lookup(42, &repo(), 1_800_000_000))
+            .expect_err("only an authenticated 404 is negative");
+        assert_eq!(error.status(), Some(status));
+    }
+
+    let transport = MockTransport::new();
+    transport.push_error(mergespan_github::TransportError::new("offline"));
+    let api = client(transport);
+    assert!(block_on(api.repository_installation_lookup(42, &repo(), 1_800_000_000)).is_err());
+}
+
+#[test]
+fn repository_token_presence_requires_exact_created_or_not_found() {
+    let transport =
+        MockTransport::with_responses(vec![json_response(201, json!({"token": "ghs_scoped"}))]);
+    let api = client(transport.clone());
+    let presence = block_on(api.repository_token_presence(42, 456, 123, 1_800_000_000)).unwrap();
+    match presence {
+        InstallationTokenPresence::Present(token) => {
+            assert_eq!(token.token.expose(), "ghs_scoped");
+        }
+        InstallationTokenPresence::Unavailable => panic!("expected a created token"),
+    }
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].url,
+        "https://api.github.com/app/installations/456/access_tokens"
+    );
+    assert!(
+        header(&requests[0], "authorization")
+            .unwrap()
+            .starts_with("Bearer ey")
+    );
+    let body: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["repository_ids"], json!([123]));
+
+    let transport =
+        MockTransport::with_responses(vec![json_response(404, json!({"message": "Not Found"}))]);
+    let api = client(transport);
+    assert!(matches!(
+        block_on(api.repository_token_presence(42, 456, 123, 1_800_000_000)),
+        Ok(InstallationTokenPresence::Unavailable)
+    ));
+
+    for status in [401, 403, 422, 429, 500, 503] {
+        let transport = MockTransport::with_responses(vec![json_response(
+            status,
+            json!({"message": "not definitive"}),
+        )]);
+        let api = client(transport);
+        assert!(
+            block_on(api.repository_token_presence(42, 456, 123, 1_800_000_000)).is_err(),
+            "status {status} must not become absence"
+        );
+    }
+
+    let transport = MockTransport::new();
+    transport.push_error(mergespan_github::TransportError::new("offline"));
+    let api = client(transport);
+    assert!(block_on(api.repository_token_presence(42, 456, 123, 1_800_000_000)).is_err());
+}
+
+#[test]
+fn installation_repositories_paginate_completely_before_trusting_the_list() {
+    let mut first = json_response(
+        200,
+        json!({
+            "total_count": 2,
+            "repositories": [{"id": 123, "full_name": "acme/demo"}]
+        }),
+    );
+    first.headers.push((
+        "link".into(),
+        "<https://api.github.com/installation/repositories?per_page=100&page=2>; rel=\"next\", \
+         <https://api.github.com/installation/repositories?per_page=100&page=2>; rel=\"last\""
+            .into(),
+    ));
+    let second = json_response(
+        200,
+        json!({
+            "total_count": 2,
+            "repositories": [{"id": 456, "full_name": "acme/other"}]
+        }),
+    );
+    let transport = MockTransport::with_responses(vec![first, second]);
+    let api = client(transport.clone());
+    let repositories = block_on(api.list_installation_repositories(&installation_auth())).unwrap();
+    assert_eq!(repositories.len(), 2);
+    assert_eq!(repositories[0].id, 123);
+    assert_eq!(repositories[0].full_name, "acme/demo");
+    assert_eq!(repositories[1].id, 456);
+
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].url,
+        "https://api.github.com/installation/repositories?per_page=100"
+    );
+    assert_eq!(
+        requests[1].url,
+        "https://api.github.com/installation/repositories?per_page=100&page=2"
+    );
+    assert_eq!(
+        header(&requests[0], "authorization"),
+        Some("Bearer ghs_test_token")
+    );
+}
+
+#[test]
+fn installation_repositories_reject_a_missing_next_link_before_advertised_last_page() {
+    for missing_next_on in [1, 2] {
+        let responses = (1..=missing_next_on)
+            .map(|page| {
+                let mut response = json_response(
+                    200,
+                    json!({
+                        "total_count": missing_next_on,
+                        "repositories": [{"id": page, "full_name": format!("acme/demo-{page}")}]
+                    }),
+                );
+                if page == 1 {
+                    let last = "<https://api.github.com/installation/repositories?per_page=100&page=3>; rel=\"last\"";
+                    let link = if missing_next_on == 1 {
+                        last.to_owned()
+                    } else {
+                        format!("<https://api.github.com/installation/repositories?per_page=100&page=2>; rel=\"next\", {last}")
+                    };
+                    response.headers.push(("link".into(), link));
+                }
+                response
+            })
+            .collect();
+        let api = client(MockTransport::with_responses(responses));
+        assert!(
+            matches!(
+                block_on(api.list_installation_repositories(&installation_auth())),
+                Err(Error::Incomplete(_))
+            ),
+            "page {missing_next_on} ended the listing before the advertised last page"
+        );
+    }
+}
+
+#[test]
+fn installation_repository_duplicates_are_not_a_complete_list_even_with_matching_total() {
+    let transport = MockTransport::with_responses(vec![json_response(
+        200,
+        json!({
+            "total_count": 2,
+            "repositories": [
+                {"id": 123, "full_name": "acme/demo"},
+                {"id": 123, "full_name": "acme/demo"}
+            ]
+        }),
+    )]);
+    let api = client(transport);
+    let error = block_on(api.list_installation_repositories(&installation_auth())).unwrap_err();
+    match error {
+        Error::Incomplete(message) => assert!(message.contains("duplicate")),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let mut first = json_response(
+        200,
+        json!({
+            "total_count": 2,
+            "repositories": [{"id": 123, "full_name": "acme/demo"}]
+        }),
+    );
+    first.headers.push((
+        "link".into(),
+        "<https://api.github.com/installation/repositories?per_page=100&page=2>; rel=\"next\", \
+         <https://api.github.com/installation/repositories?per_page=100&page=2>; rel=\"last\""
+            .into(),
+    ));
+    let second = json_response(
+        200,
+        json!({
+            "total_count": 2,
+            "repositories": [{"id": 123, "full_name": "acme/demo"}]
+        }),
+    );
+    let api = client(MockTransport::with_responses(vec![first, second]));
+    let error = block_on(api.list_installation_repositories(&installation_auth())).unwrap_err();
+    match error {
+        Error::Incomplete(message) => assert!(message.contains("duplicate")),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn installation_repositories_reject_inconsistent_page_boundaries_and_links() {
+    let api = client(MockTransport::with_responses(vec![json_response(
+        200,
+        json!({
+            "total_count": 2,
+            "repositories": [{"id": 123, "full_name": "acme/demo"}]
+        }),
+    )]));
+    assert!(matches!(
+        block_on(api.list_installation_repositories(&installation_auth())),
+        Err(Error::Incomplete(_))
+    ));
+
+    let mut first = json_response(
+        200,
+        json!({
+            "total_count": 2,
+            "repositories": [{"id": 123, "full_name": "acme/demo"}]
+        }),
+    );
+    first.headers.push((
+        "link".into(),
+        "<https://api.github.com/installation/repositories?per_page=100&page=1>; rel=\"next\""
+            .into(),
+    ));
+    let api = client(MockTransport::with_responses(vec![first]));
+    assert!(matches!(
+        block_on(api.list_installation_repositories(&installation_auth())),
+        Err(Error::Incomplete(_))
+    ));
+
+    let mut first = json_response(
+        200,
+        json!({
+            "total_count": 2,
+            "repositories": [{"id": 123, "full_name": "acme/demo"}]
+        }),
+    );
+    first.headers.push((
+        "link".into(),
+        "<https://api.github.com/installation/repositories?per_page=100&page=2>; rel=\"next\", \
+         <https://api.github.com/installation/repositories?per_page=100&page=2>; rel=\"next\""
+            .into(),
+    ));
+    let api = client(MockTransport::with_responses(vec![first]));
+    assert!(matches!(
+        block_on(api.list_installation_repositories(&installation_auth())),
+        Err(Error::Incomplete(_))
+    ));
+
+    let mut first = json_response(
+        200,
+        json!({
+            "total_count": 3,
+            "repositories": [{"id": 123, "full_name": "acme/demo"}]
+        }),
+    );
+    first.headers.push((
+        "link".into(),
+        "<https://api.github.com/installation/repositories?per_page=100&page=3>; rel=\"next\", \
+         <https://api.github.com/installation/repositories?per_page=100&page=3>; rel=\"last\""
+            .into(),
+    ));
+    let api = client(MockTransport::with_responses(vec![first]));
+    let error = block_on(api.list_installation_repositories(&installation_auth())).unwrap_err();
+    match error {
+        Error::Incomplete(message) => assert!(message.contains("exactly one page")),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let mut first = json_response(
+        200,
+        json!({
+            "total_count": 3,
+            "repositories": [{"id": 123, "full_name": "acme/demo"}]
+        }),
+    );
+    first.headers.push((
+        "link".into(),
+        "<https://api.github.com/installation/repositories?per_page=100&page=2>; rel=\"next\", \
+         <https://api.github.com/installation/repositories?per_page=100&page=1>; rel=\"last\""
+            .into(),
+    ));
+    let api = client(MockTransport::with_responses(vec![first]));
+    assert!(matches!(
+        block_on(api.list_installation_repositories(&installation_auth())),
+        Err(Error::Incomplete(_))
+    ));
+
+    let mut first = json_response(
+        200,
+        json!({
+            "total_count": 1,
+            "repositories": [{"id": 123, "full_name": "acme/demo"}]
+        }),
+    );
+    first.headers.push((
+        "link".into(),
+        "<https://api.github.com/installation/repositories?per_page=100&page=2>; rel=\"next\""
+            .into(),
+    ));
+    let api = client(MockTransport::with_responses(vec![first]));
+    let error = block_on(api.list_installation_repositories(&installation_auth())).unwrap_err();
+    match error {
+        Error::Incomplete(message) => assert!(message.contains("total_count was reached")),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let transport = MockTransport::with_responses(vec![json_response(
+        200,
+        json!({
+            "total_count": 1,
+            "repositories": [
+                {"id": 123, "full_name": "acme/demo"},
+                {"id": 456, "full_name": "acme/other"}
+            ]
+        }),
+    )]);
+    let api = client(transport);
+    assert!(matches!(
+        block_on(api.list_installation_repositories(&installation_auth())),
+        Err(Error::Incomplete(_))
+    ));
+
+    let api = client(MockTransport::with_responses(vec![json_response(
+        422,
+        json!({"message": "Validation failed, or the endpoint has been spammed."}),
+    )]));
+    assert!(
+        block_on(api.list_installation_repositories(&installation_auth())).is_err(),
+        "a 422 is not an empty repository list"
+    );
 }
 
 #[test]

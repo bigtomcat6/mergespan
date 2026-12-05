@@ -760,6 +760,15 @@ mod tests {
         );
 
         let mut value: serde_json::Value = serde_json::from_str(PUSH).unwrap();
+        value["ref"] = serde_json::json!("refs/heads/mergespan/queue/42-r3");
+        let sibling = parse_hint("push", &serde_json::to_string(&value).unwrap());
+        assert_eq!(
+            Signal::from_hint(&sibling),
+            None,
+            "a recovery sibling push is not a reconciling base move"
+        );
+
+        let mut value: serde_json::Value = serde_json::from_str(PUSH).unwrap();
         value["ref"] = serde_json::json!("refs/heads/main");
         let base = parse_hint("push", &serde_json::to_string(&value).unwrap());
         assert_eq!(Signal::from_hint(&base), Some(Signal::Reconcile));

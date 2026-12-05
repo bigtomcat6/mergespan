@@ -387,7 +387,7 @@ fn inferred_config_uses_safe_defaults_and_requires_checks() {
 }
 
 #[test]
-fn config_rejects_unsafe_or_unknown_settings() {
+fn config_rejects_unsafe_settings() {
     assert!(Config::from_toml("required_checks = []").is_err());
     assert!(
         Config::from_toml(
@@ -399,8 +399,123 @@ required_checks = ["ci"]
         )
         .is_err()
     );
-    assert!(Config::from_toml("required_checks = [\"ci\"]\nunknown = 1").is_err());
     assert!(Config::from_toml("required_checks = [\"ci\"]\ntimeout_minutes = 0").is_err());
+}
+
+#[test]
+fn config_collects_unknown_top_level_fields_with_optional_suggestions() {
+    let (parsed, warnings) = Config::from_toml_with_warnings(
+        r#"
+required_checks = ["ci"]
+requird_checks = ["lint"]
+future_option = true
+
+[future_table]
+enabled = true
+"#,
+    )
+    .expect("unknown top-level settings are ignored");
+
+    assert_eq!(parsed.required_checks, vec!["ci"]);
+    let names: Vec<&str> = warnings
+        .iter()
+        .map(|warning| warning.field.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["future_option", "future_table", "requird_checks"]
+    );
+
+    let typo = warnings
+        .iter()
+        .find(|warning| warning.field == "requird_checks")
+        .expect("typo warning");
+    assert_eq!(typo.suggestion.as_deref(), Some("required_checks"));
+    let future = warnings
+        .iter()
+        .find(|warning| warning.field == "future_option")
+        .expect("future option warning");
+    assert_eq!(future.suggestion, None);
+}
+
+#[test]
+fn config_unknown_fields_alone_do_not_invalidate_the_config() {
+    let parsed = Config::from_toml(
+        "required_checks = [\"ci\"]\nfuture_option = true\nlegacy_label = \"old\"\n",
+    )
+    .expect("unknown top-level settings stay non-blocking");
+    assert_eq!(parsed.required_checks, vec!["ci"]);
+    assert_eq!(parsed.queue_label, "queue");
+}
+
+#[test]
+fn config_accepts_typed_u64_values_and_ignores_unknown_integers() {
+    let (parsed, warnings) = Config::from_toml_with_warnings(
+        "required_checks = [\"ci\"]\n\
+         timeout_minutes = 9223372036854775808\n\
+         future_option = 18446744073709551615\n",
+    )
+    .expect("typed u64 values stay valid");
+    assert_eq!(parsed.timeout_minutes, 9223372036854775808);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].field, "future_option");
+}
+
+#[test]
+fn config_warnings_survive_typed_failures_but_not_syntax_errors() {
+    let warnings = Config::warnings_from_toml("requird_checks = [\"ci\"]\n");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].field, "requird_checks");
+    assert_eq!(warnings[0].suggestion.as_deref(), Some("required_checks"));
+
+    assert!(Config::warnings_from_toml("required_checks = [\n").is_empty());
+}
+
+#[test]
+fn config_min_version_accepts_lower_equal_and_ignores_build_metadata() {
+    Config::from_toml("required_checks = [\"ci\"]\nmin_version = \"0.0.1\"")
+        .expect("an older minimum is satisfied");
+    let current = env!("CARGO_PKG_VERSION");
+    Config::from_toml(&format!(
+        "required_checks = [\"ci\"]\nmin_version = \"{current}+build.9\""
+    ))
+    .expect("build metadata does not affect semver precedence");
+}
+
+#[test]
+fn config_min_version_above_the_running_version_fails_with_both_versions() {
+    let error = Config::from_toml("required_checks = [\"ci\"]\nmin_version = \"999.0.0\"\n")
+        .expect_err("a newer minimum must fail closed");
+    let message = error.to_string();
+    assert!(message.contains("min_version"), "{message}");
+    assert!(message.contains("999.0.0"), "{message}");
+    assert!(message.contains(env!("CARGO_PKG_VERSION")), "{message}");
+}
+
+#[test]
+fn config_min_version_requires_a_strict_semver_string() {
+    for source in [
+        "required_checks = [\"ci\"]\nmin_version = \"v0.2.0\"\n",
+        "required_checks = [\"ci\"]\nmin_version = \"0.2\"\n",
+        "required_checks = [\"ci\"]\nmin_version = 2\n",
+    ] {
+        let error = Config::from_toml(source).expect_err("invalid minimum must fail closed");
+        let message = error.to_string();
+        assert!(message.contains("min_version"), "{message}");
+    }
+}
+
+#[test]
+fn config_min_version_is_parse_only() {
+    let (parsed, warnings) =
+        Config::from_toml_with_warnings("required_checks = [\"ci\"]\nmin_version = \"0.0.1\"\n")
+            .expect("valid minimum");
+    assert!(warnings.is_empty(), "min_version is a known key");
+    let encoded = toml::to_string(&parsed).expect("config serializes");
+    assert!(
+        !encoded.contains("min_version"),
+        "checkpoints must not gain a parse-only field: {encoded}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -741,6 +856,121 @@ fn merge_conflict_dequeues_without_auto_retry() {
             .any(|summary| summary.contains("Merge conflict while building candidate: conflict"))
     );
     assert_no_merge(&commands);
+}
+
+#[test]
+fn recovery_sibling_branch_is_persisted_and_used_for_readiness_and_merge() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(70, "b70", 1));
+    let create = create_command(&commands).clone();
+    let base_sha = match &create.action {
+        Action::CreateCandidate { base_sha, .. } => base_sha.clone(),
+        _ => unreachable!(),
+    };
+    let generation = create.generation;
+    let branch = "mergespan/queue/70-r4";
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreatedOnBranch {
+            base_sha: base_sha.clone(),
+            candidate_sha: "c70".into(),
+            candidate_tree_sha: "t70".into(),
+            branch: branch.into(),
+        },
+    );
+    assert_eq!(harness.active().branch, branch);
+    assert!(create_command_or_none(&commands).is_none());
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 70,
+        generation,
+        candidate_sha: "c70".into(),
+        checks: vec![check("ci", "c70", CheckConclusion::Success, 10, None)],
+        seq: 2,
+    }));
+    let verify = verify_command(&commands).expect("verify");
+    assert!(matches!(
+        &verify.action,
+        Action::VerifyMergeReadiness { branch: selected, .. } if selected == branch
+    ));
+    let commands = harness.apply(Event::MergeReadinessObserved(MergeReadinessObservation {
+        request_id: verify.id,
+        pr: 70,
+        generation,
+        pull_request: pr_obs(70, "b70", 3),
+        base_sha: base_sha.clone(),
+        candidate_ref_sha: "c70".into(),
+        candidate_tree_sha: "t70".into(),
+    }));
+    let merge = merge_command(&commands).expect("merge");
+    assert!(matches!(
+        &merge.action,
+        Action::MergePullRequest { branch: selected, .. } if selected == branch
+    ));
+
+    let commands = harness.timer(1_000 + 60 * 60_000);
+    let cleanup = cleanup_commands(&commands);
+    assert_eq!(cleanup.len(), 1);
+    assert!(matches!(
+        &cleanup[0].action,
+        Action::CleanupCandidate { branch: selected, .. } if selected == branch
+    ));
+}
+
+#[test]
+fn candidate_creation_failed_on_sibling_cleans_only_that_ref() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(71, "b71", 1));
+    let create = create_command(&commands).clone();
+    let branch = "mergespan/queue/71-r5";
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreationFailed {
+            kind: FailureKind::MergeConflict,
+            message: "conflict on sibling".into(),
+            branch: Some(branch.into()),
+        },
+    );
+    assert!(harness.state.active.is_none());
+    let cleanup = cleanup_commands(&commands);
+    assert_eq!(cleanup.len(), 1);
+    assert!(matches!(
+        &cleanup[0].action,
+        Action::CleanupCandidate { branch: selected, .. } if selected == branch
+    ));
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+}
+
+#[test]
+fn candidate_creation_failed_without_owned_ref_never_cleans_the_deterministic_branch() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(72, "b72", 1));
+    let create = create_command(&commands).clone();
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreationFailed {
+            kind: FailureKind::Other,
+            message: "deterministic ref is not ours".into(),
+            branch: None,
+        },
+    );
+    assert!(harness.state.active.is_none());
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(harness.state.pending_cleanup.is_empty());
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
 }
 
 #[test]

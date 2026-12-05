@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mergespan_core::{CiMode, Config, CHECK_NAME};
+use mergespan_core::{candidate_branch_pr, CiMode, Config, ConfigWarning, CHECK_NAME};
 use mergespan_github::api::{ApiRequest, GitHubApi, Transport, MAX_PAGINATION_PAGES};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::infer_required_checks;
@@ -43,6 +43,10 @@ pub struct SetupCheck {
     pub detail: String,
     /// What a maintainer can do when this is not green.
     pub remediation: String,
+    /// Ignored top-level configuration settings, when this check is the
+    /// repository configuration check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ConfigWarning>,
 }
 
 impl SetupCheck {
@@ -59,7 +63,14 @@ impl SetupCheck {
             status: status.into(),
             detail: detail.into(),
             remediation: remediation.into(),
+            warnings: Vec::new(),
         }
+    }
+
+    /// Attach warnings when this is the repository configuration check.
+    pub fn with_warnings(mut self, warnings: Vec<ConfigWarning>) -> Self {
+        self.warnings = warnings;
+        self
     }
 }
 
@@ -1012,6 +1023,7 @@ struct ConfigOutcome {
     valid: bool,
     inferred: bool,
     config: Config,
+    warnings: Vec<ConfigWarning>,
     reason: String,
 }
 
@@ -1022,11 +1034,12 @@ impl ConfigOutcome {
                 valid: false,
                 inferred: false,
                 config: fallback_config(),
+                warnings: Vec::new(),
                 reason: "configuration is not UTF-8".into(),
             };
         };
-        match Config::from_toml_with_default_base(source, base) {
-            Ok(config) if config.base != base => Self {
+        match Config::from_toml_with_default_base_and_warnings(source, base) {
+            Ok((config, warnings)) if config.base != base => Self {
                 valid: false,
                 inferred: false,
                 reason: format!(
@@ -1034,17 +1047,20 @@ impl ConfigOutcome {
                     config.base
                 ),
                 config,
+                warnings,
             },
-            Ok(config) => Self {
+            Ok((config, warnings)) => Self {
                 valid: true,
                 inferred: false,
                 config,
+                warnings,
                 reason: String::new(),
             },
             Err(error) => Self {
                 valid: false,
                 inferred: false,
                 config: fallback_config(),
+                warnings: Config::warnings_from_toml(source),
                 reason: format!("{}", error),
             },
         }
@@ -1055,9 +1071,21 @@ impl ConfigOutcome {
             valid: true,
             inferred: true,
             config: Config::inferred(branch, required_checks),
+            warnings: Vec::new(),
             reason: String::new(),
         }
     }
+}
+
+fn ignored_setting_notice(warnings: &[ConfigWarning]) -> String {
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let messages: Vec<String> = warnings.iter().map(ConfigWarning::message).collect();
+    format!(
+        " Ignored unknown setting(s): {}. They do not change queue policy.",
+        messages.join(", ")
+    )
 }
 
 fn fallback_config() -> Config {
@@ -1073,7 +1101,7 @@ fn fallback_config() -> Config {
 }
 
 fn config_check(config: Option<&ConfigOutcome>) -> SetupCheck {
-    match config {
+    let check = match config {
         None => SetupCheck::new(
             "repository_config",
             "Base configuration",
@@ -1086,21 +1114,26 @@ fn config_check(config: Option<&ConfigOutcome>) -> SetupCheck {
             "Base configuration",
             FAILED,
             format!(
-                ".github/mergespan.toml on the base branch cannot be used: {}.",
-                config.reason
+                ".github/mergespan.toml on the base branch cannot be used: {}.{}",
+                config.reason,
+                ignored_setting_notice(&config.warnings)
             ),
             "Fix the TOML using the mergeSpan README schema, including same_repo_only = true, then merge it to the base branch.",
-        ),
+        )
+        .with_warnings(config.warnings.clone()),
         Some(config) if !config.config.same_repo_only => SetupCheck::new(
             "repository_config",
             "Base configuration",
             FAILED,
             format!(
-                "same_repo_only is {} on base `{}`; MergeSpan requires true.",
-                config.config.same_repo_only, config.config.base
+                "same_repo_only is {} on base `{}`; MergeSpan requires true.{}",
+                config.config.same_repo_only,
+                config.config.base,
+                ignored_setting_notice(&config.warnings)
             ),
             "Set same_repo_only = true in .github/mergespan.toml on the base branch.",
-        ),
+        )
+        .with_warnings(config.warnings.clone()),
         Some(config) if config.inferred => SetupCheck::new(
             "repository_config",
             "Base configuration",
@@ -1122,14 +1155,17 @@ fn config_check(config: Option<&ConfigOutcome>) -> SetupCheck {
             PASSED,
             format!(
                 "Base `{}` configuration is valid: {} required check(s), same_repo_only=true, \
-                 ci_mode={}.",
+                 ci_mode={}.{}",
                 config.config.base,
                 config.config.required_checks.len(),
-                config.config.ci_mode
+                config.config.ci_mode,
+                ignored_setting_notice(&config.warnings)
             ),
             "No action needed.",
-        ),
-    }
+        )
+        .with_warnings(config.warnings.clone()),
+    };
+    check
 }
 
 fn absence_unproven_check(base_branch: &str, reason: &str) -> SetupCheck {
@@ -1811,7 +1847,7 @@ fn queue_pattern_coverage(pattern: &str, default_branch: Option<&str>) -> QueueC
     if pattern == "~DEFAULT_BRANCH" {
         return match default_branch {
             None => QueueCoverage::Unknown,
-            Some(branch) if queue_number(branch).is_some() => QueueCoverage::Some,
+            Some(branch) if candidate_branch_pr(branch).is_some() => QueueCoverage::Some,
             Some(_) => QueueCoverage::None,
         };
     }
@@ -1841,7 +1877,9 @@ fn queue_pattern_coverage(pattern: &str, default_branch: Option<&str>) -> QueueC
         if tail == "*" {
             return QueueCoverage::All;
         }
-        if is_digits(tail) {
+        // A literal deterministic or `-r<nonce>` recovery ref covers only
+        // candidate refs it names, so it is partial coverage.
+        if candidate_branch_pr(&format!("mergespan/queue/{tail}")).is_some() {
             return QueueCoverage::Some;
         }
         if has_glob(tail) {
@@ -1856,15 +1894,6 @@ fn queue_pattern_coverage(pattern: &str, default_branch: Option<&str>) -> QueueC
         return QueueCoverage::Unknown;
     }
     QueueCoverage::None
-}
-
-fn queue_number(branch: &str) -> Option<&str> {
-    let number = branch.strip_prefix("mergespan/queue/")?;
-    is_digits(number).then_some(number)
-}
-
-fn is_digits(value: &str) -> bool {
-    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit())
 }
 
 fn has_glob(value: &str) -> bool {
@@ -2449,6 +2478,116 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unknown_settings_are_reported_without_failing_the_setup_check() {
+        let checks = run_setup_checks(FakeTransport {
+            config_content: Some(encode_config(
+                "required_checks = [\"verify / fast\"]\n\
+                 same_repo_only = true\n\
+                 requird_checks = [\"lint\"]\n\
+                 future_option = true\n",
+            )),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, PASSED, "{}", config.detail);
+        assert!(
+            config.detail.contains("Ignored unknown setting(s)"),
+            "{}",
+            config.detail
+        );
+        assert!(
+            config.detail.contains("requird_checks"),
+            "{}",
+            config.detail
+        );
+        assert!(
+            config.detail.contains("Did you mean `required_checks`?"),
+            "{}",
+            config.detail
+        );
+        assert!(config.detail.contains("future_option"), "{}", config.detail);
+
+        let view = combine(1, false, checks, Vec::new());
+        let json = serde_json::to_value(&view).expect("setup API payload serializes");
+        let detail = json["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["id"] == "repository_config")
+            .and_then(|check| check["detail"].as_str())
+            .expect("repository_config detail");
+        assert!(detail.contains("requird_checks"), "{detail}");
+        assert!(
+            detail.contains("Did you mean `required_checks`?"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn typo_settings_are_shown_with_blocking_reasons() {
+        let checks = run_setup_checks(FakeTransport {
+            config_content: Some(encode_config("requird_checks = [\"ci\"]\n")),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, FAILED, "{}", config.detail);
+        assert!(
+            config.detail.contains("Did you mean `required_checks`?"),
+            "{}",
+            config.detail
+        );
+
+        let checks = run_setup_checks(FakeTransport {
+            config_content: Some(encode_config(
+                "required_checks = [\"verify / fast\"]\nsame_repo_onyl = true\n",
+            )),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, FAILED, "{}", config.detail);
+        assert!(
+            config.detail.contains("same_repo_only is false"),
+            "{}",
+            config.detail
+        );
+        assert!(
+            config.detail.contains("Did you mean `same_repo_only`?"),
+            "{}",
+            config.detail
+        );
+    }
+
+    #[test]
+    fn too_new_min_version_fails_closed_in_setup_with_both_versions() {
+        let checks = run_setup_checks(FakeTransport {
+            config_content: Some(encode_config(
+                "required_checks = [\"verify / fast\"]\nmin_version = \"999.0.0\"\n",
+            )),
+            ..Default::default()
+        });
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, FAILED, "{}", config.detail);
+        assert!(config.detail.contains("999.0.0"), "{}", config.detail);
+        assert!(
+            config.detail.contains(env!("CARGO_PKG_VERSION")),
+            "{}",
+            config.detail
+        );
+    }
+
     fn ref_conditions(include: &[&str]) -> RulesetConditions {
         ref_conditions_with_exclude(include, &[])
     }
@@ -2933,6 +3072,22 @@ mod tests {
             .expect("check")
             .status
             .clone()
+    }
+
+    #[test]
+    fn recovery_sibling_refs_are_recognized_as_candidate_refs() {
+        assert_eq!(
+            queue_pattern_coverage("refs/heads/mergespan/queue/**", None),
+            QueueCoverage::All
+        );
+        assert_eq!(
+            queue_pattern_coverage("refs/heads/mergespan/queue/17-r4", None),
+            QueueCoverage::Some
+        );
+        assert_eq!(
+            queue_pattern_coverage("refs/heads/mergespan/queue/17-r4/extra", None),
+            QueueCoverage::None
+        );
     }
 
     #[test]

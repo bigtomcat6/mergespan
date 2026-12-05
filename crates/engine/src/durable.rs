@@ -31,7 +31,7 @@ use crate::platform;
 use crate::queue_api::{
     CommandExecution, CommentPermission, QueueSession, SessionContext, SquashCheckpoint,
 };
-use crate::store::{InboundCommit, SqlExecutor, SqlStore, StateRecord};
+use crate::store::{DeliveryAttempt, InboundCommit, SqlExecutor, SqlStore, StateRecord};
 
 /// Provisional wake for a side effect or an overlapping alarm delivery.
 pub const BACKSTOP_MS: u64 = 120_000;
@@ -93,12 +93,33 @@ pub trait Alarm {
 
     fn consumed(&self) {}
 
-    /// Removes any armed wakeup. Used only when a repository becomes
-    /// dormant: a terminal failure or a matched installation removal must
-    /// stop the timer entirely, not push it a day out. Runtimes that cannot
-    /// cancel (or tests that do not care) keep this no-op default.
+    /// Removes any armed wakeup when there is no stored repository. Used only
+    /// when a repository becomes dormant: a terminal failure or a matched
+    /// installation removal must stop the timer entirely, not push it a day
+    /// out. A retained queue instead keeps its low-frequency access check.
+    /// Runtimes that cannot cancel (or tests that do not care) keep this
+    /// no-op default.
     fn disarm(&self) -> impl Future<Output = Result<(), Self::Error>> {
         async { Ok(()) }
+    }
+
+    /// Runtime purge primitive. Automatic retention calls it only after the
+    /// scoped token probe and the documented name lookup both establish
+    /// definitive absence at or after the deadline. It also cancels the
+    /// timer; a native caller deletes the rows first.
+    fn purge_store(&self) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// Whether `purge_store` atomically owns the whole store, including the
+    /// SQL checkpoint and the alarm.
+    ///
+    /// Cloudflare's `deleteAll()` is one atomic operation over keys, SQLite
+    /// tables and the alarm, so the engine must not delete rows or disarm
+    /// first: a failed `deleteAll` would leave a checkpoint-less object with
+    /// no timer to retry. Native keeps the default (`false`) because only its
+    /// SQL transaction can purge the rows, after which `purge_store` cancels
+    /// the in-process timer.
+    fn purge_owns_store(&self) -> bool {
+        false
     }
 }
 
@@ -331,17 +352,52 @@ where
             .exclusive(async || {
                 self.alarm.consumed();
                 let Some((_, snapshot)) = self.load()? else {
-                    return Ok(());
+                    return self.alarm.disarm().await;
                 };
-                if !snapshot.needs_alarm() {
-                    self.alarm.disarm().await
+                let at = if snapshot.access_only() {
+                    // A retained or sleeping queue needs its low-frequency
+                    // access check, not a short slice backstop.
+                    snapshot.access_check_at(now_ms).max(snapshot.retry_at)
                 } else {
-                    self.alarm
-                        .backstop(now_ms.saturating_add(BACKSTOP_MS).max(snapshot.retry_at))
-                        .await
-                }
+                    now_ms.saturating_add(BACKSTOP_MS).max(snapshot.retry_at)
+                };
+                self.alarm.backstop(at).await
             })
             .await
+    }
+
+    /// Re-arms what an already-committed snapshot needs after a duplicate
+    /// delivery or a lost/failed arm. It never moves a timer later
+    /// (`only_earlier`) and never changes durable state.
+    async fn repair_alarm(&self, snapshot: &Snapshot, time_ms: u64) -> Result<(), G::Error> {
+        let at = if snapshot.access_only() && snapshot.retention_deadline_ms.is_none() {
+            snapshot.access_check_at(time_ms)
+        } else {
+            snapshot.retry_at.max(time_ms.saturating_add(SLICE_MS))
+        };
+        self.alarm.arm(at, true).await
+    }
+
+    /// A verified console request gives a sleeping legacy object a wakeup.
+    pub async fn schedule_access_check(&self, now_ms: u64) -> Result<(), G::Error> {
+        self.gate
+            .exclusive(async || {
+                if let Some((_, snapshot)) = self.load()?.filter(|(_, state)| state.access_only()) {
+                    self.alarm
+                        .arm(snapshot.access_check_at(now_ms), true)
+                        .await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    fn retention_expired(&self, snapshot: &Snapshot, received_at: u64) -> Result<bool, G::Error> {
+        if snapshot.retention_deadline_ms.is_none() {
+            return Ok(false);
+        }
+        let now = platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+        Ok(snapshot.retention_expired(now.max(received_at)))
     }
 
     /// Writes the snapshot at the next generation.
@@ -536,9 +592,63 @@ where
                 let Some(signal) = signal else {
                     return Ok(AcceptOutcome::Ignored);
                 };
+                // Read through load_state first: deleteAll drops the receipt
+                // table too, and a reused object must recreate its schema.
+                let attempt = |result: &str| DeliveryAttempt {
+                    delivery_id: delivery_id.to_owned(),
+                    at_ms: time_ms as i64,
+                    event: meta.event.clone(),
+                    action: meta.action.clone(),
+                    result: result.to_owned(),
+                };
+                let stored = self.load()?;
+                if let Some((_, snapshot)) = &stored {
+                    if self.retention_expired(snapshot, time_ms)? {
+                        self.alarm
+                            .arm(snapshot.access_check_at(time_ms), true)
+                            .await?;
+                        return Ok(AcceptOutcome::Ignored);
+                    }
+                }
+                // Deduplicate before touching the alarm. A replay must not
+                // re-apply a removal, cancel a window or move a timer based on
+                // state it is not going to commit. It may still repair an arm
+                // that failed after the original commit.
+                if self
+                    .store
+                    .delivery_receipt_exists(delivery_id)
+                    .map_err(|_| G::Error::from_static("SQLite receipt read failed"))?
+                {
+                    self.store
+                        .record_delivery_attempt(attempt("duplicate"))
+                        .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
+                    if let Some((_, committed)) = &stored {
+                        self.repair_alarm(committed, time_ms).await?;
+                    }
+                    return Ok(AcceptOutcome::Accepted);
+                }
                 let mut pending_installation = None;
-                let (revision, mut snapshot) = match self.load()? {
-                    Some((revision, snapshot)) if snapshot.identity == identity => {
+                let (revision, mut snapshot) = match stored {
+                    Some((revision, snapshot))
+                        if snapshot.identity == identity
+                            || (is_removal
+                                && snapshot.identity.id() == identity.id()
+                                && snapshot.identity.installation() == identity.installation()) =>
+                    {
+                        (revision, snapshot)
+                    }
+                    Some((revision, mut snapshot))
+                        if !is_removal
+                            && snapshot.provisional_binding()
+                            && snapshot.identity.id() == identity.id() =>
+                    {
+                        // An unverified hint cannot reserve an old name or
+                        // installation ID for this numeric repository.
+                        snapshot.identity = identity;
+                        snapshot.pending_installation = None;
+                        snapshot.uninstalled_failures = 0;
+                        snapshot.lifecycle_generation =
+                            snapshot.lifecycle_generation.saturating_add(1);
                         (revision, snapshot)
                     }
                     Some((revision, snapshot))
@@ -551,16 +661,42 @@ where
                         pending_installation = Some(identity.installation());
                         (revision, snapshot)
                     }
-                    // Removal evidence names an installation this object no
-                    // longer binds. An old or duplicated removal is a durable
-                    // no-op and never creates a snapshot.
-                    Some(_) if is_removal => return Ok(AcceptOutcome::Ignored),
-                    Some(_) => return Ok(AcceptOutcome::IdentityMismatch),
-                    None if is_removal => return Ok(AcceptOutcome::Ignored),
+                    Some((_, snapshot)) if is_removal => {
+                        // Removal evidence names an installation this object
+                        // no longer binds. Matching the current binding only:
+                        // an old or duplicated removal is a durable no-op.
+                        self.store
+                            .record_delivery_attempt(attempt("ignored"))
+                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
+                        if snapshot.access_only() {
+                            self.repair_alarm(&snapshot, time_ms).await?;
+                        }
+                        return Ok(AcceptOutcome::Ignored);
+                    }
+                    Some((_, snapshot)) => {
+                        if snapshot.access_only() && snapshot.identity.id() == identity.id() {
+                            self.repair_alarm(&snapshot, time_ms).await?;
+                        }
+                        return Ok(AcceptOutcome::IdentityMismatch);
+                    }
+                    None if is_removal => {
+                        // No stored queue means no binding to remove. Never
+                        // create a snapshot just to record an absence.
+                        self.store
+                            .record_delivery_attempt(attempt("ignored"))
+                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
+                        return Ok(AcceptOutcome::Ignored);
+                    }
                     None => (0, Snapshot::new(identity)),
                 };
                 if let Some(installation) = pending_installation {
                     snapshot.pending_installation = Some(installation);
+                }
+                if self.retention_expired(&snapshot, time_ms)? {
+                    // At the deadline the checkpoint stays frozen; the next
+                    // access check decides from authoritative evidence.
+                    self.repair_alarm(&snapshot, time_ms).await?;
+                    return Ok(AcceptOutcome::Ignored);
                 }
                 let before = serde_json::to_string(&snapshot)
                     .map_err(|_| G::Error::from_static("invalid stored queue"))?;
@@ -591,7 +727,14 @@ where
                 }
 
                 if let Signal::Removal { installation } = &signal {
-                    if *installation != snapshot.identity.installation() {
+                    if snapshot.provisional_binding()
+                        || *installation != snapshot.identity.installation()
+                    {
+                        // An unverified hint cannot make a removal authoritative:
+                        // it may name an old binding that never proved access.
+                        self.store
+                            .record_delivery_attempt(attempt("ignored"))
+                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
                         return Ok(AcceptOutcome::Ignored);
                     }
                     if !snapshot.dormant
@@ -603,15 +746,20 @@ where
                         snapshot.comment_probes.clear();
                         snapshot.retry_at = 0;
                     }
+                    // Start the deletion window, but never extend an existing
+                    // one: replaying or repeating the removal evidence must not
+                    // keep a retired repository alive.
+                    snapshot.start_retention(time_ms);
                     if let Some(key) = &spent_key {
                         snapshot.spent_evidence.insert(key.clone());
                     }
                     record_delivery(&mut snapshot, delivery_id, meta, time_ms);
+                    // The prompt validation runs first; a failed arm must not
+                    // commit removal state that has no timer. `only_earlier`
+                    // preserves an already-earlier pending wake.
+                    let next_check = snapshot.retry_at.max(time_ms.saturating_add(SLICE_MS));
+                    self.alarm.arm(next_check, true).await?;
                     self.commit_accept(revision, snapshot, time_ms)?;
-                    // Commit first, then physically remove the alarm: a crash
-                    // between them leaves a dormant snapshot that the next
-                    // stray alarm disarms.
-                    self.alarm.disarm().await?;
                     return Ok(AcceptOutcome::Accepted);
                 }
 
@@ -679,7 +827,7 @@ where
                         .and_then(|coordinator| coordinator.core.active.as_ref())
                         .and_then(|active| active.candidate_sha.as_deref())
                         == Some(head_sha.as_str());
-                    if !matching_candidate {
+                    if !matching_candidate && snapshot.retention_deadline_ms.is_none() {
                         return Ok(AcceptOutcome::Accepted);
                     }
                 }
@@ -706,8 +854,12 @@ where
                         snapshot.comment_probes.insert(command.comment_id);
                     }
                 }
-                let wake = !snapshot.dormant
-                    || crate::orchestration::signal_wakes_dormant(&snapshot, &signal);
+                let wake = snapshot.retention_deadline_ms.is_none()
+                    && (!snapshot.dormant
+                        || crate::orchestration::signal_wakes_dormant(&snapshot, &signal));
+                // Receipts are not installation evidence. Fence stale
+                // in-flight checks without clearing the deadline.
+                snapshot.fence_retention();
                 snapshot.pending.insert(signal);
                 if wake {
                     snapshot.wake();
@@ -717,6 +869,10 @@ where
                 if spent_key.is_none() && state_json == before {
                     self.arm_without_write(&snapshot, time_ms).await?;
                     return Ok(AcceptOutcome::Accepted);
+                }
+                if self.retention_expired(&snapshot, time_ms)? {
+                    self.repair_alarm(&snapshot, time_ms).await?;
+                    return Ok(AcceptOutcome::Ignored);
                 }
                 if let Some(key) = &spent_key {
                     snapshot.spent_evidence.insert(key.clone());
@@ -737,8 +893,28 @@ where
     /// probe arms nothing. No stored deadline is used as proof that the same
     /// observation will actually run.
     async fn arm_without_write(&self, snapshot: &Snapshot, time_ms: u64) -> Result<(), G::Error> {
-        if !snapshot.needs_alarm() {
-            return Ok(());
+        if snapshot.retention_deadline_ms.is_some() {
+            // A fresh receipt still owes the prompt validation that decides
+            // whether the window clears; a repeated one cannot move an
+            // already-earlier timer.
+            return self
+                .alarm
+                .arm(
+                    snapshot.retry_at.max(time_ms.saturating_add(SLICE_MS)),
+                    true,
+                )
+                .await;
+        }
+        if snapshot.access_only() {
+            // A legacy sleeping queue keeps its low-frequency access check; no
+            // short slice wake is useful while it cannot run work.
+            return self
+                .alarm
+                .arm(
+                    snapshot.access_check_at(time_ms).max(snapshot.retry_at),
+                    true,
+                )
+                .await;
         }
         let at = snapshot.retry_at.max(time_ms.saturating_add(SLICE_MS));
         if snapshot.retry_at > time_ms {
@@ -812,9 +988,6 @@ where
                     // A removal or wake won the race with a pending squash
                     // continuation. Never checkpoint a new request on top of
                     // it; the already-sent request is not recalled.
-                    if !latest.needs_alarm() {
-                        self.alarm.disarm().await?;
-                    }
                     return Ok(false);
                 }
                 let state = latest
@@ -894,7 +1067,9 @@ where
                     return Ok(());
                 }
                 match permission {
-                    Some(CommentPermission::Allowed) => latest.wake(),
+                    Some(CommentPermission::Allowed) => {
+                        latest.wake();
+                    }
                     Some(CommentPermission::Denied | CommentPermission::Invalid) => {
                         // Conclusive rejection is finished: keep the exact command
                         // ID as a terminal spent marker in the same checkpoint so that
@@ -906,24 +1081,170 @@ where
                             state.pending_comments.remove(&id);
                         }
                         latest.terminal_comments.insert(id);
+                        // A rejection may reveal that other queued evidence can
+                        // now wake a queue that only this probe kept asleep.
+                        let wake = latest.dormant
+                            && latest.pending.iter().any(|signal| {
+                                crate::orchestration::signal_wakes_dormant(&latest, signal)
+                            });
+                        if wake {
+                            latest.wake();
+                        }
                     }
                     _ => {}
                 }
                 let now =
                     platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
                 latest.retry_at = latest.retry_at.max(connector.retry_at());
-                if latest.needs_alarm() {
-                    self.alarm
-                        .arm(latest.retry_at.max(now.saturating_add(SLICE_MS)), false)
-                        .await?;
-                }
+                let next = if latest.access_only() {
+                    latest.access_check_at(now)
+                } else {
+                    latest.retry_at.max(now.saturating_add(SLICE_MS))
+                };
+                self.alarm.arm(next, false).await?;
                 self.checkpoint_op(revision, &latest, &[], now, None, "probe")?;
-                if !latest.needs_alarm() {
-                    self.alarm.disarm().await?;
-                }
                 Ok(())
             })
             .await
+    }
+
+    /// Read-only access recheck. Positive scoped evidence cancels retention at
+    /// any time. Only a definitive refusal gathered at/after the deadline can
+    /// purge, and only after the documented name route agrees.
+    async fn run_access_check<C: Connector>(
+        &self,
+        connector: &C,
+        selected_revision: u64,
+        snapshot: &Snapshot,
+        _time_ms: u64,
+    ) -> Result<(), G::Error> {
+        use crate::orchestration::{
+            installation_status, retention_deadline_evidence, DeadlineRetention,
+            InstallationStatus, DORMANT_AFTER_FAILURES,
+        };
+        // The instant this check reads GitHub. A check that began before the
+        // deadline is never authority to delete, even if the gate is only
+        // acquired after the deadline.
+        let checked_at =
+            platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+        let deadline = snapshot.retention_deadline_ms;
+        let checked_at_deadline = deadline.is_some_and(|deadline| checked_at >= deadline);
+        // At/after expiry the stored installation must answer first, even
+        // when a pending replacement hint exists. Only its definite refusal
+        // authorizes the documented name route.
+        let deadline_evidence = if checked_at_deadline {
+            Some(retention_deadline_evidence(connector, snapshot, checked_at).await)
+        } else {
+            None
+        };
+        let pre_deadline = if checked_at_deadline {
+            None
+        } else {
+            Some(installation_status(connector, snapshot, checked_at).await)
+        };
+        self.gate
+            .exclusive(async || {
+                let Some((revision, mut latest)) = self.load()? else {
+                    // A purge already finished, or a fresh object exists;
+                    // there is nothing left to delete and nothing to wake for.
+                    self.alarm.disarm().await?;
+                    return Ok(());
+                };
+                // Exact fence: a newer write, delivery, wake, identity change
+                // or retention episode invalidates the evidence this slice
+                // read. Never purge or re-arm under stale evidence.
+                if revision != selected_revision
+                    || !latest.access_only()
+                    || latest.identity != snapshot.identity
+                    || latest.retention_deadline_ms != snapshot.retention_deadline_ms
+                    || latest.lifecycle_generation != snapshot.lifecycle_generation
+                {
+                    return Ok(());
+                }
+                let now =
+                    platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+                let deadline = latest.retention_deadline_ms;
+                let expired = latest.retention_expired(now);
+                let had_deadline = deadline.is_some();
+                let before = latest.clone();
+                if expired && checked_at_deadline {
+                    match deadline_evidence.unwrap_or(DeadlineRetention::Unknown) {
+                        DeadlineRetention::Live(identity) => {
+                            latest.cancel_retention();
+                            latest.identity = identity;
+                            latest.binding_verified = true;
+                            latest.pending_installation = None;
+                            latest.uninstalled_failures = 0;
+                            latest.comment_probes.clear();
+                            latest.dormant = true;
+                        }
+                        DeadlineRetention::Purge => {
+                            self.purge_retained().await?;
+                            return Ok(());
+                        }
+                        DeadlineRetention::Unknown => {}
+                    }
+                } else if let Some(status) = pre_deadline {
+                    match status {
+                        InstallationStatus::Live(identity) => {
+                            latest.cancel_retention();
+                            latest.identity = identity;
+                            latest.binding_verified = true;
+                            latest.pending_installation = None;
+                            latest.uninstalled_failures = 0;
+                            if had_deadline {
+                                latest.comment_probes.clear();
+                                latest.dormant = true;
+                            }
+                        }
+                        InstallationStatus::Absent if !had_deadline => {
+                            // A never-initialized or access-only store still
+                            // needs the existing refusal threshold before a
+                            // window starts.
+                            latest.uninstalled_failures =
+                                latest.uninstalled_failures.saturating_add(1);
+                            if latest.uninstalled_failures >= DORMANT_AFTER_FAILURES {
+                                latest.dormant(DormantReason::NotInstalled);
+                                latest.start_retention(now);
+                            }
+                        }
+                        InstallationStatus::Unknown if !had_deadline => {
+                            latest.uninstalled_failures = 0;
+                        }
+                        _ => {}
+                    }
+                }
+                // Commit cancellation or a new window before replacing the
+                // retention timer. The slice already owns an earlier-only
+                // backstop; settle must use that ownership, never a plain
+                // overwrite that could bury an earlier runtime alarm.
+                let starting = !had_deadline && latest.retention_deadline_ms.is_some();
+                let next = latest.access_check_at(now).max(latest.retry_at);
+                if starting {
+                    self.alarm.arm(next, true).await?;
+                }
+                if latest != before {
+                    self.checkpoint(revision, &latest, now)?;
+                }
+                self.alarm.settle(next, latest.retry_at).await
+            })
+            .await
+    }
+
+    /// Deletes this repository's logical state after definitive absence.
+    ///
+    /// Native keeps its checkpoint in SQL, so the rows go first in one
+    /// transaction and the runtime then only cancels the timer. Cloudflare's
+    /// `deleteAll` owns rows, keys and the alarm atomically, so the engine
+    /// must not touch either first: a failed delete would otherwise strand a
+    /// checkpoint-less object with no timer to retry.
+    async fn purge_retained(&self) -> Result<(), G::Error> {
+        if !self.alarm.purge_owns_store() {
+            self.store
+                .purge_repository()
+                .map_err(|_| G::Error::from_static("SQLite purge failed"))?;
+        }
+        self.alarm.purge_store().await
     }
 
     /// Runs exactly one alarm slice.
@@ -934,15 +1255,21 @@ where
             .gate
             .exclusive(async || {
                 let Some((revision, snapshot)) = self.load()? else {
-                    return Ok(None::<(u64, Snapshot)>);
-                };
-                if !snapshot.needs_alarm() {
-                    // A stray alarm after dormancy must not make GitHub
-                    // calls or leave a retry loop armed. Only a relevant
-                    // accepted delivery, an authorized comment probe or a
-                    // console Reconcile may wake this repository.
+                    // An alarm on empty storage (for example after a
+                    // retention purge) must leave no timer behind.
                     self.alarm.disarm().await?;
                     return Ok(None::<(u64, Snapshot)>);
+                };
+                if snapshot.access_only() || snapshot.dormant {
+                    let backstop = snapshot
+                        .access_check_at(time_ms)
+                        .min(time_ms.saturating_add(BACKSTOP_MS));
+                    // Record whether this slice owns the provisional slot.
+                    // Settlement can replace an owned backstop with the daily
+                    // check, but must preserve any genuinely earlier alarm
+                    // another runtime action already established.
+                    self.alarm.backstop(backstop).await?;
+                    return Ok(Some((revision, snapshot)));
                 }
                 if snapshot.retry_at > time_ms {
                     self.alarm
@@ -968,6 +1295,11 @@ where
             return Ok(());
         };
         let slice_lifecycle = snapshot.lifecycle_generation;
+        if snapshot.access_only() {
+            return self
+                .run_access_check(connector, slice_revision, &snapshot, time_ms)
+                .await;
+        }
 
         // A pending installation is used only for this slice's token attempt.
         // A successful token is the verified access that allows the binding to
@@ -1007,9 +1339,6 @@ where
                             // A removal or wake happened while this slice was
                             // connecting. Never let its late failure re-arm a
                             // dormant queue or bury the newer lifecycle.
-                            if !latest.needs_alarm() {
-                                self.alarm.disarm().await?;
-                            }
                             return Ok(());
                         }
                         if not_installed && revision != slice_revision {
@@ -1025,19 +1354,11 @@ where
                         if error.is_terminal_configuration() {
                             latest.dormant(DormantReason::TerminalConfiguration);
                             latest.retry_at = 0;
+                            latest.uninstalled_failures = 0;
+                            self.alarm
+                                .arm(latest.access_check_at(time_ms), false)
+                                .await?;
                             self.checkpoint(revision, &latest, time_ms)?;
-                            self.alarm.disarm().await?;
-                            return Ok(());
-                        }
-                        if not_installed && latest.coordinator.is_none() {
-                            // A repository that never initialized has no state
-                            // to protect and no work to retry. The existing
-                            // streak threshold only applies to an established
-                            // queue.
-                            latest.dormant(DormantReason::NotInstalled);
-                            latest.retry_at = 0;
-                            self.checkpoint(revision, &latest, time_ms)?;
-                            self.alarm.disarm().await?;
                             return Ok(());
                         }
                         if not_installed && latest.pending_installation.take().is_some() {
@@ -1051,8 +1372,10 @@ where
                             latest.delay(time_ms, connector.retry_at(), not_installed);
                         }
                         if latest.dormant {
+                            self.alarm
+                                .arm(latest.access_check_at(time_ms), false)
+                                .await?;
                             self.checkpoint(revision, &latest, time_ms)?;
-                            self.alarm.disarm().await?;
                             return Ok(());
                         }
                         self.alarm.settle(latest.retry_at, latest.retry_at).await?;
@@ -1080,10 +1403,12 @@ where
                     // The selected work belongs to the old lifecycle: never
                     // issue its writes or rebuild its alarm. An already-sent
                     // request is not recalled; the wake keeps its own alarm.
-                    if !latest.needs_alarm() {
-                        self.alarm.disarm().await?;
-                    }
                     return Ok(None);
+                }
+                if latest.pending_installation == connecting_installation {
+                    latest.identity = connect_snapshot.identity.clone();
+                    latest.binding_verified = true;
+                    latest.pending_installation = None;
                 }
                 let time_ms =
                     platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
@@ -1210,7 +1535,16 @@ where
                                         "retry-floor",
                                     )?;
                                 }
-                                if stored.needs_alarm() {
+                                if stored.access_only() {
+                                    // A newer retained/sleeping revision needs
+                                    // its access check, not the stale prefix's
+                                    // short retry.
+                                    self.alarm
+                                        .arm(stored.access_check_at(now).max(stored.retry_at), true)
+                                        .await?;
+                                } else if stored.dormant {
+                                    self.alarm.disarm().await?;
+                                } else {
                                     // The newer revision is still durable even if an overlapping
                                     // callback consumed its prompt wake. Re-select it rather than
                                     // leaving only the provisional crash backstop.
@@ -1220,8 +1554,6 @@ where
                                             stored.retry_at,
                                         )
                                         .await?;
-                                } else {
-                                    self.alarm.disarm().await?;
                                 }
                                 return Ok(None);
                             }
@@ -1319,7 +1651,19 @@ where
                                 // may already have reached GitHub, but the
                                 // queue must not apply a stale settlement or
                                 // re-arm over the newer lifecycle.
-                                if !current.needs_alarm() {
+                                if current.access_only() {
+                                    let now = platform::now_ms().ok_or_else(|| {
+                                        G::Error::from_static("clock unavailable")
+                                    })?;
+                                    self.alarm
+                                        .arm(
+                                            current
+                                                .access_check_at(now)
+                                                .max(current.retry_at),
+                                            true,
+                                        )
+                                        .await?;
+                                } else if current.dormant {
                                     self.alarm.disarm().await?;
                                 }
                                 return Ok(());
@@ -1439,7 +1783,11 @@ where
                     latest.retry_at,
                 )
                 .await?;
-        } else if !latest.needs_alarm() {
+        } else if latest.access_only() {
+            self.alarm
+                .arm(latest.access_check_at(time_ms).max(latest.retry_at), true)
+                .await?;
+        } else if latest.dormant {
             self.alarm.disarm().await?;
         }
         // A read-only prefix that produced no byte change and no event skips
@@ -1564,6 +1912,10 @@ where
                     }
                     None => (0, Snapshot::new(identity)),
                 };
+                if latest.retention_deadline_ms.is_some() {
+                    self.alarm.arm(latest.access_check_at(now_ms), true).await?;
+                    return Ok(crate::panel::PanelOutcome::rejected(crate::panel::PanelRejection::QueueBlocked));
+                }
                 let Some(state) = latest.coordinator.take() else {
                     return self
                         .panel_without_coordinator(revision, latest, request, now_ms)
@@ -1876,6 +2228,7 @@ mod tests {
     use mergespan_github::error::{SignerError, TransportError};
     use rusqlite::Connection;
     use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
     use std::future::Future;
     use std::rc::Rc;
 
@@ -1909,6 +2262,10 @@ mod tests {
         async fn arm(&self, _: u64, _: bool) -> Result<(), Self::Error> {
             Ok(())
         }
+
+        async fn purge_store(&self) -> Result<(), Self::Error> {
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -1923,12 +2280,24 @@ mod tests {
     impl Alarm for RecordingAlarm {
         type Error = TestError;
 
-        async fn arm(&self, at_ms: u64, _: bool) -> Result<(), Self::Error> {
-            self.0.set(Some(at_ms));
+        async fn arm(&self, at_ms: u64, only_earlier: bool) -> Result<(), Self::Error> {
+            self.0.set(Some(if only_earlier {
+                self.0
+                    .get()
+                    .map(|existing| existing.min(at_ms))
+                    .unwrap_or(at_ms)
+            } else {
+                at_ms
+            }));
             Ok(())
         }
 
         async fn disarm(&self) -> Result<(), Self::Error> {
+            self.0.set(None);
+            Ok(())
+        }
+
+        async fn purge_store(&self) -> Result<(), Self::Error> {
             self.0.set(None);
             Ok(())
         }
@@ -1957,8 +2326,16 @@ mod tests {
     impl Alarm for TimedAlarm {
         type Error = TestError;
 
-        async fn arm(&self, at: u64, _: bool) -> Result<(), TestError> {
-            self.schedule(AlarmSchedule::Earlier, at);
+        async fn arm(&self, at: u64, only_earlier: bool) -> Result<(), TestError> {
+            if only_earlier {
+                self.schedule(AlarmSchedule::Earlier, at);
+            } else {
+                // Native and Cloudflare `arm` keep whichever slot is earlier
+                // even when the caller passes false. This fake must model
+                // that runtime behaviour.
+                self.at.set(Some(at));
+                self.owned.set(None);
+            }
             Ok(())
         }
 
@@ -1977,6 +2354,12 @@ mod tests {
         }
 
         async fn disarm(&self) -> Result<(), TestError> {
+            self.at.set(None);
+            self.consumed();
+            Ok(())
+        }
+
+        async fn purge_store(&self) -> Result<(), TestError> {
             self.at.set(None);
             self.consumed();
             Ok(())
@@ -2774,8 +3157,11 @@ mod tests {
         assert!(state.core.pending_cleanup.is_empty());
         assert!(state.outbox.is_empty());
         let writes = store.backend().total_changes() - start;
-        eprintln!("measured tag -> confirmed merge and cleanup: {writes} SQLite rows, {} check reads, {} scans",
-            fixture.candidate_reads.get(), fixture.scans.get());
+        eprintln!(
+            "measured tag -> confirmed merge and cleanup: {writes} SQLite rows, {} check reads, {} scans",
+            fixture.candidate_reads.get(),
+            fixture.scans.get()
+        );
         assert!(
             writes <= 60,
             "tag -> merge write budget: measured {writes} SQLite rows, limit 60"
@@ -3672,6 +4058,8 @@ mod tests {
             comment_probes: Default::default(),
             comment_probe: false,
             uninstalled_failures: 0,
+            retention_deadline_ms: None,
+            binding_verified: false,
             terminal_comments: Default::default(),
             spent_evidence: Default::default(),
             delivery_log: Default::default(),
@@ -4169,8 +4557,11 @@ mod tests {
             let body = posted[0].split("\n\n<!--").next().unwrap();
             if base_status == 429 {
                 assert_eq!(after.detail, before.detail);
-                assert_eq!(body, "MergeSpan removed this pull request from the queue because a required check \
-                    failed.\n\n- required check `ci` failed: https://ci.example/candidate/3\n\nFix the failure, then add the `queue` label again.");
+                assert_eq!(
+                    body,
+                    "MergeSpan removed this pull request from the queue because a required check \
+                    failed.\n\n- required check `ci` failed: https://ci.example/candidate/3\n\nFix the failure, then add the `queue` label again."
+                );
             } else {
                 assert!(
                     saw_base_evidence,
@@ -4522,6 +4913,7 @@ mod tests {
 
     #[test]
     fn spent_removal_uuid_survives_restore_and_does_not_stop_new_deliveries() {
+        crate::platform::set_test_now(Some(500));
         let store = store_with_snapshot(dormant_snapshot(true));
         let alarm = RecordingAlarm::default();
         let durable = Durable {
@@ -4553,10 +4945,17 @@ mod tests {
             Ok(AcceptOutcome::Accepted)
         );
         let awake = durable.load().unwrap().unwrap().1;
-        assert!(!awake.dormant);
+        assert!(
+            awake.dormant,
+            "a fresh delivery is evidence, not proof that access returned"
+        );
+        assert_eq!(
+            awake.retention_deadline_ms,
+            Some(500 + crate::orchestration::RETENTION_WINDOW_MS)
+        );
 
         // The old removal UUID is spent: replaying it must not put the
-        // restored installation back to sleep or write again.
+        // retained queue back to sleep or write again.
         let writes = store.backend().total_changes();
         assert_eq!(
             futures_lite_block_on(durable.accept(
@@ -4568,7 +4967,10 @@ mod tests {
             Ok(AcceptOutcome::Accepted)
         );
         assert_eq!(store.backend().total_changes(), writes);
-        assert!(!durable.load().unwrap().unwrap().1.dormant);
+        assert!(
+            durable.load().unwrap().unwrap().1.dormant,
+            "the spent replay changed nothing, including dormancy"
+        );
 
         // A fresh removal delivery for the same installation still sleeps it.
         assert_eq!(
@@ -4581,6 +4983,7 @@ mod tests {
             Ok(AcceptOutcome::Accepted)
         );
         assert!(durable.load().unwrap().unwrap().1.dormant);
+        crate::platform::set_test_now(None);
     }
 
     #[test]
@@ -5086,6 +5489,9 @@ mod tests {
             async fn arm(&self, _: u64, _: bool) -> Result<(), Self::Error> {
                 panic!("ignored delivery woke the queue")
             }
+            async fn purge_store(&self) -> Result<(), Self::Error> {
+                panic!("ignored delivery purged the queue")
+            }
         }
         let store = seeded_store();
         let durable = Durable {
@@ -5312,6 +5718,20 @@ mod tests {
         fn retry_at(&self) -> u64 {
             0
         }
+
+        async fn repository_token_presence(
+            &self,
+            _app_id: u64,
+            _installation_id: u64,
+            _repository_id: u64,
+            _now_unix: u64,
+        ) -> crate::orchestration::TokenPresence {
+            if self.0 == 404 {
+                crate::orchestration::TokenPresence::Absent
+            } else {
+                crate::orchestration::TokenPresence::Unknown
+            }
+        }
     }
 
     /// Runs `slices` failing slices, each at the previous retry instant, and
@@ -5336,7 +5756,11 @@ mod tests {
             futures_lite_block_on(durable.run_slice(&connector)).unwrap();
             let (_, snapshot) = durable.load().unwrap().unwrap();
             if snapshot.dormant {
-                assert_eq!(alarm.at_ms(), None, "a dormant queue has no alarm");
+                assert_eq!(
+                    alarm.at_ms(),
+                    Some(snapshot.access_check_at(now)),
+                    "a retained dormant queue arms exactly its recheck"
+                );
             } else {
                 assert_eq!(
                     alarm.at_ms(),
@@ -5686,7 +6110,15 @@ mod tests {
         assert!(after.dormant);
         assert_eq!(after.dormant_reason, Some(DormantReason::NotInstalled));
         assert_eq!(after.retry_at, 0);
-        assert_eq!(alarm.at_ms(), None);
+        assert_eq!(
+            after.retention_deadline_ms,
+            Some(2_000 + crate::orchestration::RETENTION_WINDOW_MS)
+        );
+        assert_eq!(
+            alarm.at_ms(),
+            Some(2_000 + crate::orchestration::RETENTION_CHECK_INTERVAL_MS),
+            "the retained queue rechecks the installation, it does not sleep forever"
+        );
     }
 
     #[test]
@@ -5767,6 +6199,7 @@ mod tests {
 
     #[test]
     fn only_relevant_hints_wake_a_dormant_queue() {
+        let access_check = Some(500 + crate::orchestration::RETENTION_CHECK_INTERVAL_MS);
         for signal in [label_signal("queue"), label_signal("urgent")] {
             let (after, alarm_at) = accept_signal_into_dormant(dormant_snapshot(true), signal);
             assert!(!after.dormant);
@@ -5779,7 +6212,10 @@ mod tests {
                 accept_signal_into_dormant(dormant_snapshot(true), signal.clone());
             assert!(after.dormant, "{signal:?} must not wake");
             assert_eq!(after.dormant_reason, Some(DormantReason::NotInstalled));
-            assert_eq!(alarm_at, None, "{signal:?} must not arm");
+            assert_eq!(
+                alarm_at, access_check,
+                "{signal:?} only schedules an access check"
+            );
         }
 
         // A check hint cannot match any candidate here, so it is advisory
@@ -5813,7 +6249,7 @@ mod tests {
         let (after, alarm_at) =
             accept_signal_into_dormant(dormant_snapshot(false), label_signal("docs"));
         assert!(after.dormant);
-        assert_eq!(alarm_at, None);
+        assert_eq!(alarm_at, access_check);
 
         // A comment command and a base-branch move still wake.
         let (after, alarm_at) =
@@ -5832,7 +6268,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_configuration_goes_dormant_without_an_alarm() {
+    fn terminal_configuration_goes_dormant_with_an_access_only_alarm() {
         let mut snapshot = dormant_snapshot(true);
         snapshot.dormant = false;
         snapshot.dormant_reason = None;
@@ -5864,7 +6300,10 @@ mod tests {
             Some(DormantReason::TerminalConfiguration)
         );
         assert_eq!(after.retry_at, 0);
-        assert_eq!(alarm.at_ms(), None);
+        assert_eq!(
+            alarm.at_ms(),
+            Some(1_000_000 + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+        );
         assert_eq!(
             requests.borrow().len(),
             1,
@@ -5947,11 +6386,16 @@ mod tests {
         let (_, after) = durable.load().unwrap().unwrap();
         assert!(after.dormant);
         assert_eq!(after.dormant_reason, Some(DormantReason::Removed));
-        assert_eq!(alarm.at_ms(), None, "the removal must win the re-arm race");
+        assert_eq!(
+            alarm.at_ms(),
+            Some(RACE_NOW_MS + SLICE_MS),
+            "the removal must win the re-arm race and keep only its prompt validation"
+        );
+        assert!(after.retention_deadline_ms.is_some());
     }
 
     #[test]
-    fn a_stray_alarm_on_a_dormant_queue_disarms_without_network_io() {
+    fn a_discoverable_legacy_dormant_queue_runs_access_only() {
         let store = store_with_snapshot(dormant_snapshot(true));
         let gate = Gate;
         let alarm = RecordingAlarm::default();
@@ -5961,17 +6405,59 @@ mod tests {
             gate: &gate,
             alarm: &alarm,
         };
-        let requests = Rc::new(RefCell::new(Vec::new()));
-        let connector = SliceConnector {
-            requests: requests.clone(),
-            budget: Rc::new(Budget::default()),
-            failure: None,
-        };
+        let connector = retention_connector(ProbeReply::Present, LookupReply::Unknown);
+        let (_, mut before) = durable.load().unwrap().unwrap();
+        before.uninstalled_failures = 0; // A live probe breaks the refusal streak.
+        before.binding_verified = true;
         crate::platform::set_test_now(Some(1_000_000));
         futures_lite_block_on(durable.run_slice(&connector)).unwrap();
         crate::platform::set_test_now(None);
-        assert_eq!(alarm.at_ms(), None);
-        assert!(requests.borrow().is_empty());
+        assert_eq!(
+            alarm.at_ms(),
+            Some(1_000_000 + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+        );
+        assert_eq!(connector.calls.borrow().len(), 1);
+        let mut stored = durable.load().unwrap().unwrap().1;
+        // The merged write-budget diagnostics ride along with the checkpoint
+        // that persisted the verified binding; they are not repository state.
+        stored.write_budget = before.write_budget.clone();
+        assert_eq!(stored, before);
+    }
+
+    #[test]
+    fn a_discoverable_hard_block_only_runs_access_checks() {
+        let mut snapshot = awake_dormant_snapshot(true);
+        snapshot.uninstalled_failures = 0;
+        snapshot.pending.insert(label_signal("queue"));
+        snapshot.coordinator.as_mut().unwrap().blocked = Some(crate::coordinator::BlockedState {
+            pr: None,
+            command_id: None,
+            message: "synthetic hard block".into(),
+            at_ms: 1,
+            gate_revocation: None,
+        });
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let now = 1_000_000;
+        futures_lite_block_on(durable.schedule_access_check(now)).unwrap();
+        assert_eq!(
+            alarm.at_ms(),
+            Some(now + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+        );
+        let oldest = durable.load().unwrap().unwrap().1;
+        let connector = retention_connector(ProbeReply::Present, LookupReply::Unknown);
+        crate::platform::set_test_now(Some(now));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let after = durable.load().unwrap().unwrap().1;
+        assert_eq!(after.pending, oldest.pending);
+        assert_eq!(after.coordinator, oldest.coordinator);
+        assert_eq!(connector.calls.borrow().len(), 1);
     }
 
     #[test]
@@ -5996,6 +6482,31 @@ mod tests {
         let mut old_reader = serde_json::to_value(&snapshot).unwrap();
         old_reader.as_object_mut().unwrap().remove("dormant_reason");
         assert_eq!(old_reader["dormant"], serde_json::json!(true));
+
+        // The retention deadline is additive: a snapshot written before the
+        // feature has no key and deserializes as no pending deletion, while a
+        // retained snapshot round-trips its absolute instant.
+        let mut retained = dormant_snapshot(true);
+        retained.retention_deadline_ms = Some(RETENTION_DEADLINE_MS);
+        let json = serde_json::to_string(&retained).unwrap();
+        assert!(json.contains("\"retention_deadline_ms\""));
+        assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), retained);
+        let mut pre_upgrade = serde_json::to_value(&retained).unwrap();
+        pre_upgrade
+            .as_object_mut()
+            .unwrap()
+            .remove("retention_deadline_ms");
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(pre_upgrade)
+                .unwrap()
+                .retention_deadline_ms,
+            None
+        );
+        // Without a deadline the key is omitted entirely, so an old reader
+        // never sees a new field it could reject.
+        assert!(!serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains("retention_deadline_ms"));
     }
 
     #[test]
@@ -6103,6 +6614,7 @@ mod tests {
             gate: &gate,
             alarm: &alarm,
         };
+        crate::platform::set_test_now(Some(500));
         let outcome = futures_lite_block_on(durable.accept(
             identity(),
             "removal-1",
@@ -6110,6 +6622,7 @@ mod tests {
             500,
         ))
         .unwrap();
+        crate::platform::set_test_now(None);
         (
             durable.load().unwrap().map(|(_, snapshot)| snapshot),
             outcome,
@@ -6131,7 +6644,16 @@ mod tests {
         assert!(after.dormant);
         assert_eq!(after.dormant_reason, Some(DormantReason::Removed));
         assert_eq!(after.retry_at, 0);
-        assert_eq!(alarm_at, None, "the physical alarm is deleted");
+        assert_eq!(
+            after.retention_deadline_ms,
+            Some(500 + crate::orchestration::RETENTION_WINDOW_MS),
+            "a matched removal starts the fixed deletion window"
+        );
+        assert_eq!(
+            alarm_at,
+            Some(77),
+            "an already-earlier validation timer is preserved"
+        );
         assert_eq!(after.coordinator, saved.coordinator);
         assert_eq!(after.pending, saved.pending);
         assert_eq!(
@@ -6139,7 +6661,8 @@ mod tests {
             saved.bootstrap_panel_requests
         );
 
-        // A repeat delivery is a receipt duplicate and changes nothing.
+        // A repeat delivery is a receipt duplicate and changes nothing,
+        // including the deadline.
         let store = store_with_snapshot(saved.clone());
         let gate = Gate;
         let alarm = RecordingAlarm::default();
@@ -6148,6 +6671,7 @@ mod tests {
             gate: &gate,
             alarm: &alarm,
         };
+        crate::platform::set_test_now(Some(500));
         let first = futures_lite_block_on(durable.accept(
             identity(),
             "removal-dup",
@@ -6162,7 +6686,18 @@ mod tests {
             501,
         ));
         assert_eq!(second, Ok(AcceptOutcome::Accepted));
-        assert_eq!(alarm.at_ms(), None);
+        crate::platform::set_test_now(None);
+        assert_eq!(
+            alarm.at_ms(),
+            Some(500 + SLICE_MS),
+            "a duplicate removal does not move the validation"
+        );
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(
+            after.retention_deadline_ms,
+            Some(500 + crate::orchestration::RETENTION_WINDOW_MS),
+            "a duplicate removal does not extend the window"
+        );
     }
 
     #[test]
@@ -6196,6 +6731,7 @@ mod tests {
         let (after, _, _) = accept_removal(Some(snapshot), 456);
         let mut snapshot = after.unwrap();
 
+        crate::platform::set_test_now(Some(600));
         // Unrelated hints stay recorded but asleep.
         let store = store_with_snapshot(snapshot.clone());
         let gate = Gate;
@@ -6216,9 +6752,14 @@ mod tests {
         );
         let (_, still) = durable.load().unwrap().unwrap();
         assert!(still.dormant);
-        assert_eq!(alarm.at_ms(), None);
+        assert_eq!(
+            alarm.at_ms(),
+            Some(600 + SLICE_MS),
+            "the receipt schedules an independent access check"
+        );
 
-        // A queue label event wakes it and preserves the queue document.
+        // A queue label event is fresh work, but it is not itself proof that
+        // the installation is back. Hold it durably and keep the access check.
         let saved = still.coordinator.clone();
         assert_eq!(
             futures_lite_block_on(durable.accept(
@@ -6237,16 +6778,28 @@ mod tests {
             )),
             Ok(AcceptOutcome::Accepted)
         );
-        let (_, awake) = durable.load().unwrap().unwrap();
-        assert!(!awake.dormant);
-        assert_eq!(awake.dormant_reason, None);
-        assert_eq!(awake.coordinator, saved);
-        assert_eq!(alarm.at_ms(), Some(601 + SLICE_MS));
-        snapshot = awake;
+        let (_, held) = durable.load().unwrap().unwrap();
+        assert!(
+            held.dormant,
+            "a label event alone does not wake retained state"
+        );
+        assert_eq!(held.dormant_reason, Some(DormantReason::Removed));
+        assert_eq!(held.coordinator, saved);
+        assert_eq!(
+            held.retention_deadline_ms,
+            Some(500 + crate::orchestration::RETENTION_WINDOW_MS)
+        );
+        assert_eq!(
+            alarm.at_ms(),
+            Some(600 + SLICE_MS),
+            "the earliest access check is preserved"
+        );
+        snapshot = held;
         assert!(snapshot
             .pending
             .iter()
             .any(|signal| matches!(signal, Signal::PullLabel { number: 7, .. })));
+        crate::platform::set_test_now(None);
     }
 
     fn comment_signal(command: &str, mention: &str) -> Signal {
@@ -6319,14 +6872,20 @@ mod tests {
             assert_eq!(after.comment_probes.contains(&9), expect_probe, "{verb}");
             assert_eq!(
                 alarm.at_ms(),
-                expect_probe.then_some(500 + SLICE_MS),
+                Some(
+                    500 + if expect_probe {
+                        SLICE_MS
+                    } else {
+                        crate::orchestration::RETENTION_CHECK_INTERVAL_MS
+                    }
+                ),
                 "{verb}"
             );
         }
     }
 
     #[test]
-    fn a_failed_comment_probe_stays_dormant_without_an_alarm() {
+    fn a_failed_comment_probe_leaves_only_the_dormant_access_alarm() {
         let mut snapshot = probe_snapshot("queue");
         snapshot.pending.clear();
         snapshot.retry_at = 0;
@@ -6348,7 +6907,10 @@ mod tests {
         assert!(after.dormant);
         assert_eq!(after.dormant_reason, Some(DormantReason::NotInstalled));
         assert!(after.comment_probes.is_empty());
-        assert_eq!(alarm.at_ms(), None);
+        assert_eq!(
+            alarm.at_ms(),
+            Some(1_000_000 + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+        );
         assert!(
             after
                 .coordinator
@@ -6359,7 +6921,7 @@ mod tests {
     }
 
     #[test]
-    fn overlap_backstop_respects_dormancy() {
+    fn overlap_backstop_keeps_an_existing_access_alarm() {
         let store = store_with_snapshot(dormant_snapshot(false));
         let alarm = RecordingAlarm(Cell::new(Some(100)));
         let durable = Durable {
@@ -6368,7 +6930,7 @@ mod tests {
             alarm: &alarm,
         };
         futures_lite_block_on(durable.backstop_overlap(100)).unwrap();
-        assert_eq!(alarm.at_ms(), None);
+        assert_eq!(alarm.at_ms(), Some(100));
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -6497,20 +7059,25 @@ mod tests {
             let (after, alarm_at, requests) = lifecycle_race(race);
             assert!(after.dormant, "{race:?}");
             assert_eq!(after.dormant_reason, Some(DormantReason::Removed));
-            assert_eq!(alarm_at, None, "{race:?} must not re-arm");
+            assert_eq!(
+                alarm_at,
+                Some(RACE_NOW_MS + SLICE_MS),
+                "{race:?} must keep only the removal's prompt validation"
+            );
             assert_eq!(requests.borrow().len(), 1, "{race:?}: only the token");
         }
     }
 
     #[test]
-    fn a_wake_after_removal_fences_the_stale_selection_and_keeps_its_alarm() {
+    fn a_wake_after_removal_stays_held_until_access_is_verified() {
         let (after, alarm_at, requests) = lifecycle_race(LifecycleRace::RemoveThenWakeThenSuccess);
-        assert!(!after.dormant);
+        assert!(after.dormant);
         assert_eq!(
             alarm_at,
-            Some(RACE_NOW_MS + 1 + SLICE_MS),
-            "the valid wake keeps its own alarm"
+            Some(RACE_NOW_MS + SLICE_MS),
+            "the removal's prompt validation remains the earliest timer"
         );
+        assert!(after.retention_deadline_ms.is_some());
         assert_eq!(
             requests.borrow().len(),
             1,
@@ -6768,10 +7335,17 @@ mod tests {
             let (_, after) = durable.load().unwrap().unwrap();
             assert_eq!(after.dormant, !awake);
             assert!(after.coordinator.is_none());
-            assert_eq!(alarm.at_ms(), awake.then_some(RACE_NOW_MS + SLICE_MS));
-            if !awake {
-                futures_lite_block_on(durable.run_slice(&connector)).unwrap();
-            }
+            assert_eq!(
+                alarm.at_ms(),
+                Some(
+                    RACE_NOW_MS
+                        + if awake {
+                            SLICE_MS
+                        } else {
+                            crate::orchestration::RETENTION_CHECK_INTERVAL_MS
+                        }
+                )
+            );
             crate::platform::set_test_now(None);
             assert_eq!(calls.into_inner().len(), 3);
         }
@@ -6863,7 +7437,14 @@ mod tests {
                 after.dormant, dormant,
                 "branch={branch_status} rules={rules_status} {rules_body} file={file:?}"
             );
-            assert_eq!(alarm.at_ms().is_none(), dormant);
+            assert_eq!(
+                alarm.at_ms(),
+                Some(if dormant {
+                    RACE_NOW_MS + crate::orchestration::RETENTION_CHECK_INTERVAL_MS
+                } else {
+                    after.retry_at
+                })
+            );
         }
     }
 
@@ -6966,9 +7547,1521 @@ mod tests {
                     .is_some_and(|(_, path)| path.ends_with("/branches/mergespan%2Fqueue%2F7")),
                 "no dispatch after the ref lookup: {requests:?}"
             );
-            assert_eq!(durable.load().unwrap().unwrap().1.dormant, !wake);
-            assert_eq!(alarm.at_ms(), wake.then_some(RACE_NOW_MS + 1 + SLICE_MS));
+            assert!(
+                durable.load().unwrap().unwrap().1.dormant,
+                "retained state stays asleep until access is verified"
+            );
+            assert_eq!(
+                alarm.at_ms(),
+                Some(RACE_NOW_MS + SLICE_MS),
+                "the removal's prompt validation remains the earliest timer"
+            );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Repository retention
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn expired_retention_rejects_new_queue_work_without_rewriting_the_checkpoint() {
+        let mut snapshot = retained_snapshot(DormantReason::Removed);
+        snapshot.pending.insert(label_signal("queue"));
+        let store = store_with_snapshot(snapshot);
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &RecordingAlarm::default(),
+        };
+        let oldest = durable.load().unwrap();
+        let now = RETENTION_DEADLINE_MS;
+        let _ = futures_lite_block_on(durable.accept(
+            identity(),
+            "late-label",
+            Some(label_signal("urgent")),
+            now,
+        ))
+        .unwrap();
+        assert!(!store.delivery_receipt_exists("late-label").unwrap());
+        assert_eq!(durable.load().unwrap(), oldest);
+        assert!(matches!(
+            futures_lite_block_on(durable.panel(
+                now,
+                identity(),
+                PanelRequest {
+                    request_id: "late-reconcile".into(),
+                    actor: "alice".into(),
+                    permission: Permission::Write,
+                    pr: None,
+                    action: PanelAction::Reconcile,
+                    acknowledged: false,
+                }
+            ))
+            .unwrap(),
+            PanelOutcome::Rejected(_)
+        ));
+        assert_eq!(durable.load().unwrap(), oldest);
+    }
+
+    #[test]
+    fn a_removal_is_not_committed_if_its_alarm_cannot_be_armed() {
+        struct UnavailableAlarm;
+        impl Alarm for UnavailableAlarm {
+            type Error = TestError;
+            async fn arm(&self, _: u64, _: bool) -> Result<(), Self::Error> {
+                Err(TestError)
+            }
+            async fn purge_store(&self) -> Result<(), Self::Error> {
+                panic!("unexpected purge")
+            }
+        }
+        let store = seeded_store();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &UnavailableAlarm,
+        };
+        let before = durable.load().unwrap();
+        assert!(futures_lite_block_on(durable.accept(
+            identity(),
+            "cannot-arm",
+            Some(Signal::Removal { installation: 456 }),
+            RETENTION_START_MS
+        ))
+        .is_err());
+        assert!(!store.delivery_receipt_exists("cannot-arm").unwrap());
+        assert_eq!(durable.load().unwrap(), before);
+    }
+
+    #[test]
+    fn the_first_raw_receipt_does_not_make_a_stale_removal_authoritative() {
+        let store = SqlStore::open(Connection::open_in_memory().unwrap()).unwrap();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &RecordingAlarm::default(),
+        };
+        futures_lite_block_on(durable.accept(
+            identity(),
+            "stale-hint",
+            Some(Signal::Pull(7)),
+            RETENTION_START_MS,
+        ))
+        .unwrap();
+        let before = durable.load().unwrap().unwrap().1;
+        futures_lite_block_on(durable.accept(
+            identity(),
+            "old-removal",
+            Some(Signal::Removal { installation: 456 }),
+            RETENTION_START_MS + 1000,
+        ))
+        .unwrap();
+        let after = durable.load().unwrap().unwrap().1;
+        assert_eq!(after, before);
+        assert!(after.retention_deadline_ms.is_none());
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ProbeReply {
+        Present,
+        Absent,
+        Unknown,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LookupReply {
+        Found(u64),
+        Absent,
+        Unknown,
+    }
+
+    /// Retention evidence fake. It overrides the two `Connector` seams so a
+    /// test can describe exactly what the GitHub helper will report without
+    /// reproducing its HTTP policy here.
+    #[derive(Clone)]
+    struct RetentionConnector {
+        /// First probe of the stored installation.
+        stored: ProbeReply,
+        /// Every later probe of the stored installation.
+        repeat: ProbeReply,
+        /// Probe of any other (pending or name-resolved) installation.
+        pending: ProbeReply,
+        lookup: LookupReply,
+        stored_probes: Rc<Cell<u32>>,
+        calls: Rc<RefCell<Vec<String>>>,
+        budget: Rc<Budget>,
+    }
+
+    impl Connector for RetentionConnector {
+        type Error = ();
+        type Transport = SliceTransport;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self::Transport, Self::Signer>, Self::Error> {
+            Ok(GitHubApi::new(
+                SliceTransport {
+                    requests: self.calls.clone(),
+                    failure: None,
+                },
+                SliceSigner,
+            ))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            self.budget.retry_at()
+        }
+
+        async fn repository_token_presence(
+            &self,
+            _app_id: u64,
+            installation_id: u64,
+            _repository_id: u64,
+            _now_unix: u64,
+        ) -> crate::orchestration::TokenPresence {
+            self.calls
+                .borrow_mut()
+                .push(format!("token:{installation_id}"));
+            let reply = if installation_id == identity().installation() {
+                let probes = self.stored_probes.get();
+                self.stored_probes.set(probes.saturating_add(1));
+                if probes == 0 {
+                    self.stored
+                } else {
+                    self.repeat
+                }
+            } else {
+                self.pending
+            };
+            match reply {
+                ProbeReply::Present => crate::orchestration::TokenPresence::Present,
+                ProbeReply::Absent => crate::orchestration::TokenPresence::Absent,
+                ProbeReply::Unknown => crate::orchestration::TokenPresence::Unknown,
+            }
+        }
+
+        async fn repository_installation_lookup(
+            &self,
+            _app_id: u64,
+            repo: &Repo,
+            _now_unix: u64,
+        ) -> crate::orchestration::InstallationLookup {
+            self.calls
+                .borrow_mut()
+                .push(format!("lookup:{}", repo.full_name()));
+            match self.lookup {
+                LookupReply::Found(id) => crate::orchestration::InstallationLookup::Found(id),
+                LookupReply::Absent => crate::orchestration::InstallationLookup::Absent,
+                LookupReply::Unknown => crate::orchestration::InstallationLookup::Unknown,
+            }
+        }
+    }
+
+    type ScriptedResponse = (u16, Vec<(String, String)>, Vec<u8>);
+    type ScriptedFixture = (u16, Vec<(String, String)>, serde_json::Value);
+
+    /// Scripted transport for exercising the real GitHub helper through the
+    /// engine's retention integration without a network.
+    #[derive(Clone, Default)]
+    struct ScriptedTransport {
+        responses: Rc<RefCell<VecDeque<ScriptedResponse>>>,
+        requests: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(responses: Vec<ScriptedFixture>) -> Self {
+            Self {
+                responses: Rc::new(RefCell::new(
+                    responses
+                        .into_iter()
+                        .map(|(status, headers, body)| {
+                            (status, headers, serde_json::to_vec(&body).unwrap())
+                        })
+                        .collect(),
+                )),
+                requests: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Transport for ScriptedTransport {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            self.requests.borrow_mut().push(request.url.clone());
+            let Some((status, headers, body)) = self.responses.borrow_mut().pop_front() else {
+                return Err(TransportError::new("unexpected request"));
+            };
+            Ok(TransportResponse {
+                status,
+                headers,
+                body,
+            })
+        }
+    }
+
+    /// Uses the real GitHub helper for both retention seams so tests exercise
+    /// redirect following and 422 corroboration end to end.
+    #[derive(Clone)]
+    struct HelperConnector {
+        transport: ScriptedTransport,
+    }
+
+    impl Connector for HelperConnector {
+        type Error = ();
+        type Transport = ScriptedTransport;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self::Transport, Self::Signer>, Self::Error> {
+            Ok(GitHubApi::new(self.transport.clone(), SliceSigner))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            0
+        }
+
+        async fn repository_token_presence(
+            &self,
+            app_id: u64,
+            installation_id: u64,
+            repository_id: u64,
+            now_unix: u64,
+        ) -> crate::orchestration::TokenPresence {
+            let Ok(api) = self.api().await else {
+                return crate::orchestration::TokenPresence::Unknown;
+            };
+            crate::orchestration::probe_repository_token(
+                &api,
+                app_id,
+                installation_id,
+                repository_id,
+                now_unix,
+            )
+            .await
+        }
+
+        async fn repository_installation_lookup(
+            &self,
+            app_id: u64,
+            repo: &Repo,
+            now_unix: u64,
+        ) -> crate::orchestration::InstallationLookup {
+            let Ok(api) = self.api().await else {
+                return crate::orchestration::InstallationLookup::Unknown;
+            };
+            crate::orchestration::route_repository_installation(&api, app_id, repo, now_unix).await
+        }
+    }
+
+    fn redirect(location: &str) -> (u16, Vec<(String, String)>, serde_json::Value) {
+        (
+            301,
+            vec![("location".into(), location.into())],
+            serde_json::json!({}),
+        )
+    }
+
+    const RETENTION_START_MS: u64 = 1_000_000;
+    const RETENTION_DEADLINE_MS: u64 =
+        RETENTION_START_MS + crate::orchestration::RETENTION_WINDOW_MS;
+
+    /// A dormant queue whose fixed deletion window already started. This is
+    /// the shape left behind by a matched removal or the seventh refusal.
+    fn retained_snapshot(reason: DormantReason) -> Snapshot {
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.dormant_reason = Some(reason);
+        snapshot.retry_at = 0;
+        snapshot.retention_deadline_ms = Some(RETENTION_DEADLINE_MS);
+        snapshot
+    }
+
+    fn retention_connector(stored: ProbeReply, lookup: LookupReply) -> RetentionConnector {
+        RetentionConnector {
+            stored,
+            repeat: stored,
+            pending: ProbeReply::Absent,
+            lookup,
+            stored_probes: Rc::new(Cell::new(0)),
+            calls: Rc::new(RefCell::new(Vec::new())),
+            budget: Rc::new(Budget::default()),
+        }
+    }
+
+    #[test]
+    fn the_retention_window_starts_once_and_never_extends() {
+        let mut snapshot = Snapshot::new(identity());
+        snapshot.start_retention(1_000);
+        snapshot.start_retention(50_000_000);
+        assert_eq!(
+            snapshot.retention_deadline_ms,
+            Some(1_000 + crate::orchestration::RETENTION_WINDOW_MS)
+        );
+
+        // A second, distinct removal delivery during the same episode is
+        // accepted but cannot move the deadline.
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(RETENTION_START_MS + 5_000_000));
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "removal-again",
+                Some(Signal::Removal { installation: 456 }),
+                RETENTION_START_MS + 5_000_000,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(after.retention_deadline_ms, Some(RETENTION_DEADLINE_MS));
+    }
+
+    #[test]
+    fn the_seventh_definitive_refusal_starts_the_window_once() {
+        let threshold = crate::orchestration::DORMANT_AFTER_FAILURES;
+        let store = seeded_store();
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let connector = RefusingConnector(404);
+        let mut now = 1_000_000;
+        let mut deadline = None;
+        for attempt in 1..=threshold {
+            crate::platform::set_test_now(Some(now));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            let (_, snapshot) = durable.load().unwrap().unwrap();
+            if attempt < threshold {
+                assert!(!snapshot.dormant);
+                assert_eq!(snapshot.retention_deadline_ms, None);
+                now = snapshot.retry_at;
+            } else {
+                assert!(snapshot.dormant);
+                deadline = snapshot.retention_deadline_ms;
+                assert_eq!(
+                    deadline,
+                    Some(now + crate::orchestration::RETENTION_WINDOW_MS),
+                    "the seventh definitive refusal starts the fixed window"
+                );
+                assert_eq!(
+                    alarm.at_ms(),
+                    Some(now + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+                );
+            }
+        }
+
+        // The next wake is a recheck, not another refusal: it must not move
+        // the deadline even though GitHub still answers 404.
+        now += crate::orchestration::RETENTION_CHECK_INTERVAL_MS;
+        crate::platform::set_test_now(Some(now));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(after.retention_deadline_ms, deadline);
+        assert_eq!(
+            alarm.at_ms(),
+            Some(now + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+        );
+    }
+
+    #[test]
+    fn a_fresh_receipt_keeps_the_deletion_deadline_and_does_not_wake_merge_work() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(RETENTION_START_MS + 1_000));
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "fresh-checks",
+                Some(Signal::Checks("c".repeat(40))),
+                RETENTION_START_MS + 1_000,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert!(after.dormant, "a non-waking event stays a recorded hint");
+        assert_eq!(
+            after.retention_deadline_ms,
+            Some(RETENTION_DEADLINE_MS),
+            "a signed receipt alone is not restoration evidence"
+        );
+        assert_eq!(
+            alarm.at_ms(),
+            Some(RETENTION_START_MS + 1_000 + SLICE_MS),
+            "the receipt schedules a prompt independent access check"
+        );
+    }
+
+    #[test]
+    fn a_stale_same_install_removal_is_corrected_by_the_prompt_validation() {
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.dormant = false;
+        snapshot.dormant_reason = None;
+        snapshot.retry_at = 0;
+        let store = store_with_snapshot(snapshot);
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let connector = retention_connector(ProbeReply::Present, LookupReply::Unknown);
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(RETENTION_START_MS));
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "stale-removal",
+                Some(Signal::Removal { installation: 456 }),
+                RETENTION_START_MS,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        // The delivery only proves the App event; the removal is validated
+        // against GitHub before the repository sleeps for the whole window.
+        // That validation is an access-only probe: it clears a stale removal
+        // but must not start merge work or treat queued state as current.
+        crate::platform::set_test_now(Some(RETENTION_START_MS + SLICE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert!(
+            after.dormant,
+            "an access-only probe keeps the queue asleep instead of resuming stale work"
+        );
+        assert_eq!(after.retention_deadline_ms, None);
+        assert_eq!(after.identity, identity(), "the same installation is kept");
+        assert_eq!(after.pending_installation, None);
+        assert_eq!(
+            alarm.at_ms(),
+            Some(RETENTION_START_MS + SLICE_MS + crate::orchestration::RETENTION_CHECK_INTERVAL_MS),
+            "a dormant queue remains discoverable but runs only access checks"
+        );
+    }
+
+    #[test]
+    fn a_live_recheck_before_the_deadline_cancels_deletion() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let connector = retention_connector(ProbeReply::Present, LookupReply::Unknown);
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let now = RETENTION_START_MS + crate::orchestration::RETENTION_CHECK_INTERVAL_MS;
+        crate::platform::set_test_now(Some(now));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert!(
+            after.dormant,
+            "an access-only recheck must not wake merge work"
+        );
+        assert_eq!(after.retention_deadline_ms, None);
+        assert_eq!(after.pending_installation, None, "the same binding is kept");
+        assert_eq!(
+            alarm.at_ms(),
+            Some(now + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+        );
+        assert_eq!(connector.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn an_earlier_runtime_alarm_wins_the_daily_settle() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let alarm = TimedAlarm::default();
+        // The runtime keeps an existing earlier slot through backstop and
+        // settlement, even though its `arm` ignores `only_earlier` for the
+        // non-backed-off path.
+        alarm.at.set(Some(RETENTION_DEADLINE_MS - 5_000));
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = retention_connector(ProbeReply::Present, LookupReply::Unknown);
+        let now = RETENTION_DEADLINE_MS - 10_000;
+        crate::platform::set_test_now(Some(now));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(
+            alarm.at.get(),
+            Some(RETENTION_DEADLINE_MS - 5_000),
+            "the daily settle must not bury an earlier runtime alarm"
+        );
+    }
+
+    #[test]
+    fn a_live_recheck_at_the_deadline_cancels_deletion_and_stays_dormant() {
+        let mut snapshot = retained_snapshot(DormantReason::NotInstalled);
+        snapshot.pending.insert(label_signal("queue"));
+        snapshot
+            .pending
+            .insert(comment_signal("queue", "mergespan"));
+        snapshot.comment_probes.insert(17);
+        let store = store_with_snapshot(snapshot);
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let connector = retention_connector(ProbeReply::Present, LookupReply::Unknown);
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(
+            after.retention_deadline_ms, None,
+            "a scoped success cancels the marker even at the deadline"
+        );
+        assert!(
+            after.dormant,
+            "restoration does not start queued work by itself"
+        );
+        assert!(
+            after.comment_probes.is_empty(),
+            "a stale probe cannot start work after restoration"
+        );
+        assert!(after.pending.contains(&label_signal("queue")));
+        assert_eq!(
+            alarm.at_ms(),
+            Some(RETENTION_DEADLINE_MS + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+        );
+        assert_eq!(connector.calls.borrow().len(), 1);
+        assert_eq!(connector.calls.borrow()[0], "token:456");
+    }
+
+    #[test]
+    fn ambiguous_evidence_never_purges_at_the_deadline() {
+        for (stored, lookup) in [
+            (ProbeReply::Unknown, LookupReply::Unknown),
+            (ProbeReply::Unknown, LookupReply::Absent),
+            (ProbeReply::Absent, LookupReply::Unknown),
+        ] {
+            let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+            let gate = Gate;
+            let alarm = RecordingAlarm::default();
+            let durable = Durable {
+                store: &store,
+                gate: &gate,
+                alarm: &alarm,
+            };
+            let oldest = durable.load().unwrap();
+            let connector = retention_connector(stored, lookup);
+            crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            crate::platform::set_test_now(None);
+            assert_eq!(
+                durable.load().unwrap(),
+                oldest,
+                "{stored:?}/{lookup:?} must retain the frozen checkpoint"
+            );
+            assert!(store.delivery_receipt_exists("seed").unwrap());
+            assert_eq!(
+                alarm.at_ms(),
+                Some(RETENTION_DEADLINE_MS + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_first_stage_keeps_the_deadline_and_skips_the_name_route() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = retention_connector(ProbeReply::Unknown, LookupReply::Absent);
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(after.retention_deadline_ms, Some(RETENTION_DEADLINE_MS));
+        assert!(store.delivery_receipt_exists("seed").unwrap());
+        assert_eq!(connector.calls.borrow().len(), 1);
+        assert_eq!(connector.calls.borrow()[0], "token:456");
+        assert_eq!(
+            alarm.at_ms(),
+            Some(RETENTION_DEADLINE_MS + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+        );
+    }
+
+    #[test]
+    fn a_pre_deadline_definitive_absence_keeps_the_window_and_skips_the_name_route() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let connector = retention_connector(ProbeReply::Absent, LookupReply::Absent);
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let now = RETENTION_DEADLINE_MS - 1_000;
+        crate::platform::set_test_now(Some(now));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(after.retention_deadline_ms, Some(RETENTION_DEADLINE_MS));
+        assert!(store.delivery_receipt_exists("seed").unwrap());
+        assert_eq!(connector.calls.borrow().len(), 1);
+        assert_eq!(connector.calls.borrow()[0], "token:456");
+        assert!(
+            connector
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| !call.starts_with("lookup")),
+            "the name route is only for a definitive answer at/after the deadline"
+        );
+        assert_eq!(alarm.at_ms(), Some(RETENTION_DEADLINE_MS));
+    }
+
+    #[test]
+    fn definitive_absence_and_name_404_purge_every_row_and_timer() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let connector = retention_connector(ProbeReply::Absent, LookupReply::Absent);
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(durable.load().unwrap(), None);
+        assert_eq!(store.load_state().unwrap(), None);
+        assert_eq!(store.pending_count().unwrap(), 0);
+        assert!(!store.delivery_receipt_exists("seed").unwrap());
+        for table in [
+            "delivery_receipts",
+            "delivery_attempts",
+            "queue_events",
+            "outbox",
+            "repository_state",
+        ] {
+            let rows = store
+                .backend()
+                .query(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                .unwrap();
+            assert_eq!(rows[0].integer(0).unwrap(), 0, "{table} must be empty");
+        }
+        assert_eq!(alarm.at_ms(), None, "the timer is gone with the state");
+        assert!(connector
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| call == "lookup:acme/demo"));
+    }
+
+    #[test]
+    fn definitive_absence_and_the_same_installation_lookup_purges() {
+        // A new repository that reused the old name can be covered by the same
+        // installation. The numeric scoped refusal still proves the stored
+        // repository is absent, so this is not restoration.
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let connector = retention_connector(ProbeReply::Absent, LookupReply::Found(456));
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(durable.load().unwrap(), None);
+        assert_eq!(alarm.at_ms(), None);
+    }
+
+    #[test]
+    fn at_the_deadline_the_stored_installation_answers_before_a_pending_hint() {
+        let mut snapshot = retained_snapshot(DormantReason::Removed);
+        snapshot.pending_installation = Some(999);
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = RetentionConnector {
+            stored: ProbeReply::Present,
+            repeat: ProbeReply::Absent,
+            pending: ProbeReply::Present,
+            lookup: LookupReply::Absent,
+            stored_probes: Rc::new(Cell::new(0)),
+            calls: Rc::new(RefCell::new(Vec::new())),
+            budget: Rc::new(Budget::default()),
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(after.retention_deadline_ms, None);
+        assert_eq!(after.identity, identity());
+        assert_eq!(after.pending_installation, None);
+        assert!(after.dormant);
+        assert_eq!(
+            connector.calls.borrow().len(),
+            1,
+            "the pending hint must not be consulted before the stored answer"
+        );
+        assert_eq!(connector.calls.borrow()[0], "token:456");
+    }
+
+    #[test]
+    fn a_pending_installation_cannot_rescue_a_stored_definite_refusal() {
+        let mut snapshot = retained_snapshot(DormantReason::Removed);
+        snapshot.pending_installation = Some(999);
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = RetentionConnector {
+            stored: ProbeReply::Absent,
+            repeat: ProbeReply::Absent,
+            pending: ProbeReply::Present,
+            lookup: LookupReply::Absent,
+            stored_probes: Rc::new(Cell::new(0)),
+            calls: Rc::new(RefCell::new(Vec::new())),
+            budget: Rc::new(Budget::default()),
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(durable.load().unwrap(), None);
+        assert_eq!(alarm.at_ms(), None);
+        assert_eq!(connector.calls.borrow().len(), 2);
+        assert_eq!(connector.calls.borrow()[0], "token:456");
+        assert_eq!(connector.calls.borrow()[1], "lookup:acme/demo");
+    }
+
+    #[test]
+    fn definitive_absence_and_same_install_second_success_cancels() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = RetentionConnector {
+            stored: ProbeReply::Absent,
+            repeat: ProbeReply::Present,
+            pending: ProbeReply::Absent,
+            lookup: LookupReply::Found(456),
+            stored_probes: Rc::new(Cell::new(0)),
+            calls: Rc::new(RefCell::new(Vec::new())),
+            budget: Rc::new(Budget::default()),
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(after.retention_deadline_ms, None);
+        assert_eq!(after.identity, identity());
+        assert!(after.dormant);
+        assert!(store.delivery_receipt_exists("seed").unwrap());
+        let calls = connector.calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], "token:456");
+        assert_eq!(calls[1], "lookup:acme/demo");
+        assert_eq!(calls[2], "token:456");
+    }
+
+    #[test]
+    fn definitive_absence_and_a_new_installation_second_success_cancels() {
+        let mut snapshot = retained_snapshot(DormantReason::Removed);
+        snapshot.identity = Identity::from_parts(123, 456, "acme", "old-name").unwrap();
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = RetentionConnector {
+            stored: ProbeReply::Absent,
+            repeat: ProbeReply::Absent,
+            pending: ProbeReply::Present,
+            lookup: LookupReply::Found(999),
+            stored_probes: Rc::new(Cell::new(0)),
+            calls: Rc::new(RefCell::new(Vec::new())),
+            budget: Rc::new(Budget::default()),
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(after.retention_deadline_ms, None);
+        assert_eq!(after.identity.installation(), 999);
+        assert_eq!(after.pending_installation, None);
+        assert!(after.dormant);
+        let calls = connector.calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], "token:456");
+        assert_eq!(calls[1], "lookup:acme/old-name");
+        assert_eq!(calls[2], "token:999");
+    }
+
+    #[test]
+    fn definitive_absence_and_a_new_installation_second_refusal_purges() {
+        let mut snapshot = retained_snapshot(DormantReason::Removed);
+        snapshot.identity = Identity::from_parts(123, 456, "acme", "old-name").unwrap();
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = RetentionConnector {
+            stored: ProbeReply::Absent,
+            repeat: ProbeReply::Absent,
+            pending: ProbeReply::Absent,
+            lookup: LookupReply::Found(999),
+            stored_probes: Rc::new(Cell::new(0)),
+            calls: Rc::new(RefCell::new(Vec::new())),
+            budget: Rc::new(Budget::default()),
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(durable.load().unwrap(), None);
+        assert_eq!(alarm.at_ms(), None);
+    }
+
+    #[test]
+    fn a_new_installation_second_unknown_keeps_the_deadline_and_alarm() {
+        let mut snapshot = retained_snapshot(DormantReason::Removed);
+        snapshot.identity = Identity::from_parts(123, 456, "acme", "old-name").unwrap();
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = RetentionConnector {
+            stored: ProbeReply::Absent,
+            repeat: ProbeReply::Absent,
+            pending: ProbeReply::Unknown,
+            lookup: LookupReply::Found(999),
+            stored_probes: Rc::new(Cell::new(0)),
+            calls: Rc::new(RefCell::new(Vec::new())),
+            budget: Rc::new(Budget::default()),
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(after.retention_deadline_ms, Some(RETENTION_DEADLINE_MS));
+        assert!(after.dormant);
+        assert!(store.delivery_receipt_exists("seed").unwrap());
+        assert_eq!(
+            alarm.at_ms(),
+            Some(RETENTION_DEADLINE_MS + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+        );
+    }
+
+    #[test]
+    fn a_renamed_repository_lookup_follows_same_origin_redirects_and_purges() {
+        let transport = ScriptedTransport::new(vec![
+            (404, Vec::new(), serde_json::json!({})),
+            redirect("/repos/acme/new-name/installation"),
+            (200, Vec::new(), serde_json::json!({"id": 456})),
+            (404, Vec::new(), serde_json::json!({})),
+        ]);
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = HelperConnector {
+            transport: transport.clone(),
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(durable.load().unwrap(), None);
+        assert_eq!(alarm.at_ms(), None);
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[1].ends_with("/repos/acme/demo/installation"));
+        assert!(
+            requests[2].ends_with("/repos/acme/new-name/installation"),
+            "the documented rename redirect is followed: {requests:?}"
+        );
+        assert!(
+            requests[3].ends_with("/app/installations/456/access_tokens"),
+            "the resolved installation is probed a second time: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_422_absence_purges_after_the_name_route_agrees() {
+        let transport = ScriptedTransport::new(vec![
+            (
+                422,
+                Vec::new(),
+                serde_json::json!({"message": "validation failed"}),
+            ),
+            (201, Vec::new(), serde_json::json!({"token": "synthetic"})),
+            (
+                200,
+                Vec::new(),
+                serde_json::json!({"total_count": 1, "repositories": [{"id": 999, "full_name": "acme/other"}]}),
+            ),
+            (404, Vec::new(), serde_json::json!({})),
+        ]);
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = HelperConnector {
+            transport: transport.clone(),
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(durable.load().unwrap(), None);
+        assert_eq!(alarm.at_ms(), None);
+        assert_eq!(transport.requests.borrow().len(), 4);
+    }
+
+    #[test]
+    fn a_generic_422_is_never_absence_without_a_complete_same_scope_listing() {
+        let cases = [
+            // The listing still contains the numeric repository.
+            vec![
+                (
+                    422,
+                    Vec::new(),
+                    serde_json::json!({"message": "validation failed"}),
+                ),
+                (201, Vec::new(), serde_json::json!({"token": "synthetic"})),
+                (
+                    200,
+                    Vec::new(),
+                    serde_json::json!({"total_count": 1, "repositories": [{"id": 123, "full_name": "acme/demo"}]}),
+                ),
+            ],
+            // An incomplete listing is not proof.
+            vec![
+                (
+                    422,
+                    Vec::new(),
+                    serde_json::json!({"message": "validation failed"}),
+                ),
+                (201, Vec::new(), serde_json::json!({"token": "synthetic"})),
+                (
+                    200,
+                    Vec::new(),
+                    serde_json::json!({"total_count": 2, "repositories": [{"id": 999, "full_name": "acme/other"}]}),
+                ),
+            ],
+            // The corroborating listing itself failed.
+            vec![
+                (
+                    422,
+                    Vec::new(),
+                    serde_json::json!({"message": "validation failed"}),
+                ),
+                (201, Vec::new(), serde_json::json!({"token": "synthetic"})),
+                (503, Vec::new(), serde_json::json!({})),
+            ],
+        ];
+        for responses in cases {
+            let transport = ScriptedTransport::new(responses);
+            let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+            let alarm = RecordingAlarm::default();
+            let durable = Durable {
+                store: &store,
+                gate: &Gate,
+                alarm: &alarm,
+            };
+            let connector = HelperConnector {
+                transport: transport.clone(),
+            };
+            crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            crate::platform::set_test_now(None);
+            let (_, after) = durable.load().unwrap().unwrap();
+            assert_eq!(
+                after.retention_deadline_ms,
+                Some(RETENTION_DEADLINE_MS),
+                "an unconfirmed 422 must retain the deadline"
+            );
+            assert!(store.delivery_receipt_exists("seed").unwrap());
+            assert_eq!(
+                transport.requests.borrow().len(),
+                3,
+                "an ambiguous 422 never reaches the name route"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_recheck_defers_without_moving_the_deadline() {
+        for now in [
+            RETENTION_START_MS + crate::orchestration::RETENTION_CHECK_INTERVAL_MS,
+            RETENTION_DEADLINE_MS,
+        ] {
+            let store = store_with_snapshot(retained_snapshot(DormantReason::NotInstalled));
+            let gate = Gate;
+            let alarm = RecordingAlarm::default();
+            let durable = Durable {
+                store: &store,
+                gate: &gate,
+                alarm: &alarm,
+            };
+            let connector = retention_connector(ProbeReply::Unknown, LookupReply::Unknown);
+            crate::platform::set_test_now(Some(now));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            crate::platform::set_test_now(None);
+            let (_, after) = durable.load().unwrap().unwrap();
+            assert_eq!(
+                after.retention_deadline_ms,
+                Some(RETENTION_DEADLINE_MS),
+                "an inconclusive answer must not move the deadline"
+            );
+            let expected = if now >= RETENTION_DEADLINE_MS {
+                now + crate::orchestration::RETENTION_CHECK_INTERVAL_MS
+            } else {
+                RETENTION_DEADLINE_MS.min(now + crate::orchestration::RETENTION_CHECK_INTERVAL_MS)
+            };
+            assert_eq!(
+                alarm.at_ms(),
+                Some(expected),
+                "a failed final check waits a full interval instead of spinning"
+            );
+        }
+    }
+
+    #[derive(Clone)]
+    struct RetentionRacingConnector<'a> {
+        durable: &'a Durable<'a, Connection, Gate, RecordingAlarm>,
+        calls: Rc<RefCell<Vec<String>>>,
+        budget: Rc<Budget>,
+    }
+
+    impl Connector for RetentionRacingConnector<'_> {
+        type Error = ();
+        type Transport = SliceTransport;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self::Transport, Self::Signer>, Self::Error> {
+            Ok(GitHubApi::new(
+                SliceTransport {
+                    requests: self.calls.clone(),
+                    failure: None,
+                },
+                SliceSigner,
+            ))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            self.budget.retry_at()
+        }
+
+        async fn repository_token_presence(
+            &self,
+            _app_id: u64,
+            installation_id: u64,
+            _repository_id: u64,
+            _now_unix: u64,
+        ) -> crate::orchestration::TokenPresence {
+            self.calls
+                .borrow_mut()
+                .push(format!("token:{installation_id}"));
+            crate::orchestration::TokenPresence::Absent
+        }
+
+        async fn repository_installation_lookup(
+            &self,
+            _app_id: u64,
+            _repo: &Repo,
+            _now_unix: u64,
+        ) -> crate::orchestration::InstallationLookup {
+            self.calls.borrow_mut().push("lookup".into());
+            // The fresh delivery arrives while the at-deadline check is in
+            // flight. Restore the decision clock before returning so the
+            // gate sees the newer revision at the deadline.
+            crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS - 500));
+            let accepted = self
+                .durable
+                .accept(
+                    identity(),
+                    "race-fresh",
+                    Some(Signal::Pull(7)),
+                    RETENTION_DEADLINE_MS - 500,
+                )
+                .await;
+            crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+            assert_eq!(accepted, Ok(AcceptOutcome::Accepted));
+            crate::orchestration::InstallationLookup::Found(456)
+        }
+    }
+
+    #[test]
+    fn a_fresh_event_fences_a_concurrent_at_deadline_check() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let connector = RetentionRacingConnector {
+            durable: &durable,
+            calls: calls.clone(),
+            budget: Rc::new(Budget::default()),
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(calls.borrow().len(), 3);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(
+            after.retention_deadline_ms,
+            Some(RETENTION_DEADLINE_MS),
+            "a fresh receipt keeps the window and only fences the in-flight check"
+        );
+        assert!(after.pending.contains(&Signal::Pull(7)));
+        assert!(store.delivery_receipt_exists("seed").unwrap());
+        assert_eq!(
+            alarm.at_ms(),
+            Some(RETENTION_DEADLINE_MS + 500),
+            "the accepted event keeps its own prompt check instead of being purged"
+        );
+    }
+
+    struct DelayedGate {
+        target: u64,
+        calls: Cell<u32>,
+    }
+
+    impl Exclusive for DelayedGate {
+        type Error = TestError;
+
+        async fn exclusive<R, F>(&self, body: F) -> Result<R, Self::Error>
+        where
+            F: AsyncFnOnce() -> Result<R, Self::Error>,
+        {
+            let calls = self.calls.get() + 1;
+            self.calls.set(calls);
+            // The first entry selects the slice while the clock is still
+            // before the deadline. The second is the retention decision; by
+            // then the wall clock has crossed the deadline.
+            if calls > 1 {
+                crate::platform::set_test_now(Some(self.target));
+            }
+            body().await
+        }
+    }
+
+    #[test]
+    fn a_scoped_success_still_cancels_when_the_gate_opens_after_expiry() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let gate = DelayedGate {
+            target: RETENTION_DEADLINE_MS + 5_000,
+            calls: Cell::new(0),
+        };
+        let alarm = RecordingAlarm::default();
+        let connector = retention_connector(ProbeReply::Present, LookupReply::Unknown);
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS - 1_000));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(
+            after.retention_deadline_ms, None,
+            "positive evidence cancels even if the gate opens later"
+        );
+        assert!(after.dormant);
+        assert!(store.delivery_receipt_exists("seed").unwrap());
+    }
+
+    #[test]
+    fn a_check_started_before_the_deadline_cannot_purge_after_it() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let gate = DelayedGate {
+            target: RETENTION_DEADLINE_MS + 5_000,
+            calls: Cell::new(0),
+        };
+        let alarm = RecordingAlarm::default();
+        let connector = retention_connector(ProbeReply::Absent, LookupReply::Absent);
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS - 1_000));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert_eq!(
+            after.retention_deadline_ms,
+            Some(RETENTION_DEADLINE_MS),
+            "a check that began before the deadline is not purge authority"
+        );
+        assert!(store.delivery_receipt_exists("seed").unwrap());
+        assert_eq!(connector.calls.borrow().len(), 1);
+        assert_eq!(connector.calls.borrow()[0], "token:456");
+        assert!(
+            connector
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| !call.starts_with("lookup")),
+            "the name route is not consulted for a pre-deadline check"
+        );
+        assert!(
+            alarm.at_ms().is_some(),
+            "the deferred check is re-armed, not left without a timer"
+        );
+    }
+
+    #[test]
+    fn a_never_initialized_retained_store_gets_a_window_and_probe() {
+        let store = store_with_snapshot(Snapshot::new(identity()));
+        let slices = refused_slices(&store, 404, 7);
+        for (_, snapshot) in &slices[..6] {
+            assert!(snapshot.retention_deadline_ms.is_none());
+        }
+        let (now, snapshot) = &slices[6];
+        assert!(snapshot.coordinator.is_none() && snapshot.dormant);
+        assert_eq!(
+            snapshot.retention_deadline_ms,
+            Some(now + crate::orchestration::RETENTION_WINDOW_MS)
+        );
+    }
+
+    #[test]
+    fn a_failed_cancellation_checkpoint_keeps_the_backstop_for_retry() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        store.backend().execute_batch("CREATE TRIGGER fail_checkpoint BEFORE UPDATE ON repository_state BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;").unwrap();
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let oldest = durable.load().unwrap();
+        let now = RETENTION_DEADLINE_MS - 5000;
+        crate::platform::set_test_now(Some(now));
+        assert!(
+            futures_lite_block_on(durable.run_slice(&retention_connector(
+                ProbeReply::Present,
+                LookupReply::Unknown
+            )))
+            .is_err()
+        );
+        assert_eq!(durable.load().unwrap(), oldest);
+        assert_eq!(alarm.at_ms(), Some(RETENTION_DEADLINE_MS));
+        store
+            .backend()
+            .execute_batch("DROP TRIGGER fail_checkpoint")
+            .unwrap();
+        crate::platform::set_test_now(Some(now + 1000));
+        futures_lite_block_on(durable.run_slice(&retention_connector(
+            ProbeReply::Present,
+            LookupReply::Unknown,
+        )))
+        .unwrap();
+        crate::platform::set_test_now(None);
+        assert!(durable
+            .load()
+            .unwrap()
+            .unwrap()
+            .1
+            .retention_deadline_ms
+            .is_none());
+    }
+
+    #[test]
+    fn a_reused_object_recovers_schema_before_deduping_the_first_receipt() {
+        let store = seeded_store();
+        // Stand in for deleteAll dropping tables, not merely clearing rows.
+        store.backend().execute_batch("DROP TABLE repository_state; DROP TABLE delivery_receipts; DROP TABLE delivery_attempts; DROP TABLE outbox; DROP TABLE queue_events;").unwrap();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &RecordingAlarm::default(),
+        };
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "after-schema-loss",
+                Some(Signal::Pull(7)),
+                RETENTION_START_MS
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let after = durable.load().unwrap().unwrap().1;
+        assert!(after.provisional_binding());
+        assert!(
+            after
+                .delivery_log
+                .iter()
+                .any(|record| record.delivery_id == "after-schema-loss"),
+            "the recovered store records the accepted delivery in the snapshot"
+        );
+    }
+
+    #[test]
+    fn a_restart_keeps_the_deadline_durable() {
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        // A new process only has the store; the deadline comes back from JSON.
+        let gate = Gate;
+        let alarm = RecordingAlarm::default();
+        let connector = retention_connector(ProbeReply::Absent, LookupReply::Unknown);
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        assert_eq!(
+            durable.load().unwrap().unwrap().1.retention_deadline_ms,
+            Some(RETENTION_DEADLINE_MS)
+        );
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(
+            durable.load().unwrap().unwrap().1.retention_deadline_ms,
+            Some(RETENTION_DEADLINE_MS)
+        );
+        assert!(alarm.at_ms().is_some());
+    }
+
+    #[test]
+    fn a_failed_runtime_owned_purge_keeps_the_checkpoint_and_timer_for_retry() {
+        struct FailingOwnedAlarm(Cell<Option<u64>>);
+
+        impl Alarm for FailingOwnedAlarm {
+            type Error = TestError;
+
+            async fn arm(&self, at_ms: u64, only_earlier: bool) -> Result<(), Self::Error> {
+                self.0.set(Some(if only_earlier {
+                    self.0.get().map_or(at_ms, |current| current.min(at_ms))
+                } else {
+                    at_ms
+                }));
+                Ok(())
+            }
+
+            async fn purge_store(&self) -> Result<(), Self::Error> {
+                Err(TestError)
+            }
+
+            fn purge_owns_store(&self) -> bool {
+                true
+            }
+        }
+
+        let store = store_with_snapshot(retained_snapshot(DormantReason::Removed));
+        let alarm = FailingOwnedAlarm(Cell::new(None));
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(RETENTION_DEADLINE_MS));
+        assert!(
+            futures_lite_block_on(durable.run_slice(&retention_connector(
+                ProbeReply::Absent,
+                LookupReply::Absent
+            )))
+            .is_err()
+        );
+        crate::platform::set_test_now(None);
+        // The runtime-owned atomic purge failed, so nothing was removed and
+        // the existing timer still retries.
+        assert!(durable.load().unwrap().is_some());
+        assert!(store.delivery_receipt_exists("seed").unwrap());
+        assert!(alarm.0.get().is_some());
+    }
+
+    #[test]
+    fn a_cancelled_episode_can_start_a_new_window_and_purge_later() {
+        let mut snapshot = dormant_snapshot(true);
+        snapshot.start_retention(RETENTION_START_MS);
+        snapshot.cancel_retention();
+        assert_eq!(snapshot.retention_deadline_ms, None);
+        let restart = RETENTION_START_MS + 2 * crate::orchestration::RETENTION_WINDOW_MS;
+        snapshot.start_retention(restart);
+        let new_deadline = restart + crate::orchestration::RETENTION_WINDOW_MS;
+        assert_eq!(snapshot.retention_deadline_ms, Some(new_deadline));
+
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        crate::platform::set_test_now(Some(new_deadline));
+        futures_lite_block_on(durable.run_slice(&retention_connector(
+            ProbeReply::Absent,
+            LookupReply::Absent,
+        )))
+        .unwrap();
+        crate::platform::set_test_now(None);
+        assert_eq!(durable.load().unwrap(), None);
+        assert_eq!(alarm.at_ms(), None);
     }
 
     /// Minimal block-on for futures that never await a real reactor.

@@ -213,6 +213,27 @@ pub enum CommandOutcome {
         candidate_sha: Sha,
         candidate_tree_sha: Sha,
     },
+    /// Candidate created on a fresh recovery sibling because the deterministic
+    /// branch was already occupied by a ref this runtime could not prove it
+    /// created. The core must persist and use `branch` for every later read,
+    /// merge and cleanup of this generation.
+    CandidateCreatedOnBranch {
+        base_sha: Sha,
+        candidate_sha: Sha,
+        candidate_tree_sha: Sha,
+        branch: String,
+    },
+    /// Candidate creation stopped after selecting a recovery ref, or proved
+    /// that no ref it owns was left behind. `branch` names the ref this attempt
+    /// created and must clean up; absent means the deterministic ref was left
+    /// untouched because its ownership could not be proven.
+    CandidateCreationFailed {
+        #[serde(default = "FailureKind::other")]
+        kind: FailureKind,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
     CandidateCleaned,
     /// The squash merge succeeded and the runtime read the resulting commit.
     /// Only settle with this outcome after the parent and tree are known; if the

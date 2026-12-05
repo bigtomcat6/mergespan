@@ -87,9 +87,22 @@ link `<base>@<sha>` when the same required check also failed on the base. In
 the comment reports the candidate failure only. Absence of a base link is
 expected, not proof that the base is healthy.
 
-Only write `ci_mode` when the running deployment includes this feature. v0.1.0
-and older reject both values as an unknown field; confirm the reported version
-and commit before editing.
+Only write `ci_mode` when the running deployment includes it. v0.1.0 and older
+reject both values as unknown keys and stop. Releases with configuration
+compatibility ignore an unknown top-level key with a warning, so a misspelled
+`ci_mode` leaves the default `pr_and_queue`; keep the key exact. The diagnostics
+payload lists the ignored field and any close-key suggestion in addition to the
+Setup detail. To check support, read the running build's `version` and `commit`
+from the diagnostics payload; release notes and tags do not prove what is
+deployed. If the running version is unknown, ask the user for the deployed
+version and commit or omit `ci_mode` and keep the default.
+
+`min_version` is an optional strict SemVer gate, for example `0.2.0`: the queue
+stops if it is invalid or newer than the running release. Add it only when the
+running deployment supports `min_version` and the file uses a key introduced in
+that release; an aware older build then fails closed instead of ignoring the
+key. v0.1.0 and older reject `min_version` itself. Do not infer the deployed
+build from release notes.
 
 The App answers to `@<app-slug>`. For the hosted MergeSpan App that is
 `@mergespan`; its comments come from `mergespan[bot]`. A self-hosted deployment

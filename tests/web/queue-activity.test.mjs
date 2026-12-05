@@ -635,6 +635,38 @@ test("passed setup keeps only the repository configuration evidence visible", ()
   setLocale("en");
 });
 
+test("setup renders ignored configuration settings and suggestions as text", () => {
+  setLocale("en");
+  const detail =
+    "Mock base `main` configuration is valid. Ignored unknown setting(s): " +
+    "`requird_checks` (Did you mean `required_checks`?), " +
+    "`<img src=x onerror=\"window.__xss=1\">`. They do not change queue policy.";
+  const node = renderSetup({
+    setup: {
+      summary: "passed",
+      checks: [
+        {
+          id: "repository_config",
+          label: "Base configuration",
+          status: "passed",
+          detail,
+          remediation: "No action needed.",
+        },
+      ],
+    },
+    onRecheck: noop,
+  });
+  assert.match(node.textContent, /Ignored unknown setting\(s\)/);
+  assert.match(node.textContent, /requird_checks/);
+  assert.match(node.textContent, /Did you mean `required_checks`\?/);
+  assert.match(node.textContent, /<img src=x onerror="window\.__xss=1">/);
+  const findTag = (current, tag) =>
+    String(current?.tagName || "").toLowerCase() === tag ||
+    [...(current?.childNodes || [])].some((child) => findTag(child, tag));
+  assert.equal(findTag(node, "img"), false);
+  setLocale("en");
+});
+
 test("not-enabled guidance points at base rules instead of a required config file", () => {
   setLocale("en");
   const setup = {
