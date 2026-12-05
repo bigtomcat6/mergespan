@@ -14,9 +14,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use mergespan_core::{
-    config::DEFAULT_BASE, Action, CommandOutcome, Event, FailureKind, HeadActor, PrState,
-};
+use mergespan_core::{Action, CommandOutcome, Event, FailureKind, HeadActor, PrState};
 use mergespan_github::api::{GitHubApi, Transport, TransportRequest, TransportResponse};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::error::TransportError;
@@ -790,10 +788,9 @@ pub(crate) async fn connect<T: Transport, S: Signer>(
         .map_err(|_| ConnectError::InvalidStoredConfig)?;
         (session, None)
     } else {
-        let (session, base) =
-            QueueSession::load(api, &snapshot.identity.repo, app_id, DEFAULT_BASE, auth)
-                .await
-                .map_err(ConnectError::from_bootstrap)?;
+        let (session, base) = QueueSession::load(api, &snapshot.identity.repo, app_id, auth)
+            .await
+            .map_err(ConnectError::from_bootstrap)?;
         let coordinator = Coordinator::new_with_source(
             &snapshot.identity.repo,
             base.config,
@@ -1108,6 +1105,12 @@ pub async fn execute<T: Transport, S: Signer>(
                 _ => PullRequestFetch::Failed("PR observation unavailable".into()),
             },
         ),
+        WorkOp::VerifyDefaultBranch => {
+            WorkResult::DefaultBranch(match session.current_default_branch(auth).await {
+                Ok(branch) => Ok(branch),
+                Err(_) => Err("repository default branch could not be read".into()),
+            })
+        }
         WorkOp::ObserveQueue => {
             // Refresh an inferred configuration before the idle label scan so
             // an explicit file appearing at `main` can switch the queue label

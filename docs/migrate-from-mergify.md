@@ -10,7 +10,7 @@ This guide maps a Mergify merge-queue setup to MergeSpan v0.1. It is intentional
 
 | Mergify concept | MergeSpan equivalent | Notes |
 | --- | --- | --- |
-| One queue for a base branch | Optional `.github/mergespan.toml` with `base` | v0.1 supports one base branch (bootstrapped from `main`). Without the file, the base is inferred as `main`. |
+| One queue for a base branch | Optional `.github/mergespan.toml` with `base` | One repository/base per queue. The base is the repository's default branch; without the file it is inferred, and an explicit `base` must equal it. |
 | Queue entry label / condition | `queue_label` (default `queue`) | MergeSpan uses a label, not a condition expression. Fileless setups use `queue`. |
 | `merge_method: squash` | Always squash | v0.1 has no merge-method setting. |
 | Required checks after the PR is up to date | `required_checks`, or inferred from active base rulesets | Exact GitHub Actions check names on candidate C. Without a config file, MergeSpan takes the required status check contexts from the active rulesets on `main`, excluding its own `mergespan` gate. |
@@ -96,7 +96,7 @@ Mergify's recommended setup asks for a bypass actor with the `exempt` mode on ev
    - Create the labels you will use (default `queue` and `urgent`), or confirm they exist with the exact names.
    - Prepare the base branch ruleset: require a pull request, allow squash only, leave strict up-to-date off, and use no bypass actors. Require each candidate check by its exact name. These required status check contexts are the fileless `required_checks`; the `mergespan` gate is excluded.
    - Prepare the `mergespan/queue/**` ruleset: restrict creations, updates, and deletions to the MergeSpan App; no human bypass.
-   - Optionally add `.github/mergespan.toml` with the verified labels, checks, and `same_repo_only = true`, then merge it to the base branch. If you skip the file, inference uses base `main` and the ruleset contexts.
+   - Optionally add `.github/mergespan.toml` with the verified labels, checks, and `same_repo_only = true`, then merge it to the base branch. If you skip the file, inference uses the repository's default branch and the ruleset contexts.
    - Merge all of this to the base branch. These are pushes while Mergify may still be watching; ensure its queue behavior is disabled or cannot enqueue the preparatory changes.
 4. **Drain and stop Mergify before installation**:
    - Disable automatic queueing / remove `queue_rules` from the active Mergify config, or disable the Mergify app for this repository.

@@ -541,10 +541,18 @@ where
         .ok()
         .map(|response| response.body);
 
-    // The queue always bootstraps from `main` in v0.1. Read the exact branch
-    // head and use that commit for the file lookup, never a mutable branch
-    // name or the repository's default branch.
-    let base_branch = context.base.as_deref().unwrap_or(DEFAULT_BASE);
+    // The queue is bound to the configured base when one is known. With no
+    // bound configuration, follow the repository's actual default branch and
+    // read its exact head; the file lookup always uses that commit, never a
+    // mutable branch name.
+    let repo_default = repo_body
+        .as_ref()
+        .and_then(|body| body.default_branch.as_deref());
+    let base_branch = context
+        .base
+        .as_deref()
+        .or(repo_default)
+        .unwrap_or(DEFAULT_BASE);
     let base_head = match ApiRequest::get(branch_path(&repo, base_branch)) {
         Ok(request) => match api.send::<BranchInfo>(request, &auth).await {
             Ok(response) => Ok(response.body.commit.map(|commit| commit.sha)),
@@ -561,7 +569,7 @@ where
                 .and_then(|body| body.default_branch.as_deref());
             let detail = match default_branch {
                 Some(default) if default != base_branch => format!(
-                    "MergeSpan v0.1 bootstraps from base `{base_branch}`, but that branch does not \
+                    "MergeSpan is bound to base `{base_branch}`, but that branch does not \
                      exist; the repository default branch is `{default}`."
                 ),
                 _ => format!("Base branch `{base_branch}` does not exist."),
@@ -573,7 +581,10 @@ where
                     "Base configuration",
                     FAILED,
                     detail,
-                    "Create the `main` base branch with .github/mergespan.toml or active rules; v0.1 does not retarget the boot base.",
+                    format!(
+                        "Create the `{base_branch}` base branch with .github/mergespan.toml or \
+                         active rules; a running queue does not retarget its boot base."
+                    ),
                 )),
             )
         }

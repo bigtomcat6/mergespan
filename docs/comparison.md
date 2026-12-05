@@ -9,7 +9,7 @@ This page compares MergeSpan v0.1 with Mergify and GitHub's native merge queue. 
 | Squash merge | Yes (only method) | Yes (merge, rebase, squash) | Yes (merge, rebase, squash, fast-forward, merge-batch) |
 | Batched / grouped pull requests | **No** | Yes (merge groups) | Yes (configurable batches) |
 | Parallel speculative candidates | **No** | Yes (up to the build-concurrency limit) | Yes |
-| Multiple target bases in one configuration | **No** (one repository/base; bootstraps from `main`) | Per repository/branch setup | Multiple queue rules per repository |
+| Multiple target bases in one configuration | **No** (one repository/base; bound to the default branch) | Per repository/branch setup | Multiple queue rules per repository |
 | Priority / urgent handling | Binary `urgent` label, manual | Not a queue feature | Priority rules |
 | Two-step / custom CI | Repository CI only; no queue-injected workflow | `merge_group` CI required | Two-step CI support |
 | Pause / freeze from a UI | Yes (console) | Repository rules/settings | Yes (dashboard, CLI, API) |
@@ -22,7 +22,7 @@ This page compares MergeSpan v0.1 with Mergify and GitHub's native merge queue. 
 
 MergeSpan is deliberately narrower than both alternatives:
 
-- **One queue per repository and base branch.** v0.1 bootstraps from `main` and requires the configuration's `base` to match at initialization. Multiple target bases in one installation are not supported.
+- **One queue per repository and base branch.** The queue is bound to the repository's default branch at bootstrap and requires the configuration's `base` to match it at initialization. Multiple target bases in one installation are not supported. A running queue never rebinds; if the default branch is renamed, the queue fails closed until restored.
 - **Squash only.** There is no merge-method option. Merge commits, rebase merges, fast-forward merges, and batch merges are not implemented.
 - **No batching.** Each queued pull request is verified alone on its candidate SHA. There is no grouping of multiple pull requests into one candidate or one CI run.
 - **No fork pull requests.** The runtime refuses any configuration with `same_repo_only` unset or `false`, so only same-repository heads are admitted.

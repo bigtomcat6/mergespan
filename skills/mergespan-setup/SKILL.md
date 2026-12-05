@@ -9,13 +9,7 @@ license: 0BSD
 # Setting up MergeSpan
 
 MergeSpan is a GitHub App merge queue for one repository and one base branch.
-This skill covers v0.1 only: `main`, squash, same-repository pull requests, and
-GitHub Actions check runs; another base is not supported. The default CI mode is
-PR-plus-queue. Queue-only CI is an explicit option only where the running
-release includes it; v0.1.0 and older reject `ci_mode`, so never write it
-against them. If a working gate already exists, use `mergespan-pr` and
-`mergespan-usage` instead. Do not deploy, create or install the App, or ask for
-the private key or webhook secret.
+This skill covers v0.1: squash, same-repository pull requests, and GitHub Actions check runs on one repository and its base branch — the repository's actual default branch (commonly `main`). Another explicit `base` is not supported at initialization; renaming the default later fails closed until restored. ...
 
 ## Working with the user
 
@@ -191,11 +185,12 @@ same_repo_only = true
 
 `deny_unknown_fields` accepts those six keys plus optional `ci_mode`.
 `required_checks` is required, with at least one unique non-empty name. `base`
-defaults to `main`, must not be empty, and must equal the bootstrapped base.
-Labels default to `queue` and `urgent`, must be non-empty, and must differ.
-`ci_mode` is optional and defaults to `pr_and_queue` when the running release
-supports it; its only other value is `queue_only`. The parser is strict, so an
-older release rejects the key rather than ignoring it. `timeout_minutes`
+defaults to the repository's actual default branch, must not be empty, and must
+equal it; a different `base` fails with `ConfigMismatch` and there is no valid
+workaround. Labels default to `queue` and `urgent`, must be non-empty, and must
+differ. `ci_mode` is optional and defaults to `pr_and_queue` when the running
+release supports it; its only other value is `queue_only`. The parser is strict,
+so an older release rejects the key rather than ignoring it. `timeout_minutes`
 defaults to 60 and must exceed zero. `same_repo_only` defaults false in the
 parser but the runtime requires `true`, so always write it. Invalid TOML or
 values stop the queue. No command-line validator exists: parse with a standard

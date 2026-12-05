@@ -5,7 +5,7 @@ MergeSpan's repository configuration is optional. It reads `.github/mergespan.to
 The precedence is strict:
 
 1. **Explicit file wins.** If `.github/mergespan.toml` exists at the base commit, every value comes from that file.
-2. **Confirmed absence is inferred.** If the file is confirmed absent at the base commit, MergeSpan uses conservative defaults and infers the required candidate checks from the active branch rulesets on `main`.
+2. **Confirmed absence is inferred.** If the file is confirmed absent at the base commit, MergeSpan uses conservative defaults and infers the required candidate checks from the active branch rulesets on the repository's default branch.
 3. **Invalid file halts.** If the file exists but cannot be parsed or validated, initialization stops. MergeSpan never falls back to inference or defaults for an invalid file; fix the file and re-run Reconcile.
 
 A 404 for the file is the only result that selects inference. A failed read, an unresolved ref, or an unreadable ruleset is unknown, not proof that the file is absent.
@@ -16,23 +16,23 @@ With no `.github/mergespan.toml` on the base commit, MergeSpan uses:
 
 | Setting | Inferred value |
 | --- | --- |
-| `base` | `main` |
+| `base` | The repository's actual default branch (discovered with the installation token) |
 | `queue_label` | `queue` |
 | `urgent_label` | `urgent` |
 | `timeout_minutes` | `60` |
 | `same_repo_only` | `true` |
-| `required_checks` | Exact required status check contexts from the active branch rulesets on `main`, excluding the MergeSpan `mergespan` gate. |
+| `required_checks` | Exact required status check contexts from the active branch rulesets on that default branch, excluding the MergeSpan `mergespan` gate. |
 | `ci_mode` | `pr_and_queue` |
 
 `required_checks` inference works as follows:
 
-1. MergeSpan reads the effective branch rules for `main`, which layer every active ruleset that applies to the branch. It does not read classic branch protection, request Administration permission, or change any repository permission.
+1. MergeSpan reads the effective branch rules for the bound base branch (the repository's actual default at bootstrap), which layer every active ruleset that applies to the branch. It does not read classic branch protection, request Administration permission, or change any repository permission.
 2. It collects the exact `context` of each required status check across those rulesets, deduplicated. It does not guess, glob, or strip caller prefixes.
 3. It excludes the `mergespan` check that MergeSpan itself publishes on the pull request head. That gate is not a candidate check and can never pass on candidate C.
 4. Unbound contexts are treated as GitHub Actions check runs; contexts bound to GitHub Actions are kept the same way. They must pass from GitHub Actions on the exact candidate SHA; another source cannot satisfy them.
 5. Inference **fails closed** if the rules cannot be read or interpreted, if no required-status-check rule applies, if no useful check remains, or if a required check is explicitly bound to an App other than GitHub Actions (MergeSpan matches only GitHub Actions check runs). The setup check reports the failure and remediation; MergeSpan does not queue with an empty or partial check list.
 
-Fileless inference always uses base `main` and the default `pr_and_queue` mode. To use another base, custom labels, a different timeout, an explicit check list, or queue-only CI, add `.github/mergespan.toml` to the base branch. An explicit file is an override, not a requirement. `queue_only` is explicit-file only: the base rules it needs require only the `mergespan` gate, which inference discards, so a fileless repository has no candidate check list to infer.
+Fileless inference uses the repository's actual default branch and the default `pr_and_queue` mode. To use custom labels, a different timeout, an explicit check list, or queue-only CI, add `.github/mergespan.toml` to the base branch. An explicit file is an override, not a requirement. `queue_only` is explicit-file only: the base rules it needs require only the `mergespan` gate, which inference discards, so a fileless repository has no candidate check list to infer.
 
 ## Keys (explicit file)
 
@@ -40,7 +40,7 @@ The parser uses `deny_unknown_fields`. Any key not listed below produces a parse
 
 | Key | Type | Default | Required | Notes |
 | --- | --- | --- | --- | --- |
-| `base` | string | `"main"` | no | Branch candidates are built from and merged into. v0.1 bootstraps from `main`; the config must declare `base = "main"` at first initialization. A different base is rejected with `ConfigMismatch`. |
+| `base` | string | repository default branch | no | Branch candidates are built from and merged into. Bootstrap discovers the repository's actual default branch. When omitted, `base` resolves to it; when present it must equal it, otherwise initialization fails with `ConfigMismatch`. A running queue never rebinds. |
 | `queue_label` | string | `"queue"` | no | Label that enqueues a pull request. Must not be empty. Must differ from `urgent_label`. |
 | `urgent_label` | string | `"urgent"` | no | Label that moves a pull request to the front and preempts the active candidate. Must not be empty. Must differ from `queue_label`. |
 | `required_checks` | array[string] | — | **yes in an explicit file** | No default in an explicit file: omitting the key is a TOML `missing field` parse error; `[]` passes parsing but fails validation with "must list at least one check". In a fileless repository this list is inferred instead. Exact GitHub Actions check run names, matched by name, source `GitHubActions`, and exact candidate SHA. Must not contain empty strings or duplicates. |
@@ -62,7 +62,7 @@ timeout_minutes = 60
 same_repo_only = true
 ```
 
-A minimal explicit override on `main` only needs the values you are changing plus `same_repo_only = true`:
+A minimal explicit override on the bound base only needs the values you are changing plus `same_repo_only = true`:
 
 ```toml
 required_checks = ["ci / fast", "ci / integration"]
@@ -77,7 +77,7 @@ required_checks = ["ci / fast", "ci / integration"]
 same_repo_only = true
 ```
 
-In queue-only mode the effective `main` rules must require only `mergespan`, pinned to the MergeSpan App, with strict up-to-date off. Candidate checks stay in `required_checks`; requiring them on `main` would block the App's squash merge because they never run on the pull request head. See [CI modes](#ci-modes).
+In queue-only mode the effective base rules must require only `mergespan`, pinned to the MergeSpan App, with strict up-to-date off. Candidate checks stay in `required_checks`; requiring them on the base would block the App's squash merge because they never run on the pull request head. See [CI modes](#ci-modes).
 
 ## Exact errors (explicit file)
 
@@ -120,7 +120,7 @@ An invalid `ci_mode` is an invalid-file failure, not a silent default: the queue
 
 `config_loaded` stays UNKNOWN until a durable coordinator snapshot exists. A successful setup row is not proof that the queue initialized; Reconcile is.
 
-Because branch rules are live and are not part of the base commit, an inferred configuration is re-derived before candidate creation and again immediately before the final merge gate. A changed ruleset therefore makes an in-flight candidate fail closed instead of merging under a stale check list; if inference becomes unusable, the queue blocks. An **explicit** configuration change while a candidate is active is deferred: the old configuration stays effective until the candidate finishes. After changing the file or the rulesets that inference reads, re-run Reconcile and confirm `config_loaded` before queueing more work. A running v0.1 queue cannot be retargeted in place: bootstrap is fixed to `main`, so a different `base` is a `ConfigMismatch`, not a live reload.
+Because branch rules are live and are not part of the base commit, an inferred configuration is re-derived before candidate creation and again immediately before the final merge gate. A changed ruleset therefore makes an in-flight candidate fail closed instead of merging under a stale check list; if inference becomes unusable, the queue blocks. An **explicit** configuration change while a candidate is active is deferred: the old configuration stays effective until the candidate finishes. After changing the file or the rulesets that inference reads, re-run Reconcile and confirm `config_loaded` before queueing more work. A running queue cannot be retargeted in place: its base is bound at bootstrap, so a different `base` is a `ConfigMismatch`, not a live reload. Every reconciliation and every squash re-proves the repository's actual default branch; if it no longer matches the bound base, the queue fails closed and never rebinds. Restoring the default branch clears that hold automatically; unrelated pauses stay.
 
 ## CI modes
 
@@ -145,7 +145,7 @@ Queue-only consequences:
 Queue-only moves every candidate check into the file and keeps it off the pull request head:
 
 - `required_checks` must list every exact candidate check name. There is no inference fallback in this mode.
-- The effective `main` required status checks must contain only `mergespan`, pinned to the MergeSpan App. Candidate checks never run on pull request head B, so requiring them on `main` would block the App's squash merge. Keep `strict_required_status_checks_policy` `false`; MergeSpan verifies freshness itself.
+- The effective base required status checks must contain only `mergespan`, pinned to the MergeSpan App. Candidate checks never run on pull request head B, so requiring them on the base would block the App's squash merge. Keep `strict_required_status_checks_policy` `false`; MergeSpan verifies freshness itself.
 - The `mergespan/queue/**` ruleset is unchanged: creation, update and deletion are restricted to the App.
 - To switch modes, edit the file on the base branch and re-run Reconcile. The deferred-configuration rule above still applies while a candidate is active.
 

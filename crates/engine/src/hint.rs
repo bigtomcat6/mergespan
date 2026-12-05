@@ -42,6 +42,11 @@ pub struct HintEnvelope {
     pub repository_name: String,
     /// Authoritative installation ID.
     pub installation_id: u64,
+    /// Advisory repository default branch from the verified delivery, when
+    /// present and valid. It only decides which branch push wakes a
+    /// reconciliation; every queue decision still reads REST.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
     /// Event-specific routing metadata.
     pub data: HintData,
 }
@@ -282,6 +287,7 @@ impl HintEnvelope {
                     repository_owner: repository.owner,
                     repository_name: repository.name,
                     installation_id,
+                    default_branch: None,
                     data: HintData::Removal { truncated },
                 })
                 .collect();
@@ -297,6 +303,15 @@ impl HintEnvelope {
         // never used for a decision.
         let sender_login = if matches!(webhook.action.as_deref(), Some("labeled" | "unlabeled")) {
             webhook.sender_login
+        } else {
+            None
+        };
+
+        // Only a branch push needs the default branch to decide whether it is
+        // a base-branch wake. Tags, candidate/topic branches and queue events
+        // never route from this advisory value.
+        let default_branch = if matches!(webhook.payload, WebhookPayload::Push(_)) {
+            repository.default_branch.clone()
         } else {
             None
         };
@@ -394,9 +409,29 @@ impl HintEnvelope {
             repository_owner: repository.owner,
             repository_name: repository.name,
             installation_id,
+            default_branch,
             data,
         }]
     }
+}
+
+/// A branch name is trusted for routing only when it is a plausible ref path.
+///
+/// The webhook parser already validates `repository.default_branch`, but an
+/// internal hint may have been written by an older ingress. An invalid value
+/// disables the advisory match instead of becoming a routing decision.
+fn advisory_default_branch(branch: Option<&str>) -> Option<&str> {
+    branch.filter(|branch| {
+        !branch.is_empty()
+            && branch.len() <= 255
+            && !branch.starts_with('/')
+            && !branch.ends_with('/')
+            && !branch.contains("//")
+            && !branch.contains(['\0', '\n', '\r'])
+            && branch
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+    })
 }
 
 impl Signal {
@@ -414,7 +449,11 @@ impl Signal {
                 Some(Self::Pull(*number))
             }
             HintData::Push { ref_name, .. }
-                if ref_name.strip_prefix("refs/heads/") == Some(DEFAULT_BASE) =>
+                if ref_name.strip_prefix("refs/heads/")
+                    == Some(
+                        advisory_default_branch(hint.default_branch.as_deref())
+                            .unwrap_or(DEFAULT_BASE),
+                    ) =>
             {
                 Some(Self::Reconcile)
             }
@@ -732,6 +771,45 @@ mod tests {
         value["ref"] = serde_json::json!("refs/tags/main");
         let tag = parse_hint("push", &serde_json::to_string(&value).unwrap());
         assert_eq!(Signal::from_hint(&tag), None);
+
+        // A non-main repository default routes its own branch push, and the
+        // old `main` name is no longer a reconcile wake.
+        value["ref"] = serde_json::json!("refs/heads/trunk");
+        value["repository"]["default_branch"] = serde_json::json!("trunk");
+        let trunk = parse_hint("push", &serde_json::to_string(&value).unwrap());
+        assert_eq!(Signal::from_hint(&trunk), Some(Signal::Reconcile));
+        value["ref"] = serde_json::json!("refs/heads/main");
+        let old_main = parse_hint("push", &serde_json::to_string(&value).unwrap());
+        assert_eq!(Signal::from_hint(&old_main), None);
+
+        // An invalid advisory default disables the match instead of routing.
+        let invalid = HintEnvelope {
+            delivery_id: "invalid".into(),
+            event: "push".into(),
+            action: None,
+            repository_id: 123,
+            repository_owner: "acme".into(),
+            repository_name: "demo".into(),
+            installation_id: 456,
+            default_branch: Some("bad//name".into()),
+            data: HintData::Push {
+                ref_name: "refs/heads/bad//name".into(),
+                before: "0".repeat(40),
+                after: "1".repeat(40),
+                created: true,
+                deleted: false,
+                forced: false,
+                head_commit_id: None,
+            },
+        };
+        assert_eq!(Signal::from_hint(&invalid), None);
+
+        // Old envelopes without the advisory field keep the legacy `main`
+        // routing.
+        let mut legacy = serde_json::to_value(&base).unwrap();
+        legacy.as_object_mut().unwrap().remove("default_branch");
+        let legacy: HintEnvelope = serde_json::from_value(legacy).unwrap();
+        assert_eq!(Signal::from_hint(&legacy), Some(Signal::Reconcile));
     }
 
     #[test]

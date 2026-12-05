@@ -197,7 +197,10 @@ fn read_prefix_open(coordinator: &Coordinator) -> bool {
 /// GitHub observation. Nothing here writes a label, comment, check or merge.
 fn replay_safe_read(work: &Work) -> bool {
     match &work.op {
-        WorkOp::ObservePullRequest { .. } | WorkOp::ObserveQueue | WorkOp::Comment { .. } => true,
+        WorkOp::ObservePullRequest { .. }
+        | WorkOp::ObserveQueue
+        | WorkOp::VerifyDefaultBranch
+        | WorkOp::Comment { .. } => true,
         WorkOp::Command(command) => matches!(
             command.action,
             Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. }
@@ -1822,6 +1825,7 @@ where
                 outbox: Vec::new(),
                 manual_pause: None,
                 freeze: None,
+                default_branch_drift: None,
                 dormant_reason: dormant,
                 write_budget,
             })),
@@ -2111,6 +2115,16 @@ mod tests {
                     }),
                 ));
             }
+            if url.ends_with("/repos/acme/demo") {
+                return Ok(json_response(
+                    200,
+                    serde_json::json!({
+                        "id": 123,
+                        "full_name": "acme/demo",
+                        "default_branch": "main"
+                    }),
+                ));
+            }
             if url.ends_with("/branches/main") {
                 return Ok(json_response(
                     200,
@@ -2232,6 +2246,8 @@ mod tests {
         candidate_reads: Cell<usize>,
         merge_readbacks: Cell<usize>,
         cleanup_deletes: Cell<usize>,
+        /// Actual repository default served by `GET /repos/acme/demo`.
+        default_branch: Option<&'static str>,
     }
 
     #[derive(Clone)]
@@ -2289,6 +2305,12 @@ mod tests {
                 (
                     201,
                     json!({"token": "synthetic-token", "expires_at": "2099-01-01T00:00:00Z"}),
+                )
+            } else if url.ends_with("/repos/acme/demo") {
+                (
+                    200,
+                    json!({"id": 1, "full_name": "acme/demo",
+                    "default_branch": self.default_branch.unwrap_or("main")}),
                 )
             } else if url.ends_with("/branches/main") && !url.contains("/rules/") {
                 (
@@ -3203,6 +3225,7 @@ mod tests {
             repository_owner: "acme".into(),
             repository_name: "demo".into(),
             installation_id: 456,
+            default_branch: None,
             data: HintData::CheckRun {
                 id: 1,
                 name: "ci".into(),
@@ -3226,6 +3249,7 @@ mod tests {
             repository_owner: "acme".into(),
             repository_name: "demo".into(),
             installation_id: 456,
+            default_branch: None,
             data: HintData::IssueComment {
                 number: 42,
                 comment_id: 99123,

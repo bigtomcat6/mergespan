@@ -63,9 +63,34 @@ pub struct Config {
 
 impl Config {
     /// Parse and validate the repository configuration file.
+    ///
+    /// An omitted `base` resolves to [`DEFAULT_BASE`]. The runtime uses
+    /// [`Self::from_toml_with_default_base`] so a repository whose actual
+    /// default branch is not `main` does not silently bind the wrong branch.
     pub fn from_toml(source: &str) -> Result<Self, ConfigError> {
-        let config: Self =
+        Self::from_toml_with_default_base(source, DEFAULT_BASE)
+    }
+
+    /// Parse and validate with an explicit default for an omitted `base`.
+    ///
+    /// `default_base` is the repository's actual default branch, already
+    /// validated by the runtime. An explicit `base` in the file is preserved
+    /// verbatim and the caller still compares it with the actual default.
+    pub fn from_toml_with_default_base(
+        source: &str,
+        default_base: impl Into<String>,
+    ) -> Result<Self, ConfigError> {
+        let mut table: toml::Table =
             toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+        // TOML omission resolves to the repository's actual default branch.
+        // Persisted legacy snapshots are deserialized directly through serde,
+        // whose field default stays `main` for compatibility.
+        if !table.contains_key("base") {
+            table.insert("base".into(), toml::Value::String(default_base.into()));
+        }
+        let config: Self = toml::Value::Table(table)
+            .try_into()
+            .map_err(|error: toml::de::Error| ConfigError::Parse(error.to_string()))?;
         config.validate()?;
         Ok(config)
     }
@@ -175,4 +200,40 @@ fn default_urgent_label() -> String {
 
 fn default_timeout_minutes() -> u64 {
     DEFAULT_TIMEOUT_MINUTES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REQUIRED: &str = "required_checks = ['ci']\nsame_repo_only = true\n";
+
+    #[test]
+    fn omitted_base_resolves_to_the_repository_default() {
+        let config = Config::from_toml_with_default_base(REQUIRED, "trunk").unwrap();
+        assert_eq!(config.base, "trunk");
+    }
+
+    #[test]
+    fn explicit_base_is_preserved_for_the_runtime_mismatch_check() {
+        let source = format!("base = 'main'\n{REQUIRED}");
+        let config = Config::from_toml_with_default_base(&source, "trunk").unwrap();
+        assert_eq!(config.base, "main");
+    }
+
+    #[test]
+    fn legacy_snapshot_without_base_still_deserializes_to_main() {
+        // Persisted checkpoints predate the repository-default resolution;
+        // serde's field default stays `main` for them.
+        let snapshot = serde_json::json!({
+            "queue_label": "queue",
+            "urgent_label": "urgent",
+            "required_checks": ["ci"],
+            "timeout_minutes": 60,
+            "same_repo_only": true,
+            "ci_mode": "pr_and_queue"
+        });
+        let config: Config = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(config.base, "main");
+    }
 }

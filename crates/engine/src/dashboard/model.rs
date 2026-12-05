@@ -369,6 +369,10 @@ pub struct DiagnosticsView {
     pub version: String,
     #[serde(default)]
     pub commit: String,
+    /// Confirmed repository-default drift from the backend. Omitted when
+    /// absent or on old payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch_drift: Option<serde_json::Value>,
     /// Why the repository is sleeping. Omitted while awake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dormant_reason: Option<String>,
