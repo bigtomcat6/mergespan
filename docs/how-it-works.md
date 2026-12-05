@@ -26,7 +26,7 @@ The exact sequence:
 1. The reconcile request is persisted before any network call, and the API answers accepted (HTTP 202). The response acknowledges the request only; initialization runs on a later slice. A repository with no coordinator may only be initialized by a Reconcile panel action; every other write is rejected as `NotInitialized`.
 2. On the next slice, the runtime calls `connect`:
    - Mint an installation token scoped to this repository.
-   - Read `main` (the default base used at bootstrap) and `.github/mergespan.toml` at that exact commit, with `?ref=<sha>`.
+   - Discover the repository's actual default branch with the installation token, then read that branch and `.github/mergespan.toml` at its exact head commit, with `?ref=<sha>`. The queue is bound to this branch; it never retargets itself later.
    - Construct a `QueueSession` and a `Coordinator`.
    - Require `same_repo_only = true`. A config without it fails `SameRepoOnlyRequired`.
 3. The first alarm performs discovery reconciliation: it lists open pull requests carrying the queue label and starts verification for each eligible one.

@@ -14,9 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mergespan_core::{
-    candidate_branch_pr, config::DEFAULT_BASE, CiMode, Config, ConfigWarning, CHECK_NAME,
-};
+use mergespan_core::{candidate_branch_pr, CiMode, Config, ConfigWarning, CHECK_NAME};
 use mergespan_github::api::{ApiRequest, GitHubApi, Transport, MAX_PAGINATION_PAGES};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::infer_required_checks;
@@ -76,6 +74,14 @@ impl SetupCheck {
     }
 }
 
+/// Active repository-default drift, when the coordinator holds the queue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriftView {
+    pub bound: String,
+    pub current: String,
+    pub at_ms: u64,
+}
+
 /// Durable facts the GitHub gateway needs to evaluate remote checks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupContext {
@@ -87,6 +93,9 @@ pub struct SetupContext {
     pub candidate_shas: Vec<String>,
     /// Local checks already evaluated by the repository Durable Object.
     pub checks: Vec<SetupCheck>,
+    /// Confirmed repository-default drift, when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<DriftView>,
 }
 
 /// Complete setup view.
@@ -554,10 +563,63 @@ where
         .ok()
         .map(|response| response.body);
 
-    // The queue always bootstraps from `main` in v0.1. Read the exact branch
-    // head and use that commit for the file lookup, never a mutable branch
-    // name or the repository's default branch.
-    let base_branch = context.base.as_deref().unwrap_or(DEFAULT_BASE);
+    // The queue is bound to its configured base. With no bound base, an
+    // implicit base is only the repository's verified actual default; if that
+    // metadata is unavailable, do not guess `main`.
+    let repo_default = repo_body
+        .as_ref()
+        .and_then(|body| body.default_branch.as_deref());
+    let base_branch = match (context.base.as_deref(), repo_default) {
+        (Some(bound), _) => bound,
+        (None, Some(default)) => default,
+        (None, None) => {
+            checks.push(SetupCheck::new(
+                "repository_config",
+                "Base configuration",
+                UNKNOWN,
+                "The repository default branch could not be verified. MergeSpan does not guess `main`, and an explicit TOML base must still match the verified default.",
+                "Confirm the App can read repository metadata, then recheck when the GitHub API is reachable.",
+            ));
+            return checks;
+        }
+    };
+
+    // A bound base that no longer matches the repository's actual default is
+    // drift, even if the old branch still exists. Report both names and never
+    // rebind in place.
+    let drift_failure = context
+        .drift
+        .as_ref()
+        .map(|drift| {
+            SetupCheck::new(
+                "repository_config",
+                "Base configuration",
+                FAILED,
+                format!(
+                    "Default branch drift: this queue is bound to `{}`, but the repository default branch is `{}`.",
+                    drift.bound, drift.current
+                ),
+                format!(
+                    "Restore the repository default branch to `{}`. MergeSpan retries every minute and never rebinds; if you intend to move the queue, create one bound to `{}`.",
+                    drift.bound, drift.current
+                ),
+            )
+        })
+        .or_else(|| match (context.base.as_deref(), repo_default) {
+            (Some(bound), Some(actual)) if bound != actual => Some(SetupCheck::new(
+                "repository_config",
+                "Base configuration",
+                FAILED,
+                format!(
+                    "This queue is bound to base `{bound}`, but the repository default branch is `{actual}`."
+                ),
+                format!(
+                    "Restore the repository default branch to `{bound}`. MergeSpan retries every minute and never rebinds; if you intend to move the queue, create one bound to `{actual}`."
+                ),
+            )),
+            _ => None,
+        });
+
     let base_head = match ApiRequest::get(branch_path(&repo, base_branch)) {
         Ok(request) => match api.send::<BranchInfo>(request, &auth).await {
             Ok(response) => Ok(response.body.commit.map(|commit| commit.sha)),
@@ -566,16 +628,12 @@ where
         },
         Err(_) => Err(None),
     };
-    let (base_sha, base_failure) = match base_head {
+    let (base_sha, head_failure) = match base_head {
         Ok(Some(sha)) => (Some(sha), None),
         Ok(None) => {
-            let default_branch = repo_body
-                .as_ref()
-                .and_then(|body| body.default_branch.as_deref());
-            let detail = match default_branch {
+            let detail = match repo_default {
                 Some(default) if default != base_branch => format!(
-                    "MergeSpan v0.1 bootstraps from base `{base_branch}`, but that branch does not \
-                     exist; the repository default branch is `{default}`."
+                    "MergeSpan is bound to base `{base_branch}`, but that branch does not                      exist; the repository default branch is `{default}`."
                 ),
                 _ => format!("Base branch `{base_branch}` does not exist."),
             };
@@ -586,7 +644,10 @@ where
                     "Base configuration",
                     FAILED,
                     detail,
-                    "Create the `main` base branch with .github/mergespan.toml or active rules; v0.1 does not retarget the boot base.",
+                    format!(
+                        "Create the `{base_branch}` base branch with .github/mergespan.toml or \
+                         active rules; a running queue does not retarget its boot base."
+                    ),
                 )),
             )
         }
@@ -606,6 +667,9 @@ where
             )),
         ),
     };
+    // An active drift or bound/actual mismatch is the authoritative failure
+    // even when the old bound branch is still readable.
+    let base_failure = drift_failure.or(head_failure);
 
     // A missing file is no longer "not enabled": a contents 404 must first be
     // proven against the exact commit's tree, then the branch's effective rules
@@ -618,7 +682,7 @@ where
             .get_file_bytes(&repo, ".github/mergespan.toml", Some(commit), &auth)
             .await
         {
-            Ok(bytes) => Some(ConfigOutcome::parse(&bytes)),
+            Ok(bytes) => Some(ConfigOutcome::parse(&bytes, base_branch)),
             Err(error) if error.is_not_found() && repo_body.is_some() => {
                 match api
                     .prove_path_absent_at_commit(
@@ -697,12 +761,6 @@ where
         .map(|config| config.config.required_checks.clone())
         .filter(|checks| !checks.is_empty())
         .unwrap_or_else(|| context.required_checks.clone());
-    let base = remote_config
-        .as_ref()
-        .filter(|config| config.valid)
-        .map(|config| config.config.base.clone())
-        .or_else(|| Some(base_branch.to_owned()));
-
     checks.push(
         required_checks_check(
             api,
@@ -710,15 +768,16 @@ where
             &auth,
             &required_checks,
             context,
-            base.as_deref(),
+            Some(base_branch),
         )
         .await,
     );
 
-    let branch_rules = match base.as_deref() {
-        Some(base) if base == base_branch && inferred_rules.is_some() => inferred_rules,
-        Some(base) => fetch_effective_rules(api, &repo, &auth, base).await.ok(),
-        None => None,
+    let branch_rules = match inferred_rules {
+        Some(rules) => Some(rules),
+        None => fetch_effective_rules(api, &repo, &auth, base_branch)
+            .await
+            .ok(),
     };
     checks.push(base_rules_check(
         branch_rules.as_deref(),
@@ -789,7 +848,7 @@ where
             checks.push(base_bypass_check(
                 &details,
                 &gaps,
-                base.as_deref(),
+                Some(base_branch),
                 default_branch,
                 branch_rules.as_deref(),
             ));
@@ -969,7 +1028,7 @@ struct ConfigOutcome {
 }
 
 impl ConfigOutcome {
-    fn parse(bytes: &[u8]) -> Self {
+    fn parse(bytes: &[u8], base: &str) -> Self {
         let Ok(source) = std::str::from_utf8(bytes) else {
             return Self {
                 valid: false,
@@ -979,7 +1038,17 @@ impl ConfigOutcome {
                 reason: "configuration is not UTF-8".into(),
             };
         };
-        match Config::from_toml_with_warnings(source) {
+        match Config::from_toml_with_default_base_and_warnings(source, base) {
+            Ok((config, warnings)) if config.base != base => Self {
+                valid: false,
+                inferred: false,
+                reason: format!(
+                    "declared base `{}` does not match the required base `{base}`",
+                    config.base
+                ),
+                config,
+                warnings,
+            },
             Ok((config, warnings)) => Self {
                 valid: true,
                 inferred: false,
@@ -2789,6 +2858,8 @@ mod tests {
         details: BTreeMap<u64, Value>,
         detail_status: BTreeMap<u64, u16>,
         calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        /// Branch served by the branch and rules routes; defaults to `main`.
+        served_branch: Option<&'static str>,
     }
 
     impl mergespan_github::api::Transport for RulesetTransport {
@@ -2875,7 +2946,10 @@ mod tests {
                         "strict_required_status_checks_policy": false
                     }
                 }])
-            } else if url.contains("/branches/main") {
+            } else if url.contains(&format!(
+                "/branches/{}",
+                self.served_branch.unwrap_or("main")
+            )) {
                 serde_json::json!({"commit": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})
             } else if url.contains("/commits/") && url.contains("/check-runs") {
                 serde_json::json!({
@@ -2916,6 +2990,7 @@ mod tests {
                 details,
                 detail_status,
                 calls: std::sync::Arc::clone(&calls),
+                served_branch: None,
             },
             FakeSigner,
         );
@@ -2931,6 +3006,7 @@ mod tests {
             required_checks: vec!["verify / fast".into()],
             candidate_shas: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()],
             checks: Vec::new(),
+            drift: None,
         };
         let checks = block_on(remote_checks(&api, 42, &grant, &context, 1_000));
         let calls = calls.lock().unwrap().clone();
@@ -3496,6 +3572,8 @@ mod tests {
         inferred_integration: Option<u64>,
         inferred_check_on_next_page: bool,
         default_branch: Option<&'static str>,
+        /// Branch served by the branch and rules routes; defaults to `main`.
+        served_branch: Option<&'static str>,
         branch_status: Option<u16>,
         tree_status: Option<u16>,
         tree_truncated: bool,
@@ -3517,9 +3595,15 @@ mod tests {
                 self.config_status
             } else if url.contains("/repos/acme/demo/rulesets?") {
                 self.ruleset_status
-            } else if url.contains("/rules/branches/main") {
+            } else if url.contains(&format!(
+                "/rules/branches/{}",
+                self.served_branch.unwrap_or("main")
+            )) {
                 self.rules_branch_status
-            } else if url.contains("/branches/main") {
+            } else if url.contains(&format!(
+                "/branches/{}",
+                self.served_branch.unwrap_or("main")
+            )) {
                 self.branch_status
             } else {
                 None
@@ -3605,7 +3689,11 @@ mod tests {
                     "path": ".github/mergespan.toml",
                     "size": 1
                 })
-            } else if url.contains("/rules/branches/main") && url.contains("page=2") {
+            } else if url.contains(&format!(
+                "/rules/branches/{}",
+                self.served_branch.unwrap_or("main")
+            )) && url.contains("page=2")
+            {
                 if self.inferred_check_on_next_page {
                     serde_json::json!([{
                         "type": "required_status_checks",
@@ -3623,11 +3711,14 @@ mod tests {
                         "parameters": {"allowed_merge_methods": ["merge"]}
                     }])
                 }
-            } else if url.contains("/rules/branches/main") {
+            } else if url.contains(&format!(
+                "/rules/branches/{}",
+                self.served_branch.unwrap_or("main")
+            )) {
                 if self.inherited_rule_on_next_page {
                     headers.push((
                         "Link".into(),
-                        "<https://api.github.com/repos/acme/demo/rules/branches/main?page=2>; rel=\"next\"".into(),
+                        format!("<https://api.github.com/repos/acme/demo/rules/branches/{}?page=2>; rel=\"next\"", self.served_branch.unwrap_or("main")),
                     ));
                 }
                 let mut required = vec![serde_json::json!({
@@ -3650,7 +3741,10 @@ mod tests {
                         "strict_required_status_checks_policy": false
                     }
                 }])
-            } else if url.contains("/branches/main") {
+            } else if url.contains(&format!(
+                "/branches/{}",
+                self.served_branch.unwrap_or("main")
+            )) {
                 serde_json::json!({"commit": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})
             } else if url.contains("/commits/") && url.contains("/check-runs") {
                 serde_json::json!({
@@ -3708,6 +3802,22 @@ mod tests {
     }
 
     fn run_setup_checks(transport: FakeTransport) -> Vec<SetupCheck> {
+        run_setup_checks_with_context(
+            transport,
+            SetupContext {
+                base: Some("main".into()),
+                required_checks: vec!["verify / fast".into()],
+                candidate_shas: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()],
+                checks: Vec::new(),
+                drift: None,
+            },
+        )
+    }
+
+    fn run_setup_checks_with_context(
+        transport: FakeTransport,
+        context: SetupContext,
+    ) -> Vec<SetupCheck> {
         let api = mergespan_github::api::GitHubApi::new(transport, FakeSigner);
         let grant = super::super::gateway::RepoGrant {
             user_id: 7,
@@ -3715,12 +3825,6 @@ mod tests {
             repository_id: 99,
             repo: super::super::gateway::RepoRef::new("acme", "demo"),
             permission: crate::dashboard::policy::Permission::Read,
-        };
-        let context = SetupContext {
-            base: Some("main".into()),
-            required_checks: vec!["verify / fast".into()],
-            candidate_shas: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()],
-            checks: Vec::new(),
         };
         block_on(remote_checks(&api, 42, &grant, &context, 1_000))
     }
@@ -3850,11 +3954,42 @@ mod tests {
     }
 
     #[test]
-    fn setup_uses_main_and_the_exact_commit_not_the_repository_default() {
+    fn setup_context_public_payload_carries_optional_drift() {
+        let context = SetupContext {
+            base: Some("main".into()),
+            required_checks: vec!["ci".into()],
+            candidate_shas: Vec::new(),
+            checks: Vec::new(),
+            drift: Some(DriftView {
+                bound: "main".into(),
+                current: "trunk".into(),
+                at_ms: 1_000,
+            }),
+        };
+        let value = serde_json::to_value(&context).unwrap();
+        assert_eq!(value["drift"]["bound"], "main");
+        assert_eq!(value["drift"]["current"], "trunk");
+        let parsed: SetupContext = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.drift, context.drift);
+
+        // Older gateway payloads omit the field and still decode.
+        let old = serde_json::json!({
+            "base": "main",
+            "required_checks": ["ci"],
+            "candidate_shas": [],
+            "checks": []
+        });
+        let parsed: SetupContext = serde_json::from_value(old).unwrap();
+        assert!(parsed.drift.is_none());
+    }
+
+    #[test]
+    fn setup_rejects_a_bound_base_that_differs_from_the_repository_default() {
         let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let checks = run_setup_checks(FakeTransport {
             config_status: Some(404),
             default_branch: Some("trunk"),
+            served_branch: Some("main"),
             inferred_check: Some("verify / fast"),
             calls: std::rc::Rc::clone(&calls),
             ..Default::default()
@@ -3863,16 +3998,24 @@ mod tests {
             .iter()
             .find(|check| check.id == "repository_config")
             .unwrap();
-        assert_eq!(config.status, PASSED, "{}", config.detail);
-        assert!(config.detail.contains("inferred"), "{}", config.detail);
+        assert_eq!(config.status, FAILED, "{}", config.detail);
+        assert!(config.detail.contains("`main`"), "{}", config.detail);
+        assert!(config.detail.contains("`trunk`"), "{}", config.detail);
+        assert!(
+            config.remediation.contains("never rebinds"),
+            "{}",
+            config.remediation
+        );
         let calls = calls.borrow();
+        // The old bound ref may still exist and is read, but the mismatch is
+        // reported rather than silently following the new default.
         assert!(
             calls.iter().any(|url| url.contains("/branches/main")),
             "{calls:?}"
         );
         assert!(
             !calls.iter().any(|url| url.contains("/branches/trunk")),
-            "setup must not follow the repository default branch: {calls:?}"
+            "setup must not follow the repository default in place: {calls:?}"
         );
         assert!(
             calls
@@ -3880,6 +4023,180 @@ mod tests {
                 .any(|url| url.contains("/contents/.github/mergespan.toml")
                     && url.contains("ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
             "the file lookup must use the exact base commit, not a branch name: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn setup_resolves_an_implicit_base_from_the_verified_repository_default() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let checks = run_setup_checks_with_context(
+            FakeTransport {
+                config_status: Some(404),
+                default_branch: Some("trunk"),
+                served_branch: Some("trunk"),
+                inferred_check: Some("verify / fast"),
+                calls: std::rc::Rc::clone(&calls),
+                ..Default::default()
+            },
+            SetupContext {
+                base: None,
+                required_checks: vec!["verify / fast".into()],
+                candidate_shas: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()],
+                checks: Vec::new(),
+                drift: None,
+            },
+        );
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, PASSED, "{}", config.detail);
+        assert!(config.detail.contains("inferred"), "{}", config.detail);
+        let calls = calls.borrow();
+        assert!(
+            calls.iter().any(|url| url.contains("/branches/trunk")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|url| url.contains("/branches/main")),
+            "no implicit main guess: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn setup_toml_uses_verified_master_and_rejects_an_explicit_main() {
+        for bound in [None, Some("master")] {
+            for explicit in [false, true] {
+                let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let source = if explicit {
+                    "base = 'main'\nrequired_checks = ['verify / fast']\nsame_repo_only = true"
+                } else {
+                    "required_checks = ['verify / fast']\nsame_repo_only = true"
+                };
+                let checks = run_setup_checks_with_context(
+                    FakeTransport {
+                        config_content: Some(encode_config(source)),
+                        default_branch: Some("master"),
+                        served_branch: Some("master"),
+                        calls: calls.clone(),
+                        ..Default::default()
+                    },
+                    SetupContext {
+                        base: bound.map(str::to_owned),
+                        required_checks: Vec::new(),
+                        candidate_shas: Vec::new(),
+                        checks: Vec::new(),
+                        drift: None,
+                    },
+                );
+                let config = checks
+                    .iter()
+                    .find(|check| check.id == "repository_config")
+                    .unwrap();
+                assert_eq!(
+                    config.status,
+                    if explicit { FAILED } else { PASSED },
+                    "{}",
+                    config.detail
+                );
+                if explicit {
+                    assert!(
+                        config.detail.contains("`main`") && config.detail.contains("`master`"),
+                        "{}",
+                        config.detail
+                    );
+                }
+                let calls = calls.borrow();
+                assert!(calls.iter().any(|url| url.ends_with("/contents/.github/mergespan.toml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), "{calls:?}");
+                assert!(
+                    calls
+                        .iter()
+                        .any(|url| url.contains("/rules/branches/master")),
+                    "{calls:?}"
+                );
+                assert!(
+                    !calls.iter().any(|url| url.contains("/branches/main")),
+                    "{calls:?}"
+                );
+                if !explicit {
+                    assert_eq!(check_status(&checks, "required_checks_observed"), PASSED);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setup_does_not_guess_main_when_the_implicit_default_is_unreadable() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let checks = run_setup_checks_with_context(
+            FakeTransport {
+                metadata_status: Some(500),
+                calls: std::rc::Rc::clone(&calls),
+                ..Default::default()
+            },
+            SetupContext {
+                base: None,
+                required_checks: vec!["verify / fast".into()],
+                candidate_shas: Vec::new(),
+                checks: Vec::new(),
+                drift: None,
+            },
+        );
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, UNKNOWN, "{}", config.detail);
+        assert!(
+            config.detail.contains("does not guess `main`"),
+            "{}",
+            config.detail
+        );
+        assert!(
+            !config.remediation.contains("explicit base"),
+            "{}",
+            config.remediation
+        );
+        assert!(
+            !calls
+                .borrow()
+                .iter()
+                .any(|url| url.contains("/branches/main")),
+            "must not read main without verified metadata: {:?}",
+            calls.borrow()
+        );
+    }
+
+    #[test]
+    fn setup_surfaces_an_active_default_branch_drift_hold() {
+        let checks = run_setup_checks_with_context(
+            FakeTransport {
+                served_branch: Some("main"),
+                ..Default::default()
+            },
+            SetupContext {
+                base: Some("main".into()),
+                required_checks: vec!["verify / fast".into()],
+                candidate_shas: Vec::new(),
+                checks: Vec::new(),
+                drift: Some(DriftView {
+                    bound: "main".into(),
+                    current: "trunk".into(),
+                    at_ms: 1_000,
+                }),
+            },
+        );
+        let config = checks
+            .iter()
+            .find(|check| check.id == "repository_config")
+            .unwrap();
+        assert_eq!(config.status, FAILED, "{}", config.detail);
+        assert!(config.detail.contains("`main`"), "{}", config.detail);
+        assert!(config.detail.contains("`trunk`"), "{}", config.detail);
+        assert!(
+            config.remediation.contains("retries every minute"),
+            "{}",
+            config.remediation
         );
     }
 

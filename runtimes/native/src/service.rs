@@ -1422,6 +1422,7 @@ mod tests {
             repository_owner: "acme".into(),
             repository_name: "demo".into(),
             installation_id: 2,
+            default_branch: None,
             data: mergespan_engine::hint::HintData::CheckRun {
                 id: 1,
                 name: "ci".into(),
@@ -1459,6 +1460,7 @@ mod tests {
             repository_owner: "acme".into(),
             repository_name: "demo".into(),
             installation_id: 2,
+            default_branch: None,
             data: mergespan_engine::hint::HintData::CheckRun {
                 id: 1,
                 name: "ci".into(),

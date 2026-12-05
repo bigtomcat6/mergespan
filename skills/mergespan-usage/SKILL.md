@@ -42,12 +42,12 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   `same_repo_only` and `ci_mode`. If it is invalid, MergeSpan halts instead of
   falling back; report it.
 - `git show` says the path does not exist, and the `gh api` output has a line
-  that is exactly `mergespan`: MergeSpan is in use without a file. It uses base
-  `main`, labels `queue` and `urgent`, a 60-minute timeout and
-  `same_repo_only = true`, and verifies every other context in that output on
-  the candidate. If `mergespan` is the only context, there is nothing to
-  verify and the queue cannot start: the setup is incomplete; fix it with
-  `mergespan-setup`.
+  that is exactly `mergespan`: MergeSpan is in use without a file. It uses the
+  repository's actual default branch as base, labels `queue` and `urgent`, a
+  60-minute timeout and `same_repo_only = true`, and verifies every other
+  context in that output on the candidate. If `mergespan` is the only context,
+  there is nothing to verify and the queue cannot start: the setup is
+  incomplete; fix it with `mergespan-setup`.
 - The file is absent and `mergespan` is not listed: MergeSpan does not gate
   this repository, even if the App is installed. Follow the repository's
   normal merge process. If the user wants to enable MergeSpan, use

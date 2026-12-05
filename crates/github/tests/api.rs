@@ -1415,3 +1415,37 @@ fn required_checks_ignore_non_actions_apps_and_wrong_shas() {
     let report = mergespan_github::evaluate_required_checks(&required, &runs, D, true).unwrap();
     assert!(!report.all_passed());
 }
+
+#[test]
+fn repository_default_branch_is_validated_and_returned() {
+    let repo = Repo::new("Acme", "Demo").unwrap();
+    let auth = Auth::installation_token("ghs_test_token");
+    let transport = common::MockTransport::with_responses(vec![common::json_response(
+        200,
+        json!({"id": 1, "full_name": "acme/demo", "default_branch": "Trunk"}),
+    )]);
+    let probe = transport.clone();
+    let api = common::client(transport);
+    // Owner/name identity is case-insensitive; the branch stays exact.
+    let default = common::block_on(api.get_repository_default_branch(&repo, &auth)).unwrap();
+    assert_eq!(default, "Trunk");
+    assert!(
+        probe
+            .requests()
+            .iter()
+            .any(|request| request.url.ends_with("/repos/Acme/Demo"))
+    );
+
+    let bad = common::client(common::MockTransport::with_responses(vec![
+        common::json_response(
+            200,
+            json!({"id": 1, "full_name": "other/demo", "default_branch": "main"}),
+        ),
+    ]));
+    assert!(common::block_on(bad.get_repository_default_branch(&repo, &auth)).is_err());
+
+    let missing = common::client(common::MockTransport::with_responses(vec![
+        common::json_response(200, json!({"id": 1, "full_name": "Acme/Demo"})),
+    ]));
+    assert!(common::block_on(missing.get_repository_default_branch(&repo, &auth)).is_err());
+}

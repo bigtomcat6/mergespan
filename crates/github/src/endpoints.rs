@@ -50,6 +50,14 @@ pub fn list_open_pull_requests(repo: &crate::model::Repo, base: &str) -> Result<
         .with_query("per_page", "100")
 }
 
+/// `GET /repos/{owner}/{repo}`.
+///
+/// Used only to discover the repository's actual default branch. Every other
+/// queue decision still reads the branch it is bound to.
+pub fn get_repository(repo: &crate::model::Repo) -> Result<ApiRequest, Error> {
+    ApiRequest::get(repo_path(repo)?)
+}
+
 /// `GET /repos/{owner}/{repo}/branches/{branch}`.
 ///
 /// GitHub's branches route treats the branch name as one path parameter, so

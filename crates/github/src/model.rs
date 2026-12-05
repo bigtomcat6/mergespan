@@ -233,6 +233,18 @@ pub struct GitTreeEntry {
     pub size: Option<u64>,
 }
 
+/// Repository metadata used to discover the actual default branch.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RepositoryMetadata {
+    /// Repository ID.
+    pub id: u64,
+    /// `owner/name`.
+    pub full_name: String,
+    /// Repository default branch, when GitHub returns it.
+    #[serde(default)]
+    pub default_branch: Option<String>,
+}
+
 /// A repository summary embedded in a pull request.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct RepositorySummary {

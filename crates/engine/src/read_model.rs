@@ -271,6 +271,15 @@ fn pause_view(state: &CoordinatorState) -> Option<PausedView> {
             }),
         });
     }
+    if let Some(drift) = &state.default_branch_drift {
+        return Some(PausedView {
+            reason: "default_branch_drift".to_owned(),
+            pr: None,
+            message: drift.message(),
+            expected: None,
+            actual: None,
+        });
+    }
     state.blocked.as_ref().map(|blocked| PausedView {
         reason: "command_failure".to_owned(),
         pr: blocked.pr,
@@ -432,6 +441,16 @@ pub struct SnapshotView {
     pub pending_cleanup: usize,
 }
 
+/// A confirmed repository-default drift shown to the operator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultBranchDriftView {
+    /// Base branch this queue is bound to.
+    pub bound: String,
+    /// Repository default branch at the last confirmation.
+    pub current: String,
+    pub at_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsView {
     pub deliveries: Vec<DeliveryView>,
@@ -446,6 +465,10 @@ pub struct DiagnosticsView {
     pub manual_pause: Option<ManualHoldView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze: Option<ManualHoldView>,
+    /// Confirmed repository-default drift. Omitted when absent for old
+    /// readers; it never rebinds the queue and clears on restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch_drift: Option<DefaultBranchDriftView>,
     /// Why the repository is sleeping. Omitted while awake or on old payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dormant_reason: Option<String>,
@@ -508,6 +531,13 @@ pub fn diagnostics_view_with_dormant(
         },
         manual_pause: state.core.manual_pause.as_ref().map(manual_hold_view),
         freeze: state.core.freeze.as_ref().map(manual_hold_view),
+        default_branch_drift: state.default_branch_drift.as_ref().map(|drift| {
+            DefaultBranchDriftView {
+                bound: drift.bound.clone(),
+                current: drift.current.clone(),
+                at_ms: drift.at_ms,
+            }
+        }),
         dormant_reason,
         write_budget: None,
     }

@@ -190,6 +190,9 @@ pub const COMMENT_DENIAL_CACHE_LIMIT: usize = 1000;
 const BACKOFF_BASE_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 60_000;
 const RECONCILE_RETRY_MS: u64 = 5_000;
+/// How often a drifted queue re-probes the repository default branch. The
+/// probe is one GET; it never rebinds or changes the bound base.
+const DRIFT_RECHECK_MS: u64 = 60_000;
 
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
@@ -272,6 +275,10 @@ pub struct CoordinatorState {
     /// Next alarm/work created by the transition that produced this state.
     #[serde(default)]
     pub blocked: Option<BlockedState>,
+    /// Confirmed repository-default drift. Absent in old snapshots and while
+    /// the bound default is confirmed. Clears automatically on restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch_drift: Option<DefaultBranchDrift>,
     /// Monotonic id allocator for dashboard-created commands.
     #[serde(default)]
     pub next_panel_id: CommandId,
@@ -562,6 +569,33 @@ pub struct BlockedState {
     pub gate_revocation: Option<GateRevocation>,
 }
 
+/// A confirmed mismatch between the repository's actual default branch and
+/// the base this queue is bound to.
+///
+/// Unlike [`BlockedState`], this hold clears automatically when a fresh read
+/// confirms the bound default again. It never rebinds to the new default, and
+/// an operator Reconcile does not override it. Older checkpoints omit it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultBranchDrift {
+    /// The base branch this queue was bootstrapped to and is bound to.
+    pub bound: String,
+    /// The repository's actual default branch at the last confirmation.
+    pub current: String,
+    pub at_ms: u64,
+}
+
+impl DefaultBranchDrift {
+    /// Safe operator-facing diagnostic naming both branches.
+    pub fn message(&self) -> String {
+        format!(
+            "the repository default branch is `{}` but this queue is bound to `{}`; \
+             MergeSpan never rebinds automatically. Restore the default branch or move this \
+             repository to a deployment/queue bound to `{}`.",
+            self.current, self.bound, self.current
+        )
+    }
+}
+
 /// Pending revocation of the `mergespan` App check before an operator resume
 /// can clear a fail-closed block.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -829,6 +863,9 @@ pub enum WorkKey {
     Poll {
         generation: Generation,
     },
+    /// Re-probe the repository's actual default branch while a drift hold is
+    /// active. Only the hold clears; it never rebinds.
+    VerifyDefault,
     ListQueue {
         generation: PlanGeneration,
     },
@@ -846,6 +883,8 @@ pub enum WorkOp {
     Command(Command),
     /// `queue_api::QueueSession::observe_pull_request` (404 maps to `Gone`).
     ObservePullRequest { number: PrNumber },
+    /// `queue_api::QueueSession::current_default_branch`.
+    VerifyDefaultBranch,
     /// `queue_api::QueueSession::observe_queue`.
     ObserveQueue,
     /// Fresh `/app`, collaborator permission and PR read for one comment.
@@ -881,6 +920,9 @@ pub enum WorkResult {
     Command(Result<CommandExecution, String>),
     PullRequest(PullRequestFetch),
     Queue(Result<Vec<PullRequestObservation>, String>),
+    /// Fresh repository default branch, used only to prove drift or
+    /// restoration. Errors are transient reads, never a new binding.
+    DefaultBranch(Result<String, String>),
     /// The idle scan discovered a new policy; list again using that policy.
     QueueConfig {
         config: Config,
@@ -1041,6 +1083,7 @@ impl Coordinator {
                 idle_rescans: 0,
                 next_plan_generation: 0,
                 blocked: None,
+                default_branch_drift: None,
                 next_panel_id: PANEL_COMMAND_ID_BASE,
                 panel_requests: BTreeMap::new(),
                 pending_panel: BTreeMap::new(),
@@ -1426,7 +1469,10 @@ impl Coordinator {
             || pending.iter().any(|signal| match signal {
                 Signal::Pull(_) | Signal::PullLabel { .. } => true,
                 Signal::Checks(sha) => sha == &intent.candidate_sha,
-                Signal::Reconcile | Signal::Comment(_) | Signal::Removal { .. } => false,
+                // Work selection already drained earlier signals. A base push
+                // accepted during preflight can invalidate even the last GETs.
+                Signal::Reconcile => stage == SquashCheckpoint::Handoff,
+                Signal::Comment(_) | Signal::Removal { .. } => false,
             })
         {
             return false;
@@ -1549,6 +1595,10 @@ impl Coordinator {
             }
             WebhookHint::Reconcile => {
                 self.state.next_reconcile_at_ms = now_ms;
+                if self.state.reconcile.is_some() && self.state.default_branch_drift.is_none() {
+                    // Finishing an older scan must not replace this new wake.
+                    self.state.reconcile_requested_at_ms = Some(now_ms);
+                }
             }
             WebhookHint::Comment(command) => {
                 self.record_comment(now_ms, command);
@@ -2531,7 +2581,8 @@ impl Coordinator {
                 CommandExecution::Event(_)
                 | CommandExecution::CheckFailureEvidence(_)
                 | CommandExecution::LabelRemoved
-                | CommandExecution::SquashPreflightVetoed,
+                | CommandExecution::SquashPreflightVetoed
+                | CommandExecution::DefaultBranchDrift { .. },
             ) => Err(ApplyError::ResultMismatch),
             Err(message) => {
                 self.retry_gate_revocation(now_ms, id, message);
@@ -2632,6 +2683,16 @@ impl Coordinator {
             return self.advance_outbox(id, now_ms);
         }
 
+        // A confirmed default-branch drift fails closed. Only an already
+        // issued squash recovery may proceed; every other mutation, hint and
+        // poll waits for the restore probe so the queue never rebinds.
+        if self.state.default_branch_drift.is_some() {
+            if let Some(work) = self.next_outbox_work(now_ms) {
+                return Some(work);
+            }
+            return self.next_reconcile_work(now_ms);
+        }
+
         // A deferred configuration is installed only at a slice boundary.
         // Returning no work here lets the platform rebuild its QueueSession
         // from the new persisted configuration before executing anything.
@@ -2696,6 +2757,22 @@ impl Coordinator {
         if let Some(id) = self.unsent_squash_recovery() {
             let entry = self.state.outbox.get(&id)?;
             return Some(entry.next_attempt_at_ms.max(now_ms));
+        }
+
+        if self.state.default_branch_drift.is_some() {
+            let mut next: Option<u64> = Some(self.state.next_reconcile_at_ms.max(now_ms));
+            for (id, entry) in &self.state.outbox {
+                if self.default_branch_drift_barred(*id, &entry.command) {
+                    continue;
+                }
+                let at = match entry.phase {
+                    OutboxPhase::Ready | OutboxPhase::Ambiguous => entry.next_attempt_at_ms,
+                    OutboxPhase::Sending | OutboxPhase::Recovering | OutboxPhase::Reading => now_ms,
+                    OutboxPhase::Blocked => continue,
+                };
+                next = Some(next.map_or(at, |current| current.min(at)));
+            }
+            return next;
         }
 
         let merge_pr = self.unresolved_merge_pr();
@@ -2825,6 +2902,7 @@ impl Coordinator {
             WorkKey::ListQueue { generation } => {
                 self.apply_list_work(now_ms, generation, result)?
             }
+            WorkKey::VerifyDefault => self.apply_verify_default_work(now_ms, result)?,
             WorkKey::ReconcilePull { plan, number } => {
                 self.apply_reconcile_pull_work(now_ms, plan, number, result)?
             }
@@ -2846,6 +2924,14 @@ impl Coordinator {
             if !self.state.outbox.contains_key(&id) {
                 continue;
             }
+            let barred = self
+                .state
+                .outbox
+                .get(&id)
+                .is_some_and(|entry| self.default_branch_drift_barred(id, &entry.command));
+            if barred {
+                continue;
+            }
             if let Some(work) = self.advance_outbox(id, now_ms) {
                 return Some(work);
             }
@@ -2861,6 +2947,9 @@ impl Coordinator {
             // apply_command_work; this path is only a crash/abandoned replay.
             self.state.outbox.remove(&id);
             self.clear_unlabel_owner(entry.command.pr, id);
+            return None;
+        }
+        if self.default_branch_drift_barred(id, &entry.command) {
             return None;
         }
         if !self.command_is_relevant(&entry.command) {
@@ -3119,6 +3208,23 @@ impl Coordinator {
     fn next_reconcile_work(&mut self, now_ms: u64) -> Option<Work> {
         let merge_unresolved = self.unresolved_merge_pr();
 
+        if self.state.default_branch_drift.is_some() {
+            // Fail closed: nothing but an already-issued squash recovery may
+            // run. Restoration is probed on the reconcile cadence; an operator
+            // Reconcile request cannot override or rebind a drifted queue.
+            if merge_unresolved.is_some() || now_ms < self.state.next_reconcile_at_ms {
+                return None;
+            }
+            let seq = self.allocate_seq();
+            return Some(self.work(
+                WorkKey::VerifyDefault,
+                seq,
+                WorkOp::VerifyDefaultBranch,
+                false,
+                now_ms,
+            ));
+        }
+
         if let Some(plan) = self.state.reconcile.clone() {
             return match plan {
                 ReconcilePlan::Listing { generation, .. } => {
@@ -3196,6 +3302,56 @@ impl Coordinator {
             false,
             now_ms,
         ))
+    }
+
+    /// Apply the result of a drift restore probe.
+    ///
+    /// A confirmed match clears only this hold; a mismatch refreshes the
+    /// diagnostic and never rebinds. A read failure retries with the normal
+    /// reconcile backoff and changes nothing else.
+    fn apply_verify_default_work(
+        &mut self,
+        now_ms: u64,
+        result: WorkResult,
+    ) -> Result<(), ApplyError> {
+        let WorkResult::DefaultBranch(result) = result else {
+            return Err(ApplyError::ResultMismatch);
+        };
+        let Some(bound) = self
+            .state
+            .default_branch_drift
+            .as_ref()
+            .map(|drift| drift.bound.clone())
+        else {
+            return Err(ApplyError::StaleWork);
+        };
+        match result {
+            Ok(current) if current == bound => {
+                self.state.default_branch_drift = None;
+                self.state.reconcile_attempts = 0;
+                self.state.next_reconcile_at_ms = now_ms;
+                Ok(())
+            }
+            Ok(current) => {
+                self.note_default_branch_drift(now_ms, current);
+                self.state.next_reconcile_at_ms = now_ms.saturating_add(DRIFT_RECHECK_MS);
+                Ok(())
+            }
+            Err(_) => {
+                self.state.reconcile_attempts = self.state.reconcile_attempts.saturating_add(1);
+                self.state.next_reconcile_at_ms =
+                    now_ms.saturating_add(backoff_ms(self.state.reconcile_attempts));
+                Ok(())
+            }
+        }
+    }
+
+    fn note_default_branch_drift(&mut self, now_ms: u64, current: String) {
+        self.state.default_branch_drift = Some(DefaultBranchDrift {
+            bound: self.state.config.base.clone(),
+            current,
+            at_ms: now_ms,
+        });
     }
 
     fn finish_list(&mut self, now_ms: u64, observations: Vec<PullRequestObservation>) {
@@ -3354,6 +3510,21 @@ impl Coordinator {
                 || self.state.core.paused.is_some()
                 || !self.state.hints.is_empty()
                 || self.squash_label_barred(command.pr))
+    }
+
+    /// A confirmed default-branch drift bars every command except the exact
+    /// read-first recovery of a squash that may already have reached GitHub,
+    /// and any gate revocation needed to settle that recovery.
+    fn default_branch_drift_barred(&self, id: CommandId, command: &Command) -> bool {
+        if self.state.default_branch_drift.is_none() {
+            return false;
+        }
+        if self.is_gate_revocation(id).is_some() {
+            return false;
+        }
+        !(matches!(command.action, Action::MergePullRequest { .. })
+            && (self.unsent_squash_recovery() == Some(id)
+                || self.unresolved_merge_pr() == Some(command.pr)))
     }
 
     /// A durable manual hold bars scheduling a not-yet-issued squash. An
@@ -3630,6 +3801,31 @@ impl Coordinator {
                 }
                 Ok(())
             }
+            Ok(CommandExecution::DefaultBranchDrift { bound, current }) => {
+                // Fail closed without rebinding. Keep the exact merge command
+                // and candidate; the drift hold gates scheduling until a fresh
+                // probe confirms the bound default again. No squash has been
+                // issued from this attempt, so the App gate is not green.
+                self.state.default_branch_drift = Some(DefaultBranchDrift {
+                    bound,
+                    current,
+                    at_ms: now_ms,
+                });
+                // Probe restoration on the drift cadence, not the possibly
+                // long idle backoff armed by the last clean reconcile.
+                self.state.next_reconcile_at_ms = self
+                    .state
+                    .next_reconcile_at_ms
+                    .min(now_ms.saturating_add(DRIFT_RECHECK_MS));
+                if let Some(current) = self.state.outbox.get_mut(&id) {
+                    if matches!(current.command.action, Action::MergePullRequest { .. }) {
+                        current.phase = OutboxPhase::Ready;
+                        current.next_attempt_at_ms = now_ms.saturating_add(BACKOFF_BASE_MS);
+                        current.last_error = Some("repository default branch drifted".to_owned());
+                    }
+                }
+                Ok(())
+            }
             Ok(CommandExecution::Retry(message)) => {
                 self.retry_command(now_ms, id, &entry, message);
                 Ok(())
@@ -3755,7 +3951,8 @@ impl Coordinator {
                 | CommandExecution::Event(_)
                 | CommandExecution::CheckFailureEvidence(_)
                 | CommandExecution::LabelRemoved
-                | CommandExecution::SquashPreflightVetoed,
+                | CommandExecution::SquashPreflightVetoed
+                | CommandExecution::DefaultBranchDrift { .. },
             ) => Err(ApplyError::ResultMismatch),
         }
     }
@@ -3797,6 +3994,21 @@ impl Coordinator {
                 Ok(())
             }
             WorkResult::Queue(Err(_)) => {
+                self.state.reconcile = None;
+                self.state.reconcile_attempts = self.state.reconcile_attempts.saturating_add(1);
+                self.state.next_reconcile_at_ms =
+                    now_ms.saturating_add(backoff_ms(self.state.reconcile_attempts));
+                Ok(())
+            }
+            WorkResult::DefaultBranch(Ok(current)) => {
+                // The listing read proves the actual default branch before it
+                // lists. A mismatch stops the pass and holds the queue.
+                self.note_default_branch_drift(now_ms, current);
+                self.state.reconcile = None;
+                self.state.next_reconcile_at_ms = now_ms.saturating_add(DRIFT_RECHECK_MS);
+                Ok(())
+            }
+            WorkResult::DefaultBranch(Err(_)) => {
                 self.state.reconcile = None;
                 self.state.reconcile_attempts = self.state.reconcile_attempts.saturating_add(1);
                 self.state.next_reconcile_at_ms =

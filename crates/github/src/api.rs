@@ -348,6 +348,12 @@ impl fmt::Debug for TransportResponse {
 /// - do not include request headers or bodies in [`TransportError`].
 #[allow(async_fn_in_trait)]
 pub trait Transport {
+    /// Whether this slice can admit a fixed tail of requests with no other
+    /// sends in between, barring a new rate limit or lifecycle change.
+    fn has_capacity(&self, _requests: u8) -> bool {
+        true
+    }
+
     /// Perform one request.
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError>;
 }
@@ -1254,6 +1260,40 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         let request = endpoints::rules_for_branch(repo, branch)?;
         self.paginate::<Vec<BranchRule>, _, _>(request, auth, MAX_PAGINATION_PAGES, |page| page)
             .await
+    }
+
+    /// Read and validate the repository's actual default branch.
+    ///
+    /// The default branch is advisory for webhook routing and authoritative
+    /// only as the bootstrap base: the returned name is validated as a ref
+    /// path and a missing or empty value is an error, never a guess.
+    pub async fn get_repository_default_branch(
+        &self,
+        repo: &Repo,
+        auth: &Auth,
+    ) -> Result<String, Error> {
+        let metadata = self
+            .send::<crate::model::RepositoryMetadata>(endpoints::get_repository(repo)?, auth)
+            .await?
+            .body;
+        // Owner/name identity is case-insensitive on GitHub. Compare the
+        // canonical lowercased full names; the branch below stays exact and
+        // case-sensitive.
+        if !metadata.full_name.eq_ignore_ascii_case(&repo.full_name()) {
+            return Err(Error::UnexpectedResponse(
+                "repository metadata names a different repository".into(),
+            ));
+        }
+        let default_branch = metadata
+            .default_branch
+            .filter(|branch| !branch.trim().is_empty())
+            .ok_or_else(|| {
+                Error::UnexpectedResponse("repository metadata has no default branch".into())
+            })?;
+        validate_ref_path(&default_branch).map_err(|message| {
+            Error::UnexpectedResponse(format!("repository default branch is invalid: {message}"))
+        })?;
+        Ok(default_branch)
     }
 
     /// Prove a repository path is absent from the exact commit's tree.

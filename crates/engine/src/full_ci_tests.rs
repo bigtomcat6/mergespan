@@ -879,6 +879,14 @@ fn answer(
             }
             Ok(false)
         }
+        WorkOp::VerifyDefaultBranch => coordinator
+            .apply_work(
+                now,
+                work.key,
+                WorkResult::DefaultBranch(Ok(coordinator.state().config.base.clone())),
+            )
+            .map_err(|error| format!("default-branch apply failed: {error:?}"))
+            .map(|_| false),
         WorkOp::ObserveQueue => {
             stats.reconciles += 1;
             let observations = world.list();
@@ -1397,6 +1405,7 @@ fn describe(work: &Work) -> String {
     let op = match &work.op {
         WorkOp::Command(command) => format!("command/{:?}", command.action.kind()),
         WorkOp::ObservePullRequest { number } => format!("observe-pr-{number}"),
+        WorkOp::VerifyDefaultBranch => "verify-default".into(),
         WorkOp::ObserveQueue => "observe-queue".into(),
         WorkOp::Comment { comment_id } => format!("comment-{comment_id}"),
     };

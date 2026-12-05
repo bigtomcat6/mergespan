@@ -14,9 +14,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use mergespan_core::{
-    config::DEFAULT_BASE, Action, CommandOutcome, Event, FailureKind, HeadActor, PrState,
-};
+use mergespan_core::{Action, CommandOutcome, Event, FailureKind, HeadActor, PrState};
 use mergespan_github::api::{GitHubApi, Transport, TransportRequest, TransportResponse};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::error::TransportError;
@@ -644,7 +642,11 @@ pub struct Budget {
 impl Budget {
     /// True when this slice may not issue another GitHub request.
     pub fn exhausted(&self) -> bool {
-        self.calls.get() >= MAX_SLICE_CALLS || self.retry_at.get() != 0
+        !self.has_capacity(1)
+    }
+
+    fn has_capacity(&self, requests: u8) -> bool {
+        requests <= MAX_SLICE_CALLS.saturating_sub(self.calls.get()) && self.retry_at.get() == 0
     }
 
     /// Records one admitted request.
@@ -698,6 +700,10 @@ impl<T> Budgeted<T> {
 }
 
 impl<T: Transport> Transport for Budgeted<T> {
+    fn has_capacity(&self, requests: u8) -> bool {
+        self.budget.has_capacity(requests) && self.inner.has_capacity(requests)
+    }
+
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
         // One coordinator work item per alarm, with room below the Free limit.
         if self.budget.exhausted() || request.follow_redirects {
@@ -719,6 +725,10 @@ impl<T: Transport> Transport for Budgeted<T> {
 pub(crate) struct LifecycleTransport<T, F>(pub T, pub F);
 
 impl<T: Transport, F: Fn() -> bool> Transport for LifecycleTransport<T, F> {
+    fn has_capacity(&self, requests: u8) -> bool {
+        self.0.has_capacity(requests)
+    }
+
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
         if !(self.1)() {
             return Err(TransportError::new("stale queue lifecycle"));
@@ -1182,10 +1192,9 @@ pub(crate) async fn connect<T: Transport, S: Signer>(
         .map_err(|_| ConnectError::InvalidStoredConfig)?;
         (session, None)
     } else {
-        let (session, base) =
-            QueueSession::load(api, &snapshot.identity.repo, app_id, DEFAULT_BASE, auth)
-                .await
-                .map_err(ConnectError::from_bootstrap)?;
+        let (session, base) = QueueSession::load(api, &snapshot.identity.repo, app_id, auth)
+            .await
+            .map_err(ConnectError::from_bootstrap)?;
         let coordinator = Coordinator::new_with_source(
             &snapshot.identity.repo,
             base.config,
@@ -1500,7 +1509,25 @@ pub async fn execute<T: Transport, S: Signer>(
                 _ => PullRequestFetch::Failed("PR observation unavailable".into()),
             },
         ),
+        WorkOp::VerifyDefaultBranch => {
+            WorkResult::DefaultBranch(match session.current_default_branch(auth).await {
+                Ok(branch) => Ok(branch),
+                Err(_) => Err("repository default branch could not be read".into()),
+            })
+        }
         WorkOp::ObserveQueue => {
+            // Prove the actual default branch before this listing advances.
+            // A mismatch holds the queue; a read failure retries this pass.
+            // The proof never rebinds.
+            match session.current_default_branch(auth).await {
+                Ok(current) if current == session.config().base => {}
+                Ok(current) => return WorkResult::DefaultBranch(Ok(current)),
+                Err(_) => {
+                    return WorkResult::Queue(Err(
+                        "the repository default branch could not be verified".into(),
+                    ))
+                }
+            }
             // Refresh an inferred configuration before the idle label scan so
             // an explicit file appearing at `main` can switch the queue label
             // and adopt labels that an older inferred label would have missed.

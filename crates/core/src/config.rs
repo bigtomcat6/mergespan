@@ -109,23 +109,63 @@ impl Config {
     /// Unknown top-level settings are ignored. Use
     /// [`Self::from_toml_with_warnings`] to receive them.
     pub fn from_toml(source: &str) -> Result<Self, ConfigError> {
-        Self::from_toml_with_warnings(source).map(|(config, _)| config)
+        Self::from_toml_with_default_base(source, DEFAULT_BASE)
+    }
+
+    /// Parse and validate with an explicit default for an omitted `base`.
+    ///
+    /// `default_base` is the repository's actual default branch, already
+    /// validated by the runtime. An explicit `base` in the file is preserved
+    /// verbatim and the caller still compares it with the actual default.
+    pub fn from_toml_with_default_base(
+        source: &str,
+        default_base: impl Into<String>,
+    ) -> Result<Self, ConfigError> {
+        Self::from_toml_with_default_base_and_warnings(source, default_base)
+            .map(|(config, _)| config)
     }
 
     /// Parse and validate, returning ignored top-level settings separately.
     ///
     /// Warnings are parse evidence only; they are never part of [`Config`].
+    /// Uses [`DEFAULT_BASE`] for the omitted `base` field; callers that need
+    /// the repository's actual default branch should use
+    /// [`Self::from_toml_with_default_base_and_warnings`].
     pub fn from_toml_with_warnings(
         source: &str,
     ) -> Result<(Self, Vec<ConfigWarning>), ConfigError> {
+        Self::from_toml_with_default_base_and_warnings(source, DEFAULT_BASE)
+    }
+
+    /// Parse with an explicit default for an omitted `base` and return ignored
+    /// top-level settings.
+    ///
+    /// Combines [`Self::from_toml_with_default_base`] with
+    /// [`Self::from_toml_with_warnings`]: `min_version` is enforced, an omitted
+    /// `base` resolves to `default_base`, and unknown top-level keys are
+    /// reported without changing queue policy.
+    pub fn from_toml_with_default_base_and_warnings(
+        source: &str,
+        default_base: impl Into<String>,
+    ) -> Result<(Self, Vec<ConfigWarning>), ConfigError> {
+        let default_base = default_base.into();
+        // Scan first: unknown fields are read as `IgnoredAny`, so values that
+        // only the typed deserializer can represent (for example a `u64`
+        // above `i64::MAX` in an unknown key) do not fail the file.
         let scan: TopLevelScan =
             toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
         if let Some(min_version) = scan.min_version {
             check_min_version(min_version)?;
         }
 
-        let config: Self =
+        let mut config: Self =
             toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+        // TOML omission resolves to the repository's actual default branch.
+        // Persisted legacy snapshots are deserialized directly through serde,
+        // whose field default stays `main` for compatibility.
+        if !scan.fields.iter().any(|field| field == "base") {
+            config.base = default_base;
+        }
         config.validate()?;
         Ok((config, warnings_from_fields(scan.fields)))
     }
@@ -282,9 +322,8 @@ impl<'de> Deserialize<'de> for TopLevelScan {
     where
         D: de::Deserializer<'de>,
     {
-        struct ScanVisitor;
-
-        impl<'de> Visitor<'de> for ScanVisitor {
+        struct TopLevelVisitor;
+        impl<'de> Visitor<'de> for TopLevelVisitor {
             type Value = TopLevelScan;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -307,12 +346,12 @@ impl<'de> Deserialize<'de> for TopLevelScan {
                 Ok(scan)
             }
         }
-
-        deserializer.deserialize_map(ScanVisitor)
+        deserializer.deserialize_map(TopLevelVisitor)
     }
 }
 
-/// `min_version` raw value: text when it is a string, anything else otherwise.
+/// The raw `min_version` value without committing to a concrete type.
+#[derive(Debug)]
 enum MinVersionField {
     Text(String),
     Other,
@@ -324,16 +363,15 @@ impl<'de> Deserialize<'de> for MinVersionField {
         D: de::Deserializer<'de>,
     {
         struct MinVersionVisitor;
-
         impl<'de> Visitor<'de> for MinVersionVisitor {
             type Value = MinVersionField;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a SemVer string")
+                formatter.write_str("a string containing a strict SemVer version")
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(MinVersionField::Text(value.into()))
+                Ok(MinVersionField::Text(value.to_owned()))
             }
 
             fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
@@ -449,4 +487,91 @@ fn edit_distance(left: &str, right: &str) -> usize {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[right.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REQUIRED: &str = "required_checks = ['ci']\nsame_repo_only = true\n";
+
+    #[test]
+    fn omitted_base_resolves_to_the_repository_default() {
+        let config = Config::from_toml_with_default_base(REQUIRED, "trunk").unwrap();
+        assert_eq!(config.base, "trunk");
+    }
+
+    #[test]
+    fn explicit_base_is_preserved_for_the_runtime_mismatch_check() {
+        let source = format!("base = 'main'\n{REQUIRED}");
+        let config = Config::from_toml_with_default_base(&source, "trunk").unwrap();
+        assert_eq!(config.base, "main");
+    }
+
+    #[test]
+    fn legacy_snapshot_without_base_still_deserializes_to_main() {
+        // Persisted checkpoints predate the repository-default resolution;
+        // serde's field default stays `main` for them.
+        let snapshot = serde_json::json!({
+            "queue_label": "queue",
+            "urgent_label": "urgent",
+            "required_checks": ["ci"],
+            "timeout_minutes": 60,
+            "same_repo_only": true,
+            "ci_mode": "pr_and_queue"
+        });
+        let config: Config = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(config.base, "main");
+    }
+
+    #[test]
+    fn warnings_returned_for_unknown_keys() {
+        let source = "required_checks = ['ci']\nrequird_checks = ['build']\n";
+        let (config, warnings) = Config::from_toml_with_warnings(source).unwrap();
+        assert_eq!(config.required_checks, vec!["ci"]);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].field, "requird_checks");
+        assert_eq!(warnings[0].suggestion.as_deref(), Some("required_checks"));
+    }
+
+    #[test]
+    fn min_version_accepted_when_satisfied() {
+        let source = format!(
+            "required_checks = ['ci']\nmin_version = \"{}\"\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        let config = Config::from_toml(&source).unwrap();
+        assert_eq!(config.required_checks, vec!["ci"]);
+    }
+
+    #[test]
+    fn min_version_rejected_when_newer() {
+        let source = "required_checks = ['ci']\nmin_version = \"999.0.0\"\n";
+        let error = Config::from_toml(source).expect_err("invalid minimum must fail closed");
+        assert!(matches!(error, ConfigError::Invalid(_)));
+        assert!(format!("{error}").contains("min_version"));
+    }
+
+    #[test]
+    fn min_version_rejected_when_invalid() {
+        let source = "required_checks = ['ci']\nmin_version = 123\n";
+        let error = Config::from_toml(source).expect_err("non-string min_version must fail closed");
+        assert!(matches!(error, ConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn unknown_keys_do_not_affect_deserialization() {
+        let source = "required_checks = ['ci']\nunknown_key = true\n";
+        let config = Config::from_toml(source).unwrap();
+        assert_eq!(config.required_checks, vec!["ci"]);
+    }
+
+    #[test]
+    fn parse_with_base_injects_default_and_returns_warnings() {
+        let source = "required_checks = ['ci']\n";
+        let (config, warnings) =
+            Config::from_toml_with_default_base_and_warnings(source, "trunk").unwrap();
+        assert_eq!(config.base, "trunk");
+        assert!(warnings.is_empty());
+    }
 }

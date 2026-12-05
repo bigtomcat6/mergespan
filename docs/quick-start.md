@@ -54,7 +54,7 @@ See [Sandbox Notes → Ruleset](sandbox-notes.md#ruleset--sandbox-only) for the 
 
 ### 2.4 Optional: override the inferred configuration
 
-If the defaults fit, you do not need a configuration file. The inferred defaults are base `main`, labels `queue` and `urgent`, timeout 60 minutes, `same_repo_only = true`, and the base ruleset's candidate checks.
+If the defaults fit, you do not need a configuration file. The inferred defaults are the repository's actual default branch as base, labels `queue` and `urgent`, timeout 60 minutes, `same_repo_only = true`, and the base ruleset's candidate checks.
 
 To override any value, add `.github/mergespan.toml` to the base branch:
 

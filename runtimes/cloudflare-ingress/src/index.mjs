@@ -464,9 +464,10 @@ export function signalFromHint(hint) {
     case "pull_request_label":
       return data.number !== 0 ? { type: "pull", number: data.number } : null;
     case "push":
+      const defaultBranch = hint.default_branch ?? DEFAULT_BASE;
       if (
-        data.ref_name.startsWith("refs/heads/") &&
-        data.ref_name.slice("refs/heads/".length) === DEFAULT_BASE
+        hint.data.ref_name.startsWith("refs/heads/") &&
+        hint.data.ref_name.slice("refs/heads/".length) === defaultBranch
       ) {
         return { type: "reconcile" };
       }
@@ -935,7 +936,7 @@ function parseRepository(node) {
   }
   defaultBool(fields, "private");
 
-  return { id, owner, name };
+  return { id, owner, name, defaultBranch };
 }
 
 function parseInstallation(node) {
@@ -1174,6 +1175,9 @@ function parsePush(delivery, root) {
     repository_owner: repository.owner,
     repository_name: repository.name,
     installation_id: installationId,
+    ...(repository.defaultBranch !== undefined
+      ? { default_branch: repository.defaultBranch }
+      : {}),
     data: {
       kind: "push",
       ref_name: refName,

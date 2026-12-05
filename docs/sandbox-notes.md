@@ -68,7 +68,7 @@ same_repo_only = true
 ```
 
 - `required_checks` are exact GitHub Actions check-run names from push suites bound to the candidate branch and SHA. Only completed `success` counts, not `neutral` or `skipped`.
-- This runtime bootstraps from `main`; its configuration is read from the exact base commit, never from the candidate.
+- This runtime bootstraps from the repository's actual default branch (the sandbox repositories use `main`); its configuration is read from the exact base commit, never from the candidate.
 - `same_repo_only = true` is required in v0.1 (the parser defaults it to `false`): only PR heads from this repository are queued; fork heads are not.
 - `urgent` jumps the queue and interrupts the candidate being verified; the interrupted PR is re-queued.
 - v0.1 supports squash only; there is no merge-method option.

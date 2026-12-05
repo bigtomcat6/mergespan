@@ -218,7 +218,10 @@ fn read_prefix_open(coordinator: &Coordinator) -> bool {
 /// GitHub observation. Nothing here writes a label, comment, check or merge.
 fn replay_safe_read(work: &Work) -> bool {
     match &work.op {
-        WorkOp::ObservePullRequest { .. } | WorkOp::ObserveQueue | WorkOp::Comment { .. } => true,
+        WorkOp::ObservePullRequest { .. }
+        | WorkOp::ObserveQueue
+        | WorkOp::VerifyDefaultBranch
+        | WorkOp::Comment { .. } => true,
         WorkOp::Command(command) => matches!(
             command.action,
             Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. }
@@ -2174,6 +2177,7 @@ where
                 outbox: Vec::new(),
                 manual_pause: None,
                 freeze: None,
+                default_branch_drift: None,
                 dormant_reason: dormant,
                 write_budget,
             })),
@@ -2494,6 +2498,16 @@ mod tests {
                     }),
                 ));
             }
+            if url.ends_with("/repos/acme/demo") {
+                return Ok(json_response(
+                    200,
+                    serde_json::json!({
+                        "id": 123,
+                        "full_name": "acme/demo",
+                        "default_branch": "main"
+                    }),
+                ));
+            }
             if url.ends_with("/branches/main") {
                 return Ok(json_response(
                     200,
@@ -2615,6 +2629,14 @@ mod tests {
         candidate_reads: Cell<usize>,
         merge_readbacks: Cell<usize>,
         cleanup_deletes: Cell<usize>,
+        /// Actual repository default served by `GET /repos/acme/demo`.
+        default_branch: Option<&'static str>,
+        /// Branch the queue is bound to; defaults to `main`.
+        base_branch: Option<&'static str>,
+        /// Every request URL issued by the fixture.
+        requests: RefCell<Vec<String>>,
+        /// Captured squash PUT bodies.
+        merge_puts: RefCell<Vec<serde_json::Value>>,
     }
 
     #[derive(Clone)]
@@ -2661,11 +2683,13 @@ mod tests {
                 "e".repeat(40),
             );
             let url = request.url.split('?').next().unwrap();
+            self.requests.borrow_mut().push(url.to_owned());
+            let bound = self.base_branch.unwrap_or("main");
             let pull = |number, label| {
                 json!({
                     "number": number, "state": "open", "labels": [{"name": label}],
                     "head": {"sha": b, "ref": "topic", "repo": {"id": 123, "full_name": "acme/demo"}},
-                    "base": {"sha": a, "ref": "main", "repo": {"id": 123, "full_name": "acme/demo"}}
+                    "base": {"sha": a, "ref": bound, "repo": {"id": 123, "full_name": "acme/demo"}}
                 })
             };
             let (status, body) = if url.ends_with("/access_tokens") {
@@ -2673,7 +2697,13 @@ mod tests {
                     201,
                     json!({"token": "synthetic-token", "expires_at": "2099-01-01T00:00:00Z"}),
                 )
-            } else if url.ends_with("/branches/main") && !url.contains("/rules/") {
+            } else if url.ends_with("/repos/acme/demo") {
+                (
+                    200,
+                    json!({"id": 1, "full_name": "acme/demo",
+                    "default_branch": self.default_branch.unwrap_or("main")}),
+                )
+            } else if url.ends_with(&format!("/branches/{bound}")) && !url.contains("/rules/") {
                 (
                     200,
                     json!({"name": "main", "commit": {"sha": if self.file_on_main.get() { &e } else { &a }}}),
@@ -2699,7 +2729,7 @@ mod tests {
                 }
             } else if url.ends_with(&format!("/git/trees/{a}")) {
                 (200, json!({"sha": a, "truncated": false, "tree": []}))
-            } else if url.ends_with("/rules/branches/main") {
+            } else if url.ends_with(&format!("/rules/branches/{bound}")) {
                 self.rules_reads.set(self.rules_reads.get() + 1);
                 if self.fail_rules_once.replace(false) {
                     (503, json!({}))
@@ -2817,6 +2847,11 @@ mod tests {
             } else if url.ends_with("/pulls/7/merge") {
                 assert_eq!(request.method, Method::Put);
                 self.puts.set(self.puts.get() + 1);
+                if let Some(body) = request.body.as_deref() {
+                    self.merge_puts
+                        .borrow_mut()
+                        .push(serde_json::from_slice(body).unwrap_or_default());
+                }
                 (200, json!({"merged": true, "sha": e, "message": "merged"}))
             } else if url.ends_with("/git/refs/heads/mergespan/queue/7") {
                 // A blocked/stale candidate is cleaned up normally. The
@@ -3131,6 +3166,367 @@ mod tests {
             writes <= 60,
             "tag -> merge write budget: measured {writes} SQLite rows, limit 60"
         );
+    }
+
+    #[test]
+    fn cold_master_fixture_discovers_config_builds_verifies_squashes_and_cleans_up() {
+        use serde_json::json;
+        let store = partial_store(identity());
+        let fixture = Rc::new(ConfigFixture {
+            complete_merge: true,
+            green_ci: Cell::new(true),
+            default_branch: Some("master"),
+            base_branch: Some("master"),
+            ..Default::default()
+        });
+        let alarm = TimedAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let start = store.backend().total_changes();
+        let state = || durable.load().unwrap().unwrap().1.coordinator.unwrap();
+
+        // A signed queued pull request on a cold repository starts the queue.
+        let tag = signed_event(
+            "pull_request",
+            77,
+            json!({"action": "labeled", "number": 7,
+            "sender": {"login": "alice"}, "label": {"name": "queue"},
+            "pull_request": {"number": 7, "state": "open", "draft": false, "merged": false,
+                "labels": [{"name": "queue"}], "head": {"sha": "b".repeat(40), "ref": "topic", "repo": {"id": 123}},
+                "base": {"sha": "a".repeat(40), "ref": "master", "repo": {"id": 123}}}}),
+        );
+        assert_eq!(Signal::from_hint(&tag), Some(Signal::Pull(7)));
+        platform::set_test_now(Some(1_000));
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(identity(), &tag, 1_000)),
+            Ok(AcceptOutcome::Accepted)
+        );
+
+        for _ in 0..120 {
+            let Some(at) = alarm.at.get() else { break };
+            platform::set_test_now(Some(at));
+            futures_lite_block_on(durable.run_slice(&ConfigTransport(fixture.clone()))).unwrap();
+            let current = state();
+            if fixture.puts.get() == 1
+                && fixture.cleanup_deletes.get() == 1
+                && current.outbox.is_empty()
+                && current.core.active.is_none()
+            {
+                break;
+            }
+        }
+        platform::set_test_now(None);
+
+        let state = state();
+        assert_eq!(
+            state.config.base, "master",
+            "the cold queue bound the actual default branch"
+        );
+        assert_eq!(state.config_source, ConfigSource::Inferred);
+        assert!(state.config.required_checks == vec!["ci".to_string()]);
+
+        // The omitted config file was proven absent at the exact master head,
+        // rules were read for master, and main was never used as a fallback.
+        let requests = fixture.requests.borrow().clone();
+        assert!(requests.iter().any(|url| url.ends_with("/repos/acme/demo")));
+        assert!(requests
+            .iter()
+            .any(|url| url.ends_with("/branches/master") && !url.contains("/rules/")));
+        assert!(requests
+            .iter()
+            .any(|url| url.ends_with("/rules/branches/master")));
+        assert!(!requests.iter().any(|url| url.contains("/branches/main")));
+        assert!(!requests
+            .iter()
+            .any(|url| url.contains("/rules/branches/main")));
+        assert!(!requests
+            .iter()
+            .any(|url| url.ends_with("/contents/.github/mergespan.toml?ref=master")));
+
+        // The candidate was built on master from A and B, its exact C check
+        // was verified, and the squash PUT named head B.
+        assert_eq!(
+            fixture.green_gates.get(),
+            2,
+            "authorization and terminal check (active={:?}, outbox={})",
+            state.core.active,
+            state.outbox.len()
+        );
+        assert_eq!(fixture.puts.get(), 1);
+        assert_eq!(fixture.merge_readbacks.get(), 1);
+        assert_eq!(fixture.cleanup_deletes.get(), 1);
+        assert_eq!(fixture.branch.get(), None);
+        let merge_puts = fixture.merge_puts.borrow();
+        assert_eq!(merge_puts.len(), 1);
+        assert_eq!(merge_puts[0]["sha"], "b".repeat(40));
+        assert_eq!(merge_puts[0]["merge_method"], "squash");
+
+        let merged = durable
+            .events(&crate::events::EventQuery {
+                kinds: vec!["merged".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .events;
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].result.as_deref(), Some("merged"));
+        assert_eq!(merged[0].detail["merge_sha"], "e".repeat(40));
+        assert!(state.core.active.is_none());
+        assert!(state.core.pending_cleanup.is_empty());
+        assert!(state.outbox.is_empty());
+
+        let writes = store.backend().total_changes() - start;
+        eprintln!(
+            "cold master fixture: {writes} SQLite rows, {} scans, {} candidate reads",
+            fixture.scans.get(),
+            fixture.candidate_reads.get()
+        );
+        assert!(
+            writes <= 60,
+            "cold master tag -> merge write budget: measured {writes} rows, limit 60"
+        );
+    }
+
+    #[test]
+    fn squash_tail_base_push_during_default_read_vetoes_durable_handoff() {
+        run_squash_tail(1, 1, true, false);
+    }
+
+    #[test]
+    fn squash_tail_budget_does_not_green_at_the_45_send_boundary() {
+        run_squash_tail(20, 10, false, false);
+    }
+
+    #[test]
+    fn squash_tail_budget_leaves_room_to_recreate_a_missing_revocation_check() {
+        run_squash_tail(20, 6, false, false);
+    }
+
+    #[test]
+    fn squash_tail_budget_with_room_merges_with_a_preexisting_reconcile() {
+        run_squash_tail(20, 5, false, true);
+    }
+
+    fn run_squash_tail(job_pages: u32, check_pages: u32, race: bool, merges: bool) {
+        use mergespan_core::CandidatePhase;
+        use mergespan_github::api::Method;
+        use serde_json::json;
+        let store = config_store(ConfigSource::File);
+        let alarm = TimedAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let fixture = Rc::new(ConfigFixture {
+            complete_merge: true,
+            green_ci: Cell::new(true),
+            ..Default::default()
+        });
+        let fallback = ConfigTransport(fixture.clone());
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let tag = signed_event(
+            "pull_request",
+            101,
+            json!({"action": "labeled", "number": 7,
+            "sender": {"login": "alice"}, "label": {"name": "queue"},
+            "pull_request": {"number": 7, "state": "open", "draft": false, "merged": false,
+                "labels": [{"name": "queue"}], "head": {"sha": b, "ref": "topic", "repo": {"id": 123}},
+                "base": {"sha": a, "ref": "main", "repo": {"id": 123}}}}),
+        );
+        let push = signed_event(
+            "push",
+            102,
+            json!({"ref": "refs/heads/main", "before": a,
+            "after": "f".repeat(40), "created": false, "deleted": false, "forced": false}),
+        );
+        let accept = |hint: &HintEnvelope, at| {
+            assert_eq!(
+                futures_lite_block_on(durable.accept_hint(identity(), hint, at)),
+                Ok(AcceptOutcome::Accepted)
+            );
+        };
+        let snapshot = || durable.load().unwrap().unwrap().1;
+        platform::set_test_now(Some(1_000));
+        accept(&tag, 1_000);
+        for _ in 0..20 {
+            if snapshot()
+                .coordinator
+                .unwrap()
+                .core
+                .active
+                .is_some_and(|active| matches!(active.phase, CandidatePhase::PreparingMerge { .. }))
+            {
+                break;
+            }
+            alarm.fire(alarm.at.get().unwrap());
+            futures_lite_block_on(durable.run_slice(&Scenario(
+                &async |request: TransportRequest| {
+                    if request.url.contains("/contents/.github/mergespan.toml") {
+                        return explicit_squash_config();
+                    }
+                    fallback.send(request).await.unwrap()
+                },
+                Rc::default(),
+            )))
+            .unwrap();
+        }
+        let ready = snapshot().coordinator.unwrap();
+        let CandidatePhase::PreparingMerge { command_id } = ready.core.active.unwrap().phase else {
+            panic!("expected ready squash")
+        };
+        assert!(ready
+            .session
+            .check_runs
+            .contains_key(&crate::queue_api::check_external_id(42, 7, &b)));
+        let now = alarm.at.get().unwrap();
+        alarm.fire(now);
+        if merges {
+            accept(&push, now);
+        }
+        let calls = Cell::new(0);
+        let gate = RefCell::new(Vec::new());
+        let pushed = Cell::new(false);
+        let job_reads = Cell::new(0);
+        let check_reads = Cell::new(0);
+        let connector = Scenario(
+            &async |request: TransportRequest| {
+                calls.set(calls.get() + 1);
+                let (path, query) = request.url.split_once('?').unwrap_or((&request.url, ""));
+                if path.ends_with("/contents/.github/mergespan.toml") {
+                    assert_eq!(query, format!("ref={a}"));
+                    return explicit_squash_config();
+                }
+                if path.ends_with("/actions/runs") {
+                    return json_response(
+                        200,
+                        json!({"total_count": job_pages, "workflow_runs": (1..=job_pages).map(|id|
+                    json!({"id": id, "workflow_id": id, "check_suite_id": id, "head_sha": c,
+                    "head_branch": "mergespan/queue/7", "event": "push", "status": "completed",
+                    "conclusion": "success", "run_attempt": 1})).collect::<Vec<_>>() }),
+                    );
+                }
+                if path.ends_with("/attempts/1/jobs") {
+                    job_reads.set(job_reads.get() + 1);
+                    let id: u32 = path.split('/').rev().nth(3).unwrap().parse().unwrap();
+                    let name = if id == 1 {
+                        "ci".to_owned()
+                    } else {
+                        format!("extra-{id}")
+                    };
+                    return json_response(
+                        200,
+                        json!({"total_count": 1, "jobs": [{"name": name, "run_id": id,
+                    "run_attempt": 1, "head_sha": c, "check_run_url": format!("https://api.github.com/repos/acme/demo/check-runs/{id}")}]}),
+                    );
+                }
+                if path.ends_with(&format!("/commits/{c}/check-runs")) {
+                    check_reads.set(check_reads.get() + 1);
+                    let page = query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("page="))
+                        .map_or(1, |n| n.parse::<u32>().unwrap());
+                    let name = if page == 1 {
+                        "ci".to_owned()
+                    } else {
+                        format!("extra-{page}")
+                    };
+                    let mut response = json_response(
+                        200,
+                        json!({"total_count": check_pages, "check_runs": [{"id": page, "name": name,
+                    "head_sha": c, "app": {"id": 15368}, "check_suite": {"id": page}, "status": "completed", "conclusion": "success"}]}),
+                    );
+                    if page < check_pages {
+                        response.headers.push((
+                            "Link".into(),
+                            format!("<{path}?page={}>; rel=\"next\"", page + 1),
+                        ));
+                    }
+                    return response;
+                }
+                if path.ends_with("/repos/acme/demo") && race && fixture.green_gates.get() != 0 {
+                    assert!(!pushed.replace(true));
+                    accept(&push, now);
+                    let current = snapshot();
+                    assert!(current.pending.contains(&Signal::Reconcile));
+                    let state = current.coordinator.unwrap();
+                    assert!(state.session.merges[&command_id].gate_may_be_green);
+                    assert!(matches!(
+                        state.core.active.unwrap().phase,
+                        CandidatePhase::PreparingMerge { .. }
+                    ));
+                }
+                if path.ends_with("/check-runs/99") {
+                    assert_eq!(request.method, Method::Patch);
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                    let conclusion = body["conclusion"].as_str().unwrap();
+                    if race && conclusion == "failure" {
+                        let state = snapshot().coordinator.unwrap();
+                        assert_eq!(
+                            state.outbox[&command_id].phase,
+                            crate::coordinator::OutboxPhase::Reading
+                        );
+                    }
+                    gate.borrow_mut().push(conclusion.to_owned());
+                }
+                fallback.send(request).await.unwrap()
+            },
+            Rc::default(),
+        );
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        platform::set_test_now(None);
+        let state = snapshot().coordinator.unwrap();
+        assert_eq!(job_reads.get(), job_pages);
+        assert_eq!(check_reads.get(), check_pages);
+        assert!(calls.get() <= 45, "{} sends", calls.get());
+        if merges {
+            assert_eq!(fixture.puts.get(), 1);
+            assert_eq!(fixture.merge_readbacks.get(), 1);
+            assert!(state.core.active.is_none());
+        } else {
+            assert_eq!(fixture.puts.get(), 0);
+            assert!(
+                matches!(
+                    state.core.active.unwrap().phase,
+                    CandidatePhase::PreparingMerge { .. }
+                ),
+                "a locally vetoed handoff was never issued ({} sends)",
+                calls.get()
+            );
+            assert!(!state.session.merges[&command_id].gate_may_be_green);
+            let gate = gate.into_inner();
+            if race {
+                assert!(pushed.get());
+                assert_eq!(gate, ["success", "failure"]);
+                assert_eq!(
+                    state.next_reconcile_at_ms, now,
+                    "accepted push must remain due for reconcile"
+                );
+            } else {
+                assert_eq!(
+                    calls.get(),
+                    10 + job_pages + check_pages,
+                    "no sends into the unbudgeted tail"
+                );
+                assert!(
+                    gate.is_empty(),
+                    "insufficient request capacity must not green the gate"
+                );
+            }
+        }
+    }
+
+    fn explicit_squash_config() -> TransportResponse {
+        json_response(
+            200,
+            serde_json::json!({"type": "file", "encoding": "base64",
+            "content": "cmVxdWlyZWRfY2hlY2tzPVsnY2knXQpzYW1lX3JlcG9fb25seT10cnVlCmJhc2U9J21haW4nCg==",
+            "path": ".github/mergespan.toml", "sha": "d".repeat(40), "size": 52}),
+        )
     }
 
     #[test]
@@ -3589,6 +3985,7 @@ mod tests {
             repository_owner: "acme".into(),
             repository_name: "demo".into(),
             installation_id: 456,
+            default_branch: None,
             data: HintData::CheckRun {
                 id: 1,
                 name: "ci".into(),
@@ -3612,6 +4009,7 @@ mod tests {
             repository_owner: "acme".into(),
             repository_name: "demo".into(),
             installation_id: 456,
+            default_branch: None,
             data: HintData::IssueComment {
                 number: 42,
                 comment_id: 99123,
