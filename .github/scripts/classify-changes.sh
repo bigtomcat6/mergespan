@@ -13,8 +13,9 @@
 #
 # Options:
 #   --candidate-ref <full-ref>  Actual event ref. Only the exact MergeSpan
-#                               candidate shape refs/heads/mergespan/queue/<n>
-#                               is treated as a queue candidate; any malformed
+#                               candidate shapes refs/heads/mergespan/queue/<n>
+#                               and refs/heads/mergespan/queue/<n>-r<nonce>
+#                               are treated as queue candidates; any malformed
 #                               ref with that prefix fails the classification
 #                               closed to `full`.
 #
@@ -55,7 +56,7 @@ warn() {
 }
 
 is_candidate_ref() {
-    [[ $1 =~ ^refs/heads/mergespan/queue/[1-9][0-9]*$ ]]
+    [[ $1 =~ ^refs/heads/mergespan/queue/[1-9][0-9]*(-r[1-9][0-9]*)?$ ]]
 }
 
 looks_like_candidate_ref() {
@@ -171,7 +172,7 @@ classify_git() {
 
     if [[ -n $candidate_ref ]] && looks_like_candidate_ref "$candidate_ref" &&
         ! is_candidate_ref "$candidate_ref"; then
-        warn "candidate ref does not match refs/heads/mergespan/queue/<number>: $candidate_ref"
+        warn "candidate ref does not match refs/heads/mergespan/queue/<number>[-r<nonce>]: $candidate_ref"
         printf 'full\n'
         return 0
     fi
@@ -236,7 +237,7 @@ classify_files() {
     local scope candidate_invalid=0
     if [[ -n $candidate_ref ]] && looks_like_candidate_ref "$candidate_ref" &&
         ! is_candidate_ref "$candidate_ref"; then
-        warn "candidate ref does not match refs/heads/mergespan/queue/<number>: $candidate_ref"
+        warn "candidate ref does not match refs/heads/mergespan/queue/<number>[-r<nonce>]: $candidate_ref"
         candidate_invalid=1
     fi
 

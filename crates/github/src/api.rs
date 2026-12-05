@@ -4,7 +4,9 @@
 //! The client only talks to `https://api.github.com`. Requests carry a path and
 //! validated query parameters; a URL can never be supplied by the caller. The
 //! [`Transport`] implementation must not follow redirects and must not put
-//! request headers into its errors. The client also refuses any 3xx response.
+//! request headers into its errors. The client refuses any 3xx response unless
+//! an endpoint explicitly opts into bounded redirects that stay on this fixed
+//! origin and documented route shape.
 
 use std::fmt;
 
@@ -19,10 +21,11 @@ use crate::error::{
 use crate::model::{
     BranchRule, CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage,
     CreateInstallationTokenRequest, FileContent, GITHUB_ACTIONS_APP_ID, GitCommit, GitTree,
-    InstallationToken, MergeBranchRequest, MergeCommitResponse, MergeOutcome, MergePullRequest,
-    MergePullResult, PullRequest, Repo, RepositoryInstallation, SquashExpectation,
-    SquashReconciliation, WorkflowJob, WorkflowJobsPage, WorkflowRun, WorkflowRunQuery,
-    WorkflowRunsPage,
+    InstallationToken, InstallationTokenPresence, MergeBranchRequest, MergeCommitResponse,
+    MergeOutcome, MergePullRequest, MergePullResult, PullRequest, Repo, RepositoryInstallation,
+    RepositoryInstallationLookup, RepositoryInstallationRoute, RepositorySummary,
+    SquashExpectation, SquashReconciliation, WorkflowJob, WorkflowJobsPage, WorkflowRun,
+    WorkflowRunQuery, WorkflowRunsPage,
 };
 use crate::validate::{is_git_sha, validate_ref_path};
 
@@ -36,6 +39,8 @@ pub const GITHUB_API_VERSION: &str = "2022-11-28";
 pub const DEFAULT_USER_AGENT: &str = "mergespan/0.1";
 /// Upper bound on pages followed by a single high-level list call.
 pub const MAX_PAGINATION_PAGES: u32 = 100;
+/// Upper bound on same-origin redirects followed for a documented endpoint.
+pub(crate) const MAX_SAME_ORIGIN_REDIRECTS: u8 = 3;
 
 /// HTTP method used by the GitHub REST API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +84,7 @@ pub struct ApiRequest {
     body: Option<Vec<u8>>,
     headers: Vec<(String, String)>,
     observe_only: bool,
+    redirect_limit: u8,
 }
 
 impl ApiRequest {
@@ -93,6 +99,7 @@ impl ApiRequest {
             body: None,
             headers: Vec::new(),
             observe_only: false,
+            redirect_limit: 0,
         })
     }
 
@@ -104,6 +111,16 @@ impl ApiRequest {
     /// Mark an advisory GET whose failures must not set a shared retry deadline.
     pub fn observe_only(mut self) -> Self {
         self.observe_only = self.method == Method::Get;
+        self
+    }
+
+    /// Opt a GET into following at most `max` redirects that stay on the fixed
+    /// API origin and keep the documented request route shape. Other methods
+    /// never follow redirects.
+    pub(crate) fn follow_same_origin_redirects(mut self, max: u8) -> Self {
+        if self.method == Method::Get {
+            self.redirect_limit = max.min(MAX_SAME_ORIGIN_REDIRECTS);
+        }
         self
     }
 
@@ -472,7 +489,13 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
     }
 
     /// Read the installation that currently covers one repository, using an
-    /// App JWT. A 404 means the App is not installed on this repository.
+    /// App JWT.
+    ///
+    /// This compatibility wrapper returns only the installation. A documented
+    /// 404 is reported as an API 404 error. Use
+    /// [`Self::repository_installation_lookup`] when the caller also needs the
+    /// route or must distinguish 404 from transient failures without inspecting
+    /// an error.
     pub async fn repository_installation(
         &self,
         app_id: u64,
@@ -485,6 +508,209 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
             .send::<RepositoryInstallation>(request, &Auth::app_jwt(jwt))
             .await?;
         Ok(response.body)
+    }
+
+    /// Read the installation that currently covers one repository, using an
+    /// App JWT, and retain the route that produced the answer.
+    ///
+    /// The documented `GET /repos/{owner}/{repo}/installation` route answers
+    /// 301 when the repository moved. Only same-origin redirects that keep this
+    /// exact documented route shape are followed, at most three times. An
+    /// off-origin, malformed, numeric, or otherwise unusual redirect is an
+    /// error (unknown), never absence.
+    ///
+    /// A 404 on the final documented route is
+    /// [`RepositoryInstallationLookup::NotInstalled`]. Every other non-success
+    /// status, transport failure, or malformed body is an error.
+    pub async fn repository_installation_lookup(
+        &self,
+        app_id: u64,
+        repo: &Repo,
+        now_unix: u64,
+    ) -> Result<RepositoryInstallationLookup, Error> {
+        let jwt = self.create_app_jwt(app_id, now_unix).await?;
+        let auth = Auth::app_jwt(jwt);
+        let request = endpoints::repository_installation(repo)?;
+        let requested_path = request.path().to_owned();
+        let raw = self.send_raw_unchecked(request, &auth).await?;
+        let route = RepositoryInstallationRoute {
+            requested_path,
+            final_path: raw.final_path,
+            redirects: raw.redirects,
+        };
+        match raw.status {
+            200..=299 => {
+                if raw.body.is_empty() {
+                    return Err(Error::UnexpectedResponse(
+                        "expected a JSON response body".into(),
+                    ));
+                }
+                let installation: RepositoryInstallation = serde_json::from_slice(&raw.body)
+                    .map_err(|error| Error::Serialization(error.to_string()))?;
+                if installation.id == 0 {
+                    return Err(Error::UnexpectedResponse("installation id is zero".into()));
+                }
+                Ok(RepositoryInstallationLookup::Installed {
+                    installation,
+                    route,
+                })
+            }
+            404 => Ok(RepositoryInstallationLookup::NotInstalled { route }),
+            status => Err(Error::Api(api_error(
+                status,
+                &raw.headers,
+                &raw.body,
+                Some(auth.bearer()),
+            ))),
+        }
+    }
+
+    /// Probe whether the App can mint an installation token scoped to exactly
+    /// one numeric repository.
+    ///
+    /// HTTP 201 is [`InstallationTokenPresence::Present`]. An authenticated 404
+    /// is [`InstallationTokenPresence::Unavailable`]. Every other status —
+    /// including 422, which GitHub also uses for validation or spam — and any
+    /// transport or response failure is an error and must be treated as
+    /// unknown, never as absence.
+    pub async fn repository_token_presence(
+        &self,
+        app_id: u64,
+        installation_id: u64,
+        repository_id: u64,
+        now_unix: u64,
+    ) -> Result<InstallationTokenPresence, Error> {
+        if installation_id == 0 {
+            return Err(Error::InvalidRequest("installation id is zero".into()));
+        }
+        if repository_id == 0 {
+            return Err(Error::InvalidRequest("repository id is zero".into()));
+        }
+        let request = CreateInstallationTokenRequest {
+            repository_ids: Some(vec![repository_id]),
+            ..Default::default()
+        };
+        match self
+            .create_installation_token(app_id, installation_id, &request, now_unix)
+            .await
+        {
+            Ok(token) => Ok(InstallationTokenPresence::Present(token)),
+            Err(Error::Api(error)) if error.status == 404 => {
+                Ok(InstallationTokenPresence::Unavailable)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// List every repository exposed by one installation access token.
+    ///
+    /// Uses the documented `GET /installation/repositories` route and follows
+    /// every page. A partial page, changed total, duplicate repository ID,
+    /// skipped or contradictory page link, transport failure, or any non-success
+    /// response is an error; callers must not treat it as absence.
+    pub async fn list_installation_repositories(
+        &self,
+        auth: &Auth,
+    ) -> Result<Vec<RepositorySummary>, Error> {
+        let mut request = endpoints::installation_repositories()?;
+        let mut current_page = request.page().unwrap_or(1);
+        let mut pages = 0_u32;
+        let mut total: Option<u64> = None;
+        let mut last_page: Option<u32> = None;
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut repositories = Vec::new();
+
+        loop {
+            let response = self
+                .send::<InstallationRepositoriesPage>(request.clone(), auth)
+                .await?;
+            pages += 1;
+
+            let page_total = response.body.total_count;
+            if total.is_some_and(|previous| previous != page_total) {
+                return Err(Error::Incomplete(
+                    "installation repositories total_count changed during pagination".into(),
+                ));
+            }
+            total = Some(page_total);
+
+            if let Some(last) = response.page.last {
+                if last < current_page || last_page.is_some_and(|previous| previous != last) {
+                    return Err(Error::Incomplete(
+                        "installation repositories last page contradicted the current or previous page"
+                            .into(),
+                    ));
+                }
+                last_page = Some(last);
+            }
+
+            if response.body.repositories.len() > 100 {
+                return Err(Error::Incomplete(
+                    "installation repository page exceeds per_page".into(),
+                ));
+            }
+            for repository in response.body.repositories {
+                if repository.id == 0 {
+                    return Err(Error::Incomplete(
+                        "installation repository id is zero".into(),
+                    ));
+                }
+                if !seen_ids.insert(repository.id) {
+                    return Err(Error::Incomplete(format!(
+                        "duplicate installation repository id {}",
+                        repository.id
+                    )));
+                }
+                repositories.push(repository);
+            }
+
+            let collected = repositories.len() as u64;
+            if collected > page_total {
+                return Err(Error::Incomplete(format!(
+                    "received {collected} installation repositories but GitHub reported {page_total}"
+                )));
+            }
+
+            let Some(next) = response.page.next else {
+                if last_page.is_some_and(|last| current_page < last) {
+                    return Err(Error::Incomplete(
+                        "installation repositories omitted the next link before the last page"
+                            .into(),
+                    ));
+                }
+                if collected != page_total {
+                    return Err(Error::Incomplete(format!(
+                        "received {collected} installation repositories but GitHub reported {page_total}"
+                    )));
+                }
+                break;
+            };
+            if next != current_page + 1 {
+                return Err(Error::Incomplete(
+                    "installation repositories next page did not advance exactly one page".into(),
+                ));
+            }
+            if last_page.is_some_and(|last| next > last) {
+                return Err(Error::Incomplete(
+                    "installation repositories next page contradicted the last page".into(),
+                ));
+            }
+            if collected >= page_total {
+                return Err(Error::Incomplete(
+                    "installation repositories advertised another page after total_count was reached"
+                        .into(),
+                ));
+            }
+            if pages >= MAX_PAGINATION_PAGES {
+                return Err(Error::Incomplete(format!(
+                    "more than {MAX_PAGINATION_PAGES} pages; refusing a partial list"
+                )));
+            }
+            request.set_page(next)?;
+            current_page = next;
+        }
+
+        Ok(repositories)
     }
 
     /// Send a request and parse a JSON body.
@@ -1116,63 +1342,100 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
     }
 
     async fn send_raw(&self, request: ApiRequest, auth: &Auth) -> Result<RawResponse, Error> {
-        auth.validate()?;
-        let url = request.url()?;
-        let mut headers = Vec::with_capacity(5 + request.headers.len());
-        headers.push(("accept".into(), "application/vnd.github+json".to_owned()));
-        headers.push(("x-github-api-version".into(), GITHUB_API_VERSION.to_owned()));
-        headers.push(("user-agent".into(), self.user_agent.clone()));
-        headers.push(("authorization".into(), format!("Bearer {}", auth.bearer())));
-        if request.body.is_some() {
-            headers.push(("content-type".into(), "application/json".to_owned()));
-        }
-        headers.extend(request.headers.iter().cloned());
-
-        let transport_request = TransportRequest {
-            method: request.method,
-            url,
-            headers,
-            body: request.body,
-            follow_redirects: false,
-            observe_only: request.observe_only,
-        };
-
-        let response = self
-            .transport
-            .send(transport_request)
-            .await
-            .map_err(|error| {
-                Error::Transport(TransportError::new(sanitize_message_with_secret(
-                    error.message(),
-                    Some(auth.bearer()),
-                )))
-            })?;
-
-        if !(100..=599).contains(&response.status) {
-            return Err(Error::UnexpectedResponse(format!(
-                "transport returned invalid HTTP status {}",
-                response.status
-            )));
-        }
-        if (300..=399).contains(&response.status) {
-            return Err(Error::RedirectRefused {
-                status: response.status,
-            });
-        }
-        if !(200..=299).contains(&response.status) {
+        let raw = self.send_raw_unchecked(request, auth).await?;
+        if !(200..=299).contains(&raw.status) {
             return Err(Error::Api(api_error(
-                response.status,
-                &response.headers,
-                &response.body,
+                raw.status,
+                &raw.headers,
+                &raw.body,
                 Some(auth.bearer()),
             )));
         }
+        Ok(raw)
+    }
 
-        Ok(RawResponse {
-            status: response.status,
-            headers: response.headers,
-            body: response.body,
-        })
+    /// Send one request, following only redirects the request opted into.
+    ///
+    /// The transport never follows redirects. This loop validates any
+    /// `Location` before sending again, always keeps the fixed API origin, and
+    /// returns the final non-redirect response even when it is a 4xx/5xx so a
+    /// caller can classify a documented 404 separately from transient errors.
+    async fn send_raw_unchecked(
+        &self,
+        request: ApiRequest,
+        auth: &Auth,
+    ) -> Result<RawResponse, Error> {
+        auth.validate()?;
+        let mut url = request.url()?;
+        let mut redirects = 0_u8;
+        loop {
+            let mut headers = Vec::with_capacity(5 + request.headers.len());
+            headers.push(("accept".into(), "application/vnd.github+json".to_owned()));
+            headers.push(("x-github-api-version".into(), GITHUB_API_VERSION.to_owned()));
+            headers.push(("user-agent".into(), self.user_agent.clone()));
+            headers.push(("authorization".into(), format!("Bearer {}", auth.bearer())));
+            if request.body.is_some() {
+                headers.push(("content-type".into(), "application/json".to_owned()));
+            }
+            headers.extend(request.headers.iter().cloned());
+
+            let transport_request = TransportRequest {
+                method: request.method,
+                url: url.clone(),
+                headers,
+                body: request.body.clone(),
+                follow_redirects: false,
+                observe_only: request.observe_only,
+            };
+
+            let response = self
+                .transport
+                .send(transport_request)
+                .await
+                .map_err(|error| {
+                    Error::Transport(TransportError::new(sanitize_message_with_secret(
+                        error.message(),
+                        Some(auth.bearer()),
+                    )))
+                })?;
+
+            if !(100..=599).contains(&response.status) {
+                return Err(Error::UnexpectedResponse(format!(
+                    "transport returned invalid HTTP status {}",
+                    response.status
+                )));
+            }
+            if (300..=399).contains(&response.status) {
+                let followable = response.status == 301;
+                if request.redirect_limit == 0 || !followable || redirects >= request.redirect_limit
+                {
+                    return Err(Error::RedirectRefused {
+                        status: response.status,
+                    });
+                }
+                let location = header_value(&response.headers, "location").ok_or_else(|| {
+                    Error::UnexpectedResponse("redirect response has no Location header".into())
+                })?;
+                let next = same_origin_documented_redirect(location, response.status)?;
+                if next == url {
+                    return Err(Error::UnexpectedResponse(
+                        "redirect did not advance the request URL".into(),
+                    ));
+                }
+                url = next;
+                redirects += 1;
+                continue;
+            }
+
+            let final_path = api_path_from_url(&url)?;
+            return Ok(RawResponse {
+                status: response.status,
+                headers: response.headers,
+                body: response.body,
+                final_path,
+                redirects,
+            });
+        }
     }
 }
 
@@ -1180,6 +1443,14 @@ struct RawResponse {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    final_path: String,
+    redirects: u8,
+}
+
+#[derive(serde::Deserialize)]
+struct InstallationRepositoriesPage {
+    total_count: u64,
+    repositories: Vec<RepositorySummary>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1250,6 +1521,78 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .iter()
         .find(|(header, _)| header.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
+}
+
+/// Validate an opted-in redirect target.
+///
+/// Only the fixed API origin is accepted, and the target must stay on the
+/// documented repository installation route shape. Anything else is refused
+/// before another request is built, so the App JWT never leaves the configured
+/// origin and an undocumented numeric route can never become negative proof.
+fn same_origin_documented_redirect(location: &str, status: u16) -> Result<String, Error> {
+    let location = location.trim();
+    if location.is_empty()
+        || location
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        || location.contains(['#', '\\', '?'])
+    {
+        return Err(Error::RedirectRefused { status });
+    }
+    let target = if let Some(rest) = location.strip_prefix(API_BASE_URL) {
+        if !rest.starts_with('/') || rest.starts_with("//") {
+            return Err(Error::RedirectRefused { status });
+        }
+        location.to_owned()
+    } else if location.starts_with('/') && !location.starts_with("//") {
+        format!("{API_BASE_URL}{location}")
+    } else {
+        return Err(Error::RedirectRefused { status });
+    };
+    let path = target
+        .strip_prefix(API_BASE_URL)
+        .ok_or(Error::RedirectRefused { status })?;
+    if validate_api_path(path).is_err() || !is_repository_installation_path(path) {
+        return Err(Error::RedirectRefused { status });
+    }
+    Ok(target)
+}
+
+/// Whether `path` is exactly the documented repository installation route.
+fn is_repository_installation_path(path: &str) -> bool {
+    let mut segments = path.split('/');
+    if segments.next() != Some("") {
+        return false;
+    }
+    match (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) {
+        (Some("repos"), Some(owner), Some(repo), Some("installation"), None) => {
+            crate::validate::validate_repo_component(owner).is_ok()
+                && crate::validate::validate_repo_component(repo).is_ok()
+                && !owner.contains('%')
+                && !repo.contains('%')
+        }
+        _ => false,
+    }
+}
+
+/// The path portion of a validated URL on the fixed API origin.
+fn api_path_from_url(url: &str) -> Result<String, Error> {
+    let rest = url.strip_prefix(API_BASE_URL).ok_or_else(|| {
+        Error::UnexpectedResponse("request URL left the GitHub API origin".into())
+    })?;
+    let path = rest.split_once('?').map_or(rest, |(path, _)| path);
+    if !path.starts_with('/') || path.is_empty() {
+        return Err(Error::UnexpectedResponse(
+            "request URL has no API path".into(),
+        ));
+    }
+    Ok(path.to_owned())
 }
 
 fn parse_link_header(

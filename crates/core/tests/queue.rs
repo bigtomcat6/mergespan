@@ -744,6 +744,121 @@ fn merge_conflict_dequeues_without_auto_retry() {
 }
 
 #[test]
+fn recovery_sibling_branch_is_persisted_and_used_for_readiness_and_merge() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(70, "b70", 1));
+    let create = create_command(&commands).clone();
+    let base_sha = match &create.action {
+        Action::CreateCandidate { base_sha, .. } => base_sha.clone(),
+        _ => unreachable!(),
+    };
+    let generation = create.generation;
+    let branch = "mergespan/queue/70-r4";
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreatedOnBranch {
+            base_sha: base_sha.clone(),
+            candidate_sha: "c70".into(),
+            candidate_tree_sha: "t70".into(),
+            branch: branch.into(),
+        },
+    );
+    assert_eq!(harness.active().branch, branch);
+    assert!(create_command_or_none(&commands).is_none());
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 70,
+        generation,
+        candidate_sha: "c70".into(),
+        checks: vec![check("ci", "c70", CheckConclusion::Success, 10, None)],
+        seq: 2,
+    }));
+    let verify = verify_command(&commands).expect("verify");
+    assert!(matches!(
+        &verify.action,
+        Action::VerifyMergeReadiness { branch: selected, .. } if selected == branch
+    ));
+    let commands = harness.apply(Event::MergeReadinessObserved(MergeReadinessObservation {
+        request_id: verify.id,
+        pr: 70,
+        generation,
+        pull_request: pr_obs(70, "b70", 3),
+        base_sha: base_sha.clone(),
+        candidate_ref_sha: "c70".into(),
+        candidate_tree_sha: "t70".into(),
+    }));
+    let merge = merge_command(&commands).expect("merge");
+    assert!(matches!(
+        &merge.action,
+        Action::MergePullRequest { branch: selected, .. } if selected == branch
+    ));
+
+    let commands = harness.timer(1_000 + 60 * 60_000);
+    let cleanup = cleanup_commands(&commands);
+    assert_eq!(cleanup.len(), 1);
+    assert!(matches!(
+        &cleanup[0].action,
+        Action::CleanupCandidate { branch: selected, .. } if selected == branch
+    ));
+}
+
+#[test]
+fn candidate_creation_failed_on_sibling_cleans_only_that_ref() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(71, "b71", 1));
+    let create = create_command(&commands).clone();
+    let branch = "mergespan/queue/71-r5";
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreationFailed {
+            kind: FailureKind::MergeConflict,
+            message: "conflict on sibling".into(),
+            branch: Some(branch.into()),
+        },
+    );
+    assert!(harness.state.active.is_none());
+    let cleanup = cleanup_commands(&commands);
+    assert_eq!(cleanup.len(), 1);
+    assert!(matches!(
+        &cleanup[0].action,
+        Action::CleanupCandidate { branch: selected, .. } if selected == branch
+    ));
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+}
+
+#[test]
+fn candidate_creation_failed_without_owned_ref_never_cleans_the_deterministic_branch() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(72, "b72", 1));
+    let create = create_command(&commands).clone();
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreationFailed {
+            kind: FailureKind::Other,
+            message: "deterministic ref is not ours".into(),
+            branch: None,
+        },
+    );
+    assert!(harness.state.active.is_none());
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(harness.state.pending_cleanup.is_empty());
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+}
+
+#[test]
 fn squash_conflict_details_reach_summary_and_comment() {
     let mut harness = Harness::new();
     let started = start_candidate(&mut harness, 14, "b14", "c14", "t14");

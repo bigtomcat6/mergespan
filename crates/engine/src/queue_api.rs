@@ -38,27 +38,27 @@ use std::fmt;
 
 use crate::coordinator::{ConfigSource, SYNTHETIC_COMMAND_ID_BASE};
 use mergespan_core::{
-    candidate_branch, Action, BaseCheckFailure, CheckConclusion as CoreConclusion,
-    CheckObservation, CheckSource, CheckState, CheckStatus as CoreCheckStatus, ChecksObservation,
-    Command, CommandId, CommandOutcome, Config, ConfigError, Event, FailureKind, Generation,
-    HeadActor, MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Seq, Sha,
-    CHECK_NAME,
+    Action, BaseCheckFailure, CHECK_NAME, CheckConclusion as CoreConclusion, CheckObservation,
+    CheckSource, CheckState, CheckStatus as CoreCheckStatus, ChecksObservation, Command, CommandId,
+    CommandOutcome, Config, ConfigError, Event, FailureKind, Generation, HeadActor,
+    MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Seq, Sha,
+    candidate_branch, candidate_sibling_branch, is_candidate_branch,
 };
 use mergespan_github::api::{
     ApiRequest, GitHubApi, Transport, TransportRequest, TransportResponse,
 };
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::{
-    evaluate_required_checks, infer_required_checks, plan_check_run_upsert, RequiredCheckState,
-    RequiredChecksInferenceError,
+    RequiredCheckState, RequiredChecksInferenceError, evaluate_required_checks,
+    infer_required_checks, plan_check_run_upsert,
 };
 use mergespan_github::endpoints;
 use mergespan_github::error::{Error as GitHubError, SignerError, TransportError};
 use mergespan_github::model::{
     Branch, CheckConclusion as GitHubConclusion, CheckRun, CheckRunIdentity, CheckRunOutput,
-    CheckRunUpsert, CheckStatus as GitHubCheckStatus, CreateCheckRun, GitCommit, GitRef,
-    IssueComment, IssueCommentRequest, MergeOutcome, MergePullRequest, PullRequest, UpdateCheckRun,
-    GITHUB_ACTIONS_APP_ID, MERGESPAN_CONFIG_PATH,
+    CheckRunUpsert, CheckStatus as GitHubCheckStatus, CreateCheckRun, GITHUB_ACTIONS_APP_ID,
+    GitCommit, GitRef, IssueComment, IssueCommentRequest, MERGESPAN_CONFIG_PATH, MergeOutcome,
+    MergePullRequest, PullRequest, UpdateCheckRun,
 };
 
 /// Maximum number of workflow attempt reads for one checks observation.
@@ -309,6 +309,12 @@ pub struct SessionContext {
     /// runtime restarts.
     #[serde(default)]
     pub squash_refusals: BTreeMap<String, SquashRefusal>,
+    /// Recovery sibling chosen for a deterministic candidate branch that was
+    /// already occupied by a ref this runtime could not prove it created.
+    /// Keyed by the deterministic branch name. Persisted so a retry keeps
+    /// using the same verified ref instead of inventing another one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recovery_branches: BTreeMap<String, String>,
 }
 
 /// One authoritative pull request read plus its display data.
@@ -1193,98 +1199,184 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             Err(error) => return Err(error),
         }
 
-        let current = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
-        let current = match current {
-            Some(sha) => Some(sha),
-            None => {
-                match self
+        // A fresh runtime may find the deterministic ref already present in a
+        // repository whose local state was purged. Only durable evidence may
+        // reuse it: a verified create response for this ref at the exact base
+        // SHA. A matching base or candidate commit alone is not ownership.
+        // Anything else is left untouched and the candidate moves to a fresh
+        // `-r<nonce>` sibling.
+        let deterministic = branch.to_owned();
+        let mut selected = context
+            .recovery_branches
+            .get(&deterministic)
+            .cloned()
+            .unwrap_or_else(|| deterministic.clone());
+        let mut owns_selected = context
+            .recovery_branches
+            .get(&deterministic)
+            .is_some_and(|chosen| chosen == &selected);
+        let mut candidate: Option<(Sha, Sha)> = None;
+        let mut nonce = command.id.max(1);
+        let mut selection_attempts = 0u32;
+
+        loop {
+            selection_attempts = selection_attempts.saturating_add(1);
+            if selection_attempts > 8 {
+                return Ok(CommandExecution::Blocked(format!(
+                    "could not find a fresh recovery candidate branch for PR #{}",
+                    command.pr
+                )));
+            }
+            let current = fetch_branch_head(&self.api, &self.repo, &selected, auth).await?;
+            if current.is_none()
+                && revoke_missing_candidate(context, command, &deterministic, &selected)
+            {
+                // Persist the revocation through the ordinary retry checkpoint
+                // before sending another create that might be ambiguous.
+                return Ok(retry_missing_candidate(&selected));
+            }
+            let mut replace = false;
+            match current {
+                None => match self
                     .api
                     .send::<GitRef>(
-                        endpoints::create_branch_ref(&self.repo, branch, base_sha)?,
+                        endpoints::create_branch_ref(&self.repo, &selected, base_sha)?,
                         auth,
                     )
                     .await
                 {
                     Ok(response) => {
+                        if response.status != 201
+                            || response.body.ref_name != format!("refs/heads/{selected}")
+                        {
+                            return Ok(CommandExecution::Blocked(format!(
+                                "GitHub did not confirm creation of ref `{selected}`"
+                            )));
+                        }
                         if response.body.object.sha != base_sha {
                             return Ok(CommandExecution::Blocked(format!(
-                                "created ref `{branch}` at {}, expected {base_sha}",
+                                "created ref `{selected}` at {}, expected {base_sha}",
                                 response.body.object.sha
                             )));
                         }
-                        Some(base_sha.to_owned())
+                        // Persist ownership only after the create response
+                        // proves the exact base. A conflict or a lost response
+                        // is ambiguous and never establishes ownership.
+                        owns_selected = true;
+                        context
+                            .recovery_branches
+                            .insert(deterministic.clone(), selected.clone());
                     }
                     Err(error) if error.is_conflict() || error.status() == Some(422) => {
-                        // The ref may have been created by an earlier attempt.
-                        match fetch_branch_head(&self.api, &self.repo, branch, auth).await? {
-                            Some(sha) => Some(sha),
-                            None => {
-                                return Ok(CommandExecution::Retry(
-                                    "branch-create response was lost and the ref is not visible yet"
-                                        .into(),
-                                ));
-                            }
-                        }
+                        // Never adopt the ref an ambiguous create may have left
+                        // behind, even when it points at the expected base.
+                        replace = true;
                     }
                     Err(error) if is_transient(&error) => {
                         return Ok(CommandExecution::Retry(error.to_string()));
                     }
                     Err(error) => {
-                        return Ok(settle_failed(FailureKind::Other, error.to_string()));
+                        retire_candidate_generation(context, command, &selected);
+                        return Ok(settle_create_failed(
+                            FailureKind::Other,
+                            error.to_string(),
+                            None,
+                        ));
                     }
-                }
-            }
-        };
-
-        let mut candidate: Option<(Sha, Sha)> = None;
-        match current {
-            None => {
-                return Ok(CommandExecution::Retry(
-                    "candidate branch is not visible after creation".into(),
-                ));
-            }
-            Some(sha) if sha == base_sha => {
-                if intent.candidate_sha.is_some() {
-                    return Ok(CommandExecution::Blocked(format!(
-                        "candidate branch `{branch}` was reset to base {base_sha} after a \
-                         candidate commit had already been recorded"
-                    )));
-                }
-            }
-            Some(sha) => {
-                let commit = fetch_commit(&self.api, &self.repo, &sha, auth).await?;
-                match verified_candidate(&commit, base_sha, head_sha) {
-                    Some(tree) => {
-                        if let Some(recorded) = &intent.candidate_sha {
-                            if recorded != &sha {
-                                return Ok(CommandExecution::Blocked(format!(
-                                    "branch `{branch}` points at {sha}, persisted candidate is {recorded}"
-                                )));
-                            }
-                        }
-                        if let Some(recorded) = &intent.candidate_tree_sha {
-                            if recorded != &tree {
-                                return Ok(CommandExecution::Blocked(format!(
-                                    "branch `{branch}` has tree {tree}, persisted tree is {recorded}"
-                                )));
-                            }
-                        }
-                        candidate = Some((sha, tree));
-                    }
-                    None => {
+                },
+                Some(sha) if sha == base_sha => {
+                    let recorded = context
+                        .branches
+                        .get(&selected)
+                        .and_then(|intent| intent.candidate_sha.as_deref());
+                    if recorded.is_some() {
                         return Ok(CommandExecution::Blocked(format!(
-                            "ref `{branch}` points at unknown commit {sha}; expected base {base_sha} \
-                             or a verified merge of {base_sha} and {head_sha}"
+                            "candidate branch `{selected}` was reset to base {base_sha} after a \
+                             candidate commit had already been recorded"
                         )));
                     }
+                    // A pre-existing ref at the exact base is not proof of ownership on a
+                    // newly bootstrapped or purged queue. Reuse it only when a
+                    // prior verified create response was durably recorded.
+                    if !owns_selected {
+                        replace = true;
+                    }
+                }
+                Some(sha) => {
+                    let commit = fetch_commit(&self.api, &self.repo, &sha, auth).await?;
+                    let verified = verified_candidate(&commit, base_sha, head_sha);
+                    let recorded = context.branches.get(&selected).unwrap_or(&intent);
+                    // Matching parents or an exact tree is not ownership.
+                    // Reuse an existing ref only when this runtime durably
+                    // recorded a verified create for it.
+                    match verified {
+                        Some(_) if !owns_selected => {
+                            replace = true;
+                        }
+                        Some(tree) => {
+                            if let Some(recorded) = &recorded.candidate_sha {
+                                if recorded != &sha {
+                                    return Ok(CommandExecution::Blocked(format!(
+                                        "branch `{selected}` points at {sha}, persisted candidate is {recorded}"
+                                    )));
+                                }
+                            }
+                            if let Some(recorded) = &recorded.candidate_tree_sha {
+                                if recorded != &tree {
+                                    return Ok(CommandExecution::Blocked(format!(
+                                        "branch `{selected}` has tree {tree}, persisted tree is {recorded}"
+                                    )));
+                                }
+                            }
+                            candidate = Some((sha, tree));
+                        }
+                        None => {
+                            // Unknown, stale or tampered ref. Never update,
+                            // claim or delete it; use a fresh sibling.
+                            replace = true;
+                        }
+                    }
                 }
             }
+            if !replace {
+                break;
+            }
+            let Some(next) = self
+                .next_recovery_branch(
+                    auth,
+                    command.pr,
+                    &mut nonce,
+                    context
+                        .recovery_branches
+                        .get(&deterministic)
+                        .map(String::as_str),
+                )
+                .await?
+            else {
+                return Ok(CommandExecution::Blocked(format!(
+                    "no unused recovery candidate ref is available for PR #{}",
+                    command.pr
+                )));
+            };
+            selected = next;
+            owns_selected = false;
+            context
+                .branches
+                .entry(selected.clone())
+                .or_insert_with(|| BranchIntent {
+                    pr: command.pr,
+                    generation: command.generation,
+                    base_sha: base_sha.to_owned(),
+                    head_sha: head_sha.to_owned(),
+                    candidate_sha: None,
+                    candidate_tree_sha: None,
+                });
         }
 
         if candidate.is_none() {
             match self
                 .api
-                .merge_head_into_candidate(&self.repo, branch, head_sha, None, auth)
+                .merge_head_into_candidate(&self.repo, &selected, head_sha, None, auth)
                 .await
             {
                 Ok(MergeOutcome::Merged(merged)) => {
@@ -1301,25 +1393,33 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                              {base_sha} and {head_sha}"
                         )));
                     };
-                    let ref_now = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
+                    let ref_now = fetch_branch_head(&self.api, &self.repo, &selected, auth).await?;
+                    if ref_now.is_none() {
+                        revoke_missing_candidate(context, command, &deterministic, &selected);
+                        return Ok(retry_missing_candidate(&selected));
+                    }
                     if ref_now.as_deref() != Some(candidate_sha.as_str()) {
                         return Ok(CommandExecution::Blocked(format!(
-                            "ref `{branch}` is {}, expected merge commit {candidate_sha}",
+                            "ref `{selected}` is {}, expected merge commit {candidate_sha}",
                             ref_now.unwrap_or_else(|| "<missing>".into())
                         )));
                     }
                     candidate = Some((candidate_sha, tree));
                 }
                 Ok(MergeOutcome::AlreadyUpToDate) => {
-                    let ref_now = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
+                    let ref_now = fetch_branch_head(&self.api, &self.repo, &selected, auth).await?;
                     match ref_now {
+                        None => {
+                            revoke_missing_candidate(context, command, &deterministic, &selected);
+                            return Ok(retry_missing_candidate(&selected));
+                        }
                         Some(sha) if sha != base_sha => {
                             let commit = fetch_commit(&self.api, &self.repo, &sha, auth).await?;
                             match verified_candidate(&commit, base_sha, head_sha) {
                                 Some(tree) => candidate = Some((sha, tree)),
                                 None => {
                                     return Ok(CommandExecution::Blocked(format!(
-                                        "merge was already up to date but ref `{branch}` points \
+                                        "merge was already up to date but ref `{selected}` points \
                                          at unverified commit {sha}"
                                     )));
                                 }
@@ -1327,7 +1427,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                         }
                         _ => {
                             return Ok(CommandExecution::Blocked(format!(
-                                "merge API reported already up to date while `{branch}` still \
+                                "merge API reported already up to date while `{selected}` still \
                                  points at {base_sha}; refusing to adopt the base commit as the \
                                  candidate"
                             )));
@@ -1335,41 +1435,92 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     }
                 }
                 Err(error) if error.is_conflict() => {
-                    return Ok(settle_failed(
-                        FailureKind::MergeConflict,
-                        format!(
-                            "candidate merge conflicted (HTTP {}): {}",
-                            error.status().unwrap_or(0),
-                            github_detail(&error, auth.bearer())
-                        ),
-                    ));
+                    let message = format!(
+                        "candidate merge conflicted (HTTP {}): {}",
+                        error.status().unwrap_or(0),
+                        github_detail(&error, auth.bearer())
+                    );
+                    return Ok(if selected == deterministic {
+                        settle_failed(FailureKind::MergeConflict, message)
+                    } else {
+                        settle_create_failed(
+                            FailureKind::MergeConflict,
+                            message,
+                            owns_selected.then(|| selected.clone()),
+                        )
+                    });
                 }
                 Err(error) if is_transient(&error) => {
                     return Ok(CommandExecution::Retry(error.to_string()));
                 }
                 Err(error) => {
-                    return Ok(settle_failed(
-                        FailureKind::Other,
-                        format!(
-                            "candidate merge failed (HTTP {}): {}",
-                            error.status().unwrap_or(0),
-                            github_detail(&error, auth.bearer())
-                        ),
-                    ));
+                    let message = format!(
+                        "candidate merge failed (HTTP {}): {}",
+                        error.status().unwrap_or(0),
+                        github_detail(&error, auth.bearer())
+                    );
+                    return Ok(if selected == deterministic {
+                        settle_failed(FailureKind::Other, message)
+                    } else {
+                        settle_create_failed(FailureKind::Other, message, Some(selected.clone()))
+                    });
                 }
             }
         }
 
         let (candidate_sha, candidate_tree_sha) = candidate.expect("candidate set above");
-        if let Some(intent) = context.branches.get_mut(branch) {
-            intent.candidate_sha = Some(candidate_sha.clone());
-            intent.candidate_tree_sha = Some(candidate_tree_sha.clone());
+        context
+            .branches
+            .entry(selected.clone())
+            .or_insert_with(|| BranchIntent {
+                pr: command.pr,
+                generation: command.generation,
+                base_sha: base_sha.to_owned(),
+                head_sha: head_sha.to_owned(),
+                candidate_sha: None,
+                candidate_tree_sha: None,
+            })
+            .candidate_sha = Some(candidate_sha.clone());
+        if let Some(recorded) = context.branches.get_mut(&selected) {
+            recorded.candidate_tree_sha = Some(candidate_tree_sha.clone());
         }
-        Ok(CommandExecution::Settle(CommandOutcome::CandidateCreated {
-            base_sha: base_sha.to_owned(),
-            candidate_sha,
-            candidate_tree_sha,
-        }))
+        let outcome = if selected == deterministic {
+            CommandOutcome::CandidateCreated {
+                base_sha: base_sha.to_owned(),
+                candidate_sha,
+                candidate_tree_sha,
+            }
+        } else {
+            CommandOutcome::CandidateCreatedOnBranch {
+                base_sha: base_sha.to_owned(),
+                candidate_sha,
+                candidate_tree_sha,
+                branch: selected,
+            }
+        };
+        Ok(CommandExecution::Settle(outcome))
+    }
+
+    /// Next unused `-r<nonce>` sibling, excluding the owned ref already checked.
+    async fn next_recovery_branch(
+        &self,
+        auth: &Auth,
+        pr: PrNumber,
+        nonce: &mut u64,
+        owned: Option<&str>,
+    ) -> Result<Option<String>, QueueError> {
+        for _ in 0..8 {
+            let branch = candidate_sibling_branch(pr, *nonce);
+            *nonce = nonce.saturating_add(1);
+            if owned != Some(branch.as_str())
+                && fetch_branch_head(&self.api, &self.repo, &branch, auth)
+                    .await?
+                    .is_none()
+            {
+                return Ok(Some(branch));
+            }
+        }
+        Ok(None)
     }
 
     async fn observe_checks(
@@ -1381,7 +1532,19 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         context: &mut SessionContext,
     ) -> Result<CommandExecution, QueueError> {
         ensure_commit_sha(candidate_sha, "candidate sha")?;
-        let branch = candidate_branch(command.pr);
+        // A recovered candidate records its actual sibling ref. Prefer the
+        // intent whose exact candidate SHA matches, falling back to the
+        // deterministic branch for ordinary candidates and old checkpoints.
+        let branch = context
+            .branches
+            .iter()
+            .find(|(_, intent)| {
+                intent.pr == command.pr
+                    && intent.generation == command.generation
+                    && intent.candidate_sha.as_deref() == Some(candidate_sha)
+            })
+            .map(|(branch, _)| branch.clone())
+            .unwrap_or_else(|| candidate_branch(command.pr));
         let intent = context.branches.get(&branch).cloned().ok_or_else(|| {
             QueueError::Invalid("VerifyCandidateChecks requires a persisted branch intent".into())
         })?;
@@ -2196,7 +2359,9 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         if pull.mergeable == Some(false) {
             return Ok(settle_failed(
                 FailureKind::MergeConflict,
-                format!("GitHub refused the squash; the pull request is not mergeable (mergeable=false): {detail}"),
+                format!(
+                    "GitHub refused the squash; the pull request is not mergeable (mergeable=false): {detail}"
+                ),
             ));
         }
         Ok(CommandExecution::Settle(CommandOutcome::SquashRefused {
@@ -2255,7 +2420,10 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             || !actual_repo.eq_ignore_ascii_case(&expected_repo)
             || pull.head.sha != intent.head_sha
         {
-            return mismatch(format!("Expected target `{expected_repo}:{}` at head `{}`, got `{actual_repo}:{}` at head `{}`.", self.config.base, intent.head_sha, pull.base.ref_name, pull.head.sha));
+            return mismatch(format!(
+                "Expected target `{expected_repo}:{}` at head `{}`, got `{actual_repo}:{}` at head `{}`.",
+                self.config.base, intent.head_sha, pull.base.ref_name, pull.head.sha
+            ));
         }
         let Some(merge_sha) = pull
             .merge_commit_sha
@@ -2361,72 +2529,70 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         }
 
         let current = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
-        let mut candidate_for_runs = candidate_sha.map(str::to_owned);
-        let mut known_ref: Option<Sha> = None;
+        let Some(ref_sha) = current else {
+            // Nothing exists to delete or cancel. Retire only this
+            // generation's evidence so the next candidate is not blocked.
+            retire_candidate_generation(context, command, branch);
+            return Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned));
+        };
+        let Some(intent) = context.branches.get(branch).cloned() else {
+            // An existing ref without any persisted intent is not ours.
+            retire_candidate_generation(context, command, branch);
+            return Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned));
+        };
+        let deterministic = candidate_branch(command.pr);
+        let alias_owned = context
+            .recovery_branches
+            .get(&deterministic)
+            .is_some_and(|chosen| chosen == branch);
+        // An initial intent, an exact base ref, matching parents or an
+        // ambiguous API response is not ownership. Only a durably recorded
+        // verified create may delete the ref or cancel its runs.
+        if !alias_owned {
+            retire_candidate_generation(context, command, branch);
+            return Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned));
+        }
 
-        if let Some(ref_sha) = current {
-            let Some(intent) = context.branches.get(branch).cloned() else {
-                return Ok(CommandExecution::Blocked(format!(
-                    "ref `{branch}` exists at {ref_sha} without a persisted ownership intent"
-                )));
-            };
-            if ref_sha == intent.base_sha && intent.candidate_sha.is_none() {
-                if let Some(expected) = candidate_sha {
-                    if expected != ref_sha {
-                        return Ok(CommandExecution::Blocked(format!(
-                            "cleanup expected candidate {expected}, but `{branch}` is at base {ref_sha}"
-                        )));
-                    }
-                }
-                known_ref = Some(ref_sha);
-            } else {
-                let commit = fetch_commit(&self.api, &self.repo, &ref_sha, auth).await?;
-                let Some(tree) = verified_candidate(&commit, &intent.base_sha, &intent.head_sha)
-                else {
+        let mut candidate_for_runs = candidate_sha.map(str::to_owned);
+        if ref_sha == intent.base_sha && intent.candidate_sha.is_none() {
+            if let Some(expected) = candidate_sha {
+                if expected != ref_sha {
                     return Ok(CommandExecution::Blocked(format!(
-                        "ref `{branch}` points at unverified commit {ref_sha}; refusing to delete it"
+                        "cleanup expected candidate {expected}, but `{branch}` is at base {ref_sha}"
                     )));
-                };
-                if let Some(recorded) = &intent.candidate_sha {
-                    if recorded != &ref_sha {
-                        return Ok(CommandExecution::Blocked(format!(
-                            "ref `{branch}` is {ref_sha}, persisted candidate is {recorded}"
-                        )));
-                    }
                 }
-                if let Some(recorded) = &intent.candidate_tree_sha {
-                    if recorded != &tree {
-                        return Ok(CommandExecution::Blocked(format!(
-                            "ref `{branch}` has tree {tree}, persisted tree is {recorded}"
-                        )));
-                    }
-                }
-                if let Some(expected) = candidate_sha {
-                    if expected != ref_sha {
-                        return Ok(CommandExecution::Blocked(format!(
-                            "cleanup expected candidate {expected}, but `{branch}` is at {ref_sha}"
-                        )));
-                    }
-                }
-                candidate_for_runs = Some(ref_sha.clone());
-                known_ref = Some(ref_sha);
             }
         } else {
-            let intent_candidate = context
-                .branches
-                .get(branch)
-                .and_then(|intent| intent.candidate_sha.as_deref());
-            if let (Some(expected), Some(intent_candidate)) = (candidate_sha, intent_candidate) {
-                if expected != intent_candidate {
+            let commit = fetch_commit(&self.api, &self.repo, &ref_sha, auth).await?;
+            let Some(tree) = verified_candidate(&commit, &intent.base_sha, &intent.head_sha) else {
+                return Ok(CommandExecution::Blocked(format!(
+                    "ref `{branch}` points at unverified commit {ref_sha}; refusing to delete it"
+                )));
+            };
+            if let Some(recorded) = &intent.candidate_sha {
+                if recorded != &ref_sha {
                     return Ok(CommandExecution::Blocked(format!(
-                        "cleanup expected candidate {expected}, persisted candidate is {intent_candidate}"
+                        "ref `{branch}` is {ref_sha}, persisted candidate is {recorded}"
                     )));
                 }
             }
-            if candidate_for_runs.is_none() {
-                candidate_for_runs = intent_candidate.map(str::to_owned);
+            if let Some(recorded) = &intent.candidate_tree_sha {
+                if recorded != &tree {
+                    return Ok(CommandExecution::Blocked(format!(
+                        "ref `{branch}` has tree {tree}, persisted tree is {recorded}"
+                    )));
+                }
             }
+            if let Some(expected) = candidate_sha {
+                if expected != ref_sha {
+                    return Ok(CommandExecution::Blocked(format!(
+                        "cleanup expected candidate {expected}, but `{branch}` is at {ref_sha}"
+                    )));
+                }
+            }
+            candidate_for_runs = Some(ref_sha.clone());
         }
+        let known_ref = Some(ref_sha);
 
         if let Some(candidate) = candidate_for_runs {
             ensure_commit_sha(&candidate, "cleanup candidate sha")?;
@@ -2517,23 +2683,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             }
         }
 
-        match context.branches.get(branch) {
-            Some(intent) if intent.generation == command.generation => {
-                context.branches.remove(branch);
-            }
-            Some(intent) => {
-                return Ok(CommandExecution::Blocked(format!(
-                    "branch `{branch}` intent generation changed from {} to {} during cleanup",
-                    command.generation, intent.generation
-                )));
-            }
-            None => {}
-        }
-        context
-            .merges
-            .retain(|_, intent| intent.pr != command.pr || intent.generation != command.generation);
-        let refusal = refusal_key(command.pr, command.generation);
-        context.squash_refusals.remove(&refusal);
+        retire_candidate_generation(context, command, branch);
         Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned))
     }
 
@@ -2962,7 +3112,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 format!("pull request is no longer in `{repo}`"),
             ));
         }
-        if branch != candidate_branch(pull.number) || pull.number == 0 {
+        if !is_candidate_branch(pull.number, branch) || pull.number == 0 {
             return Err((
                 FailureKind::Stale,
                 format!(
@@ -3362,6 +3512,8 @@ fn log_record(
 fn outcome_kind(outcome: &CommandOutcome) -> &'static str {
     match outcome {
         CommandOutcome::CandidateCreated { .. } => "candidate_created",
+        CommandOutcome::CandidateCreatedOnBranch { .. } => "candidate_created_on_branch",
+        CommandOutcome::CandidateCreationFailed { .. } => "candidate_creation_failed",
         CommandOutcome::CandidateCleaned => "candidate_cleaned",
         CommandOutcome::PullRequestMerged { .. } => "pull_request_merged",
         CommandOutcome::PostMergeMismatch { .. } => "post_merge_mismatch",
@@ -3375,6 +3527,10 @@ fn outcome_kind(outcome: &CommandOutcome) -> &'static str {
 fn outcome_message(outcome: &CommandOutcome) -> String {
     match outcome {
         CommandOutcome::CandidateCreated { .. } => "candidate created".into(),
+        CommandOutcome::CandidateCreatedOnBranch { branch, .. } => {
+            format!("candidate created on recovery branch {branch}")
+        }
+        CommandOutcome::CandidateCreationFailed { message, .. } => message.clone(),
         CommandOutcome::CandidateCleaned => "candidate cleaned".into(),
         CommandOutcome::PullRequestMerged { merge_sha, .. } => {
             format!("pull request merged as {merge_sha}")
@@ -3426,6 +3582,92 @@ fn merged_outcome(merge_sha: Sha, commit: &GitCommit) -> CommandOutcome {
 
 fn settle_failed(kind: FailureKind, message: String) -> CommandExecution {
     CommandExecution::Settle(CommandOutcome::Failed { kind, message })
+}
+
+/// Candidate-creation failure that names the ref this attempt owns.
+///
+/// `branch: None` means the deterministic ref was never proven to belong to
+/// this runtime, so the core must dequeue without emitting a cleanup/delete.
+fn settle_create_failed(
+    kind: FailureKind,
+    message: String,
+    branch: Option<String>,
+) -> CommandExecution {
+    CommandExecution::Settle(CommandOutcome::CandidateCreationFailed {
+        kind,
+        message,
+        branch,
+    })
+}
+
+/// Revoke ownership and exact replay evidence for a ref confirmed missing.
+fn revoke_missing_candidate(
+    context: &mut SessionContext,
+    command: &Command,
+    deterministic: &str,
+    branch: &str,
+) -> bool {
+    let owned = context
+        .recovery_branches
+        .get(deterministic)
+        .is_some_and(|alias| alias == branch);
+    if owned {
+        context.recovery_branches.remove(deterministic);
+    }
+    let mut had_evidence = false;
+    if let Some(intent) = context
+        .branches
+        .get_mut(branch)
+        .filter(|intent| intent.pr == command.pr && intent.generation == command.generation)
+    {
+        let sha = intent.candidate_sha.take();
+        let tree = intent.candidate_tree_sha.take();
+        had_evidence = sha.is_some() || tree.is_some();
+    }
+    owned || had_evidence
+}
+
+fn retry_missing_candidate(branch: &str) -> CommandExecution {
+    CommandExecution::Retry(format!(
+        "candidate ref `{branch}` is missing; prior ownership was revoked"
+    ))
+}
+
+/// Retire local evidence after cleanup or a terminal refusal with no owned ref.
+///
+/// Removing the deterministic intent lets the next generation record its own
+/// create intent. Evidence for other generations and PRs is left untouched.
+fn retire_candidate_generation(context: &mut SessionContext, command: &Command, branch: &str) {
+    let deterministic = candidate_branch(command.pr);
+    let same_generation =
+        |intent: &BranchIntent| intent.pr == command.pr && intent.generation == command.generation;
+    if context
+        .recovery_branches
+        .get(&deterministic)
+        .is_some_and(|alias| {
+            context.branches.get(alias).map_or_else(
+                || {
+                    alias == branch
+                        || context
+                            .branches
+                            .get(&deterministic)
+                            .is_some_and(same_generation)
+                },
+                same_generation,
+            )
+        })
+    {
+        context.recovery_branches.remove(&deterministic);
+    }
+    context
+        .branches
+        .retain(|_, intent| !same_generation(intent));
+    context
+        .merges
+        .retain(|_, intent| intent.pr != command.pr || intent.generation != command.generation);
+    context
+        .squash_refusals
+        .remove(&refusal_key(command.pr, command.generation));
 }
 
 /// Deterministic check-run external ID: stable per PR, exact head and App.
@@ -3856,9 +4098,9 @@ fn ensure_candidate_branch(pr: PrNumber, branch: &str) -> Result<(), QueueError>
     if pr == 0 {
         return Err(QueueError::Invalid("pull request number is zero".into()));
     }
-    if branch != candidate_branch(pr) {
+    if !is_candidate_branch(pr, branch) {
         return Err(QueueError::Invalid(format!(
-            "branch `{branch}` is not the candidate branch for PR #{pr}"
+            "branch `{branch}` is not a candidate branch for PR #{pr}"
         )));
     }
     Ok(())
@@ -4205,7 +4447,7 @@ mod tests {
 
     #[test]
     fn legacy_panel_add_checkpoint_recovers_without_posting_to_a_fork() {
-        use crate::coordinator::{Coordinator, WorkOp, WorkResult, PANEL_ECHO_TTL_MS};
+        use crate::coordinator::{Coordinator, PANEL_ECHO_TTL_MS, WorkOp, WorkResult};
         use crate::panel::{PanelAction, PanelOutcome, PanelRequest, Permission};
         use mergespan_core::{EventDetail, EventKind, EventSource};
 
@@ -5152,14 +5394,16 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        assert!(session
-            .api
-            .transport()
-            .requests
-            .borrow()
-            .iter()
-            .any(|(method, url)| *method == Method::Get
-                && url.ends_with("/contents/.github/mergespan.toml")));
+        assert!(
+            session
+                .api
+                .transport()
+                .requests
+                .borrow()
+                .iter()
+                .any(|(method, url)| *method == Method::Get
+                    && url.ends_with("/contents/.github/mergespan.toml"))
+        );
     }
 
     #[test]
@@ -5272,13 +5516,15 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(session.api.transport().sent.get(), 0);
-        assert!(session
-            .api
-            .transport()
-            .requests
-            .borrow()
-            .iter()
-            .all(|(method, _)| *method != Method::Put));
+        assert!(
+            session
+                .api
+                .transport()
+                .requests
+                .borrow()
+                .iter()
+                .all(|(method, _)| *method != Method::Put)
+        );
 
         // A moved base is likewise detected by the fresh base read.
         let (session, mut context) = merge_session(
@@ -5310,12 +5556,16 @@ mod tests {
         );
         assert_eq!(session.api.transport().sent.get(), 0);
         let requests = session.api.transport().requests.borrow();
-        assert!(requests
-            .iter()
-            .any(|(method, url)| *method == Method::Get && url.ends_with("/pulls/7")));
-        assert!(requests
-            .iter()
-            .any(|(method, url)| *method == Method::Get && url.ends_with("/branches/main")));
+        assert!(
+            requests
+                .iter()
+                .any(|(method, url)| *method == Method::Get && url.ends_with("/pulls/7"))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(method, url)| *method == Method::Get && url.ends_with("/branches/main"))
+        );
         assert!(requests.iter().all(|(method, _)| *method != Method::Put));
         drop(requests);
         set_test_now(None);
@@ -5829,9 +6079,11 @@ mod tests {
         );
         let requests = session.api.transport().requests.borrow();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0]
-            .url
-            .ends_with("/repos/acme/demo/collaborators/octo_emu_user_7/permission"));
+        assert!(
+            requests[0]
+                .url
+                .ends_with("/repos/acme/demo/collaborators/octo_emu_user_7/permission")
+        );
     }
 
     #[test]
@@ -5857,9 +6109,11 @@ mod tests {
         let requests = session.api.transport().requests.borrow();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, Method::Post);
-        assert!(requests[0]
-            .url
-            .ends_with("/repos/acme/demo/issues/comments/42/reactions"));
+        assert!(
+            requests[0]
+                .url
+                .ends_with("/repos/acme/demo/issues/comments/42/reactions")
+        );
         let body: serde_json::Value =
             serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["content"], "confused");
@@ -5911,9 +6165,11 @@ mod tests {
         let requests = session.api.transport().requests.borrow();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, Method::Post);
-        assert!(requests[0]
-            .url
-            .ends_with("/repos/acme/demo/issues/comments/42/reactions"));
+        assert!(
+            requests[0]
+                .url
+                .ends_with("/repos/acme/demo/issues/comments/42/reactions")
+        );
         let body: serde_json::Value =
             serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["content"], "confused");
@@ -6005,7 +6261,10 @@ mod tests {
     #[test]
     fn only_sha_and_branch_shapes_pass_validation() {
         assert!(ensure_candidate_branch(12, "mergespan/queue/12").is_ok());
+        assert!(ensure_candidate_branch(12, "mergespan/queue/12-r4").is_ok());
         assert!(ensure_candidate_branch(12, "mergespan/queue/13").is_err());
+        assert!(ensure_candidate_branch(12, "mergespan/queue/12-r").is_err());
+        assert!(ensure_candidate_branch(12, "mergespan/queue/12/extra").is_err());
         assert!(ensure_commit_sha(&"a".repeat(40), "sha").is_ok());
         assert!(ensure_commit_sha(&"a".repeat(64), "sha").is_ok());
         assert!(ensure_commit_sha("main", "sha").is_err());
@@ -6244,9 +6503,11 @@ mod tests {
         let key = refusal_key(7, 2);
         assert_eq!(context.squash_refusals[&key].attempts, 1);
         assert_eq!(context.squash_refusals[&key].command_id, Some(command.id));
-        assert!(context.squash_refusals[&key]
-            .message
-            .contains("Validation Failed"));
+        assert!(
+            context.squash_refusals[&key]
+                .message
+                .contains("Validation Failed")
+        );
         assert!(!context.merges[&command.id].gate_may_be_green);
         assert_eq!(session.api.transport().sent.get(), 0);
     }
@@ -6787,6 +7048,190 @@ mod tests {
         }
     }
 
+    /// Serves the deterministic candidate ref as an old, unverified SHA and a
+    /// fresh `-r<nonce>` sibling once the runtime creates it.
+    struct RecoveryRefFixture {
+        merge_status: u16,
+        deterministic: String,
+        deterministic_missing: std::cell::Cell<bool>,
+        create_ref_failure: std::cell::Cell<Option<u16>>,
+        sibling: std::cell::RefCell<Option<String>>,
+        requests: std::cell::RefCell<Vec<(Method, String)>>,
+    }
+
+    impl RecoveryRefFixture {
+        fn new(merge_status: u16) -> Self {
+            Self::with_deterministic(merge_status, "9".repeat(40))
+        }
+
+        fn with_deterministic(merge_status: u16, deterministic: String) -> Self {
+            Self {
+                merge_status,
+                deterministic,
+                deterministic_missing: std::cell::Cell::new(false),
+                create_ref_failure: std::cell::Cell::new(None),
+                sibling: std::cell::RefCell::new(None),
+                requests: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Transport for RecoveryRefFixture {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            let url = request.url.split('?').next().unwrap().to_owned();
+            self.requests
+                .borrow_mut()
+                .push((request.method, url.clone()));
+            let a = "a".repeat(40);
+            let b = "b".repeat(40);
+            let c = "c".repeat(40);
+            let d = "d".repeat(40);
+            let old = self.deterministic.clone();
+            let sibling = self.sibling.borrow().clone();
+            let (status, body) = if url.ends_with("/pulls/7") {
+                (
+                    200,
+                    serde_json::json!({
+                        "number": 7, "state": "open", "draft": false, "merged": false,
+                        "labels": [{"name": "queue"}],
+                        "head": {"sha": b, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
+                        "base": {"sha": a, "ref": "main", "repo": {"id": 1, "full_name": "acme/demo"}}
+                    }),
+                )
+            } else if url.ends_with("/contents/.github/mergespan.toml") {
+                (
+                    200,
+                    serde_json::json!({
+                        "type": "file", "encoding": "base64",
+                        "content": "cmVxdWlyZWRfY2hlY2tzID0gWydidWlsZCddCnNhbWVfcmVwb19vbmx5ID0gdHJ1ZQo=",
+                        "sha": "f".repeat(40), "path": ".github/mergespan.toml", "size": 51
+                    }),
+                )
+            } else if url.ends_with("/branches/main") {
+                (
+                    200,
+                    serde_json::json!({"name": "main", "commit": {"sha": a}}),
+                )
+            } else if url.ends_with("/branches/mergespan%2Fqueue%2F7")
+                && self.deterministic_missing.get()
+            {
+                (404, serde_json::json!({"message": "Not Found"}))
+            } else if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
+                (
+                    200,
+                    serde_json::json!({
+                        "name": "mergespan/queue/7",
+                        "commit": {"sha": old}
+                    }),
+                )
+            } else if request.method == Method::Post && url.ends_with("/git/refs") {
+                if let Some(status) = self.create_ref_failure.take() {
+                    return Ok(TransportResponse {
+                        status,
+                        body: br#"{"message":"ref creation failed"}"#.to_vec(),
+                        headers: vec![],
+                    });
+                }
+                let payload: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap_or_default()).unwrap();
+                let ref_name = payload["ref"]
+                    .as_str()
+                    .and_then(|name| name.strip_prefix("refs/heads/"))
+                    .expect("branch ref")
+                    .to_owned();
+                assert!(
+                    ref_name.starts_with("mergespan/queue/7-r"),
+                    "recovery must not create or move the deterministic ref: {ref_name}"
+                );
+                *self.sibling.borrow_mut() = Some(ref_name.clone());
+                (
+                    201,
+                    serde_json::json!({"ref": payload["ref"], "object": {"sha": a}}),
+                )
+            } else if let Some(sibling) = &sibling {
+                let encoded = sibling.replace('/', "%2F");
+                if url.ends_with(&format!("/branches/{encoded}")) {
+                    (
+                        200,
+                        serde_json::json!({"name": sibling, "commit": {"sha": c}}),
+                    )
+                } else if url.ends_with(&format!("/git/commits/{c}")) {
+                    (
+                        200,
+                        serde_json::json!({
+                            "sha": c, "tree": {"sha": d},
+                            "parents": [{"sha": a}, {"sha": b}]
+                        }),
+                    )
+                } else if url.ends_with("/actions/runs") {
+                    (
+                        200,
+                        serde_json::json!({"total_count": 0, "workflow_runs": []}),
+                    )
+                } else if request.method == Method::Delete
+                    && url.ends_with(&format!("/git/refs/heads/{sibling}"))
+                {
+                    *self.sibling.borrow_mut() = None;
+                    (204, serde_json::json!({}))
+                } else if request.method == Method::Post && url.ends_with("/merges") {
+                    let payload: serde_json::Value =
+                        serde_json::from_slice(request.body.as_deref().unwrap_or_default())
+                            .unwrap();
+                    assert_eq!(
+                        payload["base"].as_str(),
+                        Some(sibling.as_str()),
+                        "the merge must target the recovered sibling ref"
+                    );
+                    if self.merge_status == 201 {
+                        (201, serde_json::json!({"sha": c}))
+                    } else {
+                        (
+                            self.merge_status,
+                            serde_json::json!({"message": "candidate merge conflicted"}),
+                        )
+                    }
+                } else {
+                    panic!("unexpected request {url}");
+                }
+            } else if url.ends_with(&format!("/git/commits/{old}")) {
+                let (parent_base, parent_head) = if old == c {
+                    (a, b)
+                } else {
+                    ("7".repeat(40), "8".repeat(40))
+                };
+                (
+                    200,
+                    serde_json::json!({
+                        "sha": old, "tree": {"sha": d},
+                        "parents": [{"sha": parent_base}, {"sha": parent_head}]
+                    }),
+                )
+            } else if url.ends_with("/branches/mergespan%2Fqueue%2F7-r4") {
+                // A stale sibling from an earlier retired episode must be
+                // skipped rather than claimed.
+                (
+                    200,
+                    serde_json::json!({
+                        "name": "mergespan/queue/7-r4",
+                        "commit": {"sha": old}
+                    }),
+                )
+            } else if url.contains("/branches/mergespan%2Fqueue%2F7-r") {
+                (404, serde_json::json!({"message": "Not Found"}))
+            } else {
+                panic!("unexpected request {url}");
+            };
+            Ok(TransportResponse {
+                status,
+                body: serde_json::to_vec(&body).unwrap(),
+                headers: vec![],
+            })
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     enum TreeProof {
         #[default]
@@ -7033,6 +7478,9 @@ mod tests {
             },
         };
         let mut context = SessionContext::default();
+        context
+            .recovery_branches
+            .insert(branch.clone(), branch.clone());
         context.branches.insert(
             branch,
             BranchIntent {
@@ -7046,6 +7494,517 @@ mod tests {
         );
         session.record_intent(&command, &mut context).unwrap();
         (session, command, context)
+    }
+
+    fn recovery_fixture(
+        merge_status: u16,
+    ) -> (
+        QueueSession<RecoveryRefFixture, NeverSign>,
+        Command,
+        SessionContext,
+        Sha,
+        Sha,
+    ) {
+        recovery_session(RecoveryRefFixture::new(merge_status))
+    }
+
+    fn recovery_session(
+        fixture: RecoveryRefFixture,
+    ) -> (
+        QueueSession<RecoveryRefFixture, NeverSign>,
+        Command,
+        SessionContext,
+        Sha,
+        Sha,
+    ) {
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(fixture, NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let branch = candidate_branch(7);
+        let command = Command {
+            id: 4,
+            pr: 7,
+            generation: 2,
+            action: Action::CreateCandidate {
+                branch: branch.clone(),
+                base_ref: "main".into(),
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+            },
+        };
+        let mut context = SessionContext::default();
+        session.record_intent(&command, &mut context).unwrap();
+        (session, command, context, a, b)
+    }
+
+    #[test]
+    fn unowned_deterministic_ref_is_left_alone_and_uses_a_fresh_sibling() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, command, mut context, a, b) = recovery_fixture(201);
+        let branch = candidate_branch(7);
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &command,
+            &branch,
+            "main",
+            &a,
+            &b,
+            &mut context,
+        ))
+        .unwrap();
+        let CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch {
+            base_sha,
+            candidate_sha,
+            candidate_tree_sha,
+            branch: recovered,
+        }) = outcome
+        else {
+            panic!("expected a recovered candidate, got {outcome:?}");
+        };
+        assert_eq!(base_sha, a);
+        assert_eq!(candidate_sha, "c".repeat(40));
+        assert_eq!(candidate_tree_sha, "d".repeat(40));
+        assert_eq!(recovered, "mergespan/queue/7-r5");
+        assert_eq!(
+            session.api.transport().sibling.borrow().as_deref(),
+            Some(recovered.as_str())
+        );
+        let requests = session.api.transport().requests.borrow();
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put)),
+            "recovery must never move or delete the pre-existing ref: {requests:?}"
+        );
+        assert!(requests.iter().any(|(method, url)| *method == Method::Get
+            && url.ends_with("/branches/mergespan%2Fqueue%2F7")));
+        assert_eq!(
+            context
+                .branches
+                .get(&recovered)
+                .and_then(|intent| intent.candidate_sha.as_deref()),
+            Some(candidate_sha.as_str())
+        );
+        assert_eq!(
+            context.recovery_branches.get(&branch).map(String::as_str),
+            Some(recovered.as_str())
+        );
+    }
+
+    #[test]
+    fn exact_base_deterministic_ref_without_ownership_evidence_is_untouched() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, command, mut context, a, b) =
+            recovery_session(RecoveryRefFixture::with_deterministic(201, "a".repeat(40)));
+        let branch = candidate_branch(7);
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &command,
+            &branch,
+            "main",
+            &a,
+            &b,
+            &mut context,
+        ))
+        .unwrap();
+        let CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch {
+            branch: recovered,
+            ..
+        }) = outcome
+        else {
+            panic!("an exact-base ref without durable ownership must use a sibling");
+        };
+        assert_eq!(recovered, "mergespan/queue/7-r5");
+        let requests = session.api.transport().requests.borrow();
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put)),
+            "the pre-existing exact-base ref must stay untouched: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn recorded_ownership_replays_an_exact_base_ref_without_a_sibling() {
+        // `create_fixture` seeds the durable create-ownership record and only
+        // serves the deterministic ref. A sibling attempt would panic.
+        let (session, command, mut context) =
+            create_fixture(409, "Merge conflict between base and head");
+        assert!(context.recovery_branches.contains_key(&candidate_branch(7)));
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::Failed {
+                kind: FailureKind::MergeConflict,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn missing_owned_ref_revokes_evidence_before_ambiguous_recreate() {
+        let auth = Auth::installation_token("test-only");
+        let c = "c".repeat(40);
+        let (session, create, mut context, _, _) =
+            recovery_session(RecoveryRefFixture::with_deterministic(201, c.clone()));
+        let branch = candidate_branch(7);
+        let prior = context.branches.get_mut(&branch).unwrap();
+        prior.candidate_sha = Some(c.clone());
+        prior.candidate_tree_sha = Some("d".repeat(40));
+        context
+            .recovery_branches
+            .insert(branch.clone(), branch.clone());
+        let transport = session.api.transport();
+        transport.deterministic_missing.set(true);
+        transport.create_ref_failure.set(Some(503));
+
+        let missing = run_ready(session.execute(&auth, &create, 1, &mut context)).unwrap();
+        assert!(matches!(missing, CommandExecution::Retry(_)));
+        assert!(
+            transport
+                .requests
+                .borrow()
+                .iter()
+                .all(|(method, _)| *method == Method::Get),
+            "revocation must be checkpointed before attempting to recreate"
+        );
+        assert!(!context.recovery_branches.contains_key(&branch));
+        assert!(context.branches[&branch].candidate_sha.is_none());
+        assert!(context.branches[&branch].candidate_tree_sha.is_none());
+
+        let reload = |context: &SessionContext| -> SessionContext {
+            serde_json::from_slice(&serde_json::to_vec(context).unwrap()).unwrap()
+        };
+        let mut context = reload(&context);
+        let ambiguous =
+            run_ready(session.execute_with_recovery(&auth, &create, 2, &mut context, true))
+                .unwrap();
+        assert!(matches!(ambiguous, CommandExecution::Retry(_)));
+        assert!(transport.create_ref_failure.get().is_none());
+        // Someone else restores the old exact candidate, not just its parents or tree.
+        transport.deterministic_missing.set(false);
+        let mut context = reload(&context);
+        transport.requests.borrow_mut().clear();
+        let cleanup = Command {
+            id: 9,
+            pr: 7,
+            generation: 2,
+            action: Action::CleanupCandidate {
+                branch: branch.clone(),
+                candidate_sha: Some(c),
+            },
+        };
+        let cleaned = run_ready(session.execute(&auth, &cleanup, 3, &mut context.clone())).unwrap();
+        assert!(matches!(
+            cleaned,
+            CommandExecution::Settle(CommandOutcome::CandidateCleaned)
+        ));
+        assert!(
+            transport
+                .requests
+                .borrow()
+                .iter()
+                .all(|(method, url)| { *method == Method::Get && !url.contains("/actions/") })
+        );
+
+        let replay =
+            run_ready(session.execute_with_recovery(&auth, &create, 4, &mut context, true))
+                .unwrap();
+        assert!(matches!(
+            replay,
+            CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch { branch, .. })
+                if branch == "mergespan/queue/7-r5"
+        ));
+    }
+
+    #[test]
+    fn terminal_create_refusal_retires_local_generation_without_remote_cleanup() {
+        let auth = Auth::installation_token("test-only");
+        let (session, mut create, mut context, _, _) = recovery_fixture(201);
+        let deterministic = candidate_branch(7);
+        let old_sibling = "mergespan/queue/7-r4".to_owned();
+        let prior = context.branches[&deterministic].clone();
+        context.branches.insert(old_sibling.clone(), prior);
+        context
+            .recovery_branches
+            .insert(deterministic.clone(), old_sibling);
+        let transport = session.api.transport();
+        transport.create_ref_failure.set(Some(403));
+
+        let refusal = run_ready(session.execute(&auth, &create, 1, &mut context)).unwrap();
+        assert!(matches!(
+            refusal,
+            CommandExecution::Settle(CommandOutcome::CandidateCreationFailed {
+                kind: FailureKind::Other,
+                branch: None,
+                ..
+            })
+        ));
+        assert!(transport.requests.borrow().iter().all(|(method, url)| {
+            !matches!(method, Method::Delete | Method::Patch | Method::Put)
+                && !url.contains("/actions/")
+        }));
+
+        let mut context: SessionContext =
+            serde_json::from_slice(&serde_json::to_vec(&context).unwrap()).unwrap();
+        create.id = 10;
+        create.generation = 3;
+        session.record_intent(&create, &mut context).unwrap();
+        assert!(!context.recovery_branches.contains_key(&deterministic));
+        assert!(
+            context
+                .branches
+                .values()
+                .all(|intent| intent.generation != 2)
+        );
+        let next = run_ready(session.execute(&auth, &create, 2, &mut context)).unwrap();
+        assert!(matches!(
+            next,
+            CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch { branch, .. })
+                if branch == "mergespan/queue/7-r10"
+        ));
+    }
+
+    #[test]
+    fn prebuild_retirement_leaves_an_unowned_exact_base_orphan_untouched() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, _create, mut context, a, b) =
+            recovery_session(RecoveryRefFixture::with_deterministic(201, "a".repeat(40)));
+        let branch = candidate_branch(7);
+        let cleanup = Command {
+            id: 9,
+            pr: 7,
+            generation: 2,
+            action: Action::CleanupCandidate {
+                branch: branch.clone(),
+                candidate_sha: None,
+            },
+        };
+        let outcome =
+            run_ready(session.cleanup_candidate(&auth, &cleanup, &branch, None, &mut context))
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::CandidateCleaned)
+        ));
+        assert!(!context.branches.contains_key(&branch));
+        let requests = session.api.transport().requests.borrow();
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put)),
+            "the unowned orphan must not be deleted: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|(_, url)| url.ends_with("/actions/runs")),
+            "the unowned orphan's runs must not be read or cancelled: {requests:?}"
+        );
+        drop(requests);
+
+        // The next generation can record its own intent and re-reconcile.
+        let create = Command {
+            id: 10,
+            pr: 7,
+            generation: 3,
+            action: Action::CreateCandidate {
+                branch: branch.clone(),
+                base_ref: "main".into(),
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+            },
+        };
+        session.record_intent(&create, &mut context).unwrap();
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &create,
+            &branch,
+            "main",
+            &a,
+            &b,
+            &mut context,
+        ))
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch { .. })
+        ));
+    }
+
+    #[test]
+    fn prebuild_retirement_leaves_a_matching_parents_orphan_untouched() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, _create, mut context, _a, _b) =
+            recovery_session(RecoveryRefFixture::with_deterministic(201, "c".repeat(40)));
+        let branch = candidate_branch(7);
+        let cleanup = Command {
+            id: 9,
+            pr: 7,
+            generation: 2,
+            action: Action::CleanupCandidate {
+                branch: branch.clone(),
+                candidate_sha: None,
+            },
+        };
+        let outcome =
+            run_ready(session.cleanup_candidate(&auth, &cleanup, &branch, None, &mut context))
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::CandidateCleaned)
+        ));
+        let requests = session.api.transport().requests.borrow();
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put))
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|(_, url)| url.ends_with("/actions/runs"))
+        );
+    }
+
+    #[test]
+    fn sibling_cleanup_retires_its_alias_and_intents_for_the_next_generation() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, _create, mut context, a, b) = recovery_session(RecoveryRefFixture::new(201));
+        let branch = candidate_branch(7);
+        let sibling = "mergespan/queue/7-r5".to_owned();
+        *session.api.transport().sibling.borrow_mut() = Some(sibling.clone());
+        context.branches.insert(
+            sibling.clone(),
+            BranchIntent {
+                pr: 7,
+                generation: 2,
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+                candidate_sha: Some("c".repeat(40)),
+                candidate_tree_sha: Some("d".repeat(40)),
+            },
+        );
+        context
+            .recovery_branches
+            .insert(branch.clone(), sibling.clone());
+        let other = candidate_branch(8);
+        context.branches.insert(
+            other.clone(),
+            BranchIntent {
+                pr: 8,
+                generation: 2,
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+                candidate_sha: Some("e".repeat(40)),
+                candidate_tree_sha: Some("f".repeat(40)),
+            },
+        );
+
+        let cleanup = Command {
+            id: 9,
+            pr: 7,
+            generation: 2,
+            action: Action::CleanupCandidate {
+                branch: sibling.clone(),
+                candidate_sha: Some("c".repeat(40)),
+            },
+        };
+        let outcome = run_ready(session.cleanup_candidate(
+            &auth,
+            &cleanup,
+            &sibling,
+            Some(&"c".repeat(40)),
+            &mut context,
+        ))
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::CandidateCleaned)
+        ));
+        assert!(!context.branches.contains_key(&branch));
+        assert!(!context.branches.contains_key(&sibling));
+        assert!(!context.recovery_branches.contains_key(&branch));
+        assert!(
+            context.branches.contains_key(&other),
+            "unaffected PR intent must survive sibling retirement"
+        );
+
+        let create = Command {
+            id: 11,
+            pr: 7,
+            generation: 3,
+            action: Action::CreateCandidate {
+                branch: branch.clone(),
+                base_ref: "main".into(),
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+            },
+        };
+        session.record_intent(&create, &mut context).unwrap();
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &create,
+            &branch,
+            "main",
+            &a,
+            &b,
+            &mut context,
+        ))
+        .unwrap();
+        let CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch {
+            branch: recovered,
+            ..
+        }) = outcome
+        else {
+            panic!("the next generation must create its own sibling");
+        };
+        assert_eq!(recovered, "mergespan/queue/7-r11");
+    }
+
+    #[test]
+    fn recovery_merge_conflict_reports_the_owned_sibling_for_cleanup() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, command, mut context, a, b) = recovery_fixture(409);
+        let branch = candidate_branch(7);
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &command,
+            &branch,
+            "main",
+            &a,
+            &b,
+            &mut context,
+        ))
+        .unwrap();
+        let CommandExecution::Settle(CommandOutcome::CandidateCreationFailed {
+            kind,
+            branch: Some(recovered),
+            ..
+        }) = outcome
+        else {
+            panic!("expected an owned recovery failure, got {outcome:?}");
+        };
+        assert_eq!(kind, FailureKind::MergeConflict);
+        assert_eq!(recovered, "mergespan/queue/7-r5");
+        assert!(
+            !session
+                .api
+                .transport()
+                .requests
+                .borrow()
+                .iter()
+                .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put)),
+            "the old deterministic ref must not be moved or deleted"
+        );
     }
 
     #[test]
@@ -7078,13 +8037,15 @@ mod tests {
             vec!["build".to_string(), "lint".to_string()]
         );
         assert_eq!(session.config(), &bootstrap.config);
-        assert!(session
-            .api
-            .transport()
-            .calls
-            .borrow()
-            .iter()
-            .any(|url| url.ends_with("/rules/branches/main")));
+        assert!(
+            session
+                .api
+                .transport()
+                .calls
+                .borrow()
+                .iter()
+                .any(|url| url.ends_with("/rules/branches/main"))
+        );
     }
 
     #[test]
@@ -7239,13 +8200,15 @@ mod tests {
                 ..
             })
         ));
-        assert!(!session
-            .api
-            .transport()
-            .calls
-            .borrow()
-            .iter()
-            .any(|url| url.contains("/branches/mergespan%2Fqueue%2F7")));
+        assert!(
+            !session
+                .api
+                .transport()
+                .calls
+                .borrow()
+                .iter()
+                .any(|url| url.contains("/branches/mergespan%2Fqueue%2F7"))
+        );
     }
 
     #[test]
@@ -7418,8 +8381,10 @@ mod tests {
         let legacy = r#"{"branches":{},"merges":{},"check_runs":{}}"#;
         let context: SessionContext = serde_json::from_str(legacy).unwrap();
         assert!(context.squash_refusals.is_empty());
+        assert!(context.recovery_branches.is_empty());
         let encoded = serde_json::to_string(&context).unwrap();
         assert!(encoded.contains("\"squash_refusals\":{}"));
+        assert!(!encoded.contains("recovery_branches"));
     }
 
     #[test]
@@ -7517,13 +8482,15 @@ mod tests {
                 conclusion: CoreConclusion::Failure
             }
         ));
-        assert!(!session
-            .api
-            .transport()
-            .requests
-            .borrow()
-            .iter()
-            .any(|url| url.ends_with("/branches/main")));
+        assert!(
+            !session
+                .api
+                .transport()
+                .requests
+                .borrow()
+                .iter()
+                .any(|url| url.ends_with("/branches/main"))
+        );
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -8340,9 +9307,10 @@ mod tests {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(default_max);
         let seeds: Vec<u64> = match std::env::var("MERGESPAN_FULL_CI_SEED") {
-            Ok(seed) => vec![seed
-                .parse()
-                .expect("MERGESPAN_FULL_CI_SEED must be an integer")],
+            Ok(seed) => vec![
+                seed.parse()
+                    .expect("MERGESPAN_FULL_CI_SEED must be an integer"),
+            ],
             Err(_) => (1..=limit).collect(),
         };
         let variants = match std::env::var("MERGESPAN_FULL_CI_VARIANT") {

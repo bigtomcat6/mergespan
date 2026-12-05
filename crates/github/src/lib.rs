@@ -36,9 +36,10 @@
 //! request, refs, and check runs through REST before merging.
 //!
 //! Request URLs are fixed to `api.github.com`, credentials are only placed in
-//! the `Authorization` header, redirects are refused, request/response debug
-//! output redacts credentials, and API error messages are sanitized with the
-//! active token removed.
+//! the `Authorization` header, redirects are refused except bounded
+//! same-origin redirects for an explicitly opted-in documented GET, request/
+//! response debug output redacts credentials, and API error messages are
+//! sanitized with the active token removed.
 
 #![forbid(unsafe_code)]
 
@@ -69,10 +70,11 @@ pub use model::{
     CheckRunOutput, CheckRunOutputSummary, CheckRunQuery, CheckRunUpsert, CheckRunsAll,
     CheckRunsPage, CheckStatus, CheckSuiteRef, CreateCheckRun, CreateInstallationTokenRequest,
     CreateRefRequest, FileContent, GitCommit, GitObjectRef, GitPerson, GitRef, GitShaRef, GitTree,
-    GitTreeEntry, IssueComment, IssueCommentRequest, Label, MERGESPAN_CONFIG_PATH,
-    MergeBranchRequest, MergeCommitDetails, MergeCommitResponse, MergeMethod, MergeOutcome,
-    MergePullRequest, MergePullResult, PermissionLevel, PullRequest, PullRequestBranch, Repo,
-    RepositoryInstallation, RepositorySummary, SquashExpectation, SquashReconciliation,
+    GitTreeEntry, InstallationTokenPresence, IssueComment, IssueCommentRequest, Label,
+    MERGESPAN_CONFIG_PATH, MergeBranchRequest, MergeCommitDetails, MergeCommitResponse,
+    MergeMethod, MergeOutcome, MergePullRequest, MergePullResult, PermissionLevel, PullRequest,
+    PullRequestBranch, Repo, RepositoryInstallation, RepositoryInstallationLookup,
+    RepositoryInstallationRoute, RepositorySummary, SquashExpectation, SquashReconciliation,
     UpdateCheckRun, User, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
 };
 pub use webhook::{

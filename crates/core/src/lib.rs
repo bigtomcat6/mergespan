@@ -29,7 +29,8 @@ pub use machine::{Transition, reduce};
 pub use model::{
     BaseCheckFailure, CHECK_NAME, CheckConclusion, CheckObservation, CheckSource, CheckStatus,
     ChecksObservation, CommandId, Generation, HeadActor, MergeReadinessObservation, PrNumber,
-    PrState, PullRequestObservation, Seq, Sha, candidate_branch,
+    PrState, PullRequestObservation, Seq, Sha, candidate_branch, candidate_branch_pr,
+    candidate_sibling_branch, is_candidate_branch,
 };
 pub use state::{
     ActiveCandidate, CandidatePhase, CleanupRef, MAX_MANUAL_REASON_CHARS, ManualHold, PauseReason,

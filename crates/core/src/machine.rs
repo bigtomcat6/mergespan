@@ -11,6 +11,7 @@ use crate::events::{
 use crate::model::{
     CHECK_NAME, CheckObservation, CheckSource, CheckStatus, ChecksObservation, CommandId,
     MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Sha, candidate_branch,
+    is_candidate_branch,
 };
 use crate::state::{
     ActiveCandidate, CandidatePhase, CleanupRef, ManualHold, PublishedCheck, QueuePause,
@@ -503,10 +504,16 @@ impl Reducer {
     }
 
     fn requeue_active(&mut self, cause: RequeueCause) {
+        self.requeue_active_with_cleanup(cause, true);
+    }
+
+    fn requeue_active_with_cleanup(&mut self, cause: RequeueCause, cleanup: bool) {
         let Some(active) = self.state.active.take() else {
             return;
         };
-        self.emit_cleanup(&active);
+        if cleanup {
+            self.emit_cleanup(&active);
+        }
         let urgent = self
             .state
             .pull_requests
@@ -897,10 +904,42 @@ impl Reducer {
         reason: DequeueReason,
         check_failure: Option<CheckFailureNotice>,
     ) {
+        self.fail_active_with_cleanup(true, summary, details_url, comment, reason, check_failure);
+    }
+
+    /// Dequeue a failed candidate without deleting the deterministic ref.
+    ///
+    /// Used when candidate creation could not prove that this runtime created
+    /// or verified the ref. The ref is left untouched for its real owner and no
+    /// cleanup gate is installed for it.
+    fn fail_active_without_cleanup(
+        &mut self,
+        summary: String,
+        details_url: Option<String>,
+        comment: String,
+        reason: DequeueReason,
+        check_failure: Option<CheckFailureNotice>,
+    ) {
+        self.fail_active_with_cleanup(false, summary, details_url, comment, reason, check_failure);
+    }
+
+    fn fail_active_with_cleanup(
+        &mut self,
+        cleanup: bool,
+        summary: String,
+        details_url: Option<String>,
+        comment: String,
+        reason: DequeueReason,
+        check_failure: Option<CheckFailureNotice>,
+    ) {
         let Some(active) = self.state.active.clone() else {
             return;
         };
-        self.end_active_with_cleanup();
+        if cleanup {
+            self.end_active_with_cleanup();
+        } else {
+            self.state.active = None;
+        }
         self.remove_from_queue(active.pr);
         self.publish_check(
             active.pr,
@@ -1175,7 +1214,99 @@ impl Reducer {
             .find_map(|(pr, record)| (record.unlabel_pending == Some(command_id)).then_some(*pr))
     }
 
-    fn settle_create(&mut self, active: ActiveCandidate, settlement: CommandSettlement) {
+    /// Persist the ref a runtime actually used for a candidate.
+    ///
+    /// Only the exact deterministic and `-r<nonce>` sibling shapes for this
+    /// pull request are accepted, so a malformed outcome cannot redirect later
+    /// reads, merges or cleanup to an unrelated branch.
+    fn adopt_active_branch(&mut self, pr: PrNumber, branch: &str) -> bool {
+        if !is_candidate_branch(pr, branch) {
+            return false;
+        }
+        let Some(current) = &mut self.state.active else {
+            return false;
+        };
+        if current.pr != pr {
+            return false;
+        }
+        current.branch = branch.to_owned();
+        true
+    }
+
+    fn settle_create_failure(&mut self, kind: FailureKind, message: String, cleanup: bool) {
+        match kind {
+            FailureKind::Stale => self.requeue_active_with_cleanup(RequeueCause::Stale, cleanup),
+            FailureKind::MergeConflict => {
+                let body = format!(
+                    "MergeSpan removed this pull request from the queue because the merge \
+                     candidate could not be created: the pull request conflicts with the base \
+                     branch.\n\n{message}"
+                );
+                if cleanup {
+                    self.fail_active(
+                        format!("Merge conflict while building candidate: {message}"),
+                        None,
+                        body,
+                        DequeueReason::MergeConflict,
+                        None,
+                    );
+                } else {
+                    self.fail_active_without_cleanup(
+                        format!("Merge conflict while building candidate: {message}"),
+                        None,
+                        body,
+                        DequeueReason::MergeConflict,
+                        None,
+                    );
+                }
+            }
+            FailureKind::Other => {
+                let summary = format!("Could not build a merge candidate: {message}");
+                let body = format!(
+                    "MergeSpan removed this pull request from the queue because it could not \
+                     build a merge candidate: {message}"
+                );
+                if cleanup {
+                    self.fail_active(summary, None, body, DequeueReason::CheckFailed, None);
+                } else {
+                    self.fail_active_without_cleanup(
+                        summary,
+                        None,
+                        body,
+                        DequeueReason::CheckFailed,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    fn settle_create(&mut self, active: ActiveCandidate, mut settlement: CommandSettlement) {
+        if let CommandOutcome::CandidateCreatedOnBranch {
+            base_sha,
+            candidate_sha,
+            candidate_tree_sha,
+            branch,
+        } = settlement.outcome
+        {
+            if !self.adopt_active_branch(active.pr, &branch) {
+                self.fail_active_without_cleanup(
+                    "Candidate used an unexpected branch".to_owned(),
+                    None,
+                    "MergeSpan removed this pull request from the queue because the merge \
+                     candidate reported an unexpected branch."
+                        .to_owned(),
+                    DequeueReason::CheckFailed,
+                    None,
+                );
+                return;
+            }
+            settlement.outcome = CommandOutcome::CandidateCreated {
+                base_sha,
+                candidate_sha,
+                candidate_tree_sha,
+            };
+        }
         match settlement.outcome {
             CommandOutcome::CandidateCreated {
                 base_sha,
@@ -1238,34 +1369,21 @@ impl Reducer {
                     Action::VerifyCandidateChecks { candidate_sha },
                 );
             }
-            CommandOutcome::Failed {
-                kind: FailureKind::Stale,
-                ..
-            } => self.requeue_active(RequeueCause::Stale),
-            CommandOutcome::Failed {
-                kind: FailureKind::MergeConflict,
-                message,
-            } => {
-                let body = format!(
-                    "MergeSpan removed this pull request from the queue because the merge \
-                     candidate could not be created: the pull request conflicts with the base \
-                     branch.\n\n{message}"
-                );
-                self.fail_active(
-                    format!("Merge conflict while building candidate: {message}"),
-                    None,
-                    body,
-                    DequeueReason::MergeConflict,
-                    None,
-                );
+            CommandOutcome::Failed { kind, message } => {
+                self.settle_create_failure(kind, message, true);
             }
-            CommandOutcome::Failed { message, .. } => {
-                let summary = format!("Could not build a merge candidate: {message}");
-                let body = format!(
-                    "MergeSpan removed this pull request from the queue because it could not \
-                     build a merge candidate: {message}"
-                );
-                self.fail_active(summary, None, body, DequeueReason::CheckFailed, None);
+            CommandOutcome::CandidateCreationFailed {
+                kind,
+                message,
+                branch,
+            } => {
+                // Cleanup is safe only for a ref this attempt actually created
+                // or verified. An absent branch means the deterministic ref
+                // was left untouched and must not be deleted.
+                let cleanup = branch
+                    .as_deref()
+                    .is_some_and(|branch| self.adopt_active_branch(active.pr, branch));
+                self.settle_create_failure(kind, message, cleanup);
             }
             _ => {}
         }

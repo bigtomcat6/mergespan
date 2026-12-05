@@ -79,6 +79,8 @@ pub struct PublishedCheck {
 pub struct ActiveCandidate {
     pub pr: PrNumber,
     pub generation: Generation,
+    /// Exact candidate ref in use. Normally [`candidate_branch`], but a
+    /// recovered generation may persist a verified `-r<nonce>` sibling.
     pub branch: String,
     pub base_ref: String,
     /// Pull request head at candidate start, B.

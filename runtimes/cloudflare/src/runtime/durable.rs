@@ -110,6 +110,13 @@ impl Alarm for RepositoryObject {
             .await
             .map_err(CfRuntimeError::from)
     }
+
+    fn purge_owns_store(&self) -> bool {
+        // `deleteAll` removed the SQL tables and the alarm with the keys.
+        // The store recreates its idempotent schema on the next read, so the
+        // engine must not run a separate row purge or disarm first.
+        true
+    }
 }
 
 impl RepositoryObject {
