@@ -3795,6 +3795,36 @@ mod tests {
     }
 
     #[test]
+    fn setup_context_public_payload_carries_optional_drift() {
+        let context = SetupContext {
+            base: Some("main".into()),
+            required_checks: vec!["ci".into()],
+            candidate_shas: Vec::new(),
+            checks: Vec::new(),
+            drift: Some(DriftView {
+                bound: "main".into(),
+                current: "trunk".into(),
+                at_ms: 1_000,
+            }),
+        };
+        let value = serde_json::to_value(&context).unwrap();
+        assert_eq!(value["drift"]["bound"], "main");
+        assert_eq!(value["drift"]["current"], "trunk");
+        let parsed: SetupContext = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.drift, context.drift);
+
+        // Older gateway payloads omit the field and still decode.
+        let old = serde_json::json!({
+            "base": "main",
+            "required_checks": ["ci"],
+            "candidate_shas": [],
+            "checks": []
+        });
+        let parsed: SetupContext = serde_json::from_value(old).unwrap();
+        assert!(parsed.drift.is_none());
+    }
+
+    #[test]
     fn setup_rejects_a_bound_base_that_differs_from_the_repository_default() {
         let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let checks = run_setup_checks(FakeTransport {
