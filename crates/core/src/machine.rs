@@ -524,11 +524,24 @@ impl Reducer {
         let generation = self.state.allocate_generation();
         let head_sha = active.pr_head_sha.clone();
         if let Some(record) = self.state.pull_requests.get_mut(&active.pr) {
+            let carried = record
+                .queue
+                .is_some_and(|queue| queue.reuse_pr_head_disallowed)
+                || active.reuse_pr_head
+                || active.reuse_pr_head_disallowed;
+            // Once a reused proof has been discarded, every subsequent requeue
+            // in this generation keeps the ordinary-only fallback. A base move
+            // invalidates the old proof but does not resurrect it: the next
+            // action must build a fresh candidate at the new base rather than
+            // re-probing the same head against a different ancestor. Only a
+            // brand-new enqueue (which allocates a fresh generation) resets
+            // the flag.
+            let reuse_pr_head_disallowed = carried;
             record.generation = generation;
             record.queue = Some(QueuedPullRequest {
                 urgent,
                 interrupted: matches!(cause, RequeueCause::Preempted { .. }),
-                reuse_pr_head_disallowed: active.reuse_pr_head,
+                reuse_pr_head_disallowed,
             });
         } else {
             return;
@@ -634,17 +647,22 @@ impl Reducer {
     }
 
     fn emit_cleanup(&mut self, active: &ActiveCandidate) {
-        // A reused pull request head has no candidate ref. Every abandonment or
-        // completion path must leave the PR ref alone.
-        if active.reuse_pr_head {
-            return;
-        }
+        // A reused pull request head, or a proof still in progress, has no
+        // candidate ref. Every abandonment or completion path must leave the
+        // PR ref alone while retiring only this generation's local intents.
+        let reuse_pr_head =
+            active.reuse_pr_head || matches!(active.phase, CandidatePhase::ProvingReuse { .. });
         let id = self.emit(
             active.pr,
             active.generation,
             Action::CleanupCandidate {
                 branch: active.branch.clone(),
-                candidate_sha: active.candidate_sha.clone(),
+                candidate_sha: if reuse_pr_head {
+                    None
+                } else {
+                    active.candidate_sha.clone()
+                },
+                reuse_pr_head,
             },
         );
         self.state.pending_cleanup.insert(
@@ -1303,6 +1321,12 @@ impl Reducer {
         let Some(base_sha) = active.base_sha.clone().filter(|sha| !sha.is_empty()) else {
             return;
         };
+        // A discarded reused proof leaves a persisted merge intent behind even
+        // though no candidate ref exists. Retire it before the ordinary build
+        // records fresh evidence; this task never reads or writes a ref.
+        if active.reuse_pr_head {
+            self.emit_cleanup(&active);
+        }
         let branch = active.branch.clone();
         let base_ref = active.base_ref.clone();
         let head_sha = active.pr_head_sha.clone();
@@ -1318,6 +1342,7 @@ impl Reducer {
         );
         if let Some(current) = &mut self.state.active {
             current.reuse_pr_head = false;
+            current.reuse_pr_head_disallowed = true;
             current.candidate_sha = None;
             current.candidate_tree_sha = None;
             current.checks_seq = 0;
@@ -1377,6 +1402,7 @@ impl Reducer {
                     current.candidate_sha = Some(head_sha.clone());
                     current.candidate_tree_sha = Some(head_tree_sha.clone());
                     current.reuse_pr_head = true;
+                    current.reuse_pr_head_disallowed = false;
                     current.validation_started_at_ms = Some(settlement.at_ms);
                     current.checks_seq = 0;
                     current.phase = CandidatePhase::PreparingMerge { command_id };
@@ -1580,6 +1606,12 @@ impl Reducer {
             {
                 // A reused proof is never revalidated in place: it has no
                 // candidate polling path. Rebuild and verify C instead.
+                self.start_candidate_from_active(active);
+            }
+            CommandOutcome::PullRequestHeadReuseUnavailable if active.reuse_pr_head => {
+                // The final head/tree/check read before green withdrew the
+                // reused proof. No gate was published, so select the ordinary
+                // candidate path in this generation without re-probing.
                 self.start_candidate_from_active(active);
             }
             CommandOutcome::RevalidateChecks
@@ -1946,8 +1978,10 @@ impl Reducer {
                     "Validating merge candidate",
                 )
             };
-            let mut active = ActiveCandidate::new(pr, generation, base_ref, head_sha.clone(), phase);
+            let mut active =
+                ActiveCandidate::new(pr, generation, base_ref, head_sha.clone(), phase);
             active.base_sha = Some(base_sha);
+            active.reuse_pr_head_disallowed = !reuse;
             self.state.active = Some(active);
             self.publish_check(
                 pr,

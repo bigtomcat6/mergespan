@@ -42,8 +42,7 @@ use mergespan_core::{
     CheckConclusion as CoreConclusion, CheckObservation, CheckSource, CheckState,
     CheckStatus as CoreCheckStatus, ChecksObservation, CiMode, Command, CommandId, CommandOutcome,
     Config, ConfigError, Event, FailureKind, Generation, HeadActor, MergeReadinessObservation,
-    PrNumber,
-    PrState, PullRequestObservation, Seq, Sha, CHECK_NAME,
+    PrNumber, PrState, PullRequestObservation, Seq, Sha, CHECK_NAME,
 };
 use mergespan_github::api::{
     ApiRequest, GitHubApi, Transport, TransportRequest, TransportResponse,
@@ -903,17 +902,22 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             Action::CleanupCandidate {
                 branch,
                 candidate_sha,
+                reuse_pr_head,
             } => {
                 ensure_candidate_branch(command.pr, branch)?;
                 if let Some(candidate_sha) = candidate_sha {
                     ensure_commit_sha(candidate_sha, "cleanup candidate sha")?;
                 }
-                if let Some(existing) = context.branches.get(branch) {
-                    if existing.pr != command.pr || existing.generation != command.generation {
-                        return Err(QueueError::Ambiguous(format!(
-                            "cleanup generation {} does not own branch `{branch}` (PR #{} generation {})",
-                            command.generation, existing.pr, existing.generation
-                        )));
+                // A reuse-only cleanup retires local intents. It never owned a
+                // candidate ref, so no ownership or remote check applies.
+                if !*reuse_pr_head {
+                    if let Some(existing) = context.branches.get(branch) {
+                        if existing.pr != command.pr || existing.generation != command.generation {
+                            return Err(QueueError::Ambiguous(format!(
+                                "cleanup generation {} does not own branch `{branch}` (PR #{} generation {})",
+                                command.generation, existing.pr, existing.generation
+                            )));
+                        }
                     }
                 }
             }
@@ -1118,9 +1122,17 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             Action::CleanupCandidate {
                 branch,
                 candidate_sha,
+                reuse_pr_head,
             } => {
-                self.cleanup_candidate(auth, command, branch, candidate_sha.as_deref(), context)
-                    .await
+                self.cleanup_candidate(
+                    auth,
+                    command,
+                    branch,
+                    candidate_sha.as_deref(),
+                    context,
+                    *reuse_pr_head,
+                )
+                .await
             }
             Action::RemoveLabel { label } => self.remove_label(auth, command.pr, label).await,
             Action::AddLabel { label } => self.add_labels(auth, command.pr, &[label], false).await,
@@ -1270,22 +1282,13 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             Ok(comparison) => comparison,
             Err(_) => return Ok(unavailable),
         };
-        let merge_base = comparison
-            .merge_base_commit
-            .as_ref()
-            .map(|commit| commit.sha.as_str());
+        let merge_base = comparison.merge_base_commit.sha.as_str();
         if comparison.status != "ahead"
             || comparison.ahead_by == 0
+            || comparison.ahead_by != comparison.total_commits
             || comparison.behind_by != 0
-            || merge_base != Some(base_sha)
-            || comparison
-                .base_commit
-                .as_ref()
-                .is_some_and(|commit| commit.sha != base_sha)
-            || comparison
-                .head_commit
-                .as_ref()
-                .is_some_and(|commit| commit.sha != head_sha)
+            || merge_base != base_sha
+            || comparison.base_commit.sha != base_sha
         {
             return Ok(unavailable);
         }
@@ -1311,7 +1314,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             return Ok(unavailable);
         }
         match self
-            .reuse_head_check_report(auth, head_sha, &required_reuse_checks)
+            .reuse_head_check_report(auth, &pull, &required_reuse_checks)
             .await
         {
             Ok(true) => {}
@@ -1328,29 +1331,181 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
     }
 
     /// True only when every reuse-required check has a completed success result
-    /// on exactly `head_sha`, selected by the same newest-run rules used for
-    /// candidate checks.
+    /// on exactly the pull request head, selected from workflow attempts that
+    /// belong to this pull request.
+    ///
+    /// The rules mirror candidate observation: every workflow run and job must
+    /// have an exact head/attempt identity, one suite/workflow per run, and one
+    /// job/check-run producer per required name. Any run, job, check run or
+    /// required-name producer that cannot be tied to this exact PR head fails
+    /// closed instead of letting a newer unrelated check hide an older failure.
     async fn reuse_head_check_report(
         &self,
         auth: &Auth,
-        head_sha: &str,
+        pull: &PullRequest,
         required: &[String],
     ) -> Result<bool, QueueError> {
-        let all = self
-            .api
-            .list_actions_check_runs(&self.repo, head_sha, auth)
-            .await?;
-        // The endpoint is scoped to one commit. Reject any run that names
-        // another commit or app instead of silently filtering it into a green
-        // result.
-        if all.runs.iter().any(|run| {
-            run.head_sha != head_sha
-                || run.app.as_ref().map(|app| app.id) != Some(GITHUB_ACTIONS_APP_ID)
-        }) {
+        let head_sha = pull.head.sha.as_str();
+        let head_branch = pull.head.ref_name.as_str();
+        if head_sha.is_empty() || head_branch.is_empty() || required.is_empty() {
             return Ok(false);
         }
-        let report = evaluate_required_checks(required, &all.runs, head_sha, true)?;
+        let mut runs = match self
+            .api
+            .list_commit_workflow_runs(&self.repo, head_sha, auth)
+            .await
+        {
+            Ok(runs) => runs,
+            Err(_) => return Ok(false),
+        };
+        if runs.len() > MAX_PUSH_RUN_DETAILS {
+            return Ok(false);
+        }
+        runs.sort_by_key(|run| run.id);
+        let mut suites = BTreeSet::new();
+        let mut workflows = BTreeSet::new();
+        let mut jobs = BTreeMap::new();
+        for run in &runs {
+            if run.head_sha != head_sha {
+                return Ok(false);
+            }
+            // Accept a push to this pull request's head branch in the same
+            // repository, or an explicitly associated pull_request run. Any
+            // other event on the same commit is not proof for this PR.
+            let associated_push = run.is_exact_push_run(head_sha, head_branch);
+            let associated_pull = run.is_pull_request_run(pull.number, head_sha);
+            if !associated_push && !associated_pull {
+                return Ok(false);
+            }
+            let (Some(suite), Some(attempt)) = (run.check_suite_id, run.run_attempt) else {
+                return Ok(false);
+            };
+            if suite == 0
+                || attempt == 0
+                || run.id == 0
+                || run.workflow_id == 0
+                || !suites.insert(suite)
+                || !workflows.insert(run.workflow_id)
+            {
+                return Ok(false);
+            }
+            let completed = run.status == Some(GitHubCheckStatus::Completed);
+            let attempt_jobs = match self
+                .api
+                .list_workflow_attempt_jobs(&self.repo, run.id, attempt, auth)
+                .await
+            {
+                Ok(jobs) => jobs,
+                Err(_) => return Ok(false),
+            };
+            for job in attempt_jobs {
+                let prefix = format!(
+                    "https://api.github.com/repos/{}/check-runs",
+                    self.repo.full_name()
+                );
+                let id = job.check_run_url.rsplit_once('/').and_then(|(path, id)| {
+                    path.eq_ignore_ascii_case(&prefix)
+                        .then(|| id.parse::<u64>().ok())
+                        .flatten()
+                });
+                let Some(id) = id.filter(|id| *id != 0) else {
+                    return Ok(false);
+                };
+                if job.run_id != run.id
+                    || job.head_sha != head_sha
+                    || job.run_attempt.is_some_and(|number| number != attempt)
+                {
+                    return Ok(false);
+                }
+                if jobs
+                    .insert(id, (suite, job.name, completed, run.workflow_id))
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let all = match self
+            .api
+            .list_actions_check_runs(&self.repo, head_sha, auth)
+            .await
+        {
+            Ok(all) => all,
+            Err(_) => return Ok(false),
+        };
+        // No required-name check run on this commit may come from a workflow
+        // attempt we did not just verify. Otherwise a newer check from an
+        // unrelated workflow could hide an older failure.
+        let verified_suites: BTreeSet<u64> =
+            runs.iter().filter_map(|run| run.check_suite_id).collect();
+        for run in &all.runs {
+            if run.head_sha != head_sha {
+                return Ok(false);
+            }
+            if run.app.as_ref().map(|app| app.id) != Some(GITHUB_ACTIONS_APP_ID) {
+                continue;
+            }
+            if required.contains(&run.name) && !jobs.contains_key(&run.id) {
+                // Only a check run from a superseded attempt of a verified
+                // run/workflow may be ignored. Any unknown producer fails
+                // closed instead of letting an older failure hide a newer one.
+                let unknown_producer = run
+                    .check_suite
+                    .as_ref()
+                    .is_none_or(|suite| !verified_suites.contains(&suite.id));
+                if unknown_producer {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let mut filtered = Vec::new();
+        for mut run in all.runs {
+            let Some((suite, name, completed, _)) = jobs.get(&run.id) else {
+                continue;
+            };
+            if run.head_sha != head_sha
+                || run.name != *name
+                || run.app.as_ref().map(|app| app.id) != Some(GITHUB_ACTIONS_APP_ID)
+                || run.check_suite.as_ref().map(|suite| suite.id) != Some(*suite)
+            {
+                return Ok(false);
+            }
+            if !completed {
+                run.status = GitHubCheckStatus::InProgress;
+            }
+            filtered.push(run);
+        }
+
+        // Exactly one verified producer and one check run per required name.
+        for name in required {
+            let producers = jobs.values().filter(|(_, job, _, _)| job == name).count();
+            if producers != 1 || filtered.iter().filter(|run| run.name == *name).count() != 1 {
+                return Ok(false);
+            }
+        }
+
+        // A suite can stay unchanged while a rerun starts during the reads.
+        let mut latest = match self
+            .api
+            .list_commit_workflow_runs(&self.repo, head_sha, auth)
+            .await
+        {
+            Ok(runs) => runs,
+            Err(_) => return Ok(false),
+        };
+        latest.sort_by_key(|run| run.id);
+        if latest != runs {
+            return Ok(false);
+        }
+
+        let report = match evaluate_required_checks(required, &filtered, head_sha, true) {
+            Ok(report) => report,
+            Err(_) => return Ok(false),
+        };
         Ok(report.complete
+            && report.checks.len() == required.len()
             && report.checks.iter().all(|check| {
                 check.state == RequiredCheckState::Success && check.check_run_id.is_some()
             }))
@@ -2220,7 +2375,16 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     "reused proof does not name the pull request head".into(),
                 ));
             }
-            let head_commit = fetch_commit(&self.api, &self.repo, head_sha, auth).await?;
+            let head_commit = match fetch_commit(&self.api, &self.repo, head_sha, auth).await {
+                Ok(commit) => commit,
+                // A tree read failure before green is not a merge trigger.
+                // Discard the proof and rebuild the ordinary candidate.
+                Err(_) => {
+                    return Ok(CommandExecution::Settle(
+                        CommandOutcome::PullRequestHeadReuseUnavailable,
+                    ));
+                }
+            };
             if !is_commit_sha(&head_commit.tree.sha) || head_commit.tree.sha != candidate_tree_sha {
                 return Ok(settle_failed(
                     FailureKind::Stale,
@@ -2237,7 +2401,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 .filter(|name| name.as_str() != CHECK_NAME)
                 .cloned()
                 .collect();
-            match self.reuse_head_check_report(auth, head_sha, &required).await {
+            match self.reuse_head_check_report(auth, &pull, &required).await {
                 Ok(true) => {}
                 // A changed check state is not a merge trigger. Rebuild the
                 // ordinary candidate path instead.
@@ -2862,10 +3026,17 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         branch: &str,
         candidate_sha: Option<&str>,
         context: &mut SessionContext,
+        reuse_pr_head: bool,
     ) -> Result<CommandExecution, QueueError> {
         ensure_candidate_branch(command.pr, branch)?;
         if let Some(candidate_sha) = candidate_sha {
             ensure_commit_sha(candidate_sha, "cleanup candidate sha")?;
+        }
+        if reuse_pr_head {
+            // A pull-request-head attempt never owned a candidate ref. Retire
+            // only its local evidence; do not read, cancel or delete any ref.
+            retire_candidate_generation(context, command, branch);
+            return Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned));
         }
         if let Some(intent) = context.branches.get(branch) {
             if intent.pr != command.pr || intent.generation != command.generation {
@@ -5065,6 +5236,30 @@ mod tests {
         candidate_conclusion: Option<&'static str>,
         /// Captured `PUT /pulls/7/merge` bodies for expected-head assertions.
         merge_puts: std::cell::RefCell<Vec<serde_json::Value>>,
+        /// Serve the pull-request-head evidence paths used by reuse instead of
+        /// the ordinary candidate branch paths.
+        reuse: bool,
+        reuse_status: Option<&'static str>,
+        reuse_ahead_by: Option<u64>,
+        reuse_behind_by: Option<u64>,
+        reuse_total_commits: Option<u64>,
+        /// Override the comparison base/merge-base SHA to model divergence.
+        reuse_base_commit: Option<String>,
+        reuse_merge_base_commit: Option<String>,
+        /// Override the exact PR-head workflow runs/jobs/checks.
+        reuse_runs: Option<Vec<serde_json::Value>>,
+        reuse_jobs: Option<Vec<serde_json::Value>>,
+        reuse_checks: Option<Vec<serde_json::Value>>,
+        /// Serve workflow runs with an explicit `null` `pull_requests` key.
+        /// Used to prove ordinary candidate polling accepts explicit null,
+        /// including `queue_only`.
+        workflow_pull_requests: Option<serde_json::Value>,
+        /// Override the tree served for the exact head commit.
+        reuse_head_tree: Option<String>,
+        /// Parent/tree for the squash read-back on the reuse path.
+        reuse_merge_parent: Option<String>,
+        reuse_merge_tree: Option<String>,
+        unreadable_head_commit: bool,
     }
 
     impl Transport for MergeFixture {
@@ -5185,9 +5380,12 @@ mod tests {
                 } else {
                     "success"
                 });
-            let workflow = serde_json::json!({"id": 10, "workflow_id": 100, "check_suite_id": 20,
+            let mut workflow = serde_json::json!({"id": 10, "workflow_id": 100, "check_suite_id": 20,
                 "head_sha": c, "head_branch": "mergespan/queue/7", "event": "push", "status": status,
                 "conclusion": conclusion, "run_attempt": attempt});
+            if let Some(pull_requests) = &self.workflow_pull_requests {
+                workflow["pull_requests"] = pull_requests.clone();
+            }
             let expect_revoke = self.expect_revoke_first.replace(false);
             if expect_revoke {
                 assert_eq!(request.method, Method::Patch);
@@ -5293,7 +5491,65 @@ mod tests {
                 let candidate_ref = self.candidate_ref_sha.clone().unwrap_or_else(|| c.clone());
                 serde_json::json!({"name": "mergespan/queue/7", "commit": {"sha": candidate_ref}})
             } else if url.ends_with("/actions/runs") {
-                serde_json::json!({"total_count": 1, "workflow_runs": [workflow]})
+                if self.reuse {
+                    let runs = self.reuse_runs.clone().unwrap_or_else(|| {
+                        let run_status = if self.queued { "queued" } else { "completed" };
+                        let run_conclusion = (!self.queued).then_some("success");
+                        vec![
+                            serde_json::json!({"id": 10, "workflow_id": 100, "check_suite_id": 20,
+                            "head_sha": b, "head_branch": "topic", "event": "push",
+                            "status": run_status, "conclusion": run_conclusion, "run_attempt": 1}),
+                        ]
+                    });
+                    serde_json::json!({"total_count": runs.len(), "workflow_runs": runs})
+                } else {
+                    serde_json::json!({"total_count": 1, "workflow_runs": [workflow]})
+                }
+            } else if self.reuse
+                && url.contains("/actions/runs/10/attempts/")
+                && url.ends_with("/jobs")
+            {
+                let jobs = self.reuse_jobs.clone().unwrap_or_else(|| {
+                    vec![
+                        serde_json::json!({"name": "build", "run_id": 10, "run_attempt": 1,
+                        "head_sha": b,
+                        "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/7"}),
+                    ]
+                });
+                serde_json::json!({"total_count": jobs.len(), "jobs": jobs})
+            } else if url.ends_with(&format!("/commits/{b}/check-runs")) && self.reuse {
+                let checks = self.reuse_checks.clone().unwrap_or_else(|| {
+                    vec![serde_json::json!({"id": 7, "name": "build", "head_sha": b,
+                        "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+                        "status": "completed", "conclusion": "success"})]
+                });
+                serde_json::json!({"total_count": checks.len(), "check_runs": checks})
+            } else if url.contains("/compare/") {
+                let status = self.reuse_status.unwrap_or("ahead");
+                let ahead = self
+                    .reuse_ahead_by
+                    .unwrap_or(if status == "ahead" { 1 } else { 0 });
+                let behind = self.reuse_behind_by.unwrap_or(0);
+                let total = self.reuse_total_commits.unwrap_or(ahead);
+                let base_commit = self.reuse_base_commit.clone().unwrap_or_else(|| a.clone());
+                let merge_base = self
+                    .reuse_merge_base_commit
+                    .clone()
+                    .unwrap_or_else(|| base_commit.clone());
+                serde_json::json!({"status": status, "ahead_by": ahead, "behind_by": behind,
+                    "total_commits": total, "base_commit": {"sha": base_commit},
+                    "merge_base_commit": {"sha": merge_base},
+                    "commits": [{"sha": b}]})
+            } else if self.reuse && url.ends_with(&b) {
+                if self.unreadable_head_commit {
+                    return Err(TransportError::new("head commit read lost"));
+                }
+                let head_tree = self.reuse_head_tree.clone().unwrap_or_else(|| tree.clone());
+                serde_json::json!({
+                    "sha": b,
+                    "tree": {"sha": head_tree},
+                    "parents": [{"sha": a}]
+                })
             } else if url.ends_with(&format!("/actions/runs/10/attempts/{attempt}/jobs")) {
                 let id = if attempt == 1 { 3 } else { 4 };
                 let job = |name, id| {
@@ -5315,7 +5571,7 @@ mod tests {
                     checks.push(check("lint", 5, "failure"));
                 }
                 serde_json::json!({"total_count": checks.len(), "check_runs": checks})
-            } else if url.ends_with(&c) {
+            } else if url.ends_with(&format!("/git/commits/{c}")) {
                 let parents = self
                     .candidate_parents
                     .clone()
@@ -5336,8 +5592,24 @@ mod tests {
                 if self.unreadable_merge_commit {
                     return Err(TransportError::new("commit read lost"));
                 }
-                let parent = self.merge_parent_sha.clone().unwrap_or_else(|| a.clone());
-                let merge_tree = self.merge_tree_sha.clone().unwrap_or_else(|| tree.clone());
+                let parent = if self.reuse {
+                    self.reuse_merge_parent.clone()
+                } else {
+                    self.merge_parent_sha.clone()
+                }
+                .unwrap_or_else(|| a.clone());
+                let merge_tree = if self.reuse {
+                    self.reuse_merge_tree.clone()
+                } else {
+                    self.merge_tree_sha.clone()
+                }
+                .unwrap_or_else(|| {
+                    if self.reuse {
+                        self.reuse_head_tree.clone().unwrap_or_else(|| tree.clone())
+                    } else {
+                        tree.clone()
+                    }
+                });
                 serde_json::json!({"sha": merge, "tree": {"sha": merge_tree}, "parents": [{"sha": parent}]})
             } else {
                 panic!("unexpected request {url}");
@@ -5404,6 +5676,72 @@ mod tests {
         (session, command, context)
     }
 
+    /// One no-ref merge command: the pull request head B is the tested commit.
+    fn reuse_merge_fixture(
+        transport: MergeFixture,
+    ) -> (
+        QueueSession<MergeFixture, NeverSign>,
+        Command,
+        SessionContext,
+    ) {
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(transport, NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let (a, b, tree) = ("a".repeat(40), "b".repeat(40), "d".repeat(40));
+        let branch = candidate_branch(7);
+        let command = Command {
+            id: 4,
+            pr: 7,
+            generation: 2,
+            action: Action::MergePullRequest {
+                branch: branch.clone(),
+                head_sha: b.clone(),
+                base_sha: a.clone(),
+                candidate_sha: b.clone(),
+                candidate_tree_sha: tree,
+                validation_deadline_at_ms: Some(u64::MAX),
+                reuse_pr_head: true,
+            },
+        };
+        let mut context = SessionContext::default();
+        context.check_runs.insert(check_external_id(5, 7, &b), 99);
+        session.record_intent(&command, &mut context).unwrap();
+        (session, command, context)
+    }
+
+    fn reuse_proof_fixture(
+        transport: MergeFixture,
+    ) -> (QueueSession<MergeFixture, NeverSign>, Command) {
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(transport, NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let command = Command {
+            id: 3,
+            pr: 7,
+            generation: 2,
+            action: Action::VerifyPullRequestHeadReuse {
+                branch: candidate_branch(7),
+                base_ref: "main".into(),
+                base_sha: a,
+                head_sha: b,
+            },
+        };
+        (session, command)
+    }
+
     /// Drive the real coordinator to an eligible ready candidate, freeze it,
     /// then unfreeze it. Returns the exact merge command the coordinator issues
     /// after the release.
@@ -5411,8 +5749,10 @@ mod tests {
         use crate::coordinator::{Coordinator, PullRequestFetch, WebhookHint, WorkOp, WorkResult};
         use crate::panel::{PanelAction, PanelOutcome, PanelRequest, Permission};
 
-        let config =
-            Config::from_toml("required_checks = ['build']\nsame_repo_only = true\nci_mode = 'queue_only'").unwrap();
+        let config = Config::from_toml(
+            "required_checks = ['build']\nsame_repo_only = true\nci_mode = 'queue_only'",
+        )
+        .unwrap();
         let mut queue = Coordinator::new("acme/demo", config, Some("f".repeat(40)));
         let (a, b, c, tree) = (
             "a".repeat(40),
@@ -5645,6 +5985,595 @@ mod tests {
             .unwrap();
             assert!(
                 matches!(outcome, CommandExecution::Event(Event::ChecksObserved(ref report)) if report.checks.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn pr_head_reuse_proof_accepts_exact_head_evidence_without_ref_reads() {
+        let auth = Auth::installation_token("test-only");
+        let (session, command) = reuse_proof_fixture(MergeFixture {
+            reuse: true,
+            ..Default::default()
+        });
+        let outcome =
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReusable {
+                    ref base_sha,
+                    ref head_sha,
+                    ref head_tree_sha,
+                }) if base_sha == &"a".repeat(40)
+                    && head_sha == &"b".repeat(40)
+                    && head_tree_sha == &"d".repeat(40)
+            ),
+            "{outcome:?}"
+        );
+        let requests = session.api.transport().requests.borrow();
+        assert!(requests.iter().any(|(method, url)| *method == Method::Get
+            && url.contains(&format!("/compare/{}...{}", "a".repeat(40), "b".repeat(40)))));
+        assert!(requests
+            .iter()
+            .all(|(_, url)| !url.contains("mergespan%2Fqueue%2F7")));
+        assert!(requests.iter().all(|(method, _)| *method == Method::Get));
+    }
+
+    #[test]
+    fn pr_head_reuse_proof_rejects_behind_or_non_ancestor_comparisons() {
+        let auth = Auth::installation_token("test-only");
+        for fixture in [
+            MergeFixture {
+                reuse: true,
+                reuse_status: Some("behind"),
+                reuse_ahead_by: Some(0),
+                reuse_behind_by: Some(1),
+                reuse_total_commits: Some(1),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_behind_by: Some(1),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_merge_base_commit: Some("f".repeat(40)),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_base_commit: Some("f".repeat(40)),
+                ..Default::default()
+            },
+        ] {
+            let (session, command) = reuse_proof_fixture(fixture);
+            let outcome =
+                run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default()))
+                    .unwrap();
+            assert_eq!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn pr_head_reuse_proof_rejects_pending_failed_missing_and_ambiguous_head_checks() {
+        let auth = Auth::installation_token("test-only");
+        let pending = serde_json::json!({"id": 7, "name": "build", "head_sha": "b".repeat(40),
+            "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+            "status": "in_progress", "conclusion": null});
+        let failed = serde_json::json!({"id": 7, "name": "build", "head_sha": "b".repeat(40),
+            "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+            "status": "completed", "conclusion": "failure"});
+        let success_a = serde_json::json!({"id": 7, "name": "build", "head_sha": "b".repeat(40),
+            "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+            "status": "completed", "conclusion": "success"});
+        let success_b = serde_json::json!({"id": 8, "name": "build", "head_sha": "b".repeat(40),
+            "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+            "status": "completed", "conclusion": "success"});
+        let ambiguous_jobs = vec![
+            serde_json::json!({"name": "build", "run_id": 10, "run_attempt": 1,
+                "head_sha": "b".repeat(40),
+                "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/7"}),
+            serde_json::json!({"name": "build", "run_id": 10, "run_attempt": 1,
+                "head_sha": "b".repeat(40),
+                "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/8"}),
+        ];
+        for fixture in [
+            MergeFixture {
+                reuse: true,
+                reuse_checks: Some(vec![pending.clone()]),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_checks: Some(vec![failed.clone()]),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_checks: Some(vec![]),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_jobs: Some(ambiguous_jobs),
+                reuse_checks: Some(vec![success_a.clone(), success_b]),
+                ..Default::default()
+            },
+            // An unowned required-name check must not be hidden by an owned
+            // success from another workflow.
+            MergeFixture {
+                reuse: true,
+                reuse_checks: Some(vec![success_a, failed.clone()]),
+                ..Default::default()
+            },
+        ] {
+            let (session, command) = reuse_proof_fixture(fixture);
+            let outcome =
+                run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default()))
+                    .unwrap();
+            assert_eq!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable),
+                "{}",
+                session.api.transport().requests.borrow().len()
+            );
+        }
+    }
+
+    #[test]
+    fn queue_only_never_reads_pull_request_head_evidence() {
+        let auth = Auth::installation_token("test-only");
+        let config = Config::from_toml(
+            "required_checks = ['build']\nsame_repo_only = true\nci_mode = 'queue_only'",
+        )
+        .unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(MergeFixture::default(), NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let command = Command {
+            id: 3,
+            pr: 7,
+            generation: 2,
+            action: Action::VerifyPullRequestHeadReuse {
+                branch: candidate_branch(7),
+                base_ref: "main".into(),
+                base_sha: "a".repeat(40),
+                head_sha: "b".repeat(40),
+            },
+        };
+        let outcome =
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
+        assert_eq!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable)
+        );
+        assert!(session.api.transport().requests.borrow().is_empty());
+    }
+
+    #[test]
+    fn pr_head_reuse_merge_verifies_tree_and_merges_without_candidate_refs() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (session, command, mut context) = reuse_merge_fixture(MergeFixture {
+            reuse: true,
+            merged_base: Some("main"),
+            ..Default::default()
+        });
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged {
+                    ref parent_sha,
+                    ref tree_sha,
+                    ..
+                }) if parent_sha == &"a".repeat(40) && tree_sha == &"d".repeat(40)
+            ),
+            "{outcome:?} {:?}",
+            session.api.transport().requests.borrow()
+        );
+        let transport = session.api.transport();
+        assert_eq!(transport.sent.get(), 1);
+        assert_eq!(transport.merge_puts.borrow().len(), 1);
+        assert_eq!(
+            transport.merge_puts.borrow()[0]["sha"],
+            serde_json::json!("b".repeat(40)),
+            "the merge must guard the exact pull request head"
+        );
+        assert!(transport
+            .requests
+            .borrow()
+            .iter()
+            .all(|(_, url)| !url.contains("mergespan%2Fqueue%2F7")));
+        assert!(transport
+            .gate_writes
+            .borrow()
+            .iter()
+            .any(|conclusion| conclusion == "success"));
+    }
+
+    #[test]
+    fn pr_head_reuse_merge_withdraws_changed_evidence_before_green() {
+        let auth = Auth::installation_token("test-only");
+        let failed = serde_json::json!({"id": 7, "name": "build", "head_sha": "b".repeat(40),
+            "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+            "status": "completed", "conclusion": "failure"});
+        for fixture in [
+            MergeFixture {
+                reuse: true,
+                reuse_checks: Some(vec![failed.clone()]),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                unreadable_head_commit: true,
+                ..Default::default()
+            },
+        ] {
+            let (session, command, mut context) = reuse_merge_fixture(fixture);
+            let outcome = run_ready(session.execute_guarded(
+                &auth,
+                &command,
+                1,
+                &mut context,
+                false,
+                async |_, _| true,
+            ))
+            .unwrap();
+            assert_eq!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable)
+            );
+            let transport = session.api.transport();
+            assert_eq!(transport.sent.get(), 0);
+            assert!(transport.gate_writes.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn pr_head_reuse_merge_detects_base_move_and_head_change_without_put() {
+        let auth = Auth::installation_token("test-only");
+        for fixture in [
+            MergeFixture {
+                reuse: true,
+                stale_base: true,
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                stale_pr: true,
+                ..Default::default()
+            },
+        ] {
+            let (session, command, mut context) = reuse_merge_fixture(fixture);
+            let outcome = run_ready(session.execute_guarded(
+                &auth,
+                &command,
+                1,
+                &mut context,
+                false,
+                async |_, _| true,
+            ))
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    CommandExecution::Settle(CommandOutcome::Failed {
+                        kind: FailureKind::Stale,
+                        ..
+                    })
+                ),
+                "{outcome:?}"
+            );
+            let transport = session.api.transport();
+            assert_eq!(transport.sent.get(), 0);
+            assert!(!transport
+                .gate_writes
+                .borrow()
+                .iter()
+                .any(|conclusion| conclusion == "success"));
+        }
+    }
+
+    #[test]
+    fn pr_head_reuse_merge_corrects_a_parent_that_moved_after_final_preflight() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (session, command, mut context) = reuse_merge_fixture(MergeFixture {
+            reuse: true,
+            merged_base: Some("main"),
+            reuse_merge_parent: Some("f".repeat(40)),
+            ..Default::default()
+        });
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged {
+                    ref parent_sha,
+                    ref tree_sha,
+                    ..
+                }) if parent_sha == &"f".repeat(40) && tree_sha == &"d".repeat(40)
+            ),
+            "{outcome:?}"
+        );
+        let transport = session.api.transport();
+        assert_eq!(transport.sent.get(), 1);
+        let writes = transport.gate_writes.borrow();
+        assert_eq!(writes.iter().filter(|write| *write == "success").count(), 1);
+        assert!(
+            writes.iter().any(|write| write == "failure"),
+            "the post-merge mismatch must revoke the green gate: {writes:?}"
+        );
+    }
+
+    #[test]
+    fn reuse_ignores_superseded_attempts_from_the_same_suite() {
+        // Old failed check runs from a previous attempt share the verified
+        // suite and must not hide a newer green attempt. Only checks owned by
+        // the latest attempt count; superseded ones are proven by suite id.
+        let fixture = MergeFixture {
+            reuse: true,
+            reuse_runs: Some(vec![serde_json::json!({
+                "id": 10,
+                "workflow_id": 100,
+                "check_suite_id": 20,
+                "head_sha": "b".repeat(40),
+                "head_branch": "topic",
+                "event": "push",
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": 2
+            })]),
+            reuse_jobs: Some(vec![serde_json::json!({
+                "name": "build",
+                "run_id": 10,
+                "run_attempt": 2,
+                "head_sha": "b".repeat(40),
+                "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/8"
+            })]),
+            reuse_checks: Some(vec![
+                serde_json::json!({
+                    "id": 9,
+                    "name": "build",
+                    "head_sha": "b".repeat(40),
+                    "app": {"id": 15368},
+                    "check_suite": {"id": 20},
+                    "status": "completed",
+                    "conclusion": "failure"
+                }),
+                serde_json::json!({
+                    "id": 8,
+                    "name": "build",
+                    "head_sha": "b".repeat(40),
+                    "app": {"id": 15368},
+                    "check_suite": {"id": 20},
+                    "status": "completed",
+                    "conclusion": "success"
+                }),
+            ]),
+            ..Default::default()
+        };
+        let (session, command) = reuse_proof_fixture(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome =
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReusable { .. })
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn reuse_rejects_an_unowned_required_check_with_a_distinct_id() {
+        // `filter=all` exposes an old failure from a different suite/attempt.
+        // A distinct unowned check-run id must fail closed even though a
+        // latest green attempt exists for another check run.
+        let fixture = MergeFixture {
+            reuse: true,
+            reuse_runs: Some(vec![serde_json::json!({
+                "id": 10,
+                "workflow_id": 100,
+                "check_suite_id": 20,
+                "head_sha": "b".repeat(40),
+                "head_branch": "topic",
+                "event": "push",
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": 2
+            })]),
+            reuse_jobs: Some(vec![serde_json::json!({
+                "name": "build",
+                "run_id": 10,
+                "run_attempt": 2,
+                "head_sha": "b".repeat(40),
+                "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/8"
+            })]),
+            reuse_checks: Some(vec![
+                serde_json::json!({
+                    "id": 8,
+                    "name": "build",
+                    "head_sha": "b".repeat(40),
+                    "app": {"id": 15368},
+                    "check_suite": {"id": 20},
+                    "status": "completed",
+                    "conclusion": "success"
+                }),
+                serde_json::json!({
+                    "id": 9,
+                    "name": "build",
+                    "head_sha": "b".repeat(40),
+                    "app": {"id": 15368},
+                    "check_suite": {"id": 21},
+                    "status": "completed",
+                    "conclusion": "failure"
+                }),
+            ]),
+            ..Default::default()
+        };
+        let (session, command) = reuse_proof_fixture(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome =
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable)
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn reuse_accepts_an_open_pr_run_with_realistic_actions_metadata() {
+        // Same-repository pull_request runs are the reuse source; model a
+        // realistic open-PR Actions payload with `pull_requests` metadata.
+        let fixture = MergeFixture {
+            reuse: true,
+            reuse_runs: Some(vec![serde_json::json!({
+                "id": 10,
+                "workflow_id": 100,
+                "check_suite_id": 20,
+                "head_sha": "b".repeat(40),
+                "head_branch": "topic",
+                "event": "pull_request",
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": 1,
+                "pull_requests": [{
+                    "number": 7,
+                    "head": {"sha": "b".repeat(40)},
+                    "base": {"sha": "a".repeat(40)}
+                }]
+            })]),
+            reuse_jobs: Some(vec![serde_json::json!({
+                "name": "build",
+                "run_id": 10,
+                "run_attempt": 1,
+                "head_sha": "b".repeat(40),
+                "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/7"
+            })]),
+            reuse_checks: Some(vec![serde_json::json!({
+                "id": 7,
+                "name": "build",
+                "head_sha": "b".repeat(40),
+                "app": {"id": 15368},
+                "check_suite": {"id": 20},
+                "status": "completed",
+                "conclusion": "success"
+            })]),
+            ..Default::default()
+        };
+        let (session, command) = reuse_proof_fixture(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome =
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReusable { .. })
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn candidate_polling_accepts_explicit_null_pull_requests_including_queue_only() {
+        // GitHub sometimes echoes `"pull_requests": null` on push runs. The
+        // typed model must treat that as "no association" rather than a
+        // deserialization error, and ordinary candidate polling (including
+        // queue_only) must still succeed on such payloads.
+        for ci_mode in [CiMode::PrAndQueue, CiMode::QueueOnly] {
+            let config = Config::from_toml(&format!(
+                "required_checks = ['build']\nsame_repo_only = true\nci_mode = '{}'",
+                match ci_mode {
+                    CiMode::PrAndQueue => "pr_and_queue",
+                    CiMode::QueueOnly => "queue_only",
+                }
+            ))
+            .unwrap();
+            let session = QueueSession::new_with_source(
+                GitHubApi::new(
+                    MergeFixture {
+                        attempt: 1,
+                        workflow_pull_requests: Some(serde_json::Value::Null),
+                        ..Default::default()
+                    },
+                    NeverSign,
+                ),
+                mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+                5,
+                config,
+                ConfigSource::File,
+            )
+            .unwrap();
+            let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+            let branch = candidate_branch(7);
+            let command = Command {
+                id: 4,
+                pr: 7,
+                generation: 2,
+                action: Action::VerifyCandidateChecks {
+                    candidate_sha: c.clone(),
+                },
+            };
+            let mut context = SessionContext::default();
+            context.branches.insert(
+                branch,
+                BranchIntent {
+                    pr: 7,
+                    generation: 2,
+                    base_sha: a,
+                    head_sha: b,
+                    candidate_sha: Some(c.clone()),
+                    candidate_tree_sha: Some("d".repeat(40)),
+                },
+            );
+            session.record_intent(&command, &mut context).unwrap();
+            let auth = Auth::installation_token("test-only");
+            let outcome = run_ready(session.observe_checks(
+                &auth,
+                &command,
+                &"c".repeat(40),
+                1,
+                &mut context,
+            ))
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    CommandExecution::Event(Event::ChecksObserved(ref report))
+                        if report.checks.iter().any(|check| check.name == "build")
+                ),
+                "{ci_mode:?}: explicit null pull_requests must not break candidate polling: {outcome:?}"
             );
         }
     }
@@ -8120,6 +9049,7 @@ mod tests {
             action: Action::CleanupCandidate {
                 branch: branch.clone(),
                 candidate_sha: Some(c),
+                reuse_pr_head: false,
             },
         };
         let cleaned = run_ready(session.execute(&auth, &cleanup, 3, &mut context.clone())).unwrap();
@@ -8202,11 +9132,18 @@ mod tests {
             action: Action::CleanupCandidate {
                 branch: branch.clone(),
                 candidate_sha: None,
+                reuse_pr_head: false,
             },
         };
-        let outcome =
-            run_ready(session.cleanup_candidate(&auth, &cleanup, &branch, None, &mut context))
-                .unwrap();
+        let outcome = run_ready(session.cleanup_candidate(
+            &auth,
+            &cleanup,
+            &branch,
+            None,
+            &mut context,
+            false,
+        ))
+        .unwrap();
         assert!(matches!(
             outcome,
             CommandExecution::Settle(CommandOutcome::CandidateCleaned)
@@ -8269,11 +9206,18 @@ mod tests {
             action: Action::CleanupCandidate {
                 branch: branch.clone(),
                 candidate_sha: None,
+                reuse_pr_head: false,
             },
         };
-        let outcome =
-            run_ready(session.cleanup_candidate(&auth, &cleanup, &branch, None, &mut context))
-                .unwrap();
+        let outcome = run_ready(session.cleanup_candidate(
+            &auth,
+            &cleanup,
+            &branch,
+            None,
+            &mut context,
+            false,
+        ))
+        .unwrap();
         assert!(matches!(
             outcome,
             CommandExecution::Settle(CommandOutcome::CandidateCleaned)
@@ -8328,6 +9272,7 @@ mod tests {
             action: Action::CleanupCandidate {
                 branch: sibling.clone(),
                 candidate_sha: Some("c".repeat(40)),
+                reuse_pr_head: false,
             },
         };
         let outcome = run_ready(session.cleanup_candidate(
@@ -8336,6 +9281,7 @@ mod tests {
             &sibling,
             Some(&"c".repeat(40)),
             &mut context,
+            false,
         ))
         .unwrap();
         assert!(matches!(

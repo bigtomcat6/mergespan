@@ -103,7 +103,7 @@ Before squashing, MergeSpan re-reads:
 - the base branch (must still be A),
 - the candidate branch, only on the candidate path (must still point at C, and C's tree must still match the verified candidate tree).
 
-The reuse proof is bound to B and the observed base A; it is not re-derived from a branch name. If the head or base has moved, the proof is stale. MergeSpan issues no merge on that stale proof and falls back to the ordinary candidate flow, which rebuilds and verifies on the new base/head. A mismatch on the candidate path cancels the current candidate and rebuilds it in the same way. This is the pre-build re-observation step.
+The reuse proof is bound to B and the observed base A; it is not re-derived from a branch name. If the head or base has moved, the proof is stale. MergeSpan issues no merge on that stale proof and falls back to the ordinary candidate flow, which rebuilds and verifies on the new base/head. A mismatch on the candidate path cancels the current candidate and rebuilds it in the same way. This is the pre-build re-observation step. Once the fallback is selected for a queue entry, it stays ordinary for the rest of that entry; MergeSpan does not re-prove the same head until a fresh enqueue allocates a new generation.
 
 ### 5. Squash merge
 

@@ -1031,6 +1031,52 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         Ok(runs)
     }
 
+    /// List every workflow run for an exact commit, across events.
+    ///
+    /// Callers must still prove that each run is associated with the pull
+    /// request they are validating. The API query is narrowed by the exact SHA
+    /// and the complete count is verified, so a partially visible run list is
+    /// never treated as evidence.
+    pub async fn list_commit_workflow_runs(
+        &self,
+        repo: &Repo,
+        head_sha: &str,
+        auth: &Auth,
+    ) -> Result<Vec<WorkflowRun>, Error> {
+        if !is_git_sha(head_sha) {
+            return Err(Error::InvalidRequest(
+                "workflow run head_sha is not a git object id".into(),
+            ));
+        }
+        let query = WorkflowRunQuery {
+            head_sha: Some(head_sha.to_owned()),
+            event: None,
+            branch: None,
+            status: None,
+            per_page: 100,
+        };
+        let request = endpoints::list_workflow_runs(repo, &query)?;
+        let (runs, total) = self
+            .paginate_meta::<WorkflowRunsPage, _, _>(request, auth, MAX_PAGINATION_PAGES, |page| {
+                (page.workflow_runs, Some(page.total_count))
+            })
+            .await?;
+        let total_count = total
+            .ok_or_else(|| Error::Incomplete("workflow runs total_count is missing".into()))?;
+        if runs.len() as u64 != total_count {
+            return Err(Error::Incomplete(format!(
+                "received {} workflow runs but GitHub reported {total_count}",
+                runs.len()
+            )));
+        }
+        if runs.iter().any(|run| run.head_sha != head_sha) {
+            return Err(Error::Ambiguous(
+                "workflow run list did not match the exact head SHA".into(),
+            ));
+        }
+        Ok(runs)
+    }
+
     /// Read jobs scoped to a specific attempt. Refuse a partial page rather
     /// than exceeding the queue's per-slice API budget for large matrices.
     pub async fn list_workflow_attempt_jobs(

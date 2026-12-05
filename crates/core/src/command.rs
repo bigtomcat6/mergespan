@@ -86,6 +86,10 @@ pub enum Action {
     CleanupCandidate {
         branch: String,
         candidate_sha: Option<Sha>,
+        /// The attempt never owned a candidate ref. Retire only the durable
+        /// local intents for its generation; do not read or write any ref.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reuse_pr_head: bool,
     },
     RemoveLabel {
         label: String,

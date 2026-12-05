@@ -101,6 +101,11 @@ pub struct ActiveCandidate {
     /// No candidate ref exists, so no cleanup may be emitted for this attempt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reuse_pr_head: bool,
+    /// This generation already fell back from the pull request-head proof.
+    /// Later requeues keep the ordinary candidate path until a fresh enqueue
+    /// or an authoritative base refresh makes a new proof meaningful.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_pr_head_disallowed: bool,
     pub phase: CandidatePhase,
     /// Highest checks observation sequence applied.
     pub checks_seq: Seq,
@@ -126,6 +131,7 @@ impl ActiveCandidate {
             candidate_sha: None,
             candidate_tree_sha: None,
             reuse_pr_head: false,
+            reuse_pr_head_disallowed: false,
             phase,
             checks_seq: 0,
             validation_started_at_ms: None,

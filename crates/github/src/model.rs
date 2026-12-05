@@ -147,31 +147,25 @@ pub struct BranchCommit {
 
 /// A commit comparison returned by `GET /repos/{owner}/{repo}/compare/{base}...{head}`.
 ///
-/// Only fields needed to prove ancestry are typed. `merge_base_commit` is the
-/// common ancestor; on the reuse path it must equal the exact base SHA A.
+/// GitHub's response always includes `base_commit` and `merge_base_commit`,
+/// but does not echo the compared head commit at the top level. The reuse proof
+/// therefore verifies ancestry from these required fields and reads the exact
+/// head commit separately. Missing or malformed comparison metadata fails
+/// deserialization rather than being interpreted as a proof.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct CommitComparison {
     /// `ahead`, `behind`, `diverged` or `identical`.
-    #[serde(default)]
     pub status: String,
     /// Commits in `head` not in `base`.
-    #[serde(default)]
     pub ahead_by: u64,
     /// Commits in `base` not in `head`.
-    #[serde(default)]
     pub behind_by: u64,
     /// Total commits included in the comparison.
-    #[serde(default)]
     pub total_commits: u64,
     /// Merge base of the two exact commits.
-    #[serde(default)]
-    pub merge_base_commit: Option<GitShaRef>,
+    pub merge_base_commit: GitShaRef,
     /// The exact compared base commit.
-    #[serde(default)]
-    pub base_commit: Option<GitShaRef>,
-    /// The exact compared head commit.
-    #[serde(default)]
-    pub head_commit: Option<GitShaRef>,
+    pub base_commit: GitShaRef,
 }
 
 /// A Git ref returned by the refs API.
@@ -970,6 +964,26 @@ impl CheckRunIdentity {
     }
 }
 
+/// Pull request associated with a workflow run.
+///
+/// GitHub includes this array for `pull_request*` runs. Only the identity used
+/// to prove the run belongs to the queue's exact pull request is typed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct WorkflowPullRequestRef {
+    /// Pull request number.
+    pub number: u64,
+    /// Head commit metadata, when present.
+    #[serde(default)]
+    pub head: Option<WorkflowPullRequestHead>,
+}
+
+/// Head side of a pull request embedded in a workflow run.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct WorkflowPullRequestHead {
+    /// Exact head commit SHA.
+    pub sha: String,
+}
+
 /// Workflow run returned by the Actions runs API.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct WorkflowRun {
@@ -1013,6 +1027,15 @@ pub struct WorkflowRun {
     /// Last update timestamp.
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// Pull requests associated with this run, when GitHub provides them.
+    ///
+    /// GitHub normally omits this key for `push` runs, but some payloads echo
+    /// an explicit `null`. Both mean "no association"; only a real array is
+    /// evidence. Treating `null` as a deserialization error would break
+    /// ordinary candidate polling in `queue_only`, where the field is never
+    /// consulted. An unreadable association stays an empty list.
+    #[serde(default, deserialize_with = "deserialize_null_as_default")]
+    pub pull_requests: Vec<WorkflowPullRequestRef>,
 }
 
 #[derive(Deserialize)]
@@ -1031,6 +1054,20 @@ pub struct WorkflowJob {
     pub check_run_url: String,
 }
 
+/// Deserialize a missing or explicit `null` collection as its default.
+///
+/// GitHub emits optional arrays as either absent or `null` depending on the
+/// endpoint and payload version. `#[serde(default)]` alone only covers the
+/// absent case: `Vec<T>` rejects `null`. Keep the typed field a plain `Vec`
+/// so callers never branch on an Option that only models transport noise.
+fn deserialize_null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 impl WorkflowRun {
     /// Whether this run was triggered by a push to the exact candidate ref and
     /// commit. This is the only shape eligible for cancellation.
@@ -1038,6 +1075,20 @@ impl WorkflowRun {
         self.head_sha == head_sha
             && self.event == "push"
             && self.head_branch.as_deref() == Some(candidate_branch)
+    }
+
+    /// Whether GitHub explicitly associates this run with `pull` at the exact
+    /// `head_sha`. Empty association metadata proves nothing.
+    pub fn is_pull_request_run(&self, pull: u64, head_sha: &str) -> bool {
+        self.head_sha == head_sha
+            && matches!(self.event.as_str(), "pull_request" | "pull_request_target")
+            && self.pull_requests.iter().any(|candidate| {
+                candidate.number == pull
+                    && candidate
+                        .head
+                        .as_ref()
+                        .is_none_or(|head| head.sha == head_sha)
+            })
     }
 }
 
@@ -1457,5 +1508,127 @@ mod tests {
         let rendered = format!("{token:?}");
         assert!(!rendered.contains("ghs_secret"));
         assert!(rendered.contains("***"));
+    }
+
+    #[test]
+    fn commit_comparison_requires_the_official_base_and_merge_base_fields() {
+        let (a, b, f) = ("a".repeat(40), "b".repeat(40), "f".repeat(40));
+        let official = serde_json::json!({
+            "status": "ahead",
+            "ahead_by": 2,
+            "behind_by": 0,
+            "total_commits": 2,
+            "base_commit": {"sha": a},
+            "merge_base_commit": {"sha": a},
+            "commits": [{"sha": b}]
+        });
+        let comparison: CommitComparison = serde_json::from_value(official).unwrap();
+        assert_eq!(comparison.status, "ahead");
+        assert_eq!(comparison.ahead_by, 2);
+        assert_eq!(comparison.base_commit.sha, a);
+        assert_eq!(comparison.merge_base_commit.sha, a);
+
+        // GitHub does not echo the compared head at the top level. A response
+        // missing a proof field, or carrying an unexpected old head field, is
+        // still parsed only from the official required fields.
+        let missing_base = serde_json::json!({
+            "status": "ahead",
+            "ahead_by": 1,
+            "behind_by": 0,
+            "total_commits": 1,
+            "merge_base_commit": {"sha": a}
+        });
+        assert!(serde_json::from_value::<CommitComparison>(missing_base).is_err());
+
+        let malformed = serde_json::json!({
+            "status": "ahead",
+            "ahead_by": "two",
+            "behind_by": 0,
+            "total_commits": 2,
+            "base_commit": {"sha": a},
+            "merge_base_commit": {"sha": f}
+        });
+        assert!(serde_json::from_value::<CommitComparison>(malformed).is_err());
+    }
+
+    #[test]
+    fn workflow_run_pull_request_association_requires_the_exact_head() {
+        let head = "b".repeat(40);
+        let run: WorkflowRun = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "head_sha": head,
+            "head_branch": "topic",
+            "event": "pull_request",
+            "workflow_id": 10,
+            "run_attempt": 1,
+            "pull_requests": [{"number": 7, "head": {"sha": head}}]
+        }))
+        .unwrap();
+        assert!(run.is_pull_request_run(7, &head));
+        assert!(!run.is_pull_request_run(8, &head));
+        assert!(!run.is_pull_request_run(7, &"c".repeat(40)));
+
+        let push: WorkflowRun = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "head_sha": head,
+            "head_branch": "topic",
+            "event": "push",
+            "workflow_id": 11,
+            "run_attempt": 1
+        }))
+        .unwrap();
+        assert!(push.is_exact_push_run(&head, "topic"));
+        assert!(!push.is_pull_request_run(7, &head));
+    }
+
+    #[test]
+    fn workflow_run_pull_requests_accepts_absent_and_explicit_null() {
+        let head = "b".repeat(40);
+        // GitHub omits the key for many push runs. The default must stay an
+        // empty list, not an accidental PR association.
+        let absent: WorkflowRun = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "head_sha": head,
+            "head_branch": "mergespan/queue/7",
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "workflow_id": 10,
+            "run_attempt": 1
+        }))
+        .unwrap();
+        assert!(absent.pull_requests.is_empty());
+        assert!(!absent.is_pull_request_run(7, &head));
+
+        // Some payloads carry an explicit null. This is still "no
+        // association", not a reason to fail candidate polling.
+        let explicit_null: WorkflowRun = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "head_sha": head,
+            "head_branch": "mergespan/queue/7",
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "workflow_id": 10,
+            "run_attempt": 1,
+            "pull_requests": null
+        }))
+        .unwrap();
+        assert!(explicit_null.pull_requests.is_empty());
+        assert!(!explicit_null.is_pull_request_run(7, &head));
+
+        // A real array remains the only positive association signal.
+        let associated: WorkflowRun = serde_json::from_value(serde_json::json!({
+            "id": 3,
+            "head_sha": head,
+            "head_branch": "topic",
+            "event": "pull_request",
+            "workflow_id": 10,
+            "run_attempt": 1,
+            "pull_requests": [{"number": 7, "head": {"sha": head}}]
+        }))
+        .unwrap();
+        assert_eq!(associated.pull_requests.len(), 1);
+        assert!(associated.is_pull_request_run(7, &head));
     }
 }
