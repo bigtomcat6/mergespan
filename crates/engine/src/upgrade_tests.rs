@@ -118,6 +118,17 @@ fn current_config_with_ci_mode_is_rejected_by_the_v010_shape() {
     let parsed: Result<LegacyV010Config, _> =
         serde_json::from_value(serde_json::to_value(&current.state().config).unwrap());
     assert!(parsed.is_err(), "v0.1.0 must reject ci_mode");
+
+    // The historical v1 fixture predates ci_mode, so the v0.1.0 shape can
+    // still read that checkpoint's raw configuration. (The current parser
+    // re-encodes the field with its default, so read the fixture value.)
+    let raw: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    let historical: Result<LegacyV010Config, _> =
+        serde_json::from_value(raw["coordinator"]["config"].clone());
+    assert!(
+        historical.is_ok(),
+        "historical checkpoint must stay v0.1.0-readable"
+    );
 }
 
 #[test]

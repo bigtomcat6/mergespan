@@ -3804,6 +3804,12 @@ impl Coordinator {
                     current,
                     at_ms: now_ms,
                 });
+                // Probe restoration on the drift cadence, not the possibly
+                // long idle backoff armed by the last clean reconcile.
+                self.state.next_reconcile_at_ms = self
+                    .state
+                    .next_reconcile_at_ms
+                    .min(now_ms.saturating_add(DRIFT_RECHECK_MS));
                 if let Some(current) = self.state.outbox.get_mut(&id) {
                     if matches!(current.command.action, Action::MergePullRequest { .. }) {
                         current.phase = OutboxPhase::Ready;
