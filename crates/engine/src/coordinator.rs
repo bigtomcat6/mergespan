@@ -1469,7 +1469,10 @@ impl Coordinator {
             || pending.iter().any(|signal| match signal {
                 Signal::Pull(_) | Signal::PullLabel { .. } => true,
                 Signal::Checks(sha) => sha == &intent.candidate_sha,
-                Signal::Reconcile | Signal::Comment(_) | Signal::Removal { .. } => false,
+                // Work selection already drained earlier signals. A base push
+                // accepted during preflight can invalidate even the last GETs.
+                Signal::Reconcile => stage == SquashCheckpoint::Handoff,
+                Signal::Comment(_) | Signal::Removal { .. } => false,
             })
         {
             return false;
@@ -1592,6 +1595,10 @@ impl Coordinator {
             }
             WebhookHint::Reconcile => {
                 self.state.next_reconcile_at_ms = now_ms;
+                if self.state.reconcile.is_some() && self.state.default_branch_drift.is_none() {
+                    // Finishing an older scan must not replace this new wake.
+                    self.state.reconcile_requested_at_ms = Some(now_ms);
+                }
             }
             WebhookHint::Comment(command) => {
                 self.record_comment(now_ms, command);

@@ -549,7 +549,11 @@ pub struct Budget {
 impl Budget {
     /// True when this slice may not issue another GitHub request.
     pub fn exhausted(&self) -> bool {
-        self.calls.get() >= MAX_SLICE_CALLS || self.retry_at.get() != 0
+        !self.has_capacity(1)
+    }
+
+    fn has_capacity(&self, requests: u8) -> bool {
+        requests <= MAX_SLICE_CALLS.saturating_sub(self.calls.get()) && self.retry_at.get() == 0
     }
 
     /// Records one admitted request.
@@ -603,6 +607,10 @@ impl<T> Budgeted<T> {
 }
 
 impl<T: Transport> Transport for Budgeted<T> {
+    fn has_capacity(&self, requests: u8) -> bool {
+        self.budget.has_capacity(requests) && self.inner.has_capacity(requests)
+    }
+
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
         // One coordinator work item per alarm, with room below the Free limit.
         if self.budget.exhausted() || request.follow_redirects {
@@ -624,6 +632,10 @@ impl<T: Transport> Transport for Budgeted<T> {
 pub(crate) struct LifecycleTransport<T, F>(pub T, pub F);
 
 impl<T: Transport, F: Fn() -> bool> Transport for LifecycleTransport<T, F> {
+    fn has_capacity(&self, requests: u8) -> bool {
+        self.0.has_capacity(requests)
+    }
+
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
         if !(self.1)() {
             return Err(TransportError::new("stale queue lifecycle"));

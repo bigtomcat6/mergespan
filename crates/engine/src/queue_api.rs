@@ -1969,6 +1969,14 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             unreachable!("the gate check run ID is known");
         };
         let request = endpoints::update_check_run(&self.repo, check_run_id, &update)?;
+        // All variable-length evidence reads are done. Protect the fixed tail:
+        // green PATCH, four freshness reads, PUT, two read-back GETs and a
+        // revoke PATCH (with a fallback POST if the check vanished).
+        if !self.api.transport().has_capacity(10) {
+            return Ok(CommandExecution::Retry(
+                "Insufficient GitHub slice budget to authorize and verify squash".into(),
+            ));
+        }
         if !checkpoint(SquashCheckpoint::Gate, context).await {
             return Ok(CommandExecution::SquashPreflightVetoed);
         }
@@ -2032,8 +2040,8 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         }
         // Final pre-Handoff boundary: the App check may now be green, so a
         // confirmed default change must revoke it before any squash can be
-        // sent. This is a fresh read after the last durable freshness veto;
-        // a read failure revokes and retries, never guesses drift.
+        // sent. A failed read revokes and retries, never guesses drift. The
+        // Handoff checkpoint still fences ingress accepted during these reads.
         match self.current_default_branch(auth).await {
             Ok(current) if current == self.config.base => {}
             Ok(current) => {
@@ -3292,6 +3300,10 @@ pub(crate) struct ObservedTransport<'a, T> {
 }
 
 impl<T: Transport> Transport for ObservedTransport<'_, T> {
+    fn has_capacity(&self, requests: u8) -> bool {
+        self.inner.has_capacity(requests)
+    }
+
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
         let response = self.inner.send(request).await?;
         let observed = HttpObservation {

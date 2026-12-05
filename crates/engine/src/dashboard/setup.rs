@@ -566,8 +566,8 @@ where
                 "repository_config",
                 "Base configuration",
                 UNKNOWN,
-                "The repository default branch could not be verified, so an implicit base cannot be resolved. MergeSpan does not guess `main`.",
-                "Recheck when the GitHub API is reachable, or add .github/mergespan.toml with an explicit base.",
+                "The repository default branch could not be verified. MergeSpan does not guess `main`, and an explicit TOML base must still match the verified default.",
+                "Confirm the App can read repository metadata, then recheck when the GitHub API is reachable.",
             ));
             return checks;
         }
@@ -671,7 +671,7 @@ where
             .get_file_bytes(&repo, ".github/mergespan.toml", Some(commit), &auth)
             .await
         {
-            Ok(bytes) => Some(ConfigOutcome::parse(&bytes)),
+            Ok(bytes) => Some(ConfigOutcome::parse(&bytes, base_branch)),
             Err(error) if error.is_not_found() && repo_body.is_some() => {
                 match api
                     .prove_path_absent_at_commit(
@@ -750,12 +750,6 @@ where
         .map(|config| config.config.required_checks.clone())
         .filter(|checks| !checks.is_empty())
         .unwrap_or_else(|| context.required_checks.clone());
-    let base = remote_config
-        .as_ref()
-        .filter(|config| config.valid)
-        .map(|config| config.config.base.clone())
-        .or_else(|| Some(base_branch.to_owned()));
-
     checks.push(
         required_checks_check(
             api,
@@ -763,15 +757,16 @@ where
             &auth,
             &required_checks,
             context,
-            base.as_deref(),
+            Some(base_branch),
         )
         .await,
     );
 
-    let branch_rules = match base.as_deref() {
-        Some(base) if base == base_branch && inferred_rules.is_some() => inferred_rules,
-        Some(base) => fetch_effective_rules(api, &repo, &auth, base).await.ok(),
-        None => None,
+    let branch_rules = match inferred_rules {
+        Some(rules) => Some(rules),
+        None => fetch_effective_rules(api, &repo, &auth, base_branch)
+            .await
+            .ok(),
     };
     checks.push(base_rules_check(
         branch_rules.as_deref(),
@@ -842,7 +837,7 @@ where
             checks.push(base_bypass_check(
                 &details,
                 &gaps,
-                base.as_deref(),
+                Some(base_branch),
                 default_branch,
                 branch_rules.as_deref(),
             ));
@@ -1021,7 +1016,7 @@ struct ConfigOutcome {
 }
 
 impl ConfigOutcome {
-    fn parse(bytes: &[u8]) -> Self {
+    fn parse(bytes: &[u8], base: &str) -> Self {
         let Ok(source) = std::str::from_utf8(bytes) else {
             return Self {
                 valid: false,
@@ -1030,7 +1025,16 @@ impl ConfigOutcome {
                 reason: "configuration is not UTF-8".into(),
             };
         };
-        match Config::from_toml(source) {
+        match Config::from_toml_with_default_base(source, base) {
+            Ok(config) if config.base != base => Self {
+                valid: false,
+                inferred: false,
+                reason: format!(
+                    "declared base `{}` does not match the required base `{base}`",
+                    config.base
+                ),
+                config,
+            },
             Ok(config) => Self {
                 valid: true,
                 inferred: false,
@@ -3905,6 +3909,68 @@ mod tests {
     }
 
     #[test]
+    fn setup_toml_uses_verified_master_and_rejects_an_explicit_main() {
+        for bound in [None, Some("master")] {
+            for explicit in [false, true] {
+                let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let source = if explicit {
+                    "base = 'main'\nrequired_checks = ['verify / fast']\nsame_repo_only = true"
+                } else {
+                    "required_checks = ['verify / fast']\nsame_repo_only = true"
+                };
+                let checks = run_setup_checks_with_context(
+                    FakeTransport {
+                        config_content: Some(encode_config(source)),
+                        default_branch: Some("master"),
+                        served_branch: Some("master"),
+                        calls: calls.clone(),
+                        ..Default::default()
+                    },
+                    SetupContext {
+                        base: bound.map(str::to_owned),
+                        required_checks: Vec::new(),
+                        candidate_shas: Vec::new(),
+                        checks: Vec::new(),
+                        drift: None,
+                    },
+                );
+                let config = checks
+                    .iter()
+                    .find(|check| check.id == "repository_config")
+                    .unwrap();
+                assert_eq!(
+                    config.status,
+                    if explicit { FAILED } else { PASSED },
+                    "{}",
+                    config.detail
+                );
+                if explicit {
+                    assert!(
+                        config.detail.contains("`main`") && config.detail.contains("`master`"),
+                        "{}",
+                        config.detail
+                    );
+                }
+                let calls = calls.borrow();
+                assert!(calls.iter().any(|url| url.ends_with("/contents/.github/mergespan.toml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), "{calls:?}");
+                assert!(
+                    calls
+                        .iter()
+                        .any(|url| url.contains("/rules/branches/master")),
+                    "{calls:?}"
+                );
+                assert!(
+                    !calls.iter().any(|url| url.contains("/branches/main")),
+                    "{calls:?}"
+                );
+                if !explicit {
+                    assert_eq!(check_status(&checks, "required_checks_observed"), PASSED);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn setup_does_not_guess_main_when_the_implicit_default_is_unreadable() {
         let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let checks = run_setup_checks_with_context(
@@ -3930,6 +3996,11 @@ mod tests {
             config.detail.contains("does not guess `main`"),
             "{}",
             config.detail
+        );
+        assert!(
+            !config.remediation.contains("explicit base"),
+            "{}",
+            config.remediation
         );
         assert!(
             !calls

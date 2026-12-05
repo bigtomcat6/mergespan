@@ -330,6 +330,12 @@ impl fmt::Debug for TransportResponse {
 /// - do not include request headers or bodies in [`TransportError`].
 #[allow(async_fn_in_trait)]
 pub trait Transport {
+    /// Whether this slice can admit a fixed tail of requests with no other
+    /// sends in between, barring a new rate limit or lifecycle change.
+    fn has_capacity(&self, _requests: u8) -> bool {
+        true
+    }
+
     /// Perform one request.
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError>;
 }
