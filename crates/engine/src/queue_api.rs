@@ -38,27 +38,27 @@ use std::fmt;
 
 use crate::coordinator::{ConfigSource, SYNTHETIC_COMMAND_ID_BASE};
 use mergespan_core::{
-    Action, BaseCheckFailure, CHECK_NAME, CheckConclusion as CoreConclusion, CheckObservation,
-    CheckSource, CheckState, CheckStatus as CoreCheckStatus, ChecksObservation, Command, CommandId,
-    CommandOutcome, Config, ConfigError, Event, FailureKind, Generation, HeadActor,
-    MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Seq, Sha,
-    candidate_branch, candidate_sibling_branch, is_candidate_branch,
+    candidate_branch, candidate_sibling_branch, is_candidate_branch, Action, BaseCheckFailure,
+    CheckConclusion as CoreConclusion, CheckObservation, CheckSource, CheckState,
+    CheckStatus as CoreCheckStatus, ChecksObservation, Command, CommandId, CommandOutcome, Config,
+    ConfigError, Event, FailureKind, Generation, HeadActor, MergeReadinessObservation, PrNumber,
+    PrState, PullRequestObservation, Seq, Sha, CHECK_NAME,
 };
 use mergespan_github::api::{
     ApiRequest, GitHubApi, Transport, TransportRequest, TransportResponse,
 };
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::{
-    RequiredCheckState, RequiredChecksInferenceError, evaluate_required_checks,
-    infer_required_checks, plan_check_run_upsert,
+    evaluate_required_checks, infer_required_checks, plan_check_run_upsert, RequiredCheckState,
+    RequiredChecksInferenceError,
 };
 use mergespan_github::endpoints;
 use mergespan_github::error::{Error as GitHubError, SignerError, TransportError};
 use mergespan_github::model::{
     Branch, CheckConclusion as GitHubConclusion, CheckRun, CheckRunIdentity, CheckRunOutput,
-    CheckRunUpsert, CheckStatus as GitHubCheckStatus, CreateCheckRun, GITHUB_ACTIONS_APP_ID,
-    GitCommit, GitRef, IssueComment, IssueCommentRequest, MERGESPAN_CONFIG_PATH, MergeOutcome,
-    MergePullRequest, PullRequest, UpdateCheckRun,
+    CheckRunUpsert, CheckStatus as GitHubCheckStatus, CreateCheckRun, GitCommit, GitRef,
+    IssueComment, IssueCommentRequest, MergeOutcome, MergePullRequest, PullRequest, UpdateCheckRun,
+    GITHUB_ACTIONS_APP_ID, MERGESPAN_CONFIG_PATH,
 };
 
 /// Maximum number of workflow attempt reads for one checks observation.
@@ -4447,7 +4447,7 @@ mod tests {
 
     #[test]
     fn legacy_panel_add_checkpoint_recovers_without_posting_to_a_fork() {
-        use crate::coordinator::{Coordinator, PANEL_ECHO_TTL_MS, WorkOp, WorkResult};
+        use crate::coordinator::{Coordinator, WorkOp, WorkResult, PANEL_ECHO_TTL_MS};
         use crate::panel::{PanelAction, PanelOutcome, PanelRequest, Permission};
         use mergespan_core::{EventDetail, EventKind, EventSource};
 
@@ -5394,16 +5394,14 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        assert!(
-            session
-                .api
-                .transport()
-                .requests
-                .borrow()
-                .iter()
-                .any(|(method, url)| *method == Method::Get
-                    && url.ends_with("/contents/.github/mergespan.toml"))
-        );
+        assert!(session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .any(|(method, url)| *method == Method::Get
+                && url.ends_with("/contents/.github/mergespan.toml")));
     }
 
     #[test]
@@ -5516,15 +5514,13 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(session.api.transport().sent.get(), 0);
-        assert!(
-            session
-                .api
-                .transport()
-                .requests
-                .borrow()
-                .iter()
-                .all(|(method, _)| *method != Method::Put)
-        );
+        assert!(session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .all(|(method, _)| *method != Method::Put));
 
         // A moved base is likewise detected by the fresh base read.
         let (session, mut context) = merge_session(
@@ -5556,16 +5552,12 @@ mod tests {
         );
         assert_eq!(session.api.transport().sent.get(), 0);
         let requests = session.api.transport().requests.borrow();
-        assert!(
-            requests
-                .iter()
-                .any(|(method, url)| *method == Method::Get && url.ends_with("/pulls/7"))
-        );
-        assert!(
-            requests
-                .iter()
-                .any(|(method, url)| *method == Method::Get && url.ends_with("/branches/main"))
-        );
+        assert!(requests
+            .iter()
+            .any(|(method, url)| *method == Method::Get && url.ends_with("/pulls/7")));
+        assert!(requests
+            .iter()
+            .any(|(method, url)| *method == Method::Get && url.ends_with("/branches/main")));
         assert!(requests.iter().all(|(method, _)| *method != Method::Put));
         drop(requests);
         set_test_now(None);
@@ -6079,11 +6071,9 @@ mod tests {
         );
         let requests = session.api.transport().requests.borrow();
         assert_eq!(requests.len(), 1);
-        assert!(
-            requests[0]
-                .url
-                .ends_with("/repos/acme/demo/collaborators/octo_emu_user_7/permission")
-        );
+        assert!(requests[0]
+            .url
+            .ends_with("/repos/acme/demo/collaborators/octo_emu_user_7/permission"));
     }
 
     #[test]
@@ -6109,11 +6099,9 @@ mod tests {
         let requests = session.api.transport().requests.borrow();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, Method::Post);
-        assert!(
-            requests[0]
-                .url
-                .ends_with("/repos/acme/demo/issues/comments/42/reactions")
-        );
+        assert!(requests[0]
+            .url
+            .ends_with("/repos/acme/demo/issues/comments/42/reactions"));
         let body: serde_json::Value =
             serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["content"], "confused");
@@ -6165,11 +6153,9 @@ mod tests {
         let requests = session.api.transport().requests.borrow();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, Method::Post);
-        assert!(
-            requests[0]
-                .url
-                .ends_with("/repos/acme/demo/issues/comments/42/reactions")
-        );
+        assert!(requests[0]
+            .url
+            .ends_with("/repos/acme/demo/issues/comments/42/reactions"));
         let body: serde_json::Value =
             serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["content"], "confused");
@@ -6503,11 +6489,9 @@ mod tests {
         let key = refusal_key(7, 2);
         assert_eq!(context.squash_refusals[&key].attempts, 1);
         assert_eq!(context.squash_refusals[&key].command_id, Some(command.id));
-        assert!(
-            context.squash_refusals[&key]
-                .message
-                .contains("Validation Failed")
-        );
+        assert!(context.squash_refusals[&key]
+            .message
+            .contains("Validation Failed"));
         assert!(!context.merges[&command.id].gate_may_be_green);
         assert_eq!(session.api.transport().sent.get(), 0);
     }
@@ -7707,13 +7691,11 @@ mod tests {
             cleaned,
             CommandExecution::Settle(CommandOutcome::CandidateCleaned)
         ));
-        assert!(
-            transport
-                .requests
-                .borrow()
-                .iter()
-                .all(|(method, url)| { *method == Method::Get && !url.contains("/actions/") })
-        );
+        assert!(transport
+            .requests
+            .borrow()
+            .iter()
+            .all(|(method, url)| { *method == Method::Get && !url.contains("/actions/") }));
 
         let replay =
             run_ready(session.execute_with_recovery(&auth, &create, 4, &mut context, true))
@@ -7759,12 +7741,10 @@ mod tests {
         create.generation = 3;
         session.record_intent(&create, &mut context).unwrap();
         assert!(!context.recovery_branches.contains_key(&deterministic));
-        assert!(
-            context
-                .branches
-                .values()
-                .all(|intent| intent.generation != 2)
-        );
+        assert!(context
+            .branches
+            .values()
+            .all(|intent| intent.generation != 2));
         let next = run_ready(session.execute(&auth, &create, 2, &mut context)).unwrap();
         assert!(matches!(
             next,
@@ -7863,16 +7843,12 @@ mod tests {
             CommandExecution::Settle(CommandOutcome::CandidateCleaned)
         ));
         let requests = session.api.transport().requests.borrow();
-        assert!(
-            !requests
-                .iter()
-                .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put))
-        );
-        assert!(
-            !requests
-                .iter()
-                .any(|(_, url)| url.ends_with("/actions/runs"))
-        );
+        assert!(!requests
+            .iter()
+            .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put)));
+        assert!(!requests
+            .iter()
+            .any(|(_, url)| url.ends_with("/actions/runs")));
     }
 
     #[test]
@@ -8037,15 +8013,13 @@ mod tests {
             vec!["build".to_string(), "lint".to_string()]
         );
         assert_eq!(session.config(), &bootstrap.config);
-        assert!(
-            session
-                .api
-                .transport()
-                .calls
-                .borrow()
-                .iter()
-                .any(|url| url.ends_with("/rules/branches/main"))
-        );
+        assert!(session
+            .api
+            .transport()
+            .calls
+            .borrow()
+            .iter()
+            .any(|url| url.ends_with("/rules/branches/main")));
     }
 
     #[test]
@@ -8200,15 +8174,13 @@ mod tests {
                 ..
             })
         ));
-        assert!(
-            !session
-                .api
-                .transport()
-                .calls
-                .borrow()
-                .iter()
-                .any(|url| url.contains("/branches/mergespan%2Fqueue%2F7"))
-        );
+        assert!(!session
+            .api
+            .transport()
+            .calls
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/branches/mergespan%2Fqueue%2F7")));
     }
 
     #[test]
@@ -8482,15 +8454,13 @@ mod tests {
                 conclusion: CoreConclusion::Failure
             }
         ));
-        assert!(
-            !session
-                .api
-                .transport()
-                .requests
-                .borrow()
-                .iter()
-                .any(|url| url.ends_with("/branches/main"))
-        );
+        assert!(!session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .any(|url| url.ends_with("/branches/main")));
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -9307,10 +9277,9 @@ mod tests {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(default_max);
         let seeds: Vec<u64> = match std::env::var("MERGESPAN_FULL_CI_SEED") {
-            Ok(seed) => vec![
-                seed.parse()
-                    .expect("MERGESPAN_FULL_CI_SEED must be an integer"),
-            ],
+            Ok(seed) => vec![seed
+                .parse()
+                .expect("MERGESPAN_FULL_CI_SEED must be an integer")],
             Err(_) => (1..=limit).collect(),
         };
         let variants = match std::env::var("MERGESPAN_FULL_CI_VARIANT") {
