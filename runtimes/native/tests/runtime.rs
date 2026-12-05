@@ -1030,6 +1030,7 @@ fn record_merge_intent(coordinator: &mut Coordinator, merge: &mergespan_core::Co
             accepted_sha: None,
             gate_may_be_green: true,
             deadline_skipped_put: false,
+            reuse_pr_head: false,
         },
     );
     coordinator.session_mut().branches.insert(

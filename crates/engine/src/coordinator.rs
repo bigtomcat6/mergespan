@@ -3591,6 +3591,7 @@ impl Coordinator {
             candidate_sha,
             candidate_tree_sha,
             validation_deadline_at_ms,
+            ..
         } = &command.action
         else {
             return None;
@@ -5335,6 +5336,17 @@ impl Coordinator {
                             )
                 )
             }
+            Action::VerifyPullRequestHeadReuse { .. } => matches!(
+                &self.state.core.active,
+                Some(active)
+                    if active.pr == command.pr
+                        && active.generation == command.generation
+                        && matches!(
+                            active.phase,
+                            mergespan_core::CandidatePhase::ProvingReuse { command_id }
+                                if command_id == command.id
+                        )
+            ),
             Action::MergePullRequest { .. } => {
                 matches!(
                     &self.state.core.active,
@@ -5586,9 +5598,9 @@ fn action_class(action: &Action) -> ActionClass {
         | Action::PublishCheckRun { .. }
         | Action::Comment { .. }
         | Action::React { .. } => ActionClass::Display,
-        Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. } => {
-            ActionClass::Read
-        }
+        Action::VerifyCandidateChecks { .. }
+        | Action::VerifyMergeReadiness { .. }
+        | Action::VerifyPullRequestHeadReuse { .. } => ActionClass::Read,
     }
 }
 

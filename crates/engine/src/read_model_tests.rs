@@ -279,6 +279,7 @@ fn tracked(pr: u64, urgent: bool) -> mergespan_core::TrackedPullRequest {
         queue: Some(mergespan_core::QueuedPullRequest {
             urgent,
             interrupted: false,
+            reuse_pr_head_disallowed: false,
         }),
         unlabel_pending: None,
         last_check: None,

@@ -356,7 +356,7 @@ fn active_view(state: &CoordinatorState) -> Option<ActiveView> {
 
 fn phase(phase: &CandidatePhase) -> Phase {
     match phase {
-        CandidatePhase::Creating { .. } => Phase::Creating,
+        CandidatePhase::Creating { .. } | CandidatePhase::ProvingReuse { .. } => Phase::Creating,
         CandidatePhase::Validating => Phase::Validating,
         CandidatePhase::Verifying { .. } => Phase::Verifying,
         CandidatePhase::PreparingMerge { .. } | CandidatePhase::Merging { .. } => Phase::Merging,

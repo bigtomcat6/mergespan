@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
 <title>MergeSpan — a self-hosted GitHub merge queue</title>
-<meta name="description" content="MergeSpan builds each candidate from the current base, runs required checks on that exact commit, then squash-merges one pull request at a time.">
+<meta name="description" content="MergeSpan verifies the commit that will be merged: it reuses green required checks on the exact PR head when that head already contains the current base, and otherwise builds a candidate and runs the checks there, then squash-merges one pull request at a time.">
 <meta name="theme-color" content="#f5f5f3">
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/landing.css">
@@ -38,7 +38,7 @@
     <div class="hero-copy">
       <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span> Self-hosted GitHub merge queue</p>
       <h1 id="hero-title">Merge the commit you <em>actually</em> tested.</h1>
-      <p class="lede">MergeSpan builds each candidate from the current base, runs your required checks on that exact SHA, then squash-merges one pull request at a time. No hosted queue subscription. One Worker or one Linux binary.</p>
+      <p class="lede">MergeSpan verifies the commit that will be merged. It reuses green required checks on the exact PR head when that head already contains the current base; otherwise it builds a candidate and runs them there. Then it squash-merges one pull request at a time. No hosted queue subscription. One Worker or one Linux binary.</p>
       <div class="actions">
         <a class="button button-primary" href="/docs/">Read the docs
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
@@ -54,12 +54,12 @@
 
     <figure class="queue-card" aria-labelledby="queue-title" aria-describedby="queue-note">
       <div class="queue-top">
-        <span class="queue-label"><span class="status-dot" aria-hidden="true"></span> Queue candidate</span>
+        <span class="queue-label"><span class="status-dot" aria-hidden="true"></span> Queue validation</span>
         <span class="chip">PR #42</span>
       </div>
       <div class="queue-heading">
-        <h2 id="queue-title">A candidate, not a prediction.</h2>
-        <p>Built from the current base plus the pull request head.</p>
+        <h2 id="queue-title">The tested commit, not a prediction.</h2>
+        <p>Green PR-head checks are reused when that head already contains the base; otherwise a candidate is built from the base tip and the PR head.</p>
       </div>
       <ol class="flow">
         <li class="flow-step">

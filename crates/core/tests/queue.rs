@@ -66,12 +66,33 @@ impl Harness {
         }
     }
 
-    fn apply(&mut self, event: Event) -> Vec<Command> {
+    fn apply_raw(&mut self, event: Event) -> Vec<Command> {
         let transition = reduce(self.state.clone(), event);
         self.state = transition.state;
         self.commands.extend(transition.commands.iter().cloned());
         self.events.extend(transition.events);
         transition.commands
+    }
+
+    /// Legacy tests exercise ordinary candidates. In pr_and_queue the first
+    /// queue-front command is now a reuse proof; settle it as unproven here so
+    /// existing tests keep asserting the ordinary candidate path. Reuse tests
+    /// use [`Self::apply_raw`] to see the proof itself.
+    fn apply(&mut self, event: Event) -> Vec<Command> {
+        let mut all = self.apply_raw(event);
+        let mut latest = all.clone();
+        while let Some(proof) = find_action(&latest, |action| {
+            matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+        }) {
+            let id = proof.id;
+            latest = self.apply_raw(Event::CommandSettled(CommandSettlement {
+                command_id: id,
+                at_ms: 0,
+                outcome: CommandOutcome::PullRequestHeadReuseUnavailable,
+            }));
+            all.extend(latest.iter().cloned());
+        }
+        all
     }
 
     /// Apply one event and return only the events it produced.
@@ -611,7 +632,9 @@ fn candidate_creation_records_exact_abc_and_tree() {
         })
         .collect::<Vec<_>>();
     assert_eq!(commands.len(), 1);
-    assert_eq!(started.create_id, 1);
+    // The reuse proof is settled as unproven before the candidate command, so
+    // the legacy helper no longer sees command id 1 here.
+    assert!(started.create_id > 1);
 }
 
 #[test]
@@ -1355,6 +1378,7 @@ fn final_freshness_success_merges_with_b() {
             candidate_sha: "c60".into(),
             candidate_tree_sha: "t60".into(),
             validation_deadline_at_ms: Some(1_000 + 60 * 60_000),
+            reuse_pr_head: false,
         }
     );
     assert!(cleanup_commands(&commands).is_empty());
@@ -1882,6 +1906,7 @@ fn urgent_preempts_and_reports_interrupted_and_rebuilt_candidates() {
         Some(mergespan_core::QueuedPullRequest {
             urgent: true,
             interrupted: false,
+            reuse_pr_head_disallowed: false,
         });
     let events = harness.apply_events(Event::PullRequestObserved(moved));
     assert!(kinds(&events).is_empty());

@@ -24,9 +24,9 @@ Immediate errors at this stage:
 
 ### 2.1 Add the verification workflow to the base branch
 
-The workflow must run on `push` to `mergespan/queue/**` and skip the branch-creation push. A `pull_request` trigger alone does not verify the candidate. Use the exact shape in [Configuration → Verification workflow requirements](configuration.md#verification-workflow-requirements); the required check names are the caller-prefixed job names, for example `verify / fast`.
+The workflow must run on `push` to `mergespan/queue/**` and skip the branch-creation push. In the default `pr_and_queue` mode, keep the same-repository `pull_request` trigger too: green required checks on the exact PR head can be reused when that head already contains the current base, and otherwise the queue builds a candidate and the push run is the fallback verification. A `pull_request` trigger alone does not verify the candidate. Use the exact shape in [Configuration → Verification workflow requirements](configuration.md#verification-workflow-requirements); the required check names are the caller-prefixed job names, for example `verify / fast`.
 
-Merge the workflow to the base branch before queueing. The candidate is built from the base commit, so a workflow that exists only on a pull request head is not the base's verification contract.
+Merge the workflow to the base branch before queueing. The candidate and any reused head proof are evaluated against the base's verification contract, so a workflow that exists only on a pull request head is not the base's contract.
 
 ### 2.2 Create the labels
 
@@ -129,7 +129,7 @@ Before labeling the test pull request, confirm the queue is empty: no `queue`/`u
 
 ## 6. Queue one test pull request and read the result
 
-1. Open a non-draft pull request from this repository targeting the configured base. Wait for its own CI to pass.
+1. Open a non-draft pull request from this repository targeting the configured base. Wait for its own CI to pass. In the default `pr_and_queue` mode, if the head already contains the current base and all required checks are green on that exact head, the queue can reuse them and squash without building a candidate or starting new candidate CI. Otherwise it builds a candidate and runs the checks there. Do not merge it yourself in either case.
 2. Add the configured queue label (default `queue`): `gh pr edit <number> --add-label queue`, or comment `@mergespan queue`.
 3. Watch the `mergespan` check and the console. A green `mergespan` check is not, by itself, proof that a squash happened: the App can publish the gate as **Success** with `Candidate verified; authorizing the guarded squash` before the final freshness reads and merge. Confirm both:
    - GitHub shows the pull request **merged** with a merge commit; and

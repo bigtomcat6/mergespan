@@ -168,6 +168,28 @@ pub fn merge_branch(
     ApiRequest::post_json(format!("{}/merges", repo_path(repo)?), body)
 }
 
+/// `GET /repos/{owner}/{repo}/compare/{base}...{head}`.
+///
+/// Both sides must be immutable object IDs. Branch names are intentionally not
+/// accepted: the reuse proof compares the exact base and PR head SHAs it read.
+pub fn compare_commits(
+    repo: &crate::model::Repo,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<ApiRequest, Error> {
+    if !is_git_sha(base_sha) || !is_git_sha(head_sha) {
+        return Err(Error::InvalidRequest(
+            "compare shas are not git object ids".into(),
+        ));
+    }
+    ApiRequest::get(format!(
+        "{}/compare/{}...{}",
+        repo_path(repo)?,
+        base_sha,
+        head_sha
+    ))
+}
+
 /// `GET /repos/{owner}/{repo}/git/commits/{sha}`.
 pub fn get_git_commit(repo: &crate::model::Repo, sha: &str) -> Result<ApiRequest, Error> {
     if !is_git_sha(sha) {
@@ -505,6 +527,21 @@ mod tests {
         );
         let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
         assert_eq!(body["ref"], "refs/heads/mergespan/queue/1");
+    }
+
+    #[test]
+    fn compare_endpoint_uses_exact_sha_ranges_and_refuses_names() {
+        let repo = crate::model::Repo::new("acme", "demo").unwrap();
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let request = compare_commits(&repo, &base, &head).unwrap();
+        assert_eq!(
+            request.url().unwrap(),
+            format!("https://api.github.com/repos/acme/demo/compare/{base}...{head}")
+        );
+        assert_eq!(request.method(), crate::api::Method::Get);
+        assert!(compare_commits(&repo, "main", &head).is_err());
+        assert!(compare_commits(&repo, &base, "topic").is_err());
     }
 
     #[test]

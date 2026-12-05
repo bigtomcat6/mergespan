@@ -24,17 +24,17 @@ MergeSpan is deliberately narrower than both alternatives:
 
 - **One queue per repository and base branch.** The queue is bound to the repository's default branch at bootstrap and requires the configuration's `base` to match it at initialization. Multiple target bases in one installation are not supported. A running queue never rebinds; if the default branch is renamed, the queue fails closed until restored.
 - **Squash only.** There is no merge-method option. Merge commits, rebase merges, fast-forward merges, and batch merges are not implemented.
-- **No batching.** Each queued pull request is verified alone on its candidate SHA. There is no grouping of multiple pull requests into one candidate or one CI run.
+- **No batching.** Each queued pull request is verified alone: green required checks on its exact PR head may be reused when that head already contains the current base; otherwise the queue verifies it on its candidate SHA. There is no grouping of multiple pull requests into one candidate or one CI run.
 - **No fork pull requests.** The runtime refuses any configuration with `same_repo_only` unset or `false`, so only same-repository heads are admitted.
-- **No speculative parallel checks.** The queue serializes: one active candidate at a time. This trades throughput for simplicity and predictable resource use on small queues.
+- **No speculative parallel checks.** The queue serializes: one active validation or candidate at a time. This trades throughput for simplicity and predictable resource use on small queues.
 - **No general rule engine.** Labels and comment commands are the only triggers. There are no `pull_request_rules`, path filters, author conditions, review requirements, or merge-protection expressions.
-- **Not atomic.** GitHub's merge API does not provide compare-and-swap on the base branch. MergeSpan re-reads the PR, base, and candidate immediately before merging, then reconciles the squash commit's parent and tree. A concurrent merge can still land first; reconciliation detects and pauses on the mismatch.
+- **Not atomic.** GitHub's merge API does not provide compare-and-swap on the base branch. MergeSpan re-reads the PR and base immediately before merging, and reconciles the squash commit's parent and tree against the tested commit. A concurrent merge can still land first; a mismatch pauses the queue and is never reported as success.
 - **No hosted service.** MergeSpan is self-hosted. There is no install button and no hosted queue to sign up for.
 - **Console is read-mostly.** It offers Reconcile, dequeue, urgent, pause, freeze, and resume. It is not a general dashboard for repository automation.
 
 ### What MergeSpan does well
 
-- **Exact candidate checks.** Required checks must be GitHub Actions runs with the exact candidate SHA and `Success` conclusion. It does not accept neutral, skipped, or stale results.
+- **Commit-pinned checks.** Required checks must be GitHub Actions runs with a completed `success` conclusion on the exact tested commit: the PR head when reused, or candidate C when built. It does not accept neutral, skipped, or stale results.
 - **Read-before-write recovery.** Candidate creation, merge, and cleanup start with fresh reads; an interrupted squash is recovered read-first and never retried as a blind PUT.
 - **Fail-closed pauses.** A post-merge parent/tree mismatch pauses the queue and comments; it is never reported as success.
 - **Low operational surface.** One SQLite database per repository, no external database, no queue analytics pipeline, no paid observability requirement.
@@ -74,7 +74,7 @@ MergeSpan's migration guide describes which Mergify concepts map and which must 
 
 | Situation | Fit |
 | --- | --- |
-| You need a self-hosted queue with exact candidate checks and a small serial workload | MergeSpan v0.1 |
+| You need a self-hosted queue with commit-pinned checks and a small serial workload | MergeSpan v0.1 |
 | You need batches, multiple merge methods, or multi-branch queues | GitHub native or Mergify |
 | You need fork pull requests in the queue | GitHub native or Mergify (MergeSpan never queues forks) |
 | You need a hosted queue with priority rules and analytics | Mergify or GitHub native |

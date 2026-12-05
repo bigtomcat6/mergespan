@@ -112,7 +112,10 @@ protection.
 - Squash only; there is no merge-method setting.
 - Same-repository pull requests only; fork pull requests are never queued.
 - CI mode: the default `pr_and_queue` runs checks on pull requests and
-  candidates. Explicit `queue_only` runs them only on candidates and has no
+  candidates. When a pull request head already contains the current base and
+  its required checks are green on that exact head, the queue can reuse them
+  and merge without a candidate run; otherwise it builds and verifies a
+  candidate. Explicit `queue_only` runs them only on candidates and has no
   pre-queue feedback. It does not change queue validation; it changes the
   workflow triggers and the rules alignment. It is available only where the
   running release includes it.
@@ -278,7 +281,8 @@ The default is `pr_and_queue`; keep it unless the user chooses `queue_only`
 (section 3). If the user has no preference, use the default and omit `ci_mode`.
 Both modes must run on `push` to `mergespan/queue/**`, skip the branch-creation
 push, and use the same concurrency guards. The default shape adds pull request
-feedback; put the real jobs in the called workflow:
+feedback; the push trigger remains mandatory as the fallback when head checks
+cannot be reused. Put the real jobs in the called workflow:
 ```yaml
 on:
   push:
@@ -318,13 +322,15 @@ jobs:
 ```
 
 `created == false` excludes the creation push; only the candidate push produces
-the required check runs. The concurrency group includes `created` so the
-creation push cannot cancel the candidate run; a later candidate push still
-cancels an obsolete candidate run. The `pull_request` branch skips forks and
-belongs only to the default shape. In `queue_only`, pull request and `main`-push
-CI can be omitted for candidate validation; tags, releases, and other workflows
-are unaffected. The workflow must exist on the base branch before queueing; one
-only on a pull request head is not the base's contract.
+candidate check runs on the queue branch. A current PR-head run can be reused
+instead when that head already contains the base; the push trigger remains the
+fallback. The concurrency group includes `created` so the creation push cannot
+cancel the candidate run; a later candidate push still cancels an obsolete
+candidate run. The `pull_request` branch skips forks and belongs only to the
+default shape. In `queue_only`, pull request and `main`-push CI can be omitted
+for candidate validation; tags, releases, and other workflows are unaffected.
+The workflow must exist on the base branch before queueing; one only on a pull
+request head is not the base's contract.
 
 ## 6. Create labels without overwriting existing ones
 
@@ -532,25 +538,30 @@ that removes its own trigger; candidate push must remain verified throughout.
 ## 9. Verify the first pull request
 
 Use a small, non-draft, same-repository pull request targeting `main`. In `pr_and_queue`, wait for its own CI:
-`gh pr checks <number> --repo "$REPO" --watch --fail-fast --interval 30`; `mergespan` appears only after queueing.
+`gh pr checks <number> --repo "$REPO" --watch --fail-fast --interval 30`; `mergespan` appears only after queueing. When that head already contains the current base and its required checks are green, the queue may reuse them and merge without a candidate branch; that is expected, not a missing run.
 In `queue_only` there are no pull request checks; `gh pr checks` reports none and that is expected. Run local checks, open the ready pull request, and skip straight to adding the label:
 `gh pr edit <number> --repo "$REPO" --add-label queue`.
 
-Within about five minutes, expect a `mergespan` check. Read the PR and candidate:
+Within about five minutes, expect a `mergespan` check. Read the PR and, only if a candidate branch was created, the candidate:
 
 ```sh
 gh pr checks <number> --repo "$REPO"
 CANDIDATE_SHA=$(gh run list --repo "$REPO" --branch "mergespan/queue/<number>" \
-  --limit 1 --json headSha --jq '.[0].headSha')
-gh api --paginate "repos/$REPO/commits/$CANDIDATE_SHA/check-runs?per_page=100" \
-  --jq '.check_runs[] | [.name, (.app.slug // "unbound"), .conclusion] | @tsv'
+  --limit 1 --json headSha --jq '.[0].headSha // empty')
+if [ -n "$CANDIDATE_SHA" ]; then
+  gh api --paginate "repos/$REPO/commits/$CANDIDATE_SHA/check-runs?per_page=100" \
+    --jq '.check_runs[] | [.name, (.app.slug // "unbound"), .conclusion] | @tsv'
+else
+  echo "no candidate run: green PR-head checks may have been reused"
+fi
 ```
 
-Compare those names with `required_checks`. In `queue_only`, this first run is the
-proof of the names; if they differ, fix the file on `main`, ask a repository
-admin to re-run Reconcile, and queue again. In `pr_and_queue`, you may also
-cross-check against previous pull request check runs. For `queue_only`, also
-confirm the effective `main` rules require only `mergespan`:
+If a candidate run exists, compare those names with `required_checks`. In
+`queue_only`, this first run is the proof of the names; if they differ, fix the
+file on `main`, ask a repository admin to re-run Reconcile, and queue again. In
+`pr_and_queue`, you may also cross-check against previous pull request check
+runs: they are the reuse evidence when the head already contains the base. For
+`queue_only`, also confirm the effective `main` rules require only `mergespan`:
 
 ```sh
 gh api "repos/$REPO/rules/branches/main" \
@@ -571,10 +582,7 @@ gh pr view <number> --repo "$REPO" \
   --json state,mergedAt,mergeCommit,mergedBy,autoMergeRequest,labels
 ```
 
-Expect `state: MERGED` with a merge commit. Evidence: the candidate branch
-existed and its checks completed; `mergespan` passed; `autoMergeRequest` is
-null; GitHub reports the App as the merger where it reports `mergedBy`. A green
-check alone is not proof.
+Expect `state: MERGED` with a merge commit. Evidence: the tested commit's required checks completed (reused PR-head checks, or the candidate branch's checks); `mergespan` passed; `autoMergeRequest` is null; GitHub reports the App as the merger where it reports `mergedBy`. A green check alone is not proof.
 
 If the label was removed, read the newest `mergespan[bot]` comment. Fix the
 named failure, push, wait for the PR's own CI only in `pr_and_queue`, then add

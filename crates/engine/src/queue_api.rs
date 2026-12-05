@@ -40,8 +40,9 @@ use crate::coordinator::{ConfigSource, SYNTHETIC_COMMAND_ID_BASE};
 use mergespan_core::{
     candidate_branch, candidate_sibling_branch, is_candidate_branch, Action, BaseCheckFailure,
     CheckConclusion as CoreConclusion, CheckObservation, CheckSource, CheckState,
-    CheckStatus as CoreCheckStatus, ChecksObservation, Command, CommandId, CommandOutcome, Config,
-    ConfigError, Event, FailureKind, Generation, HeadActor, MergeReadinessObservation, PrNumber,
+    CheckStatus as CoreCheckStatus, ChecksObservation, CiMode, Command, CommandId, CommandOutcome,
+    Config, ConfigError, Event, FailureKind, Generation, HeadActor, MergeReadinessObservation,
+    PrNumber,
     PrState, PullRequestObservation, Seq, Sha, CHECK_NAME,
 };
 use mergespan_github::api::{
@@ -240,6 +241,10 @@ pub struct MergeIntent {
     /// The deadline elapsed during this command's handoff, before its PUT.
     #[serde(default)]
     pub deadline_skipped_put: bool,
+    /// The tested commit is the pull request head B; there is no candidate
+    /// branch to read, cancel or delete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_pr_head: bool,
 }
 
 fn legacy_gate_may_be_green() -> bool {
@@ -266,6 +271,7 @@ impl MergeIntent {
         base_sha: &str,
         candidate_sha: &str,
         candidate_tree_sha: &str,
+        reuse_pr_head: bool,
     ) -> bool {
         self.pr == pr
             && self.generation == generation
@@ -274,6 +280,7 @@ impl MergeIntent {
             && self.base_sha == base_sha
             && self.candidate_sha == candidate_sha
             && self.candidate_tree_sha == candidate_tree_sha
+            && self.reuse_pr_head == reuse_pr_head
     }
 }
 
@@ -825,29 +832,35 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 candidate_sha,
                 candidate_tree_sha,
                 validation_deadline_at_ms: _,
+                reuse_pr_head,
             } => {
                 ensure_candidate_branch(command.pr, branch)?;
                 ensure_commit_sha(head_sha, "merge head sha")?;
                 ensure_commit_sha(base_sha, "merge base sha")?;
                 ensure_commit_sha(candidate_sha, "candidate sha")?;
                 ensure_commit_sha(candidate_tree_sha, "candidate tree sha")?;
-                let branch_intent = context.branches.get(branch).ok_or_else(|| {
-                    QueueError::Invalid(
-                        "MergePullRequest requires the persisted candidate branch intent".into(),
-                    )
-                })?;
-                if branch_intent.pr != command.pr
-                    || branch_intent.generation != command.generation
-                    || branch_intent.base_sha != *base_sha
-                    || branch_intent.head_sha != *head_sha
-                    || branch_intent.candidate_sha.as_deref() != Some(candidate_sha.as_str())
-                    || branch_intent.candidate_tree_sha.as_deref()
-                        != Some(candidate_tree_sha.as_str())
-                {
-                    return Err(QueueError::Ambiguous(
-                        "MergePullRequest does not match the persisted candidate branch intent"
-                            .into(),
-                    ));
+                // A reused PR head has no candidate branch intent. Its durable
+                // intent is the exact action identity, created below.
+                if !reuse_pr_head {
+                    let branch_intent = context.branches.get(branch).ok_or_else(|| {
+                        QueueError::Invalid(
+                            "MergePullRequest requires the persisted candidate branch intent"
+                                .into(),
+                        )
+                    })?;
+                    if branch_intent.pr != command.pr
+                        || branch_intent.generation != command.generation
+                        || branch_intent.base_sha != *base_sha
+                        || branch_intent.head_sha != *head_sha
+                        || branch_intent.candidate_sha.as_deref() != Some(candidate_sha.as_str())
+                        || branch_intent.candidate_tree_sha.as_deref()
+                            != Some(candidate_tree_sha.as_str())
+                    {
+                        return Err(QueueError::Ambiguous(
+                            "MergePullRequest does not match the persisted candidate branch intent"
+                                .into(),
+                        ));
+                    }
                 }
                 match context.merges.get(&command.id) {
                     None => {
@@ -864,6 +877,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                                 accepted_sha: None,
                                 gate_may_be_green: false,
                                 deadline_skipped_put: false,
+                                reuse_pr_head: *reuse_pr_head,
                             },
                         );
                     }
@@ -876,6 +890,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                             base_sha,
                             candidate_sha,
                             candidate_tree_sha,
+                            *reuse_pr_head,
                         ) => {}
                     Some(_) => {
                         return Err(QueueError::Ambiguous(format!(
@@ -901,6 +916,22 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                         )));
                     }
                 }
+            }
+            Action::VerifyPullRequestHeadReuse {
+                branch,
+                base_ref,
+                base_sha,
+                head_sha,
+            } => {
+                ensure_candidate_branch(command.pr, branch)?;
+                if *base_ref != self.config.base {
+                    return Err(QueueError::Invalid(format!(
+                        "reuse base `{base_ref}` is not the configured base `{}`",
+                        self.config.base
+                    )));
+                }
+                ensure_commit_sha(base_sha, "reuse base sha")?;
+                ensure_commit_sha(head_sha, "reuse head sha")?;
             }
             Action::VerifyCandidateChecks { candidate_sha } => {
                 ensure_commit_sha(candidate_sha, "checks candidate sha")?;
@@ -1023,6 +1054,17 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 self.create_candidate(auth, command, branch, base_ref, base_sha, head_sha, context)
                     .await
             }
+            Action::VerifyPullRequestHeadReuse {
+                branch,
+                base_ref,
+                base_sha,
+                head_sha,
+            } => {
+                self.verify_pull_request_head_reuse(
+                    auth, command, branch, base_ref, base_sha, head_sha,
+                )
+                .await
+            }
             Action::VerifyCandidateChecks { candidate_sha } => {
                 self.observe_checks(auth, command, candidate_sha, seq, context)
                     .await
@@ -1033,6 +1075,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 head_sha,
                 base_sha,
                 candidate_sha,
+                reuse_pr_head: _,
             } => {
                 self.observe_readiness(
                     auth,
@@ -1054,6 +1097,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 candidate_sha,
                 candidate_tree_sha,
                 validation_deadline_at_ms,
+                reuse_pr_head,
             } => {
                 self.merge_pull_request(
                     auth,
@@ -1064,6 +1108,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     candidate_sha,
                     candidate_tree_sha,
                     *validation_deadline_at_ms,
+                    *reuse_pr_head,
                     context,
                     recovery,
                     checkpoint,
@@ -1161,6 +1206,154 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             Err(error) if is_transient(&error) => Ok(CommandExecution::Retry(error.to_string())),
             Err(error) => Ok(settle_failed(FailureKind::Other, error.to_string())),
         }
+    }
+
+    /// Read-only proof that the exact pull request head B can be verified
+    /// directly, without creating a candidate ref.
+    ///
+    /// Reuse requires the current base A to be an ancestor of B and every
+    /// effective required check other than MergeSpan's own gate to have a
+    /// completed success run on exactly B. Missing, unreadable, ambiguous,
+    /// ineligible or any other failure returns a non-proof settlement so the
+    /// core selects the ordinary candidate path in the same generation.
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_pull_request_head_reuse(
+        &self,
+        auth: &Auth,
+        command: &Command,
+        branch: &str,
+        base_ref: &str,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<CommandExecution, QueueError> {
+        ensure_candidate_branch(command.pr, branch)?;
+        if base_ref != self.config.base {
+            return Ok(CommandExecution::Blocked(format!(
+                "reuse base `{base_ref}` is not the configured base `{}`",
+                self.config.base
+            )));
+        }
+        ensure_commit_sha(base_sha, "reuse base sha")?;
+        ensure_commit_sha(head_sha, "reuse head sha")?;
+        let unavailable = CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable);
+        if self.config.ci_mode != CiMode::PrAndQueue {
+            // queue_only must behave exactly as before: no proof reads at all.
+            return Ok(unavailable);
+        }
+
+        let pull = match fetch_pull_request(&self.api, &self.repo, command.pr, auth).await {
+            Ok(pull) => pull,
+            Err(_) => return Ok(unavailable),
+        };
+        if pull.number != command.pr {
+            return Ok(unavailable);
+        }
+        if self
+            .validate_create_pull(&pull, base_ref, head_sha)
+            .is_err()
+        {
+            return Ok(unavailable);
+        }
+        let current_base = match fetch_branch_head(&self.api, &self.repo, base_ref, auth).await {
+            Ok(Some(sha)) => sha,
+            Ok(None) | Err(_) => return Ok(unavailable),
+        };
+        if current_base != base_sha || base_sha == head_sha {
+            return Ok(unavailable);
+        }
+
+        let comparison = match self
+            .api
+            .compare_commits(&self.repo, base_sha, head_sha, auth)
+            .await
+        {
+            Ok(comparison) => comparison,
+            Err(_) => return Ok(unavailable),
+        };
+        let merge_base = comparison
+            .merge_base_commit
+            .as_ref()
+            .map(|commit| commit.sha.as_str());
+        if comparison.status != "ahead"
+            || comparison.ahead_by == 0
+            || comparison.behind_by != 0
+            || merge_base != Some(base_sha)
+            || comparison
+                .base_commit
+                .as_ref()
+                .is_some_and(|commit| commit.sha != base_sha)
+            || comparison
+                .head_commit
+                .as_ref()
+                .is_some_and(|commit| commit.sha != head_sha)
+        {
+            return Ok(unavailable);
+        }
+
+        let commit = match fetch_commit(&self.api, &self.repo, head_sha, auth).await {
+            Ok(commit) => commit,
+            Err(_) => return Ok(unavailable),
+        };
+        if !is_commit_sha(&commit.tree.sha) {
+            return Ok(unavailable);
+        }
+
+        // Keep at least one effective check other than the gate. The final
+        // merge preflight re-derives the configuration at A before green.
+        let required_reuse_checks: Vec<String> = self
+            .config
+            .required_checks
+            .iter()
+            .filter(|name| name.as_str() != CHECK_NAME)
+            .cloned()
+            .collect();
+        if required_reuse_checks.is_empty() {
+            return Ok(unavailable);
+        }
+        match self
+            .reuse_head_check_report(auth, head_sha, &required_reuse_checks)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return Ok(unavailable),
+        }
+
+        Ok(CommandExecution::Settle(
+            CommandOutcome::PullRequestHeadReusable {
+                base_sha: base_sha.to_owned(),
+                head_sha: head_sha.to_owned(),
+                head_tree_sha: commit.tree.sha,
+            },
+        ))
+    }
+
+    /// True only when every reuse-required check has a completed success result
+    /// on exactly `head_sha`, selected by the same newest-run rules used for
+    /// candidate checks.
+    async fn reuse_head_check_report(
+        &self,
+        auth: &Auth,
+        head_sha: &str,
+        required: &[String],
+    ) -> Result<bool, QueueError> {
+        let all = self
+            .api
+            .list_actions_check_runs(&self.repo, head_sha, auth)
+            .await?;
+        // The endpoint is scoped to one commit. Reject any run that names
+        // another commit or app instead of silently filtering it into a green
+        // result.
+        if all.runs.iter().any(|run| {
+            run.head_sha != head_sha
+                || run.app.as_ref().map(|app| app.id) != Some(GITHUB_ACTIONS_APP_ID)
+        }) {
+            return Ok(false);
+        }
+        let report = evaluate_required_checks(required, &all.runs, head_sha, true)?;
+        Ok(report.complete
+            && report.checks.iter().all(|check| {
+                check.state == RequiredCheckState::Success && check.check_run_id.is_some()
+            }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1888,6 +2081,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         candidate_sha: &str,
         candidate_tree_sha: &str,
         validation_deadline_at_ms: Option<u64>,
+        reuse_pr_head: bool,
         context: &mut SessionContext,
         recovery: bool,
         mut checkpoint: impl AsyncFnMut(SquashCheckpoint, &SessionContext) -> bool,
@@ -1904,6 +2098,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             base_sha,
             candidate_sha,
             candidate_tree_sha,
+            reuse_pr_head,
         ) {
             return Ok(CommandExecution::Blocked(
                 "merge command does not match the persisted merge intent".into(),
@@ -1936,19 +2131,21 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 )
                 .await;
         }
-        let branch_intent = context.branches.get(branch).cloned().ok_or_else(|| {
-            QueueError::Invalid("MergePullRequest requires the persisted branch intent".into())
-        })?;
-        if branch_intent.pr != command.pr
-            || branch_intent.generation != command.generation
-            || branch_intent.head_sha != head_sha
-            || branch_intent.base_sha != base_sha
-            || branch_intent.candidate_sha.as_deref() != Some(candidate_sha)
-            || branch_intent.candidate_tree_sha.as_deref() != Some(candidate_tree_sha)
-        {
-            return Ok(CommandExecution::Blocked(
-                "merge command does not match the persisted branch intent".into(),
-            ));
+        if !reuse_pr_head {
+            let branch_intent = context.branches.get(branch).cloned().ok_or_else(|| {
+                QueueError::Invalid("MergePullRequest requires the persisted branch intent".into())
+            })?;
+            if branch_intent.pr != command.pr
+                || branch_intent.generation != command.generation
+                || branch_intent.head_sha != head_sha
+                || branch_intent.base_sha != base_sha
+                || branch_intent.candidate_sha.as_deref() != Some(candidate_sha)
+                || branch_intent.candidate_tree_sha.as_deref() != Some(candidate_tree_sha)
+            {
+                return Ok(CommandExecution::Blocked(
+                    "merge command does not match the persisted branch intent".into(),
+                ));
+            }
         }
 
         if let Some(refusal) = known_refusal {
@@ -2014,46 +2211,84 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 ),
             ));
         }
-        let ref_now = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
-        if ref_now.as_deref() != Some(candidate_sha) {
-            return Ok(settle_failed(
-                FailureKind::Stale,
-                format!(
-                    "candidate ref `{branch}` is {}, expected {candidate_sha}",
-                    ref_now.unwrap_or_else(|| "<missing>".into())
-                ),
-            ));
-        }
-        let candidate_commit = fetch_commit(&self.api, &self.repo, candidate_sha, auth).await?;
-        match verified_candidate(&candidate_commit, base_sha, head_sha) {
-            Some(tree) if tree == candidate_tree_sha => {}
-            Some(tree) => {
+        if reuse_pr_head {
+            // The tested commit is B itself. Its tree is what the squash must
+            // reproduce; there is no candidate ref to read.
+            if candidate_sha != head_sha {
                 return Ok(settle_failed(
                     FailureKind::Stale,
-                    format!("candidate tree is {tree}, expected {candidate_tree_sha}"),
+                    "reused proof does not name the pull request head".into(),
                 ));
             }
-            None => {
+            let head_commit = fetch_commit(&self.api, &self.repo, head_sha, auth).await?;
+            if !is_commit_sha(&head_commit.tree.sha) || head_commit.tree.sha != candidate_tree_sha {
                 return Ok(settle_failed(
                     FailureKind::Stale,
                     format!(
-                        "candidate {candidate_sha} does not have exactly the parents {base_sha} \
-                         and {head_sha}"
+                        "pull request head tree is {}, expected {candidate_tree_sha}",
+                        head_commit.tree.sha
                     ),
                 ));
             }
-        }
+            let required: Vec<String> = self
+                .config
+                .required_checks
+                .iter()
+                .filter(|name| name.as_str() != CHECK_NAME)
+                .cloned()
+                .collect();
+            match self.reuse_head_check_report(auth, head_sha, &required).await {
+                Ok(true) => {}
+                // A changed check state is not a merge trigger. Rebuild the
+                // ordinary candidate path instead.
+                Ok(false) | Err(_) => {
+                    return Ok(CommandExecution::Settle(
+                        CommandOutcome::PullRequestHeadReuseUnavailable,
+                    ));
+                }
+            }
+        } else {
+            let ref_now = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
+            if ref_now.as_deref() != Some(candidate_sha) {
+                return Ok(settle_failed(
+                    FailureKind::Stale,
+                    format!(
+                        "candidate ref `{branch}` is {}, expected {candidate_sha}",
+                        ref_now.unwrap_or_else(|| "<missing>".into())
+                    ),
+                ));
+            }
+            let candidate_commit = fetch_commit(&self.api, &self.repo, candidate_sha, auth).await?;
+            match verified_candidate(&candidate_commit, base_sha, head_sha) {
+                Some(tree) if tree == candidate_tree_sha => {}
+                Some(tree) => {
+                    return Ok(settle_failed(
+                        FailureKind::Stale,
+                        format!("candidate tree is {tree}, expected {candidate_tree_sha}"),
+                    ));
+                }
+                None => {
+                    return Ok(settle_failed(
+                        FailureKind::Stale,
+                        format!(
+                            "candidate {candidate_sha} does not have exactly the parents {base_sha} \
+                             and {head_sha}"
+                        ),
+                    ));
+                }
+            }
 
-        // The candidate can have been rerun between the polling alarm and
-        // this preflight. Bind the final gate to the exact current push attempt.
-        let checks = self
-            .observe_checks(auth, command, candidate_sha, 0, context)
-            .await;
-        if !matches!(checks, Ok(CommandExecution::Event(Event::ChecksObserved(ref found)))
-            if self.config.required_checks.iter().all(|name| found.checks.iter().any(|check|
-                check.name == *name && matches!(check.status, CoreCheckStatus::Completed { conclusion: CoreConclusion::Success }))))
-        {
-            return Ok(CommandExecution::Settle(CommandOutcome::RevalidateChecks));
+            // The candidate can have been rerun between the polling alarm and
+            // this preflight. Bind the final gate to the exact current push attempt.
+            let checks = self
+                .observe_checks(auth, command, candidate_sha, 0, context)
+                .await;
+            if !matches!(checks, Ok(CommandExecution::Event(Event::ChecksObserved(ref found)))
+                if self.config.required_checks.iter().all(|name| found.checks.iter().any(|check|
+                    check.name == *name && matches!(check.status, CoreCheckStatus::Completed { conclusion: CoreConclusion::Success }))))
+            {
+                return Ok(CommandExecution::Settle(CommandOutcome::RevalidateChecks));
+            }
         }
         // The persisted source describes the queue, not this candidate's
         // authorization. Resolve the policy at its exact base before green.
@@ -2118,12 +2353,17 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             }
         }
         let check_run_id = context.check_runs[&external_id];
+        let gate_summary = if reuse_pr_head {
+            "Reused the pull request head checks; authorizing the guarded squash"
+        } else {
+            "Candidate verified; authorizing the guarded squash"
+        };
         let desired = desired_check_run(
             CHECK_NAME,
             head_sha,
             &external_id,
             &CheckState::Success,
-            "Candidate verified; authorizing the guarded squash",
+            gate_summary,
             None,
         )?;
         let CheckRunUpsert::Update { update, .. } =
@@ -2168,10 +2408,11 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             {
                 return Ok::<_, QueueError>(false);
             }
-            if fetch_branch_head(&self.api, &self.repo, branch, auth)
-                .await?
-                .as_deref()
-                != Some(candidate_sha)
+            if !reuse_pr_head
+                && fetch_branch_head(&self.api, &self.repo, branch, auth)
+                    .await?
+                    .as_deref()
+                    != Some(candidate_sha)
             {
                 return Ok(false);
             }
@@ -2386,6 +2627,10 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         let base = fetch_branch_head(&self.api, &self.repo, &self.config.base, auth).await?;
         if base.as_deref() != Some(intent.base_sha.as_str()) {
             return Ok(false);
+        }
+        if intent.reuse_pr_head {
+            let pull = fetch_pull_request(&self.api, &self.repo, intent.pr, auth).await?;
+            return Ok(pull.head.sha == intent.head_sha);
         }
         let candidate = fetch_branch_head(&self.api, &self.repo, &intent.branch, auth).await?;
         Ok(candidate.as_deref() == Some(intent.candidate_sha.as_str()))
@@ -3626,6 +3871,8 @@ fn outcome_kind(outcome: &CommandOutcome) -> &'static str {
     match outcome {
         CommandOutcome::CandidateCreated { .. } => "candidate_created",
         CommandOutcome::CandidateCreatedOnBranch { .. } => "candidate_created_on_branch",
+        CommandOutcome::PullRequestHeadReusable { .. } => "pull_request_head_reusable",
+        CommandOutcome::PullRequestHeadReuseUnavailable => "pull_request_head_reuse_unavailable",
         CommandOutcome::CandidateCreationFailed { .. } => "candidate_creation_failed",
         CommandOutcome::CandidateCleaned => "candidate_cleaned",
         CommandOutcome::PullRequestMerged { .. } => "pull_request_merged",
@@ -3642,6 +3889,12 @@ fn outcome_message(outcome: &CommandOutcome) -> String {
         CommandOutcome::CandidateCreated { .. } => "candidate created".into(),
         CommandOutcome::CandidateCreatedOnBranch { branch, .. } => {
             format!("candidate created on recovery branch {branch}")
+        }
+        CommandOutcome::PullRequestHeadReusable { head_sha, .. } => {
+            format!("pull request head {head_sha} can reuse its checks")
+        }
+        CommandOutcome::PullRequestHeadReuseUnavailable => {
+            "pull request head reuse was not proven".into()
         }
         CommandOutcome::CandidateCreationFailed { message, .. } => message.clone(),
         CommandOutcome::CandidateCleaned => "candidate cleaned".into(),
@@ -5131,6 +5384,7 @@ mod tests {
                 candidate_sha: c.clone(),
                 candidate_tree_sha: tree.clone(),
                 validation_deadline_at_ms: Some(u64::MAX),
+                reuse_pr_head: false,
             },
         };
         let mut context = SessionContext::default();
@@ -5158,7 +5412,7 @@ mod tests {
         use crate::panel::{PanelAction, PanelOutcome, PanelRequest, Permission};
 
         let config =
-            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true\nci_mode = 'queue_only'").unwrap();
         let mut queue = Coordinator::new("acme/demo", config, Some("f".repeat(40)));
         let (a, b, c, tree) = (
             "a".repeat(40),
@@ -6001,6 +6255,7 @@ mod tests {
                 candidate_sha: c.clone(),
                 candidate_tree_sha: tree.clone(),
                 validation_deadline_at_ms: Some(u64::MAX),
+                reuse_pr_head: false,
             },
         };
         let mut context = SessionContext::default();
@@ -9124,6 +9379,7 @@ mod tests {
                 candidate_sha: c.into(),
                 candidate_tree_sha: tree.into(),
                 validation_deadline_at_ms: Some(u64::MAX),
+                reuse_pr_head: false,
             },
         };
         let mut context = SessionContext::default();

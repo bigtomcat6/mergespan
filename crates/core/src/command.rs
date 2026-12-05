@@ -36,6 +36,16 @@ pub enum Action {
         base_sha: Sha,
         head_sha: Sha,
     },
+    /// Prove the exact pull request head B can be verified without building a
+    /// candidate: A must be an ancestor of B, and every required check other
+    /// than MergeSpan's own gate must have passed on exactly B. A read-only
+    /// proof; any failure selects the ordinary candidate path.
+    VerifyPullRequestHeadReuse {
+        branch: String,
+        base_ref: String,
+        base_sha: Sha,
+        head_sha: Sha,
+    },
     /// Read checks for the candidate commit and report them. This is the kick
     /// for a durable polling task; the runtime keeps reporting snapshots until
     /// the checks are terminal or the runtime-side wait budget is exhausted.
@@ -49,6 +59,10 @@ pub enum Action {
         head_sha: Sha,
         base_sha: Sha,
         candidate_sha: Sha,
+        /// The tested commit is the pull request head B; there is no candidate
+        /// ref to read.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reuse_pr_head: bool,
     },
     /// Squash-merge the pull request with `head_sha` as the guarded head.
     /// `validation_deadline_at_ms` is the absolute end of the candidate's
@@ -61,6 +75,10 @@ pub enum Action {
         candidate_tree_sha: Sha,
         #[serde(default)]
         validation_deadline_at_ms: Option<u64>,
+        /// The tested commit is the pull request head B and its tree; no
+        /// candidate branch exists.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reuse_pr_head: bool,
     },
     /// Cancel any workflow runs for the candidate and delete its branch. This
     /// is one durable multi-step task; its completion releases the ref gate.
@@ -168,6 +186,7 @@ impl Action {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::CreateCandidate { .. } => "create_candidate",
+            Self::VerifyPullRequestHeadReuse { .. } => "verify_pull_request_head_reuse",
             Self::VerifyCandidateChecks { .. } => "verify_candidate_checks",
             Self::VerifyMergeReadiness { .. } => "verify_merge_readiness",
             Self::MergePullRequest { .. } => "merge_pull_request",
@@ -223,6 +242,17 @@ pub enum CommandOutcome {
         candidate_tree_sha: Sha,
         branch: String,
     },
+    /// The pull request head B is safe to verify directly. A is an ancestor of
+    /// B and every required check other than MergeSpan's own gate passed on
+    /// exactly B. No candidate branch exists or will be created.
+    PullRequestHeadReusable {
+        base_sha: Sha,
+        head_sha: Sha,
+        head_tree_sha: Sha,
+    },
+    /// Reuse was not proven. The runtime must select the ordinary candidate
+    /// path; this carries no side effect and installs no ref ownership.
+    PullRequestHeadReuseUnavailable,
     /// Candidate creation stopped after selecting a recovery ref, or proved
     /// that no ref it owns was left behind. `branch` names the ref this attempt
     /// created and must clean up; absent means the deterministic ref was left

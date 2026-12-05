@@ -224,7 +224,9 @@ fn replay_safe_read(work: &Work) -> bool {
         | WorkOp::Comment { .. } => true,
         WorkOp::Command(command) => matches!(
             command.action,
-            Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. }
+            Action::VerifyCandidateChecks { .. }
+                | Action::VerifyMergeReadiness { .. }
+                | Action::VerifyPullRequestHeadReuse { .. }
         ),
     }
 }
@@ -2786,6 +2788,14 @@ mod tests {
             } else if url.ends_with("/merges") {
                 assert_eq!(self.branch.replace(Some('c')), Some('a'));
                 (201, json!({"sha": c}))
+            } else if url.contains("/compare/") {
+                // This fixture models a diverged head, so the reuse proof
+                // falls back to the ordinary candidate path.
+                (
+                    200,
+                    json!({"status": "diverged", "ahead_by": 0, "behind_by": 1,
+                    "merge_base_commit": {"sha": "f".repeat(40)}}),
+                )
             } else if url.ends_with(&format!("/git/commits/{c}")) {
                 (
                     200,
@@ -3903,7 +3913,16 @@ mod tests {
         let listed = config_slice(&store, &fixture, 1_000);
         assert_eq!(listed.core.active.unwrap().pr, 7);
         fixture.extra_rule.set(true);
-        let settled = config_slice(&store, &fixture, 2_000);
+        // The queue-front reuse proof is a replay-safe read; the candidate
+        // effect that re-derives the configuration runs on the next slice.
+        config_slice(&store, &fixture, 2_000);
+        let mut settled = config_slice(&store, &fixture, 3_000);
+        for now in (4_000..=12_000).step_by(1_000) {
+            if settled.core.active.is_none() && settled.pending_config.is_none() {
+                break;
+            }
+            settled = config_slice(&store, &fixture, now);
+        }
         assert!(
             settled.blocked.is_none(),
             "ordinary drift must not hard-block the queue: {:?}",
@@ -3924,7 +3943,19 @@ mod tests {
             ..Default::default()
         });
         config_slice(&store, &fixture, 1_000);
-        let attempted = config_slice(&store, &fixture, 2_000);
+        config_slice(&store, &fixture, 2_000);
+        // The queue-front reuse proof is a replay-safe read; its unproven
+        // settlement schedules the ordinary candidate effect for the next
+        // slice. A transient rules failure then blocks that create once it
+        // executes. Run slices until the first rules read has happened.
+        let mut attempted = None;
+        for now in (3_000..=12_000).step_by(1_000) {
+            attempted = Some(config_slice(&store, &fixture, now));
+            if fixture.rules_reads.get() > 0 {
+                break;
+            }
+        }
+        let attempted = attempted.unwrap();
         assert_eq!(
             fixture.rules_reads.get(),
             1,
@@ -3935,11 +3966,16 @@ mod tests {
             fixture.branch.get().is_none(),
             "the transient rules read must precede ref creation"
         );
-        for now in [3_000, 13_000, 14_000, 15_000] {
+        let mut branch = fixture.branch.get();
+        for now in (13_000..=40_000).step_by(1_000) {
             config_slice(&store, &fixture, now);
+            branch = fixture.branch.get();
+            if branch == Some('c') {
+                break;
+            }
         }
         assert_eq!(
-            fixture.branch.get(),
+            branch,
             Some('c'),
             "the inferred candidate must really be built"
         );
@@ -4377,6 +4413,9 @@ mod tests {
                 }
                 Action::PublishCheckRun { .. } => {
                     CommandExecution::Settle(CommandOutcome::Completed)
+                }
+                Action::VerifyPullRequestHeadReuse { .. } => {
+                    CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable)
                 }
                 Action::VerifyCandidateChecks { .. } => {
                     queue
@@ -7455,7 +7494,7 @@ mod tests {
         let (a, b) = ("a".repeat(40), "b".repeat(40));
         for wake in [false, true] {
             let config = mergespan_core::config::Config::from_toml(
-                "required_checks = ['build']\nsame_repo_only = true",
+                "required_checks = ['build']\nsame_repo_only = true\nci_mode = 'queue_only'",
             )
             .unwrap();
             let mut queue = Coordinator::new("acme/demo", config, Some(a.clone()));
@@ -7537,9 +7576,18 @@ mod tests {
                 },
                 Rc::default(),
             );
-            crate::platform::set_test_now(Some(RACE_NOW_MS));
-            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
-            crate::platform::set_test_now(None);
+            for _ in 0..8 {
+                crate::platform::set_test_now(Some(RACE_NOW_MS));
+                futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+                crate::platform::set_test_now(None);
+                if requests
+                    .borrow()
+                    .last()
+                    .is_some_and(|(_, path)| path.ends_with("/branches/mergespan%2Fqueue%2F7"))
+                {
+                    break;
+                }
+            }
             let requests = requests.into_inner();
             assert!(
                 requests

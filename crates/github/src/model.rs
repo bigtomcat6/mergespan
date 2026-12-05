@@ -145,6 +145,35 @@ pub struct BranchCommit {
     pub url: Option<String>,
 }
 
+/// A commit comparison returned by `GET /repos/{owner}/{repo}/compare/{base}...{head}`.
+///
+/// Only fields needed to prove ancestry are typed. `merge_base_commit` is the
+/// common ancestor; on the reuse path it must equal the exact base SHA A.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CommitComparison {
+    /// `ahead`, `behind`, `diverged` or `identical`.
+    #[serde(default)]
+    pub status: String,
+    /// Commits in `head` not in `base`.
+    #[serde(default)]
+    pub ahead_by: u64,
+    /// Commits in `base` not in `head`.
+    #[serde(default)]
+    pub behind_by: u64,
+    /// Total commits included in the comparison.
+    #[serde(default)]
+    pub total_commits: u64,
+    /// Merge base of the two exact commits.
+    #[serde(default)]
+    pub merge_base_commit: Option<GitShaRef>,
+    /// The exact compared base commit.
+    #[serde(default)]
+    pub base_commit: Option<GitShaRef>,
+    /// The exact compared head commit.
+    #[serde(default)]
+    pub head_commit: Option<GitShaRef>,
+}
+
 /// A Git ref returned by the refs API.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitRef {

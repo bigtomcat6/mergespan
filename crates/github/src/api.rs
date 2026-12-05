@@ -19,7 +19,7 @@ use crate::error::{
     ApiError, ApiErrorKind, Error, TransportError, sanitize_message, sanitize_message_with_secret,
 };
 use crate::model::{
-    BranchRule, CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage,
+    BranchRule, CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage, CommitComparison,
     CreateInstallationTokenRequest, FileContent, GITHUB_ACTIONS_APP_ID, GitCommit, GitTree,
     InstallationToken, InstallationTokenPresence, MergeBranchRequest, MergeCommitResponse,
     MergeOutcome, MergePullRequest, MergePullResult, PullRequest, Repo, RepositoryInstallation,
@@ -850,6 +850,29 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
             pulls.retain(|pull| pull.has_label(label));
         }
         Ok(pulls)
+    }
+
+    /// Compare two exact commits and read their merge base.
+    ///
+    /// The endpoint is not paginated for this use: only the comparison metadata
+    /// is needed, and the commits list is ignored by the typed model. Both
+    /// identities are immutable SHAs, never branch names.
+    pub async fn compare_commits(
+        &self,
+        repo: &Repo,
+        base_sha: &str,
+        head_sha: &str,
+        auth: &Auth,
+    ) -> Result<CommitComparison, Error> {
+        if !is_git_sha(base_sha) || !is_git_sha(head_sha) {
+            return Err(Error::InvalidRequest(
+                "compare shas are not git object ids".into(),
+            ));
+        }
+        Ok(self
+            .send::<CommitComparison>(endpoints::compare_commits(repo, base_sha, head_sha)?, auth)
+            .await?
+            .body)
     }
 
     /// List every GitHub Actions check run for an exact commit.
