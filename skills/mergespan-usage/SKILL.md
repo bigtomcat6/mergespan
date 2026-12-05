@@ -8,10 +8,14 @@ license: 0BSD
 
 # MergeSpan: how the queue works
 
-MergeSpan is a GitHub App merge queue. It lands one pull request at a time:
-it builds a candidate from the latest base branch plus the pull request, runs
-the repository's required checks on that candidate, and squash-merges the pull
-request only when the candidate passed and nothing moved in the meantime.
+MergeSpan is a GitHub App merge queue. It lands one pull request at a time.
+In the default `pr_and_queue` mode, when the pull request head already contains
+the latest base and its required checks are green on that exact head, MergeSpan
+can reuse those checks and squash without building a candidate. Otherwise it
+builds a candidate from the latest base branch plus the pull request, runs the
+required checks on that candidate, and squash-merges only when the tested commit
+passed and nothing moved in the meantime. In `queue_only` mode it always builds
+a candidate.
 
 To land your own pull request, follow the `mergespan-pr` skill. To set up a
 repository that is not gated yet, follow the `mergespan-setup` skill. This
@@ -45,9 +49,9 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   that is exactly `mergespan`: MergeSpan is in use without a file. It uses the
   repository's actual default branch as base, labels `queue` and `urgent`, a
   60-minute timeout and `same_repo_only = true`, and verifies every other
-  context in that output on the candidate. If `mergespan` is the only context,
-  there is nothing to verify and the queue cannot start: the setup is
-  incomplete; fix it with `mergespan-setup`.
+  context in that output on the exact pull request head or candidate. If
+  `mergespan` is the only context, there is nothing to verify and the queue
+  cannot start: the setup is incomplete; fix it with `mergespan-setup`.
 - The file is absent and `mergespan` is not listed: MergeSpan does not gate
   this repository, even if the App is installed. Follow the repository's
   normal merge process. If the user wants to enable MergeSpan, use
@@ -63,12 +67,15 @@ A `queue` label alone proves nothing: other tools use the same label.
 ## CI modes
 
 `ci_mode` in `.github/mergespan.toml` says where the repository's required
-checks run. The queue itself is unchanged: it always verifies
-`required_checks` on the candidate.
+checks run. The queue always verifies `required_checks` on the tested commit.
 
 - `pr_and_queue` (the default, and the only fileless mode): required checks
-  normally run on same-repository pull requests and again on the candidate. You
-  get pre-queue feedback from the pull request run.
+  normally run on same-repository pull requests and again on the candidate.
+  When a pull request head already contains the current base and every required
+  check has a completed `success` run on that exact head, MergeSpan can reuse
+  those checks and merge without a candidate run. Otherwise it builds the
+  candidate and verifies the checks there. You get pre-queue feedback from the
+  pull request run.
 - `queue_only` (explicit file only): required checks run only on the candidate.
   There is no pull request or `main`-push validation and no pre-queue feedback;
   the first result arrives after queueing. A failing candidate occupies the
@@ -133,8 +140,10 @@ Ways to put it in:
 - comment `@mergespan queue`.
 
 Before adding the label, check the mode. In `pr_and_queue`, wait for the pull
-request's own CI first; the queue verifies one pull request at a time, so a
-change that already fails would block the queue for a candidate run. In
+request's own CI first: when the head already contains the current base and all
+required checks are green on that exact head, MergeSpan can reuse them without
+building a candidate; otherwise it builds one and verifies there. A change that
+already fails would block the queue for a candidate run. In
 `queue_only`, there is no pull request CI by design: run local checks, finish
 pushes, then queue directly. The first CI result comes from the candidate run.
 
@@ -142,7 +151,7 @@ A labelled pull request that is not eligible (draft, fork, wrong base) is not
 queued. It joins the queue on its own once the reason is fixed.
 
 Never run `gh pr merge`, with or without `--auto`, on a MergeSpan-enabled
-repository: it bypasses candidate verification. Wait for MergeSpan to merge
+repository: it bypasses verification. Wait for MergeSpan to merge
 the pull request.
 
 ## Comment commands
@@ -170,25 +179,29 @@ Labels are the source of truth. Commands only change labels; removing the
 
 ## While a pull request is queued
 
-1. MergeSpan creates the branch `mergespan/queue/<number>` at the current base,
-   then pushes the candidate (base plus the pull request) to it. Never push to
-   or delete these branches; a ruleset normally restricts them to the App.
-2. The checks listed in `required_checks` run on that candidate push. Find the
-   run with `gh run list --branch mergespan/queue/<number>`. In `queue_only`
-   these are the only checks; in `pr_and_queue` the pull request run is separate
-   feedback and does not count as the candidate result.
+1. In `pr_and_queue`, MergeSpan may reuse green required checks on the exact
+   pull request head and squash without creating `mergespan/queue/<number>`;
+   otherwise it creates the branch at the current base and pushes the
+   candidate (base plus the pull request) to it. Never push to or delete these
+   branches; a ruleset normally restricts them to the App.
+2. When a candidate is built, the checks listed in `required_checks` run on
+   that candidate push. Find the run with `gh run list --branch
+   mergespan/queue/<number>`. In `queue_only` these are the only checks; in
+   `pr_and_queue` the pull request run is separate feedback. It can be the
+   reused result when the head already contains the base, but it is not a
+   candidate run. When head checks are reused, no new candidate run appears.
 3. The pull request carries a `mergespan` check: Queued, then Validating, then
    Success or Failure.
-4. When the candidate passes, MergeSpan re-reads the pull request and the base.
-   If neither moved, it squash-merges the pull request through the GitHub API
-   and deletes the candidate branch. The squash commit title follows the
+4. When the tested commit passes, MergeSpan re-reads the pull request and the
+   base. If neither moved, it squash-merges through the GitHub API and removes
+   the candidate branch if one exists. The squash commit title follows the
    repository's squash-merge setting (usually the pull request title, or the
    commit title of a single-commit pull request).
-5. If the base moved first, MergeSpan rebuilds the candidate on the new base and
-   verifies again. No action is needed.
+5. If the base moved first, MergeSpan starts the ordinary candidate flow on
+   the new base and verifies again. No action is needed.
 
-An `urgent` pull request goes to the front and interrupts the candidate being
-verified. The interrupted pull request stays queued and is rebuilt later.
+An `urgent` pull request goes to the front and interrupts the validation being
+run. The interrupted pull request stays queued and is verified again later.
 
 ## What removes a pull request from the queue
 
@@ -198,7 +211,7 @@ why:
 | Reason | What to do |
 | --- | --- |
 | `pr_and_queue` only: the comment links `<base>@<sha>` where the same required check failed | The PR likely did not cause the failure. Wait for the check to pass on the base branch, then add the configured queue label again. In `queue_only` this row does not apply; there is no base run to link. |
-| A required check failed on the candidate | Open the linked run. Fix it if your change caused it, push, then add `queue` again. |
+| A required check failed on the tested commit (PR head or candidate) | Open the linked run. Fix it if your change caused it, push, then add `queue` again. |
 | The pull request conflicts with the base | Merge the base into the branch, resolve, push, add `queue` again. |
 | Validation exceeded `timeout_minutes` | Find out why the check was slow before queueing again. |
 | Someone pushed to the pull request while it was queued | Finish all pushes, then add `queue` again. |

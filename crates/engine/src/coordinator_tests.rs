@@ -23,7 +23,7 @@ fn config() -> Config {
         required_checks: vec!["ci".into()],
         timeout_minutes: 60,
         same_repo_only: true,
-        ci_mode: CiMode::PrAndQueue,
+        ci_mode: CiMode::QueueOnly,
     }
 }
 
@@ -120,9 +120,23 @@ fn next_work(coordinator: &mut Coordinator, now: u64) -> Work {
 }
 
 fn next_command(coordinator: &mut Coordinator, now: u64) -> (Work, Command) {
-    let work = next_work(coordinator, now);
-    let command = command_of(&work);
-    (work, command)
+    loop {
+        let work = next_work(coordinator, now);
+        let command = command_of(&work);
+        if matches!(command.action, Action::VerifyPullRequestHeadReuse { .. }) {
+            // Most coordinator tests target the ordinary candidate path.
+            // Settle the optional reuse proof as unproven and continue.
+            coordinator
+                .apply_work(
+                    now,
+                    work.key,
+                    settle(CommandOutcome::PullRequestHeadReuseUnavailable),
+                )
+                .unwrap();
+            continue;
+        }
+        return (work, command);
+    }
 }
 
 /// Answer the hint and stop with the candidate's create command pending.
@@ -143,15 +157,27 @@ fn boot_queued_pr(coordinator: &mut Coordinator, now: u64) {
 
 /// Close the candidate-creation command with C = cand1/tree1.
 fn complete_create(coordinator: &mut Coordinator, now: u64) {
-    let (work, command) = next_command(coordinator, now);
-    assert!(matches!(
-        command.action,
-        Action::CreateCandidate {
-            ref base_sha,
-            ref head_sha,
-            ..
-        } if base_sha == "base1" && head_sha == "head1"
-    ));
+    let (work, command) = loop {
+        let (work, command) = next_command(coordinator, now);
+        if matches!(command.action, Action::PublishCheckRun { .. }) {
+            coordinator
+                .apply_work(now, work.key, settle(CommandOutcome::Completed))
+                .unwrap();
+            continue;
+        }
+        break (work, command);
+    };
+    assert!(
+        matches!(
+            command.action,
+            Action::CreateCandidate {
+                ref base_sha,
+                ref head_sha,
+                ..
+            } if base_sha == "base1" && head_sha == "head1"
+        ),
+        "{command:?}"
+    );
     coordinator
         .apply_work(
             now,
@@ -420,6 +446,7 @@ fn persisted_candidate_hint_fences_both_checkpoints_and_revocation_precedes_urge
             accepted_sha: None,
             gate_may_be_green: false,
             deadline_skipped_put: false,
+            reuse_pr_head: false,
         },
     );
     let candidate_signal = || Signal::Checks(candidate_sha.clone());
@@ -572,6 +599,7 @@ pub(crate) fn record_merge_intent(queue: &mut Coordinator, merge: &Command) {
             accepted_sha: None,
             gate_may_be_green: false,
             deadline_skipped_put: false,
+            reuse_pr_head: false,
         },
     );
 }
@@ -3830,6 +3858,7 @@ fn selected_add_is_fenced_before_a_newer_panel_dequeue_replay() {
             queue: Some(mergespan_core::QueuedPullRequest {
                 urgent: false,
                 interrupted: false,
+                reuse_pr_head_disallowed: false,
             }),
             unlabel_pending: None,
             last_check: None,
@@ -4004,6 +4033,7 @@ fn queue_only_supersession_keeps_the_untargeted_bundled_urgent_intent() {
             queue: Some(mergespan_core::QueuedPullRequest {
                 urgent: true,
                 interrupted: false,
+                reuse_pr_head_disallowed: false,
             }),
             unlabel_pending: Some(800),
             last_check: None,
@@ -4495,6 +4525,7 @@ fn dequeue_404_is_confirmation_and_emits_only_one_panel_lifecycle() {
             queue: Some(mergespan_core::QueuedPullRequest {
                 urgent: false,
                 interrupted: false,
+                reuse_pr_head_disallowed: false,
             }),
             unlabel_pending: None,
             last_check: None,
@@ -4567,6 +4598,7 @@ fn panel_dequeue_always_deletes_both_labels_and_emits_one_lifecycle() {
             queue: Some(mergespan_core::QueuedPullRequest {
                 urgent: false,
                 interrupted: false,
+                reuse_pr_head_disallowed: false,
             }),
             unlabel_pending: None,
             last_check: None,
@@ -5245,6 +5277,7 @@ fn dequeue_write_confirmation_emits_one_canonical_lifecycle_for_panel_and_commen
                 queue: Some(mergespan_core::QueuedPullRequest {
                     urgent: false,
                     interrupted: false,
+                    reuse_pr_head_disallowed: false,
                 }),
                 unlabel_pending: None,
                 last_check: None,

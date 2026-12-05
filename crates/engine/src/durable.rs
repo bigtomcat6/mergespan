@@ -224,7 +224,9 @@ fn replay_safe_read(work: &Work) -> bool {
         | WorkOp::Comment { .. } => true,
         WorkOp::Command(command) => matches!(
             command.action,
-            Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. }
+            Action::VerifyCandidateChecks { .. }
+                | Action::VerifyMergeReadiness { .. }
+                | Action::VerifyPullRequestHeadReuse { .. }
         ),
     }
 }
@@ -2629,6 +2631,13 @@ mod tests {
         candidate_reads: Cell<usize>,
         merge_readbacks: Cell<usize>,
         cleanup_deletes: Cell<usize>,
+        /// Prove and use the exact pull request head instead of building a
+        /// candidate branch.
+        reuse_green: bool,
+        /// Drop the first merge PUT response after recording the request, so
+        /// recovery must read the PR instead of repeating the PUT.
+        reuse_lost_put: Cell<bool>,
+        reuse_merge_writes: Cell<usize>,
         /// Actual repository default served by `GET /repos/acme/demo`.
         default_branch: Option<&'static str>,
         /// Branch the queue is bound to; defaults to `main`.
@@ -2786,6 +2795,29 @@ mod tests {
             } else if url.ends_with("/merges") {
                 assert_eq!(self.branch.replace(Some('c')), Some('a'));
                 (201, json!({"sha": c}))
+            } else if url.contains("/compare/") {
+                if self.reuse_green {
+                    (
+                        200,
+                        json!({"status": "ahead", "ahead_by": 1, "behind_by": 0,
+                        "total_commits": 1, "base_commit": {"sha": a},
+                        "merge_base_commit": {"sha": a}}),
+                    )
+                } else {
+                    // The default fixture models a diverged head, so the reuse
+                    // proof falls back to the ordinary candidate path.
+                    (
+                        200,
+                        json!({"status": "diverged", "ahead_by": 0, "behind_by": 1,
+                        "base_commit": {"sha": a},
+                        "merge_base_commit": {"sha": "f".repeat(40)}}),
+                    )
+                }
+            } else if self.reuse_green && url.ends_with(&b) {
+                (
+                    200,
+                    json!({"sha": b, "tree": {"sha": d}, "parents": [{"sha": a}]}),
+                )
             } else if url.ends_with(&format!("/git/commits/{c}")) {
                 (
                     200,
@@ -2800,7 +2832,19 @@ mod tests {
                 )
             } else if url.ends_with("/actions/runs") {
                 self.candidate_reads.set(self.candidate_reads.get() + 1);
-                if self.green_ci.get() || self.complete_merge {
+                if self.reuse_green {
+                    let (status, conclusion) = if self.complete_merge && self.puts.get() != 0 {
+                        ("in_progress", None)
+                    } else {
+                        ("completed", Some("success"))
+                    };
+                    (
+                        200,
+                        json!({"total_count": 1, "workflow_runs": [{"id": 10, "workflow_id": 100,
+                        "check_suite_id": 20, "head_sha": b, "head_branch": "topic",
+                        "event": "push", "status": status, "conclusion": conclusion, "run_attempt": 1}]}),
+                    )
+                } else if self.green_ci.get() || self.complete_merge {
                     let (status, conclusion) = if self.green_ci.get() {
                         ("completed", Some("success"))
                     } else {
@@ -2816,11 +2860,20 @@ mod tests {
                     (200, json!({"total_count": 0, "workflow_runs": []}))
                 }
             } else if url.ends_with("/actions/runs/10/attempts/1/jobs") {
-                (
-                    200,
-                    json!({"total_count": 1, "jobs": [{"name": "ci", "run_id": 10, "run_attempt": 1,
-                    "head_sha": c, "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/3"}]}),
-                )
+                if self.reuse_green {
+                    (
+                        200,
+                        json!({"total_count": 1, "jobs": [{"name": "ci", "run_id": 10,
+                        "run_attempt": 1, "head_sha": b,
+                        "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/7"}]}),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({"total_count": 1, "jobs": [{"name": "ci", "run_id": 10, "run_attempt": 1,
+                        "head_sha": c, "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/3"}]}),
+                    )
+                }
             } else if url.ends_with(&format!("/commits/{c}/check-runs")) {
                 let (status, conclusion) = if self.green_ci.get() || !self.complete_merge {
                     ("completed", Some("success"))
@@ -2831,6 +2884,19 @@ mod tests {
                     200,
                     json!({"total_count": 1, "check_runs": [{"id": 3, "name": "ci", "head_sha": c,
                     "app": {"id": 15368}, "check_suite": {"id": 20}, "status": status, "conclusion": conclusion}]}),
+                )
+            } else if self.reuse_green && url.ends_with(&format!("/commits/{b}/check-runs")) {
+                let conclusion = if self.complete_merge && self.puts.get() != 0 {
+                    None
+                } else {
+                    Some("success")
+                };
+                (
+                    200,
+                    json!({"total_count": 1, "check_runs": [{"id": 7, "name": "ci", "head_sha": b,
+                    "app": {"id": 15368}, "check_suite": {"id": 20},
+                    "status": if conclusion.is_some() { "completed" } else { "in_progress" },
+                    "conclusion": conclusion}]}),
                 )
             } else if url.ends_with(&format!("/commits/{b}/check-runs")) {
                 (200, json!({"total_count": 0, "check_runs": []}))
@@ -2847,10 +2913,15 @@ mod tests {
             } else if url.ends_with("/pulls/7/merge") {
                 assert_eq!(request.method, Method::Put);
                 self.puts.set(self.puts.get() + 1);
+                self.reuse_merge_writes
+                    .set(self.reuse_merge_writes.get() + 1);
                 if let Some(body) = request.body.as_deref() {
                     self.merge_puts
                         .borrow_mut()
                         .push(serde_json::from_slice(body).unwrap_or_default());
+                }
+                if self.reuse_lost_put.replace(false) {
+                    return Err(TransportError::new("merge response lost"));
                 }
                 (200, json!({"merged": true, "sha": e, "message": "merged"}))
             } else if url.ends_with("/git/refs/heads/mergespan/queue/7") {
@@ -2893,6 +2964,94 @@ mod tests {
         platform::set_test_now(None);
         result.unwrap();
         durable.load().unwrap().unwrap().1.coordinator.unwrap()
+    }
+
+    #[test]
+    fn reuse_only_merge_reaches_green_without_any_candidate_ref_write() {
+        let store = config_store(ConfigSource::File);
+        let fixture = Rc::new(ConfigFixture {
+            reuse_green: true,
+            complete_merge: true,
+            ..Default::default()
+        });
+        let mut state = None;
+        for slice in 0..30 {
+            state = Some(config_slice(&store, &fixture, 2_000 + slice * 1_000));
+            if fixture.puts.get() == 1
+                && state
+                    .as_ref()
+                    .is_some_and(|state| state.core.active.is_none() && state.outbox.is_empty())
+            {
+                break;
+            }
+        }
+        let _state = state.unwrap();
+        assert_eq!(fixture.puts.get(), 1, "{:?}", fixture.requests.borrow());
+        assert_eq!(fixture.merge_readbacks.get(), 1);
+        let merged = store.load_state().unwrap().unwrap();
+        let snapshot: crate::orchestration::Snapshot =
+            serde_json::from_str(&merged.state_json).unwrap();
+        let state = snapshot.coordinator.unwrap();
+        assert!(state.core.active.is_none());
+        assert!(state.core.pending_cleanup.is_empty());
+        assert!(state.outbox.is_empty());
+        assert!(
+            fixture
+                .requests
+                .borrow()
+                .iter()
+                .all(|url| !url.contains("mergespan%2Fqueue%2F7")),
+            "a reused PR head must never read or write a candidate ref: {:?}",
+            fixture.requests.borrow()
+        );
+        assert!(fixture
+            .requests
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/compare/")));
+    }
+
+    #[test]
+    fn reuse_only_merge_restart_reads_merged_pr_instead_of_repeating_the_put() {
+        let store = config_store(ConfigSource::File);
+        let fixture = Rc::new(ConfigFixture {
+            reuse_green: true,
+            complete_merge: true,
+            ..Default::default()
+        });
+        fixture.reuse_lost_put.set(true);
+        for slice in 0..30 {
+            config_slice(&store, &fixture, 2_000 + slice * 1_000);
+            if fixture.reuse_merge_writes.get() == 1 {
+                break;
+            }
+        }
+        assert_eq!(fixture.reuse_merge_writes.get(), 1);
+        let mut state = None;
+        for slice in 0..10 {
+            state = Some(config_slice(&store, &fixture, 40_000 + slice * 1_000));
+            if state
+                .as_ref()
+                .is_some_and(|state| state.core.active.is_none() && state.outbox.is_empty())
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            fixture.reuse_merge_writes.get(),
+            1,
+            "restart must reuse the merged readback instead of a second PUT: {:?}",
+            fixture.requests.borrow()
+        );
+        let _state = state.unwrap();
+        assert_eq!(fixture.merge_readbacks.get(), 1);
+        let merged = store.load_state().unwrap().unwrap();
+        let snapshot: crate::orchestration::Snapshot =
+            serde_json::from_str(&merged.state_json).unwrap();
+        let state = snapshot.coordinator.unwrap();
+        assert!(state.core.active.is_none());
+        assert!(state.core.pending_cleanup.is_empty());
+        assert!(state.outbox.is_empty());
     }
 
     #[test]
@@ -3903,7 +4062,16 @@ mod tests {
         let listed = config_slice(&store, &fixture, 1_000);
         assert_eq!(listed.core.active.unwrap().pr, 7);
         fixture.extra_rule.set(true);
-        let settled = config_slice(&store, &fixture, 2_000);
+        // The queue-front reuse proof is a replay-safe read; the candidate
+        // effect that re-derives the configuration runs on the next slice.
+        config_slice(&store, &fixture, 2_000);
+        let mut settled = config_slice(&store, &fixture, 3_000);
+        for now in (4_000..=12_000).step_by(1_000) {
+            if settled.core.active.is_none() && settled.pending_config.is_none() {
+                break;
+            }
+            settled = config_slice(&store, &fixture, now);
+        }
         assert!(
             settled.blocked.is_none(),
             "ordinary drift must not hard-block the queue: {:?}",
@@ -3924,7 +4092,19 @@ mod tests {
             ..Default::default()
         });
         config_slice(&store, &fixture, 1_000);
-        let attempted = config_slice(&store, &fixture, 2_000);
+        config_slice(&store, &fixture, 2_000);
+        // The queue-front reuse proof is a replay-safe read; its unproven
+        // settlement schedules the ordinary candidate effect for the next
+        // slice. A transient rules failure then blocks that create once it
+        // executes. Run slices until the first rules read has happened.
+        let mut attempted = None;
+        for now in (3_000..=12_000).step_by(1_000) {
+            attempted = Some(config_slice(&store, &fixture, now));
+            if fixture.rules_reads.get() > 0 {
+                break;
+            }
+        }
+        let attempted = attempted.unwrap();
         assert_eq!(
             fixture.rules_reads.get(),
             1,
@@ -3935,11 +4115,16 @@ mod tests {
             fixture.branch.get().is_none(),
             "the transient rules read must precede ref creation"
         );
-        for now in [3_000, 13_000, 14_000, 15_000] {
+        let mut branch = fixture.branch.get();
+        for now in (13_000..=40_000).step_by(1_000) {
             config_slice(&store, &fixture, now);
+            branch = fixture.branch.get();
+            if branch == Some('c') {
+                break;
+            }
         }
         assert_eq!(
-            fixture.branch.get(),
+            branch,
             Some('c'),
             "the inferred candidate must really be built"
         );
@@ -4377,6 +4562,9 @@ mod tests {
                 }
                 Action::PublishCheckRun { .. } => {
                     CommandExecution::Settle(CommandOutcome::Completed)
+                }
+                Action::VerifyPullRequestHeadReuse { .. } => {
+                    CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable)
                 }
                 Action::VerifyCandidateChecks { .. } => {
                     queue
@@ -7455,7 +7643,7 @@ mod tests {
         let (a, b) = ("a".repeat(40), "b".repeat(40));
         for wake in [false, true] {
             let config = mergespan_core::config::Config::from_toml(
-                "required_checks = ['build']\nsame_repo_only = true",
+                "required_checks = ['build']\nsame_repo_only = true\nci_mode = 'queue_only'",
             )
             .unwrap();
             let mut queue = Coordinator::new("acme/demo", config, Some(a.clone()));
@@ -7537,9 +7725,18 @@ mod tests {
                 },
                 Rc::default(),
             );
-            crate::platform::set_test_now(Some(RACE_NOW_MS));
-            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
-            crate::platform::set_test_now(None);
+            for _ in 0..8 {
+                crate::platform::set_test_now(Some(RACE_NOW_MS));
+                futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+                crate::platform::set_test_now(None);
+                if requests
+                    .borrow()
+                    .last()
+                    .is_some_and(|(_, path)| path.ends_with("/branches/mergespan%2Fqueue%2F7"))
+                {
+                    break;
+                }
+            }
             let requests = requests.into_inner();
             assert!(
                 requests

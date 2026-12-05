@@ -35,7 +35,10 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   `ci_mode` is optional and defaults to `pr_and_queue`. The steps below assume
   `queue` and `urgent`; if your file changes them, use those names instead.
   - `pr_and_queue`: required checks normally also run on same-repository pull
-    requests. Steps 4 and 6 wait for that pre-queue feedback.
+    requests. Steps 4 and 6 wait for that pre-queue feedback. When the head
+    already contains the latest base and those checks are green on the exact
+    head, MergeSpan can reuse them and merge without a candidate run; otherwise
+    it builds a candidate and verifies there.
   - `queue_only`: required checks run only on the candidate push. There is no
     pull request CI and no pre-queue feedback; steps 4 and 6 skip the PR wait.
     The effective base rules should require only `mergespan`; if they require
@@ -144,7 +147,7 @@ gh pr view <number> --json state,mergedAt,mergeCommit,labels
 
 - `state` is `MERGED`: done. Clean up your local branch and worktree as the
   repository asks.
-- Still open and still labelled `queue`: it is waiting, or its candidate is
+- Still open and still labelled `queue`: it is waiting, or its validation is
   being rebuilt because the base moved or an urgent pull request went first.
   Keep waiting.
 - The `queue` label is gone: read the newest `mergespan[bot]` comment.

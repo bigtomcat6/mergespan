@@ -584,7 +584,9 @@ fn mutation_kind(action: &Action) -> Option<&'static str> {
         Action::PublishCheckRun { .. } => Some("check"),
         Action::Comment { .. } => Some("comment"),
         Action::React { .. } => Some("react"),
-        Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. } => None,
+        Action::VerifyCandidateChecks { .. }
+        | Action::VerifyMergeReadiness { .. }
+        | Action::VerifyPullRequestHeadReuse { .. } => None,
     }
 }
 
@@ -613,6 +615,11 @@ fn answer(
             stats.commands += 1;
             let mut may_have_landed = false;
             let result = match &command.action {
+                Action::VerifyPullRequestHeadReuse { .. } => {
+                    // The seeded harness stays on the ordinary candidate path;
+                    // reuse has its own production-path tests in queue_api.
+                    settle(CommandOutcome::PullRequestHeadReuseUnavailable)
+                }
                 Action::CreateCandidate { base_sha, .. } => {
                     if case.mode == Mode::CreateConflict
                         && command.pr == case.prs[0]

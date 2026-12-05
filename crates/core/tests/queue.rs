@@ -66,12 +66,33 @@ impl Harness {
         }
     }
 
-    fn apply(&mut self, event: Event) -> Vec<Command> {
+    fn apply_raw(&mut self, event: Event) -> Vec<Command> {
         let transition = reduce(self.state.clone(), event);
         self.state = transition.state;
         self.commands.extend(transition.commands.iter().cloned());
         self.events.extend(transition.events);
         transition.commands
+    }
+
+    /// Legacy tests exercise ordinary candidates. In pr_and_queue the first
+    /// queue-front command is now a reuse proof; settle it as unproven here so
+    /// existing tests keep asserting the ordinary candidate path. Reuse tests
+    /// use [`Self::apply_raw`] to see the proof itself.
+    fn apply(&mut self, event: Event) -> Vec<Command> {
+        let mut all = self.apply_raw(event);
+        let mut latest = all.clone();
+        while let Some(proof) = find_action(&latest, |action| {
+            matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+        }) {
+            let id = proof.id;
+            latest = self.apply_raw(Event::CommandSettled(CommandSettlement {
+                command_id: id,
+                at_ms: 0,
+                outcome: CommandOutcome::PullRequestHeadReuseUnavailable,
+            }));
+            all.extend(latest.iter().cloned());
+        }
+        all
     }
 
     /// Apply one event and return only the events it produced.
@@ -611,7 +632,343 @@ fn candidate_creation_records_exact_abc_and_tree() {
         })
         .collect::<Vec<_>>();
     assert_eq!(commands.len(), 1);
-    assert_eq!(started.create_id, 1);
+    // The reuse proof is settled as unproven before the candidate command, so
+    // the legacy helper no longer sees command id 1 here.
+    assert!(started.create_id > 1);
+}
+
+#[test]
+fn pr_head_reuse_proof_hands_off_to_guarded_merge_with_reuse_only_cleanup() {
+    let mut harness = Harness::new();
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(70, "b70", 1)));
+    let proof = find_action(&commands, |action| {
+        matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+    })
+    .expect("reuse proof")
+    .clone();
+    assert_eq!(
+        proof.action,
+        Action::VerifyPullRequestHeadReuse {
+            branch: "mergespan/queue/70".into(),
+            base_ref: "main".into(),
+            base_sha: BASE.into(),
+            head_sha: "b70".into(),
+        }
+    );
+    assert!(create_command_or_none(&commands).is_none());
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::ProvingReuse { command_id } if command_id == proof.id
+    ));
+
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: proof.id,
+        at_ms: 1_000,
+        outcome: CommandOutcome::PullRequestHeadReusable {
+            base_sha: BASE.into(),
+            head_sha: "b70".into(),
+            head_tree_sha: "t70".into(),
+        },
+    }));
+    let merge = merge_command(&commands).expect("guarded merge").clone();
+    assert_eq!(
+        merge.action,
+        Action::MergePullRequest {
+            branch: "mergespan/queue/70".into(),
+            head_sha: "b70".into(),
+            base_sha: BASE.into(),
+            candidate_sha: "b70".into(),
+            candidate_tree_sha: "t70".into(),
+            validation_deadline_at_ms: Some(1_000 + 60 * 60_000),
+            reuse_pr_head: true,
+        }
+    );
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::PreparingMerge { command_id } if command_id == merge.id
+    ));
+
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: merge.id,
+        at_ms: 2_000,
+        outcome: CommandOutcome::PullRequestMerged {
+            merge_sha: "m70".into(),
+            parent_sha: BASE.into(),
+            tree_sha: "t70".into(),
+        },
+    }));
+    assert!(harness.state.active.is_none());
+    assert!(check_states(&commands).contains(&CheckState::Success));
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary.contains("Reused the pull request head checks"))
+    );
+    let cleanup = cleanup_commands(&commands);
+    assert_eq!(cleanup.len(), 1);
+    assert!(matches!(
+        cleanup[0].action,
+        Action::CleanupCandidate {
+            candidate_sha: None,
+            reuse_pr_head: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn pr_head_reuse_unavailable_builds_candidate_without_a_ref_cleanup() {
+    let mut harness = Harness::new();
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(71, "b71", 1)));
+    let proof = find_action(&commands, |action| {
+        matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+    })
+    .expect("reuse proof")
+    .clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: proof.id,
+        at_ms: 1_000,
+        outcome: CommandOutcome::PullRequestHeadReuseUnavailable,
+    }));
+    let create = create_command(&commands);
+    assert!(matches!(
+        create.action,
+        Action::CreateCandidate { ref head_sha, .. } if head_sha == "b71"
+    ));
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::Creating { command_id } if command_id == create.id
+    ));
+    assert!(!harness.active().reuse_pr_head);
+    assert!(harness.active().reuse_pr_head_disallowed);
+}
+
+#[test]
+fn reuse_final_unavailable_before_green_rebuilds_and_retires_only_local_intent() {
+    let mut harness = Harness::new();
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(72, "b72", 1)));
+    let proof = find_action(&commands, |action| {
+        matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+    })
+    .expect("reuse proof")
+    .clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: proof.id,
+        at_ms: 1_000,
+        outcome: CommandOutcome::PullRequestHeadReusable {
+            base_sha: BASE.into(),
+            head_sha: "b72".into(),
+            head_tree_sha: "t72".into(),
+        },
+    }));
+    let merge = merge_command(&commands).expect("reuse merge").clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: merge.id,
+        at_ms: 2_000,
+        outcome: CommandOutcome::PullRequestHeadReuseUnavailable,
+    }));
+    let cleanup = cleanup_commands(&commands);
+    assert_eq!(cleanup.len(), 1);
+    assert!(matches!(
+        cleanup[0].action,
+        Action::CleanupCandidate {
+            candidate_sha: None,
+            reuse_pr_head: true,
+            ..
+        }
+    ));
+    let create = create_command(&commands);
+    assert!(cleanup[0].id < create.id);
+    assert!(!harness.active().reuse_pr_head);
+    assert!(harness.active().reuse_pr_head_disallowed);
+    assert!(harness.state.pending_cleanup.contains_key(&cleanup[0].id));
+}
+
+#[test]
+fn reuse_parent_mismatch_after_put_pauses_and_fails_the_gate() {
+    // The reducer, not only the direct engine command call, must turn a
+    // post-preflight parent mismatch on a reused head into a pause and a
+    // visible failed gate. The merge is already committed by GitHub; the
+    // queue must never report it as matched success.
+    let mut harness = Harness::new();
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(75, "b75", 1)));
+    let proof = find_action(&commands, |action| {
+        matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+    })
+    .expect("reuse proof")
+    .clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: proof.id,
+        at_ms: 1_000,
+        outcome: CommandOutcome::PullRequestHeadReusable {
+            base_sha: BASE.into(),
+            head_sha: "b75".into(),
+            head_tree_sha: "t75".into(),
+        },
+    }));
+    let merge = merge_command(&commands).expect("reuse merge").clone();
+
+    let event_mark = harness.events.len();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: merge.id,
+        at_ms: 2_000,
+        outcome: CommandOutcome::PullRequestMerged {
+            merge_sha: "m75".into(),
+            parent_sha: "f75".into(),
+            tree_sha: "t75".into(),
+        },
+    }));
+    let events = &harness.events[event_mark..];
+
+    assert!(harness.state.active.is_none());
+    let pause = harness.state.paused.as_ref().expect("paused queue");
+    assert_eq!(pause.reason, mergespan_core::PauseReason::PostMergeMismatch);
+    assert_eq!(pause.pr, Some(75));
+    assert_eq!(
+        pause
+            .expected
+            .as_ref()
+            .map(|expected| expected.parent.as_str()),
+        Some(BASE)
+    );
+    assert_eq!(
+        pause.actual.as_ref().map(|actual| actual.parent.as_str()),
+        Some("f75")
+    );
+    assert_eq!(kinds(events), vec![EventKind::Merged, EventKind::Paused]);
+    assert!(matches!(
+        &events[0].detail,
+        EventDetail::Merged { matched: false, .. }
+    ));
+    assert!(check_states(&commands).contains(&CheckState::Failure));
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary.contains("Post-merge verification failed"))
+    );
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert!(matches!(
+        cleanup_commands(&commands)[0].action,
+        Action::CleanupCandidate {
+            candidate_sha: None,
+            reuse_pr_head: true,
+            ..
+        }
+    ));
+    assert!(comment_commands(&commands).len() == 1);
+}
+
+#[test]
+fn stale_reuse_merge_keeps_ordinary_path_until_a_base_refresh() {
+    let mut harness = Harness::new();
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(73, "b73", 1)));
+    let proof = find_action(&commands, |action| {
+        matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+    })
+    .expect("reuse proof")
+    .clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: proof.id,
+        at_ms: 1_000,
+        outcome: CommandOutcome::PullRequestHeadReusable {
+            base_sha: BASE.into(),
+            head_sha: "b73".into(),
+            head_tree_sha: "t73".into(),
+        },
+    }));
+    let merge = merge_command(&commands).expect("reuse merge").clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: merge.id,
+        at_ms: 2_000,
+        outcome: CommandOutcome::Failed {
+            kind: FailureKind::Stale,
+            message: "head moved before PUT".into(),
+        },
+    }));
+    assert!(cleanup_commands(&commands).iter().all(|command| matches!(
+        command.action,
+        Action::CleanupCandidate {
+            reuse_pr_head: true,
+            ..
+        }
+    )));
+    assert!(
+        harness
+            .record(73)
+            .queue
+            .is_some_and(|queue| queue.reuse_pr_head_disallowed)
+    );
+
+    let commands = acknowledge_cleanup(&mut harness, &commands);
+    assert!(
+        find_action(&commands, |action| matches!(
+            action,
+            Action::VerifyPullRequestHeadReuse { .. }
+        ))
+        .is_none(),
+        "the requeued generation must stay ordinary"
+    );
+    assert_eq!(create_command(&commands).pr, 73);
+    let next_create = create_command(&commands).clone();
+
+    // The ordinary rebuild is active on the old base. An authoritative base
+    // move requeues it, but the discarded proof must stay discarded: the next
+    // action builds a candidate at the fresh base instead of re-proving the
+    // same head against a new ancestor.
+    let mut moved = pr_obs(73, "b73", 2);
+    moved.base_sha = "a2".into();
+    let commands = harness.apply_raw(Event::PullRequestObserved(moved));
+    assert!(cleanup_commands(&commands).iter().all(|command| matches!(
+        command.action,
+        Action::CleanupCandidate {
+            reuse_pr_head: false,
+            ..
+        }
+    )));
+    assert!(
+        harness
+            .record(73)
+            .queue
+            .is_some_and(|queue| queue.reuse_pr_head_disallowed),
+        "a base refresh must not resurrect the discarded reuse proof"
+    );
+
+    // The same PR is at the queue front again. Acknowledge the ordinary
+    // cleanup and observe the next action: it is a creation at a2, never a
+    // second reuse probe.
+    let commands = acknowledge_cleanup(&mut harness, &commands);
+    assert!(
+        find_action(&commands, |action| matches!(
+            action,
+            Action::VerifyPullRequestHeadReuse { .. }
+        ))
+        .is_none(),
+        "no re-probe until a new queue entry"
+    );
+    let rebuilt = create_command(&commands);
+    assert!(rebuilt.id > next_create.id);
+    assert!(matches!(
+        rebuilt.action,
+        Action::CreateCandidate { ref base_sha, .. } if base_sha == "a2"
+    ));
+}
+
+#[test]
+fn queue_only_never_emits_the_reuse_proof() {
+    let mut config = config();
+    config.ci_mode = CiMode::QueueOnly;
+    let mut harness = Harness::with_config(config);
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(74, "b74", 1)));
+    assert!(
+        find_action(&commands, |action| {
+            matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+        })
+        .is_none()
+    );
+    assert_eq!(create_command(&commands).pr, 74);
 }
 
 #[test]
@@ -1355,6 +1712,7 @@ fn final_freshness_success_merges_with_b() {
             candidate_sha: "c60".into(),
             candidate_tree_sha: "t60".into(),
             validation_deadline_at_ms: Some(1_000 + 60 * 60_000),
+            reuse_pr_head: false,
         }
     );
     assert!(cleanup_commands(&commands).is_empty());
@@ -1882,6 +2240,7 @@ fn urgent_preempts_and_reports_interrupted_and_rebuilt_candidates() {
         Some(mergespan_core::QueuedPullRequest {
             urgent: true,
             interrupted: false,
+            reuse_pr_head_disallowed: false,
         });
     let events = harness.apply_events(Event::PullRequestObserved(moved));
     assert!(kinds(&events).is_empty());

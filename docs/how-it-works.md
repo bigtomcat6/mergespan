@@ -3,10 +3,10 @@
 MergeSpan is a durable queue for one repository and one target branch. Each pull request passes through a small set of states before it lands:
 
 ```
-labeled with queue → candidate built → required checks pass → merge freshness verified → squash merged → candidate branch deleted
+labeled with queue → tested commit chosen → required checks pass → merge freshness verified → squash merged → temporary branch cleaned up if built
 ```
 
-The queue path is the same in both CI modes: `pr_and_queue` also runs the checks on same-repository pull requests for pre-queue feedback, while `queue_only` runs them only on the candidate. See [CI modes and the verification workflow](#ci-modes-and-the-verification-workflow).
+The tested commit is either the pull request head B (green checks reused) or candidate C (built and checked). The default `pr_and_queue` mode, including fileless repositories, can reuse completed successful required checks on B when the current base A is an ancestor of B; it falls back to C for everything else. `queue_only` always builds C. See [Validation path: reuse or candidate](#2-validation-path-reuse-or-candidate).
 
 The important design premise: MergeSpan does not trust webhooks to be authoritative. A webhook delivery is only a hint that makes MergeSpan fetch again from GitHub. Observations are the source of truth.
 
@@ -15,6 +15,8 @@ The important design premise: MergeSpan does not trust webhooks to be authoritat
 - **A** — current commit of the base branch.
 - **B** — current head commit of the pull request.
 - **C** — candidate commit: base tip plus pull request head, committed on `mergespan/queue/<number>`.
+- **tested commit** — B when green checks on the pull request head are reused, otherwise C. Required checks must pass on this exact SHA.
+- **verified tree** — the tree of the tested commit (B or C), compared with the squash commit's tree.
 - **check `mergespan`** — the check run MergeSpan publishes on the pull request head (B), never on C itself.
 
 ## Zero-event initialization (first run)
@@ -47,34 +49,49 @@ The pull request must be open, not draft, target the configured base, and carry 
 
 MergeSpan records a `Queued` event with position. With `urgent`, the position is `1`.
 
-### 2. Candidate creation
+### 2. Validation path: reuse or candidate
 
-MergeSpan creates `mergespan/queue/<number>` at the current base commit A, then pushes candidate C = A + B to the same ref. One queue entry produces two pushes:
+The default `pr_and_queue` mode first tries to reuse proof already attached to B. Reuse requires all of the following:
+
+- the current base A is an ancestor of B, so the pull request head already contains the current base;
+- every check in `required_checks` has a completed `success` run from `GitHubActions` on exactly B;
+- the `mergespan` gate is excluded from that set;
+- neither ancestry nor check state is unknown.
+
+When those hold, MergeSpan records B as the tested commit and its tree as the verified tree. It does not create `mergespan/queue/<number>`, does not push C, and does not run candidate CI. The `mergespan` check is still published on B. Scenarios that do not prove reuse fall back to the ordinary candidate flow:
+
+- A is not an ancestor of B (the head does not contain the current base);
+- a required check is missing, failed, or its state cannot be read;
+- the repository uses `queue_only`.
+
+In the candidate flow, MergeSpan creates `mergespan/queue/<number>` at the current base commit A, then pushes candidate C = A + B to the same ref. One queue entry produces two pushes:
 
 - Push A: branch creation.
 - Push C: candidate update.
 
 The verification workflow should skip the creation push (`github.event.created == false`) and run only on C. A concurrency group per ref and `created` value prevents a late creation push from cancelling the candidate run. See [CI modes and the verification workflow](#ci-modes-and-the-verification-workflow) for both workflow shapes; the sandbox keeps the `pr_and_queue` shape.
 
-On green, expected artifacts are:
+On candidate green, expected artifacts are:
 
 - branch `mergespan/queue/<n>`
 - candidate SHA C pushed once to that branch
 - required check runs on C
 - a `mergespan` check run on PR head B
 
+On reuse, there is no candidate branch or candidate push; the green check runs on B are the evidence, plus the `mergespan` check run on B.
+
 ### 3. Required checks
 
-MergeSpan reads checks on C. A check counts only when:
+MergeSpan reads checks on the tested commit: C on the candidate path, B on the reuse path. A check counts only when:
 
 - it is one of `required_checks`,
 - its source is `GitHubActions`,
-- its head SHA is exactly C,
+- its head SHA is exactly the tested commit,
 - its status is `Completed` with conclusion `Success`.
 
-Neutral, skipped, cancelled, timed out, stale, action required, or unknown conclusions do not count. If the same check name runs more than once, MergeSpan picks the newest by `started_at_ms`; ties favor a failed observation over success.
+Neutral, skipped, cancelled, timed out, stale, action required, or unknown conclusions do not count. If the same check name runs more than once, MergeSpan picks the newest by `started_at_ms`; ties favor a failed observation over success. The `mergespan` gate is never a required check, even when B is the tested commit.
 
-In `queue_only`, these candidate runs are the repository's only CI for the change. In `pr_and_queue`, same-repository pull request runs are additional pre-queue feedback bound to a different ref; they do not satisfy the candidate checks.
+On the reuse path, an incomplete or unknown check read means reuse is not proven; MergeSpan falls back to building and checking C rather than treating the read as green. In `queue_only`, these candidate runs are the repository's only CI for the change. In `pr_and_queue`, same-repository pull request runs are the reuse source when they cover the current base; otherwise they are pre-queue feedback only and do not satisfy candidate checks.
 
 When all required checks pass, MergeSpan publishes `ChecksPassed` and moves to merge freshness verification.
 
@@ -84,37 +101,30 @@ Before squashing, MergeSpan re-reads:
 
 - the pull request (must still be open, non-draft, target the base, still labelled `queue`, head SHA still B),
 - the base branch (must still be A),
-- the candidate branch (must still point at C, and C's tree must still match the verified candidate tree).
+- the candidate branch, only on the candidate path (must still point at C, and C's tree must still match the verified candidate tree).
 
-Any mismatch cancels the current candidate and rebuilds: the candidate is re-created on the new base/head and verified again. This is the pre-build re-observation step.
-
-### 5. Squash merge
-
-MergeSpan squash-merges B with head pinned to B through the GitHub API. This is **not atomic**: GitHub's merge API pins PR head B, not the base branch, so a concurrent merge can land first. MergeSpan re-reads PR and refs immediately before squashing, then reconciles:
-
-- The squash commit's parent must be A and its tree must equal C.
-- A parent/tree mismatch pauses the queue and comments on the pull request. It is never reported as success.
-- A moved base requires a new candidate.
+The reuse proof is bound to B and the observed base A; it is not re-derived from a branch name. If the head or base has moved, the proof is stale. MergeSpan issues no merge on that stale proof and falls back to the ordinary candidate flow, which rebuilds and verifies on the new base/head. A mismatch on the candidate path cancels the current candidate and rebuilds it in the same way. This is the pre-build re-observation step. Once the fallback is selected for a queue entry, it stays ordinary for the rest of that entry; MergeSpan does not re-prove the same head until a fresh enqueue allocates a new generation.
 
 ### 5. Squash merge
 
-MergeSpan squash-merges B with head pinned to B through the GitHub API. This is **not atomic**: GitHub's merge API pins PR head B, not the base branch, so a concurrent merge can land first. MergeSpan re-reads PR and refs immediately before squashing, then reconciles:
+MergeSpan squash-merges B with head pinned to B through the GitHub API. This is **not atomic**: GitHub's merge API pins PR head B, not the base branch, so a concurrent merge can land first. Immediately before the PUT, MergeSpan compares the freshly read base with the pinned A and the freshly read head with B; a change means no merge on the old proof and a fallback to the ordinary flow. It then reconciles the squash result:
 
-- The squash commit's parent must be A and its tree must equal C.
+- The squash commit's parent must be A and its tree must equal the verified tree: B on the reuse path, C on the candidate path.
 - A parent/tree mismatch pauses the queue and comments on the pull request. It is never reported as success.
-- A moved base requires a new candidate.
+
+The pre-PUT reread and post-squash reconciliation detect races; they do not make the merge atomic. A base change after the final read and before GitHub applies the merge can still land first, and is detected as a parent mismatch rather than reported as success.
 
 ### 6. Confirm merge, then cleanup
 
-The `mergespan` check can be green (candidate verified) before the final freshness reads and the squash itself; green is not proof that anything merged. Cleanup happens only after GitHub reports the PR as merged and MergeSpan's post-merge read confirms the merge SHA's parent is A and its tree equals C:
+The `mergespan` check can be green (tested commit verified) before the final freshness reads and the squash itself; green is not proof that anything merged. Cleanup happens only after GitHub reports the PR as merged and MergeSpan's post-merge read confirms the merge SHA's parent is A and its tree equals the verified tree:
 
-- MergeSpan cancels any workflow runs for C and deletes `mergespan/queue/<n>`. A missing branch (404) counts as success.
+- On the candidate path, MergeSpan cancels any workflow runs for C and deletes `mergespan/queue/<n>`. On the reuse path there is no candidate branch. A missing branch (404) counts as success.
 - Cleanup completion releases the ref gate.
 - If the post-merge read mismatches, the queue is paused and the PR is commented; it is never reported as success. Investigate before re-queueing.
 
 ## CI modes and the verification workflow
 
-`ci_mode` records where the repository runs its required checks; the queue path above is unchanged. `pr_and_queue` is the default when the key is omitted, and `queue_only` is explicit-file only. In `queue_only`, checks run only on C: there is no pre-queue CI, and a failing candidate occupies the queue for one candidate run. Configuration, exact rules alignment, base-failure evidence, and the version gate are in [Configuration → CI modes](configuration.md#ci-modes).
+`ci_mode` records where the repository runs its required checks. In `pr_and_queue` (the default when the key is omitted, and the only fileless mode), MergeSpan can reuse completed successful checks on the exact PR head B when A is an ancestor of B; otherwise it builds C and runs the checks there. `queue_only` is explicit-file only and always verifies C. Configuration, exact rules alignment, base-failure evidence, and the version gate are in [Configuration → CI modes](configuration.md#ci-modes).
 
 Both modes need a `push` trigger for `mergespan/queue/**`, the `created == false` gate, and a concurrency group keyed by the ref and `created`. This is the queue-only shape:
 
@@ -134,7 +144,7 @@ jobs:
     uses: ./.github/workflows/verify.yml
 ```
 
-`created == false` excludes the branch-creation push A. Including `created` in the concurrency group gives A its own group, so a late A run cannot cancel the C run; a later C push still cancels the obsolete C run. `pr_and_queue` adds a same-repository `pull_request` run for pre-queue feedback; see [Configuration → Verification workflow requirements](configuration.md#verification-workflow-requirements). Pull request and `main` push runs use different refs and SHAs, are optional for validation, and do not satisfy the candidate checks. Tags, releases, and other workflows are unaffected.
+`created == false` excludes the branch-creation push A. Including `created` in the concurrency group gives A its own group, so a late A run cannot cancel the C run; a later C push still cancels the obsolete C run. `pr_and_queue` adds a same-repository `pull_request` run; it is pre-queue feedback and also the source of reusable head checks when the head already contains the current base. See [Configuration → Verification workflow requirements](configuration.md#verification-workflow-requirements). Pull request check runs do not satisfy the candidate fallback unless they are on exactly C. Tags, releases, and other workflows are unaffected.
 
 ## Urgent preemption
 
@@ -149,9 +159,9 @@ The `urgent` label moves a pull request to position `1` and interrupts the candi
 
 | Reason | Observable result | What to do |
 | --- | --- | --- |
-| Required check failed on C | `mergespan` check Failure on B; queue label removed; comment links the failing run | Fix the failure, push, add `queue` again |
+| Required check failed on the tested commit (B or C) | `mergespan` check Failure on B; queue label removed; comment links the failing run | Fix the failure, push, add `queue` again |
 | Push to the pull request while queued | Head moved; queue label removed; comment with old and new head | Finish all pushes, then add `queue` again |
-| Base moved before merge | Candidate rebuilt; label may stay on queue | Keep waiting |
+| Base moved before merge | The old proof is stale; reuse falls back to the candidate flow and a candidate rebuilds; label may stay on queue | Keep waiting |
 | Validation exceeded `timeout_minutes` | Dequeued with timeout reason; label removed | Find out why the check was slow before queueing again |
 | Squash merge conflict | Dequeued with merge conflict reason; label removed | Merge the base, resolve conflicts, push, add `queue` again |
 | Squash refused / gate revocation failed closed | Dequeued with squash refusal reason; label removed | Investigate GitHub merge API status; re-queue after investigation |
@@ -211,18 +221,18 @@ A paused or frozen queue shows its reason in the `mergespan` check summary or co
 | App identity | wrong App ID, missing private key | Console setup `app_permissions` / `app_events` | Restore documented App settings |
 | Candidate creation | branch creation refused, branch head read failure | `mergespan` check Failure; candidate branch missing | Restart queue / Reconcile; verify App contents:write |
 | Checks never appear | candidate branch exists but no check runs | Verification workflow trigger or `created == false` gate; a queue-only job still using a `pull_request`-only trigger | Fix workflow trigger; see Configuration |
-| Check failure / timeout | required check missing, neutral, or non-success on C | Linked Actions run; check name, source, exact SHA. In `queue_only` there is no separate base-run diagnosis | Fix CI; re-queue |
-| Merge freshness mismatch | base moved, head pushed, candidate tree changed | Console events; check `Failure` summary | Re-queue when ready |
+| Check failure / timeout | required check missing, neutral, or non-success on the tested commit (B or C) | Linked Actions run; check name, source, exact SHA. In `queue_only` there is no separate base-run diagnosis | Fix CI; re-queue |
+| Merge freshness mismatch | base moved, head pushed, verified tree changed | Console events; check `Failure` summary | Re-queue when ready |
 | Squash failure | conflict or refusal from GitHub API | `mergespan` check Failure; merge refusal message | Resolve conflict or investigate; re-queue |
-| Cleanup failure | candidate branch deletion refused | Console outbox / diagnostics | Retry queue action; branch cleanup is best-effort for ref gate release |
+| Cleanup failure | candidate branch deletion refused on the candidate path | Console outbox / diagnostics | Retry queue action; branch cleanup is best-effort for ref gate release |
 
 ## State invariants
 
-- Only one candidate is active per repository.
+- Only one validation or merge is active per repository.
 - Commands are durable before any network call; a crash leaves an intent checkpoint that recovers on restart.
 - Deduplication is by `X-GitHub-Delivery`; the receipt, new state, and outbox rows are written in one SQLite transaction.
 - Observations carry monotonically increasing sequence numbers; stale reads are discarded.
-- While a merge is unresolved, reconciliation is suspended so a generic PR snapshot cannot end the candidate before post-merge parent/tree reconciliation runs.
+- While a merge is unresolved, reconciliation is suspended so a generic PR snapshot cannot end the work before post-merge parent/tree reconciliation runs.
 
 ## Flowchart
 
@@ -230,15 +240,17 @@ The site renders this flowchart directly on GitHub (Mermaid is supported in READ
 
 ```mermaid
 flowchart TD
-    A[PR labelled queue] --> B[Create mergespan/queue/<n> at base A]
-    B --> C[Push candidate C = A + B]
-    C --> D[Required checks on C]
-    D -- fail/timeout --> E[Remove label, comment, dequeue]
-    D -- pass --> F[Re-read PR, base, candidate]
+    A[PR labelled queue] --> B{Reuse green head checks?<br/>base is ancestor and checks pass on B}
+    B -- yes --> F[Re-read PR and base]
+    B -- no, unknown, behind, failed, missing, or queue_only --> C[Create mergespan/queue/n at base A]
+    C --> D[Push candidate C = A + B]
+    D --> E[Required checks on C]
+    E -- fail/timeout --> X[Remove label, comment, dequeue]
+    E -- pass --> F
     F -- mismatch --> C
-    F -- fresh --> G[Squash merge B]
+    F -- fresh --> G[Squash merge B, head pinned]
     G -- parent/tree mismatch --> H[Pause queue, comment]
-    G -- ok --> I[Delete candidate branch]
+    G -- ok --> I[Delete candidate branch if present]
 ```
 
 External links are not part of this flow; the Markdown links above stay relative to `docs/` and resolve on GitHub as `docs/<name>.md` after navigation to `docs/<name>.html`.

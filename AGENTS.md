@@ -11,7 +11,10 @@ agent instructions and are not repeated here.
   MergeSpan queue. Treat the ruleset as the source of truth, not this note
   alone.
 - The queue needs the `ci` check from `.github/workflows/ci.yml` to pass on
-  the pull request head and on the exact candidate SHA. Add the `queue` label
+  the exact tested commit. In the default `pr_and_queue` mode, when the pull
+  request head already contains `main` and `ci` is green on that exact head,
+  MergeSpan can reuse it and merge without a candidate run; otherwise it builds
+  a candidate and verifies `ci` there. Add the `queue` label
   (`gh pr edit <N> --add-label queue`) or comment `@mergespan queue` only when
   the user or task has authorized landing, the pull request's CI and review
   requirements are met, and every push is done. Use the `mergespan-pr` skill
@@ -32,9 +35,10 @@ agent instructions and are not repeated here.
 
 - `.github/workflows/ci.yml` owns the `ci` check. It runs on pull requests to
   `main` and on the non-creation push to `mergespan/queue/**`
-  (`github.event.created == false`). Keep the `ci` job name, that queue
-  trigger, and the `github.event.created` concurrency key: the queue verifies
-  the exact `ci` check on the exact candidate SHA.
+  (`github.event.created == false`). Keep the `ci` job name, both triggers, the
+  `github.event.created` concurrency key, and the exact candidate verification:
+  the head run is the reusable fast path, and the queue push run remains the
+  fallback on the exact candidate SHA.
 - `release.yml` publishes from `v*` tags (and its read-only PR/dispatch
   checks); `site.yml` only verifies docs and site changes. Do not widen their
   triggers as part of merge-queue work.

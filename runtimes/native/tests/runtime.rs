@@ -990,19 +990,43 @@ fn reach_merge(
 }
 
 fn complete_create(coordinator: &mut Coordinator, now: u64) {
-    let (work, command) = next_command(coordinator, now);
-    assert!(matches!(command.action, Action::CreateCandidate { .. }));
-    coordinator
-        .apply_work(
-            now,
-            work.key,
-            settle(CommandOutcome::CandidateCreated {
-                base_sha: BASE.into(),
-                candidate_sha: CANDIDATE.into(),
-                candidate_tree_sha: TREE.into(),
-            }),
-        )
-        .unwrap();
+    loop {
+        let (work, command) = next_command(coordinator, now);
+        match &command.action {
+            Action::VerifyPullRequestHeadReuse { .. } => {
+                // This regression test exercises the ordinary candidate crash
+                // path. The optional PR-head proof must not change its first
+                // real action, so settle the proof as unavailable.
+                coordinator
+                    .apply_work(
+                        now,
+                        work.key,
+                        settle(CommandOutcome::PullRequestHeadReuseUnavailable),
+                    )
+                    .unwrap();
+            }
+            Action::PublishCheckRun { .. } => {
+                coordinator
+                    .apply_work(now, work.key, settle(CommandOutcome::Completed))
+                    .unwrap();
+            }
+            Action::CreateCandidate { .. } => {
+                coordinator
+                    .apply_work(
+                        now,
+                        work.key,
+                        settle(CommandOutcome::CandidateCreated {
+                            base_sha: BASE.into(),
+                            candidate_sha: CANDIDATE.into(),
+                            candidate_tree_sha: TREE.into(),
+                        }),
+                    )
+                    .unwrap();
+                return;
+            }
+            other => panic!("unexpected command before candidate creation: {other:?}"),
+        }
+    }
 }
 
 fn record_merge_intent(coordinator: &mut Coordinator, merge: &mergespan_core::Command) {
@@ -1030,6 +1054,7 @@ fn record_merge_intent(coordinator: &mut Coordinator, merge: &mergespan_core::Co
             accepted_sha: None,
             gate_may_be_green: true,
             deadline_skipped_put: false,
+            reuse_pr_head: false,
         },
     );
     coordinator.session_mut().branches.insert(

@@ -37,7 +37,11 @@ web-sys = { version = "0.3.107", default-features = false, features = [
 ] }
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 
-# Sort after -Oz to keep related Rust functions (e.g. generated serde code)
-# near one another for gzip. The final Wasm still omits the name section.
+# Optimize for speed rather than Binaryen's smallest raw output: -Oz's extra
+# size passes raise instruction entropy faster than they remove bytes, so the
+# deployable gzip is larger. With worker-build 0.9.0 and Binaryen 133, -O1
+# saves over 100 KiB gzipped versus -Oz for this crate. Sort functions by name
+# afterward to keep related generated code (e.g. serde) adjacent for gzip. The
+# final Wasm still omits the name section.
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-Oz", "--reorder-functions-by-name", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
+wasm-opt = ["-O1", "--reorder-functions-by-name", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
