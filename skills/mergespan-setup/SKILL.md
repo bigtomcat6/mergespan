@@ -189,23 +189,39 @@ timeout_minutes = 60
 same_repo_only = true
 ```
 
-`deny_unknown_fields` accepts those six keys plus optional `ci_mode`.
+The parser accepts those six keys plus optional `ci_mode` and `min_version`.
 `required_checks` is required, with at least one unique non-empty name. `base`
 defaults to `main`, must not be empty, and must equal the bootstrapped base.
 Labels default to `queue` and `urgent`, must be non-empty, and must differ.
 `ci_mode` is optional and defaults to `pr_and_queue` when the running release
-supports it; its only other value is `queue_only`. The parser is strict, so an
-older release rejects the key rather than ignoring it. `timeout_minutes`
-defaults to 60 and must exceed zero. `same_repo_only` defaults false in the
-parser but the runtime requires `true`, so always write it. Invalid TOML or
-values stop the queue. No command-line validator exists: parse with a standard
-TOML parser and check these constraints.
+supports it; its only other value is `queue_only`. `min_version` is optional
+strict SemVer, for example `0.2.0`; the queue stops if it is invalid or newer
+than the running release. `timeout_minutes` defaults to 60 and must exceed
+zero. `same_repo_only` defaults false in the parser but the runtime requires
+`true`, so always write it. Invalid TOML or values stop the queue. No
+command-line validator exists: parse with a standard TOML parser and check
+these constraints, including strict SemVer and the running version.
 
-**Do not add `ci_mode` unless the running deployment includes this feature.**
-v0.1.0 and older reject either `ci_mode` value as an unknown field and stop
-initialization. No release that includes the feature is named in this tree;
-confirm the deployment's reported version and commit (or release notes) first.
-For queue-only, keep the exact candidate list and make the mode explicit:
+Releases with configuration compatibility ignore an unrecognized top-level key
+and report a warning; the key does not take effect. v0.1.0 and older reject
+every unknown key, including `ci_mode` and `min_version`. Check every key
+against this list instead of relying on a typo being ignored.
+
+**Do not add `ci_mode` or `min_version` unless the running deployment includes
+them.** v0.1.0 and older reject either key as unknown and stop initialization.
+`min_version` is itself unavailable on those releases, so it cannot make them
+accept a newer key. The v0.1.0 tag predates both features; no later release is
+tagged in this tree, and a release note or tag does not prove what is running.
+Read the running build's `version` and `commit` from the diagnostics payload
+(for example `GET /api/v1/repos/<owner>/<repo>/diagnostics`), which also lists
+ignored top-level keys and any close-key suggestion. If you cannot determine the
+running build from that observable evidence, ask the user for the deployed
+version and commit, or omit `ci_mode` and `min_version` and keep the default
+`pr_and_queue`; never infer the deployed version from release notes. When the
+running release supports `min_version` and the file uses a key introduced in
+that release, add `min_version` for that first release so an aware older build
+fails closed instead of ignoring the key. For queue-only, keep the exact
+candidate list and make the mode explicit:
 
 ```toml
 ci_mode = "queue_only"
@@ -484,9 +500,14 @@ its workflow, required checks, or branch protection.
 Do not remove PR checks or triggers in one step. Existing PR gates block a PR
 that removes its own trigger; candidate push must remain verified throughout.
 
-1. Confirm the running release includes queue-only `ci_mode` and note its
-   reported version/commit. v0.1.0 and older reject the key; do not write it
-   until feature support is confirmed.
+1. Confirm from the running build's diagnostics `version` and `commit` that
+   it includes queue-only `ci_mode`, and note them. If you cannot read or
+   confirm them, ask the user for the deployed version and commit, or stop and
+   keep `pr_and_queue`. Release notes and tags are not evidence of what is
+   deployed. v0.1.0 and older reject the key; do not write it until feature
+   support is confirmed. Do not assume the same release supports `min_version`:
+   `ci_mode` and the compatibility behavior are separate changes, so confirm
+   `min_version` support separately before adding it.
 2. Add the queue push trigger, `created == false` gate, and concurrency group
    while retaining the existing pull_request trigger and all current required
    checks. Set `ci_mode = "queue_only"` and the exact `required_checks` only
@@ -523,10 +544,10 @@ gh api --paginate "repos/$REPO/commits/$CANDIDATE_SHA/check-runs?per_page=100" \
 ```
 
 Compare those names with `required_checks`. In `queue_only`, this first run is the
-proof of the names; if they differ, fix the file on `main`, re-run Reconcile,
-and queue again. In `pr_and_queue`, you may also cross-check against previous
-pull request check runs. For `queue_only`, also confirm the effective `main`
-rules require only `mergespan`:
+proof of the names; if they differ, fix the file on `main`, ask a repository
+admin to re-run Reconcile, and queue again. In `pr_and_queue`, you may also
+cross-check against previous pull request check runs. For `queue_only`, also
+confirm the effective `main` rules require only `mergespan`:
 
 ```sh
 gh api "repos/$REPO/rules/branches/main" \

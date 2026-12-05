@@ -10,6 +10,7 @@ rust-version = "1.91"
 
 [workspace.dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
+semver = "1.0.28"
 toml = "1.1.8"
 
 [profile.release]

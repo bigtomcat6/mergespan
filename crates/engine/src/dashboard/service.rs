@@ -931,6 +931,7 @@ where
             Ok(grant) => grant,
             Err(response) => return response,
         };
+        let key = repo.cache_key();
         let mut view = match self.backend.diagnostics(&grant, now_ms).await {
             Ok(view) => view,
             Err(BackendError::NotFound) => DiagnosticsView {
@@ -939,6 +940,51 @@ where
             },
             Err(backend_error) => return backend_error_response(backend_error),
         };
+        // Reuse the short-lived setup evidence cache: it already holds the
+        // parsed `repository_config` warnings. Diagnostics must never fail or
+        // trigger extra GitHub reads just to report them.
+        // Best‑effort refresh on a cache miss: attempt to compute the config
+        // view once and store it for future cold diagnostics calls, but never
+        // let a failure affect the response.
+        if self
+            .setup_cache
+            .lock()
+            .expect("setup cache poisoned")
+            .get(&key)
+            .map(|e| e.expires_at_ms <= now_ms)
+            .unwrap_or(true)
+        {
+            if let Ok(context) = self.backend.setup_context(&grant, now_ms).await {
+                if let Ok(checks) = self.gateway.setup_checks(&grant, &context, now_ms).await {
+                    let view = super::setup::combine(now_ms, false, checks, context.checks);
+                    let mut cache = self.setup_cache.lock().expect("setup cache poisoned");
+                    let expires = now_ms.saturating_add(super::setup::SETUP_CACHE_MS);
+                    cache.insert(
+                        key.clone(),
+                        CachedSetup {
+                            view,
+                            expires_at_ms: expires,
+                        },
+                    );
+                }
+            }
+        }
+        // Pull warnings from cache (either pre-existing or just inserted)
+        view.ignored_fields = self
+            .setup_cache
+            .lock()
+            .expect("setup cache poisoned")
+            .get(&key)
+            .filter(|entry| entry.expires_at_ms > now_ms)
+            .and_then(|entry| {
+                entry
+                    .view
+                    .checks
+                    .iter()
+                    .find(|check| check.id == "repository_config")
+            })
+            .map(|check| check.warnings.clone())
+            .unwrap_or_default();
         // Build identity is a property of the running service, not of the
         // repository snapshot, so initialized and uninitialized repositories
         // report the same version and commit.
