@@ -1112,6 +1112,18 @@ pub async fn execute<T: Transport, S: Signer>(
             })
         }
         WorkOp::ObserveQueue => {
+            // Prove the actual default branch before this listing advances.
+            // A mismatch holds the queue; a read failure retries this pass.
+            // The proof never rebinds.
+            match session.current_default_branch(auth).await {
+                Ok(current) if current == session.config().base => {}
+                Ok(current) => return WorkResult::DefaultBranch(Ok(current)),
+                Err(_) => {
+                    return WorkResult::Queue(Err(
+                        "the repository default branch could not be verified".into(),
+                    ))
+                }
+            }
             // Refresh an inferred configuration before the idle label scan so
             // an explicit file appearing at `main` can switch the queue label
             // and adopt labels that an older inferred label would have missed.

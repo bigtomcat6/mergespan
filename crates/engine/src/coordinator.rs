@@ -541,13 +541,6 @@ pub struct ActivePoll {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum ReconcilePlan {
-    /// Prove the repository's actual default branch still matches the bound
-    /// base before any listing. Added after older checkpoints; a persisted
-    /// `Listing` or `Fetching` plan continues without it.
-    VerifyingDefault {
-        generation: PlanGeneration,
-        started_at_ms: u64,
-    },
     Listing {
         generation: PlanGeneration,
         started_at_ms: u64,
@@ -870,11 +863,9 @@ pub enum WorkKey {
     Poll {
         generation: Generation,
     },
-    /// Verify the repository's actual default branch before a reconcile
-    /// listing (`plan: Some`) or while a drift hold is active (`plan: None`).
-    VerifyDefault {
-        plan: Option<PlanGeneration>,
-    },
+    /// Re-probe the repository's actual default branch while a drift hold is
+    /// active. Only the hold clears; it never rebinds.
+    VerifyDefault,
     ListQueue {
         generation: PlanGeneration,
     },
@@ -2904,9 +2895,7 @@ impl Coordinator {
             WorkKey::ListQueue { generation } => {
                 self.apply_list_work(now_ms, generation, result)?
             }
-            WorkKey::VerifyDefault { plan } => {
-                self.apply_verify_default_work(now_ms, plan, result)?
-            }
+            WorkKey::VerifyDefault => self.apply_verify_default_work(now_ms, result)?,
             WorkKey::ReconcilePull { plan, number } => {
                 self.apply_reconcile_pull_work(now_ms, plan, number, result)?
             }
@@ -3221,7 +3210,7 @@ impl Coordinator {
             }
             let seq = self.allocate_seq();
             return Some(self.work(
-                WorkKey::VerifyDefault { plan: None },
+                WorkKey::VerifyDefault,
                 seq,
                 WorkOp::VerifyDefaultBranch,
                 false,
@@ -3231,21 +3220,6 @@ impl Coordinator {
 
         if let Some(plan) = self.state.reconcile.clone() {
             return match plan {
-                ReconcilePlan::VerifyingDefault { generation, .. } => {
-                    if merge_unresolved.is_some() {
-                        return None;
-                    }
-                    let seq = self.allocate_seq();
-                    Some(self.work(
-                        WorkKey::VerifyDefault {
-                            plan: Some(generation),
-                        },
-                        seq,
-                        WorkOp::VerifyDefaultBranch,
-                        false,
-                        now_ms,
-                    ))
-                }
                 ReconcilePlan::Listing { generation, .. } => {
                     if merge_unresolved.is_some() {
                         return None;
@@ -3309,105 +3283,58 @@ impl Coordinator {
         let generation = self.state.next_plan_generation.saturating_add(1);
         self.state.next_plan_generation = generation;
         self.state.reconcile_requested_at_ms = None;
-        // Prove the actual default branch before the listing advances.
-        self.state.reconcile = Some(ReconcilePlan::VerifyingDefault {
+        self.state.reconcile = Some(ReconcilePlan::Listing {
             generation,
             started_at_ms: now_ms,
         });
         let seq = self.allocate_seq();
         Some(self.work(
-            WorkKey::VerifyDefault {
-                plan: Some(generation),
-            },
+            WorkKey::ListQueue { generation },
             seq,
-            WorkOp::VerifyDefaultBranch,
+            WorkOp::ObserveQueue,
             false,
             now_ms,
         ))
     }
 
-    /// Apply the result of a default-branch proof.
+    /// Apply the result of a drift restore probe.
     ///
-    /// A confirmed match with the bound base either advances a pre-reconcile
-    /// proof to its listing or clears the drift hold. A confirmed mismatch
-    /// sets or refreshes the hold and never rebinds. A read failure retries
-    /// with the normal reconcile backoff and changes nothing else.
+    /// A confirmed match clears only this hold; a mismatch refreshes the
+    /// diagnostic and never rebinds. A read failure retries with the normal
+    /// reconcile backoff and changes nothing else.
     fn apply_verify_default_work(
         &mut self,
         now_ms: u64,
-        plan: Option<PlanGeneration>,
         result: WorkResult,
     ) -> Result<(), ApplyError> {
         let WorkResult::DefaultBranch(result) = result else {
             return Err(ApplyError::ResultMismatch);
         };
-        match plan {
-            Some(generation) => {
-                let Some(ReconcilePlan::VerifyingDefault {
-                    generation: current,
-                    ..
-                }) = self.state.reconcile.as_ref()
-                else {
-                    return Err(ApplyError::StaleWork);
-                };
-                if *current != generation {
-                    return Err(ApplyError::StaleWork);
-                }
-                match result {
-                    Ok(current) if current == self.state.config.base => {
-                        self.state.reconcile = Some(ReconcilePlan::Listing {
-                            generation,
-                            started_at_ms: now_ms,
-                        });
-                        Ok(())
-                    }
-                    Ok(current) => {
-                        self.note_default_branch_drift(now_ms, current);
-                        self.state.reconcile = None;
-                        self.state.next_reconcile_at_ms = now_ms.saturating_add(DRIFT_RECHECK_MS);
-                        Ok(())
-                    }
-                    Err(_) => {
-                        self.state.reconcile = None;
-                        self.state.reconcile_attempts =
-                            self.state.reconcile_attempts.saturating_add(1);
-                        self.state.next_reconcile_at_ms =
-                            now_ms.saturating_add(backoff_ms(self.state.reconcile_attempts));
-                        Ok(())
-                    }
-                }
+        let Some(bound) = self
+            .state
+            .default_branch_drift
+            .as_ref()
+            .map(|drift| drift.bound.clone())
+        else {
+            return Err(ApplyError::StaleWork);
+        };
+        match result {
+            Ok(current) if current == bound => {
+                self.state.default_branch_drift = None;
+                self.state.reconcile_attempts = 0;
+                self.state.next_reconcile_at_ms = now_ms;
+                Ok(())
             }
-            None => {
-                let Some(bound) = self
-                    .state
-                    .default_branch_drift
-                    .as_ref()
-                    .map(|drift| drift.bound.clone())
-                else {
-                    return Err(ApplyError::StaleWork);
-                };
-                match result {
-                    Ok(current) if current == bound => {
-                        // Restoration clears only this hold. Unrelated blocks,
-                        // pauses and frozen state are untouched.
-                        self.state.default_branch_drift = None;
-                        self.state.reconcile_attempts = 0;
-                        self.state.next_reconcile_at_ms = now_ms;
-                        Ok(())
-                    }
-                    Ok(current) => {
-                        self.note_default_branch_drift(now_ms, current);
-                        self.state.next_reconcile_at_ms = now_ms.saturating_add(DRIFT_RECHECK_MS);
-                        Ok(())
-                    }
-                    Err(_) => {
-                        self.state.reconcile_attempts =
-                            self.state.reconcile_attempts.saturating_add(1);
-                        self.state.next_reconcile_at_ms =
-                            now_ms.saturating_add(backoff_ms(self.state.reconcile_attempts));
-                        Ok(())
-                    }
-                }
+            Ok(current) => {
+                self.note_default_branch_drift(now_ms, current);
+                self.state.next_reconcile_at_ms = now_ms.saturating_add(DRIFT_RECHECK_MS);
+                Ok(())
+            }
+            Err(_) => {
+                self.state.reconcile_attempts = self.state.reconcile_attempts.saturating_add(1);
+                self.state.next_reconcile_at_ms =
+                    now_ms.saturating_add(backoff_ms(self.state.reconcile_attempts));
+                Ok(())
             }
         }
     }
@@ -4054,6 +3981,21 @@ impl Coordinator {
                 Ok(())
             }
             WorkResult::Queue(Err(_)) => {
+                self.state.reconcile = None;
+                self.state.reconcile_attempts = self.state.reconcile_attempts.saturating_add(1);
+                self.state.next_reconcile_at_ms =
+                    now_ms.saturating_add(backoff_ms(self.state.reconcile_attempts));
+                Ok(())
+            }
+            WorkResult::DefaultBranch(Ok(current)) => {
+                // The listing read proves the actual default branch before it
+                // lists. A mismatch stops the pass and holds the queue.
+                self.note_default_branch_drift(now_ms, current);
+                self.state.reconcile = None;
+                self.state.next_reconcile_at_ms = now_ms.saturating_add(DRIFT_RECHECK_MS);
+                Ok(())
+            }
+            WorkResult::DefaultBranch(Err(_)) => {
                 self.state.reconcile = None;
                 self.state.reconcile_attempts = self.state.reconcile_attempts.saturating_add(1);
                 self.state.next_reconcile_at_ms =

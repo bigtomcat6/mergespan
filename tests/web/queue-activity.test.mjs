@@ -396,6 +396,37 @@ assert.match(homeZh, /bob/);
 assert.match(homeZh, /#7/);
 assert.doesNotMatch(homeZh, /Jump/);
 
+// --- Home: default-branch drift hold ---------------------------------------
+const driftState = {
+  status: "paused",
+  paused: {
+    reason: "default_branch_drift",
+    message:
+      "the repository default branch is `trunk` but this queue is bound to `main`; MergeSpan never rebinds automatically. Restore the default branch or move this repository to a deployment/queue bound to `trunk`.",
+  },
+  queue: [],
+  active: null,
+  blocked: [],
+};
+const driftEn = renderHomeAt("en", {
+  state: driftState,
+  statusKey: "paused",
+}).textContent;
+assert.match(driftEn, /Queue paused/);
+assert.match(driftEn, /bound to `main`/);
+assert.match(driftEn, /`trunk`/);
+assert.match(driftEn, /Restore the default branch/);
+assert.match(driftEn, /never rebinds/);
+assert.doesNotMatch(driftEn, /Starting the next candidate/);
+assert.doesNotMatch(driftEn, /Queue is clear/);
+
+const driftZh = renderHomeAt("zh-CN", {
+  state: driftState,
+  statusKey: "paused",
+}).textContent;
+assert.match(driftZh, /队列已暂停/);
+assert.match(driftZh, /bound to `main`/);
+
 // --- Activity ---------------------------------------------------------------
 const eventsEn = renderEventsAt("en").textContent;
 assert.match(eventsEn, /Activity/);

@@ -2030,6 +2030,41 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 )
                 .await;
         }
+        // Final pre-Handoff boundary: the App check may now be green, so a
+        // confirmed default change must revoke it before any squash can be
+        // sent. This is a fresh read after the last durable freshness veto;
+        // a read failure revokes and retries, never guesses drift.
+        match self.current_default_branch(auth).await {
+            Ok(current) if current == self.config.base => {}
+            Ok(current) => {
+                return self
+                    .revoke_merge_gate(
+                        auth,
+                        command,
+                        head_sha,
+                        context,
+                        CommandExecution::DefaultBranchDrift {
+                            bound: self.config.base.clone(),
+                            current,
+                        },
+                    )
+                    .await;
+            }
+            Err(error) => {
+                return self
+                    .revoke_merge_gate(
+                        auth,
+                        command,
+                        head_sha,
+                        context,
+                        CommandExecution::Retry(format!(
+                            "the repository default branch could not be re-verified before \
+                             handoff: {error}"
+                        )),
+                    )
+                    .await;
+            }
+        }
         // The absolute validation window is owned by the core. Never start a
         // squash after it; a definitive earlier refusal keeps its saved
         // sanitized message for the final failure.
@@ -4488,6 +4523,11 @@ mod tests {
         config_absent: bool,
         /// Actual repository default served by `GET /repos/acme/demo`.
         default_branch: Option<&'static str>,
+        /// Default branch served only after the App gate is green. Models a
+        /// rename that lands between the gate and the squash handoff.
+        default_after_green: Option<&'static str>,
+        /// HTTP status for the post-gate default read.
+        default_after_green_status: Option<u16>,
         /// Base branch served by the branch/rules routes; defaults to `main`.
         base_branch: Option<&'static str>,
         /// HTTP status for `GET /repos/acme/demo`; `None` serves `default_branch`.
@@ -4529,6 +4569,11 @@ mod tests {
             self.requests
                 .borrow_mut()
                 .push((request.method, url.to_owned()));
+            let gate_green = self
+                .gate_writes
+                .borrow()
+                .iter()
+                .any(|gate| gate == "success");
             if url.ends_with("/repos/acme/demo") {
                 if let Some(status) = self.default_branch_status {
                     return Ok(TransportResponse {
@@ -4536,6 +4581,15 @@ mod tests {
                         body: br#"{"message":"repository unavailable"}"#.to_vec(),
                         headers: vec![],
                     });
+                }
+                if gate_green {
+                    if let Some(status) = self.default_after_green_status {
+                        return Ok(TransportResponse {
+                            status,
+                            body: br#"{"message":"repository unavailable"}"#.to_vec(),
+                            headers: vec![],
+                        });
+                    }
                 }
             }
             if url.ends_with("/contents/.github/mergespan.toml") && self.config_absent {
@@ -4670,10 +4724,17 @@ mod tests {
                 }
                 serde_json::json!({"id": 99, "name": "mergespan", "status": "completed", "head_sha": b})
             } else if url.ends_with("/repos/acme/demo") {
+                let default = if gate_green {
+                    self.default_after_green
+                        .or(self.default_branch)
+                        .unwrap_or("main")
+                } else {
+                    self.default_branch.unwrap_or("main")
+                };
                 serde_json::json!({
                     "id": 1,
                     "full_name": "acme/demo",
-                    "default_branch": self.default_branch.unwrap_or("main")
+                    "default_branch": default
                 })
             } else if url.ends_with("/contents/.github/mergespan.toml") {
                 serde_json::json!({
@@ -8751,5 +8812,94 @@ mod tests {
         );
         assert_eq!(session.api.transport().sent.get(), 0);
         assert!(session.api.transport().gate_writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn default_change_after_gate_revokes_and_never_sends_the_squash() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                default_after_green: Some("trunk"),
+                ..Default::default()
+            },
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert_eq!(
+            outcome,
+            CommandExecution::DefaultBranchDrift {
+                bound: "main".into(),
+                current: "trunk".into()
+            }
+        );
+        assert_eq!(
+            *session.api.transport().gate_writes.borrow(),
+            vec!["success".to_string(), "failure".to_string()],
+            "the green gate is revoked after the post-gate proof"
+        );
+        assert_eq!(
+            session.api.transport().sent.get(),
+            0,
+            "no squash is sent after the default changes"
+        );
+        assert!(session.api.transport().merge_puts.borrow().is_empty());
+        // The rename is the only change: the old pull request target, ref and
+        // head were never reported as moved by the fixture.
+        assert!(session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .any(|(_, url)| url.ends_with("/pulls/7")));
+    }
+
+    #[test]
+    fn default_read_failure_after_gate_revokes_and_retries() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                default_after_green_status: Some(503),
+                ..Default::default()
+            },
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(&outcome, CommandExecution::Retry(message)
+                if message.contains("re-verified before handoff")),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            *session.api.transport().gate_writes.borrow(),
+            vec!["success".to_string(), "failure".to_string()],
+            "an unconfirmed default read revokes the green gate"
+        );
+        assert_eq!(session.api.transport().sent.get(), 0);
+        assert!(session.api.transport().merge_puts.borrow().is_empty());
     }
 }

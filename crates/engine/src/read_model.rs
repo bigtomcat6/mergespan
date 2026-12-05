@@ -271,6 +271,15 @@ fn pause_view(state: &CoordinatorState) -> Option<PausedView> {
             }),
         });
     }
+    if let Some(drift) = &state.default_branch_drift {
+        return Some(PausedView {
+            reason: "default_branch_drift".to_owned(),
+            pr: None,
+            message: drift.message(),
+            expected: None,
+            actual: None,
+        });
+    }
     state.blocked.as_ref().map(|blocked| PausedView {
         reason: "command_failure".to_owned(),
         pr: blocked.pr,

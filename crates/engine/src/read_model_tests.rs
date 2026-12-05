@@ -410,3 +410,37 @@ fn dormant_reason_is_visible_without_an_alarm_and_omitted_while_awake() {
     let value = serde_json::to_value(&diagnostics).unwrap();
     assert_eq!(value["dormant_reason"], "terminal_configuration");
 }
+
+#[test]
+fn active_default_branch_drift_is_paused_with_both_names_and_retry_text() {
+    let mut state = coordinator().state().clone();
+    state.default_branch_drift = Some(crate::coordinator::DefaultBranchDrift {
+        bound: "main".into(),
+        current: "trunk".into(),
+        at_ms: 1_000,
+    });
+
+    let view = state_view(&state, Permission::Read, 2_000);
+    assert_eq!(view.status, Status::Paused);
+    let paused = view.paused.as_ref().expect("drift is a paused state");
+    assert_eq!(paused.reason, "default_branch_drift");
+    assert!(paused.message.contains("`main`"));
+    assert!(paused.message.contains("`trunk`"));
+    assert!(paused.message.contains("Restore"));
+    assert!(paused.message.contains("never rebinds"));
+    let value = serde_json::to_value(&view).unwrap();
+    assert_eq!(value["status"], "paused");
+    assert!(value["paused"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("default branch"));
+
+    let diagnostics = diagnostics_view(&state, Vec::new(), 2_000);
+    assert_eq!(diagnostics.status, "paused");
+    let drift = diagnostics
+        .default_branch_drift
+        .as_ref()
+        .expect("diagnostics names the hold");
+    assert_eq!(drift.bound, "main");
+    assert_eq!(drift.current, "trunk");
+}

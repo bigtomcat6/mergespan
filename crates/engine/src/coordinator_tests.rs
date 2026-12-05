@@ -1925,14 +1925,6 @@ fn unrelated_label_and_reconcile_cannot_duplicate_or_confirm_panel_urgent() {
         pr.labels = labels(&["queue", "urgent", "docs"]);
         if reconcile {
             queue.state.next_reconcile_at_ms = 102;
-            let verify = queue.next_reconcile_work(102).unwrap();
-            queue
-                .apply_work(
-                    102,
-                    verify.key,
-                    WorkResult::DefaultBranch(Ok(queue.state.config.base.clone())),
-                )
-                .unwrap();
             let list = queue.next_reconcile_work(102).unwrap();
             pr.seq = list.seq;
             queue
@@ -6091,19 +6083,15 @@ fn default_branch_drift_proves_before_reconcile_and_never_rebinds() {
     let mut queue = coordinator();
     queue.state.next_reconcile_at_ms = 0;
 
-    // The listing is preceded by a fresh default-branch proof.
-    let verify = queue.on_alarm(1_000).expect("verify work");
-    assert!(matches!(verify.op, WorkOp::VerifyDefaultBranch));
-    assert!(matches!(
-        verify.key,
-        WorkKey::VerifyDefault { plan: Some(1) }
-    ));
-
-    // A confirmed mismatch holds the queue and stops the reconcile plan.
+    // The existing listing read carries the fresh default-branch proof. A
+    // mismatch stops that pass before it lists anything.
+    let list = queue.on_alarm(1_000).expect("listing work");
+    assert!(matches!(list.op, WorkOp::ObserveQueue));
+    assert!(matches!(list.key, WorkKey::ListQueue { .. }));
     queue
         .apply_work(
             1_000,
-            verify.key,
+            list.key,
             WorkResult::DefaultBranch(Ok("trunk".into())),
         )
         .unwrap();
@@ -6120,7 +6108,8 @@ fn default_branch_drift_proves_before_reconcile_and_never_rebinds() {
 
     // Nothing but the restore probe is produced while drifted.
     let restore = queue.on_alarm(61_000).expect("restore probe");
-    assert!(matches!(restore.key, WorkKey::VerifyDefault { plan: None }));
+    assert!(matches!(restore.op, WorkOp::VerifyDefaultBranch));
+    assert!(matches!(restore.key, WorkKey::VerifyDefault));
 
     // A second mismatch keeps the hold without changing the bound base.
     queue
@@ -6143,7 +6132,7 @@ fn default_branch_drift_proves_before_reconcile_and_never_rebinds() {
     queue
         .apply_work(
             121_000,
-            WorkKey::VerifyDefault { plan: None },
+            WorkKey::VerifyDefault,
             WorkResult::DefaultBranch(Ok("main".into())),
         )
         .unwrap();
@@ -6151,19 +6140,10 @@ fn default_branch_drift_proves_before_reconcile_and_never_rebinds() {
     assert!(queue.state.blocked.is_none());
     assert!(queue.state.core.manual_pause.is_none());
 
-    // A normal reconcile then runs again from the beginning.
+    // A normal reconcile then runs again, including the listing proof.
     let next = queue.on_alarm(121_000).expect("normal reconcile resumes");
-    assert!(matches!(next.op, WorkOp::VerifyDefaultBranch));
-    assert!(matches!(next.key, WorkKey::VerifyDefault { plan: Some(2) }));
-    queue
-        .apply_work(
-            121_000,
-            next.key,
-            WorkResult::DefaultBranch(Ok("main".into())),
-        )
-        .unwrap();
-    let list = queue.on_alarm(121_000).expect("listing after restore");
-    assert!(matches!(list.op, WorkOp::ObserveQueue));
+    assert!(matches!(next.op, WorkOp::ObserveQueue));
+    assert!(matches!(next.key, WorkKey::ListQueue { .. }));
 }
 
 #[test]
@@ -6184,7 +6164,7 @@ fn drift_survives_read_failures_and_operator_reconcile_requests() {
     queue
         .apply_work(
             2_000,
-            WorkKey::VerifyDefault { plan: None },
+            WorkKey::VerifyDefault,
             WorkResult::DefaultBranch(Err("unavailable".into())),
         )
         .unwrap();
@@ -6201,7 +6181,7 @@ fn drift_survives_read_failures_and_operator_reconcile_requests() {
     // restore probe, not a listing.
     queue.on_webhook_hint(3_000, WebhookHint::Reconcile);
     let next = queue.on_alarm(3_000).expect("restore probe");
-    assert!(matches!(next.key, WorkKey::VerifyDefault { plan: None }));
+    assert!(matches!(next.key, WorkKey::VerifyDefault));
 }
 
 #[test]
@@ -6230,7 +6210,7 @@ fn drift_hold_does_not_clear_unrelated_holds() {
     queue
         .apply_work(
             2_000,
-            WorkKey::VerifyDefault { plan: None },
+            WorkKey::VerifyDefault,
             WorkResult::DefaultBranch(Ok("main".into())),
         )
         .unwrap();

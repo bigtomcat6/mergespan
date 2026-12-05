@@ -643,15 +643,44 @@ Before rolling back to a pre-write-budget binary:
 
 ### Restricted rollback across the repository-default release
 
-The release that binds a queue to the repository's actual default branch adds only optional serde state (`default_branch` on the internal hint envelope and `default_branch_drift` on the coordinator). An older v0.1.0 reader can read a warm non-`main` configuration and continue doing work with it, because the persisted configuration already names the base. It cannot bootstrap a new non-`main` queue: on a cold start it assumes `main`, so it either fails when `main` does not exist or silently binds `main` when it does. It also ignores the new hint field, so its ingress routes only `main` pushes, and it drops the drift hold when it saves the snapshot.
+This release adds only optional serde state: `default_branch` on the internal
+hint envelope and `default_branch_drift` on the coordinator. It does **not**
+add a persisted `ReconcilePlan` variant or a schema bump, so a same-version
+checkpoint keeps reading. A historical v1 checkpoint (written before
+`ci_mode`) still decodes; a current checkpoint carries `ci_mode`, which the
+v0.1.0 `Config` parser rejects as an unknown field under
+`deny_unknown_fields`. A direct warm downgrade to v0.1.0 is therefore **not
+supported**, even for a queue that is bound to a non-`main` base.
 
-Before rolling back to such a reader:
+An older v0.1.0 reader also cannot bootstrap a new non-`main` queue: on a cold
+start it assumes `main`; it ignores the advisory hint field (so it routes only
+`main` pushes), and it drops the drift hold when it saves the snapshot. A
+warm non-`main` queue that the older reader can decode (for example, a
+pre-`ci_mode` checkpoint) can keep working on its persisted base, but that is
+not a downgrade path from the current format.
 
-1. **Quiesce ingress** and drain the outbox, the active candidate and pending comment commands, as in the write-budget rollback above.
-2. **Resolve every drift hold first.** If the console or diagnostics reports a default-branch drift, restore the bound default branch (or finish moving the repository to a queue bound to the new default) before downgrading. An older reader cannot see the hold and could merge under a renamed default. If you cannot resolve it, exclude the repository from the old deployment rather than downgrade over it.
-3. **Do not let a warmed non-`main` queue go cold on the old code.** Keep its Durable Object state (or native database) intact; a cold bootstrap on old code binds `main`, and there is no rebind. Excluding the repository from the old ingress is safer than deleting its state.
-4. **Expect missing push wakes on old ingress.** After rollback, a push to a non-`main` default does not wake reconciliation; use a label activity, a comment command or a console Reconcile instead.
-5. **Skip rollback if any step cannot be guaranteed.** Re-upgrading recovers nothing that the old writer already dropped.
+Before any downgrade attempt:
+
+1. **Quiesce ingress** and drain the outbox, the active candidate and pending
+   comment commands, as in the write-budget rollback above. Do not switch
+   writers during a squash handoff, a merge recovery or a pending comment
+   reply.
+2. **Resolve every drift hold first.** If the console or diagnostics reports a
+   default-branch drift, restore the bound default branch (or finish moving the
+   repository to a queue bound to the new default) before downgrading. An older
+   reader cannot see the hold and could merge under a renamed default.
+3. **Use a compatible checkpoint or exclude the repository.** A v0.1.0 reader
+   needs a checkpoint it can decode and safely resume. If you have a
+   backup/restore process for such a checkpoint, use it; this document does not
+   prescribe one and no restore is performed automatically. Otherwise exclude
+   the repository from the old deployment rather than downgrade over live
+   state.
+4. **Do not let a warmed non-`main` queue go cold on the old code.** Keep its
+   Durable Object state (or native database) intact; a cold bootstrap on old
+   code binds `main`, and there is no rebind. Excluding the repository from the
+   old ingress is safer than deleting its state.
+5. **Skip rollback if any step cannot be guaranteed.** Re-upgrading recovers
+   nothing that the old writer already dropped or silently rewrote.
 
 Downgrading to an older version that expects a lower `SCHEMA_VERSION` will fail on load with `StateError::Schema`. There is no downgrade path in v0.1. If you must downgrade across a schema version, restore from backup.
 

@@ -223,6 +223,13 @@ where
                     .unwrap_or_default(),
                 candidate_shas,
                 checks,
+                drift: coordinator
+                    .and_then(|state| state.default_branch_drift.as_ref())
+                    .map(|drift| crate::dashboard::setup::DriftView {
+                        bound: drift.bound.clone(),
+                        current: drift.current.clone(),
+                        at_ms: drift.at_ms,
+                    }),
             };
             serde_json::to_value(context).map_err(unavailable)
         }

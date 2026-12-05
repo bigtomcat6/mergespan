@@ -1027,7 +1027,10 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
             .send::<crate::model::RepositoryMetadata>(endpoints::get_repository(repo)?, auth)
             .await?
             .body;
-        if metadata.full_name != repo.full_name() {
+        // Owner/name identity is case-insensitive on GitHub. Compare the
+        // canonical lowercased full names; the branch below stays exact and
+        // case-sensitive.
+        if !metadata.full_name.eq_ignore_ascii_case(&repo.full_name()) {
             return Err(Error::UnexpectedResponse(
                 "repository metadata names a different repository".into(),
             ));
