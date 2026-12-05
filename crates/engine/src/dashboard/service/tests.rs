@@ -24,6 +24,7 @@ use crate::dashboard::service::Dashboard;
 use crate::dashboard::session::{Session, SessionSigner};
 use crate::dashboard::setup::{SetupCheck, FAILED, PASSED};
 use crate::dashboard::{MAX_REPOSITORY_CURSOR_BYTES, MAX_REPOSITORY_CURSOR_STATE_BYTES};
+use mergespan_core::ConfigWarning;
 
 fn block_on<F: Future>(future: F) -> F::Output {
     struct ThreadWake;
@@ -899,6 +900,71 @@ fn diagnostics_has_zero_counters_for_empty_backend() {
     assert_eq!(value["deliveries"].as_array().unwrap().len(), 0);
     assert_eq!(value["outbox"].as_array().unwrap().len(), 0);
     assert_eq!(value["snapshot"]["generation"], 0);
+}
+
+#[test]
+fn diagnostics_reports_cached_setup_warnings_on_cold_call() {
+    let repo = RepoRef::new(REPO.0, REPO.1);
+    let warning = ConfigWarning {
+        field: "requird_checks".into(),
+        suggestion: Some("required_checks".into()),
+    };
+    let gateway = StubGateway::new()
+        .allow(7, "alice", repo.clone(), Permission::Read)
+        .with_grants(vec![repo_grant(repo, Permission::Read)])
+        .with_setup_checks(vec![SetupCheck::new(
+            "repository_config",
+            "Base configuration",
+            PASSED,
+            "valid",
+            "none",
+        )
+        .with_warnings(vec![warning.clone()])]);
+    let dashboard = Dashboard::new(
+        config(),
+        StubBackend::idle(Permission::Read),
+        gateway.clone(),
+        NoAssets,
+    )
+    .unwrap();
+    let entropy = CounterEntropy::new();
+
+    let first = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/diagnostics",
+            Some(("alice", "csrf")),
+        ),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(first.status, 200);
+    let fields = json(&first)["ignored_fields"].clone();
+    assert_eq!(fields[0]["field"], "requird_checks");
+    assert_eq!(fields[0]["suggestion"], "required_checks");
+    assert_eq!(
+        gateway.setup_calls(),
+        1,
+        "cold diagnostics performs one setup read"
+    );
+
+    let second = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/diagnostics",
+            Some(("alice", "csrf")),
+        ),
+        NOW + 1_000,
+        &entropy,
+    ));
+    assert_eq!(second.status, 200);
+    let fields = json(&second)["ignored_fields"].clone();
+    assert_eq!(fields[0]["field"], "requird_checks");
+    assert_eq!(
+        gateway.setup_calls(),
+        1,
+        "warm diagnostics reuses the cache"
+    );
 }
 
 #[test]

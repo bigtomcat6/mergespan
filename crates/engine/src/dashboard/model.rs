@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use mergespan_core::ConfigWarning;
+
 use super::policy::Permission;
 
 /// Repository queue status.
@@ -356,6 +358,11 @@ pub struct SnapshotView {
 /// `version` and `commit` are the running build's identity, filled by the
 /// service from compile-time metadata so an uninitialized repository reports
 /// them too.
+///
+/// `ignored_fields` lists any top-level settings from `.github/mergespan.toml`
+/// that were ignored (for example unknown keys or typos). Each entry contains
+/// the key name and an optional suggestion for a close known key. They do not
+/// change queue policy; they are evidence only.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsView {
     pub deliveries: Vec<DeliveryView>,
@@ -375,6 +382,9 @@ pub struct DiagnosticsView {
     /// Approximate write rows by hour. Omitted on old payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_budget: Option<serde_json::Value>,
+    /// Ignored top-level configuration settings with optional suggestions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_fields: Vec<ConfigWarning>,
 }
 
 #[cfg(test)]
@@ -424,6 +434,23 @@ mod tests {
         value["dormant_reason"] = serde_json::json!("not_installed");
         let parsed: DiagnosticsView = serde_json::from_value(value).unwrap();
         assert_eq!(parsed.dormant_reason.as_deref(), Some("not_installed"));
+    }
+
+    #[test]
+    fn diagnostics_ignored_fields_are_optional_and_keep_suggestions() {
+        let mut view = DiagnosticsView::default();
+        assert!(!serde_json::to_string(&view)
+            .unwrap()
+            .contains("ignored_fields"));
+        view.ignored_fields = vec![ConfigWarning {
+            field: "requird_checks".into(),
+            suggestion: Some("required_checks".into()),
+        }];
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(value["ignored_fields"][0]["field"], "requird_checks");
+        assert_eq!(value["ignored_fields"][0]["suggestion"], "required_checks");
+        let parsed: DiagnosticsView = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, view);
     }
 
     #[test]
