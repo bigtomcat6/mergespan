@@ -14,7 +14,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mergespan_core::{config::DEFAULT_BASE, CiMode, Config, ConfigWarning, CHECK_NAME};
+use mergespan_core::{
+    candidate_branch_pr, config::DEFAULT_BASE, CiMode, Config, ConfigWarning, CHECK_NAME,
+};
 use mergespan_github::api::{ApiRequest, GitHubApi, Transport, MAX_PAGINATION_PAGES};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::infer_required_checks;
@@ -1776,7 +1778,7 @@ fn queue_pattern_coverage(pattern: &str, default_branch: Option<&str>) -> QueueC
     if pattern == "~DEFAULT_BRANCH" {
         return match default_branch {
             None => QueueCoverage::Unknown,
-            Some(branch) if queue_number(branch).is_some() => QueueCoverage::Some,
+            Some(branch) if candidate_branch_pr(branch).is_some() => QueueCoverage::Some,
             Some(_) => QueueCoverage::None,
         };
     }
@@ -1806,7 +1808,9 @@ fn queue_pattern_coverage(pattern: &str, default_branch: Option<&str>) -> QueueC
         if tail == "*" {
             return QueueCoverage::All;
         }
-        if is_digits(tail) {
+        // A literal deterministic or `-r<nonce>` recovery ref covers only
+        // candidate refs it names, so it is partial coverage.
+        if candidate_branch_pr(&format!("mergespan/queue/{tail}")).is_some() {
             return QueueCoverage::Some;
         }
         if has_glob(tail) {
@@ -1821,15 +1825,6 @@ fn queue_pattern_coverage(pattern: &str, default_branch: Option<&str>) -> QueueC
         return QueueCoverage::Unknown;
     }
     QueueCoverage::None
-}
-
-fn queue_number(branch: &str) -> Option<&str> {
-    let number = branch.strip_prefix("mergespan/queue/")?;
-    is_digits(number).then_some(number)
-}
-
-fn is_digits(value: &str) -> bool {
-    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit())
 }
 
 fn has_glob(value: &str) -> bool {
@@ -3001,6 +2996,22 @@ mod tests {
             .expect("check")
             .status
             .clone()
+    }
+
+    #[test]
+    fn recovery_sibling_refs_are_recognized_as_candidate_refs() {
+        assert_eq!(
+            queue_pattern_coverage("refs/heads/mergespan/queue/**", None),
+            QueueCoverage::All
+        );
+        assert_eq!(
+            queue_pattern_coverage("refs/heads/mergespan/queue/17-r4", None),
+            QueueCoverage::Some
+        );
+        assert_eq!(
+            queue_pattern_coverage("refs/heads/mergespan/queue/17-r4/extra", None),
+            QueueCoverage::None
+        );
     }
 
     #[test]

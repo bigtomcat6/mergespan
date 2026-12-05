@@ -183,6 +183,18 @@ pub struct Snapshot {
     /// Older checkpoints omit the field and deserialize as zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub uninstalled_failures: u32,
+    /// First instant this repository's retained state may be deleted, or
+    /// `None` while it is not awaiting deletion. A matched signed removal or
+    /// the seventh definitive not-installed refusal starts the fixed
+    /// [`RETENTION_WINDOW_MS`] window once; later removals never extend it.
+    /// Only live access proven and checkpointed before the deadline clears it.
+    /// At expiry the checkpoint stays frozen. Older checkpoints omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_deadline_ms: Option<u64>,
+    /// Access-only proof for a store that has not built a coordinator. New
+    /// receipts (including after a purge) do not establish a binding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binding_verified: bool,
     /// Exact numeric comment IDs that reached a terminal disposition. The ID
     /// replaces the generic delivery receipt as the comment execution key, so
     /// a replay with a fresh webhook delivery UUID can never redo an effect.
@@ -372,6 +384,17 @@ impl DormantReason {
 /// failures cannot make a first lost-installation refusal go dormant.
 pub const DORMANT_AFTER_FAILURES: u32 = 7;
 
+/// Fixed window after which a removed (or definitively not-installed)
+/// repository's retained state is deleted. Deliberately not configurable: a
+/// shorter window could erase state a delayed redelivery still needs, and a
+/// per-repository knob would make the guarantee hard to reason about.
+pub const RETENTION_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// How often a dormant repository awaiting deletion rechecks whether the App
+/// sees it again. Keeps a reinstall from waiting out the whole window without
+/// turning a dead repository into a busy timer.
+pub const RETENTION_CHECK_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }
@@ -392,6 +415,8 @@ impl Snapshot {
             comment_probes: BTreeSet::new(),
             comment_probe: false,
             uninstalled_failures: 0,
+            retention_deadline_ms: None,
+            binding_verified: false,
             terminal_comments: BTreeSet::new(),
             spent_evidence: BTreeSet::new(),
             delivery_log: VecDeque::new(),
@@ -399,12 +424,16 @@ impl Snapshot {
         }
     }
 
+    pub(crate) fn provisional_binding(&self) -> bool {
+        !self.binding_verified && self.coordinator.is_none()
+    }
+
     /// Ends dormancy so newly accepted work runs at the next slice. The
     /// failure count is kept: if the App still does not cover the repository,
     /// the next refusal makes the queue dormant again without another ten
     /// minutes of retries. An ordinary backoff is left untouched.
     pub fn wake(&mut self) {
-        if self.dormant {
+        if self.dormant && self.retention_deadline_ms.is_none() {
             self.dormant = false;
             self.dormant_reason = None;
             self.comment_probes.clear();
@@ -422,8 +451,69 @@ impl Snapshot {
         self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
     }
 
-    pub fn needs_alarm(&self) -> bool {
-        !self.dormant || !self.comment_probes.is_empty()
+    pub fn access_only(&self) -> bool {
+        self.retention_deadline_ms.is_some()
+            || if self.dormant {
+                self.comment_probes.is_empty()
+            } else {
+                self.coordinator
+                    .as_ref()
+                    .is_some_and(|state| state.is_hard_blocked() && !state.has_blocked_feedback())
+            }
+    }
+
+    /// Starts the fixed retention window once. A repeat removal or a later
+    /// not-installed refusal during the same episode never moves the deadline:
+    /// a repository cannot be kept alive by redelivering the evidence that
+    /// retired it. A cancellation clears the field, so a genuinely new episode
+    /// starts a fresh window.
+    pub fn start_retention(&mut self, now_ms: u64) {
+        if self.retention_deadline_ms.is_none() {
+            self.retention_deadline_ms = Some(now_ms.saturating_add(RETENTION_WINDOW_MS));
+        }
+    }
+
+    /// Cancels a pending deletion on positive access evidence. Bumps the
+    /// lifecycle fence so a slice that already decided to purge under the old
+    /// lifecycle cannot delete state that newer evidence has re-admitted.
+    ///
+    /// This deliberately cancels at or after the deadline too: a repository
+    /// that answers a repository-scoped token is live, and the marker must
+    /// not keep it eligible for deletion. The purge decision has its own
+    /// stricter freshness fence (`checked_at >= deadline`), so only the purge
+    /// path depends on when the evidence was gathered.
+    pub fn cancel_retention(&mut self) {
+        if self.retention_deadline_ms.take().is_some() {
+            self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn retention_expired(&self, now_ms: u64) -> bool {
+        self.retention_deadline_ms
+            .is_some_and(|deadline| now_ms >= deadline)
+    }
+
+    /// Keeps the pending deletion but invalidates any check that was selected
+    /// before newer evidence arrived.
+    ///
+    /// A fresh signed delivery is not proof of restoration, so the deadline
+    /// itself must survive. It is still new evidence that the repository may
+    /// be live, so a final check already in flight must re-verify instead of
+    /// deleting the delivery that just landed.
+    pub fn fence_retention(&mut self) {
+        if self.retention_deadline_ms.is_some() {
+            self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
+        }
+    }
+
+    /// Next instant a dormant retained queue must wake. Before the deadline it
+    /// wakes at the low-frequency recheck interval; at or after the deadline a
+    /// completed check waits one more interval rather than spinning.
+    pub fn access_check_at(&self, now_ms: u64) -> u64 {
+        let next = now_ms.saturating_add(RETENTION_CHECK_INTERVAL_MS);
+        self.retention_deadline_ms
+            .filter(|&deadline| now_ms < deadline)
+            .map_or(next, |deadline| deadline.min(next))
     }
 
     pub(crate) fn migrate_comment_probes(&mut self) {
@@ -482,6 +572,9 @@ impl Snapshot {
             if self.uninstalled_failures >= DORMANT_AFTER_FAILURES {
                 self.dormant(DormantReason::NotInstalled);
                 self.retry_at = 0;
+                // Seven definitive refusals are enough to schedule deletion,
+                // but the window starts only once per episode.
+                self.start_retention(now_ms);
                 return;
             }
         } else {
@@ -664,6 +757,45 @@ pub trait Connector {
     fn budget_exhausted(&self) -> bool {
         false
     }
+
+    /// Mint a token scoped to exactly `repository_id` under
+    /// `installation_id` and report whether the installation can see that
+    /// numeric repository.
+    ///
+    /// `Present` is positive evidence and cancels retention. `Absent` is
+    /// deletion evidence only when GitHub authenticated the refusal: a 404,
+    /// or a 422 confirmed against the same installation's complete documented
+    /// repository listing. An unconfirmed 422, permission/auth failure, rate
+    /// limit, transport error or incomplete listing is `Unknown` and never
+    /// authorizes deletion. Runtime implementations delegate to the GitHub
+    /// `repository_token_presence` helper; the default is deliberately
+    /// conservative.
+    fn repository_token_presence(
+        &self,
+        _app_id: u64,
+        _installation_id: u64,
+        _repository_id: u64,
+        _now_unix: u64,
+    ) -> impl std::future::Future<Output = TokenPresence> {
+        async { TokenPresence::Unknown }
+    }
+
+    /// Resolve the installation that currently covers `repo` with an App JWT
+    /// through the documented `GET /repos/{owner}/{repo}/installation`
+    /// route.
+    ///
+    /// Implementations must follow only bounded (at most three) same-origin
+    /// `https://api.github.com/repos/...` rename redirects and must never
+    /// scan all installations or call an undocumented numeric route
+    /// directly. A 404 is `Absent`; every other failure is `Unknown`.
+    fn repository_installation_lookup(
+        &self,
+        _app_id: u64,
+        _repo: &Repo,
+        _now_unix: u64,
+    ) -> impl std::future::Future<Output = InstallationLookup> {
+        async { InstallationLookup::Unknown }
+    }
 }
 
 /// Why [`connect`] could not build a session.
@@ -768,6 +900,266 @@ pub(crate) async fn authenticate<C: Connector, F: Fn() -> bool>(
             _ => ConnectError::InstallationTokenUnavailable,
         })?;
     Ok((api, Auth::InstallationToken(token.token), app_id))
+}
+
+/// Whether a repository-scoped installation token proves access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Constructed by each runtime's `Connector` implementation.
+pub enum TokenPresence {
+    /// The installation minted a token scoped to the exact numeric repository.
+    Present,
+    /// The installation authenticated but definitively does not cover the
+    /// repository: a 404, or a 422 confirmed against the same installation's
+    /// complete documented repository listing.
+    Absent,
+    /// Anything else, including an unconfirmed 422, permission/auth failure,
+    /// rate limit or transport error.
+    Unknown,
+}
+
+/// The installation that currently covers a repository, resolved by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Constructed by each runtime's `Connector` implementation.
+pub enum InstallationLookup {
+    /// The name route resolved one installation for this repository.
+    Found(u64),
+    /// GitHub answered 404 for the current name; the repository is gone or
+    /// the App is not installed on it.
+    Absent,
+    /// A redirect we could not follow safely, an incomplete response, or any
+    /// transport/auth/rate-limit failure. Never deletion evidence.
+    Unknown,
+}
+
+pub(crate) enum InstallationStatus {
+    /// A repository-scoped token was minted under the stored or pending
+    /// installation. This is positive evidence and cancels retention.
+    Live(Identity),
+    /// The scoped probe definitively proved absence for every candidate
+    /// installation. Deletion still requires a current name lookup at or
+    /// after the deadline.
+    Absent,
+    /// Inconclusive. Never deletion evidence.
+    Unknown,
+}
+
+/// Retention evidence for one access check.
+///
+/// A successful repository-scoped token is positive proof and cancels the
+/// marker. Only a definitive refusal for both the stored and pending
+/// installation is `Absent`; an ambiguous answer for either candidate keeps
+/// the whole check inconclusive.
+pub(crate) async fn installation_status<C: Connector>(
+    connector: &C,
+    snapshot: &Snapshot,
+    time_ms: u64,
+) -> InstallationStatus {
+    let Some(app_id) = connector.app_id() else {
+        return InstallationStatus::Unknown;
+    };
+    let repo_id = snapshot.identity.id();
+    let stored_id = snapshot.identity.installation();
+    let now_unix = time_ms / 1000;
+    let stored = match connector
+        .repository_token_presence(app_id, stored_id, repo_id, now_unix)
+        .await
+    {
+        TokenPresence::Present => return InstallationStatus::Live(snapshot.identity.clone()),
+        TokenPresence::Absent => TokenPresence::Absent,
+        TokenPresence::Unknown => TokenPresence::Unknown,
+    };
+    let Some(candidate) = snapshot.pending_installation.filter(|id| *id != stored_id) else {
+        return if stored == TokenPresence::Absent {
+            InstallationStatus::Absent
+        } else {
+            InstallationStatus::Unknown
+        };
+    };
+    let pending = match connector
+        .repository_token_presence(app_id, candidate, repo_id, now_unix)
+        .await
+    {
+        TokenPresence::Present => {
+            return InstallationStatus::Live(snapshot.identity.with_installation(candidate));
+        }
+        TokenPresence::Absent => TokenPresence::Absent,
+        TokenPresence::Unknown => TokenPresence::Unknown,
+    };
+    if stored == TokenPresence::Absent && pending == TokenPresence::Absent {
+        InstallationStatus::Absent
+    } else {
+        InstallationStatus::Unknown
+    }
+}
+
+/// Ask the documented name route for the installation that currently covers
+/// the repository. The runtime follows bounded same-origin rename redirects
+/// before answering.
+pub(crate) async fn installation_lookup<C: Connector>(
+    connector: &C,
+    snapshot: &Snapshot,
+    time_ms: u64,
+) -> InstallationLookup {
+    let Some(app_id) = connector.app_id() else {
+        return InstallationLookup::Unknown;
+    };
+    let Ok(repo) = Repo::from_full_name(snapshot.identity.repo()) else {
+        return InstallationLookup::Unknown;
+    };
+    connector
+        .repository_installation_lookup(app_id, &repo, time_ms / 1000)
+        .await
+}
+
+/// At/after the retention deadline, only the stored installation may supply
+/// the first answer, regardless of any pending replacement hint.
+#[derive(Clone)]
+pub(crate) enum DeadlineRetention {
+    /// A repository-scoped token proved the original numeric repository is
+    /// live under the stored or newly resolved installation.
+    Live(Identity),
+    /// Both independent stages proved the original numeric repository is
+    /// absent. Safe to purge.
+    Purge,
+    /// Anything else. The caller keeps the deadline and retries tomorrow.
+    Unknown,
+}
+
+/// Retention evidence gathered at/after the deadline.
+///
+/// The order is fixed and never starts from a pending installation hint:
+/// probe the stored installation against the original numeric repository;
+/// only a definite refusal authorizes the documented name lookup; every 200
+/// from that lookup (including the same installation) gets an immediate
+/// second scoped-token attempt for the same numeric repository. A second
+/// success is live evidence, a second definite refusal is purge authority,
+/// and any unknown result retains the deadline.
+pub(crate) async fn retention_deadline_evidence<C: Connector>(
+    connector: &C,
+    snapshot: &Snapshot,
+    time_ms: u64,
+) -> DeadlineRetention {
+    let Some(app_id) = connector.app_id() else {
+        return DeadlineRetention::Unknown;
+    };
+    let repo_id = snapshot.identity.id();
+    let stored = snapshot.identity.installation();
+    let now_unix = time_ms / 1000;
+    match connector
+        .repository_token_presence(app_id, stored, repo_id, now_unix)
+        .await
+    {
+        TokenPresence::Present => {
+            return DeadlineRetention::Live(snapshot.identity.clone());
+        }
+        TokenPresence::Unknown => return DeadlineRetention::Unknown,
+        TokenPresence::Absent => {}
+    }
+
+    match installation_lookup(connector, snapshot, time_ms).await {
+        InstallationLookup::Absent => DeadlineRetention::Purge,
+        InstallationLookup::Unknown => DeadlineRetention::Unknown,
+        InstallationLookup::Found(installation) => {
+            // The repository may have been renamed or moved to a different
+            // installation. Every resolved installation, including the
+            // stored one, must prove the original numeric repository with a
+            // fresh scoped token before it can cancel or authorize deletion.
+            match connector
+                .repository_token_presence(app_id, installation, repo_id, now_unix)
+                .await
+            {
+                TokenPresence::Present => {
+                    DeadlineRetention::Live(snapshot.identity.with_installation(installation))
+                }
+                TokenPresence::Absent => DeadlineRetention::Purge,
+                TokenPresence::Unknown => DeadlineRetention::Unknown,
+            }
+        }
+    }
+}
+
+/// Probe the repository-scoped token through the GitHub helper and map its
+/// answer to retention evidence.
+///
+/// Only an authenticated 404 is [`TokenPresence::Absent`]. A 422 is
+/// corroborated solely by the same installation's complete, unscoped
+/// documented repository listing: absence there is definitive, presence (or
+/// any listing failure) stays ambiguous. A validation/spam 422 can therefore
+/// never become absence on its own. Nothing here scans all installations.
+pub async fn probe_repository_token<T: Transport, S: Signer>(
+    api: &GitHubApi<T, S>,
+    app_id: u64,
+    installation_id: u64,
+    repository_id: u64,
+    now_unix: u64,
+) -> TokenPresence {
+    use mergespan_github::model::{CreateInstallationTokenRequest, InstallationTokenPresence};
+    match api
+        .repository_token_presence(app_id, installation_id, repository_id, now_unix)
+        .await
+    {
+        Ok(InstallationTokenPresence::Present(_)) => TokenPresence::Present,
+        Ok(InstallationTokenPresence::Unavailable) => TokenPresence::Absent,
+        Err(mergespan_github::Error::Api(error)) if error.status == 422 => {
+            // GitHub also uses 422 for validation/spam. Only the same
+            // installation's complete documented listing can corroborate
+            // that this numeric repository is really outside its scope.
+            let Ok(token) = api
+                .create_installation_token(
+                    app_id,
+                    installation_id,
+                    &CreateInstallationTokenRequest::default(),
+                    now_unix,
+                )
+                .await
+            else {
+                return TokenPresence::Unknown;
+            };
+            let Ok(repositories) = api
+                .list_installation_repositories(&Auth::InstallationToken(token.token))
+                .await
+            else {
+                return TokenPresence::Unknown;
+            };
+            if repositories
+                .iter()
+                .all(|repository| repository.id != repository_id)
+            {
+                TokenPresence::Absent
+            } else {
+                TokenPresence::Unknown
+            }
+        }
+        Err(_) => TokenPresence::Unknown,
+    }
+}
+
+/// Resolve the installation through the documented, bounded-redirect name
+/// route and map the helper result to retention evidence.
+pub async fn route_repository_installation<T: Transport, S: Signer>(
+    api: &GitHubApi<T, S>,
+    app_id: u64,
+    repo: &Repo,
+    now_unix: u64,
+) -> InstallationLookup {
+    use mergespan_github::model::RepositoryInstallationLookup;
+    match api
+        .repository_installation_lookup(app_id, repo, now_unix)
+        .await
+    {
+        Ok(RepositoryInstallationLookup::Installed {
+            installation,
+            route,
+        }) if installation.id != 0
+            && route.final_path.starts_with("/repos/")
+            && route.final_path.ends_with("/installation") =>
+        {
+            InstallationLookup::Found(installation.id)
+        }
+        Ok(RepositoryInstallationLookup::Installed { .. }) => InstallationLookup::Unknown,
+        Ok(RepositoryInstallationLookup::NotInstalled { .. }) => InstallationLookup::Absent,
+        Err(_) => InstallationLookup::Unknown,
+    }
 }
 
 /// Build an active session, bootstrapping the coordinator if necessary.
@@ -1121,7 +1513,7 @@ pub async fn execute<T: Transport, S: Signer>(
                     Err(_) => {
                         return WorkResult::Queue(Err(
                             "inferred base branch could not be read".into()
-                        ))
+                        ));
                     }
                 };
                 let (new_config, new_source) = match session

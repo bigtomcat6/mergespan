@@ -98,6 +98,25 @@ impl Alarm for RepositoryObject {
         self.provisional_alarm.set(None);
         Ok(())
     }
+
+    async fn purge_store(&self) -> Result<(), CfRuntimeError> {
+        // `delete_all` is one atomic operation over the object's storage keys
+        // AND its SQLite tables, and it clears the alarm with them. Nothing is
+        // deleted or disarmed beforehand. Recreate the schema only on the
+        // next request, not as a second fallible step of the purge.
+        self.state
+            .storage()
+            .delete_all()
+            .await
+            .map_err(CfRuntimeError::from)
+    }
+
+    fn purge_owns_store(&self) -> bool {
+        // `deleteAll` removed the SQL tables and the alarm with the keys.
+        // The store recreates its idempotent schema on the next read, so the
+        // engine must not run a separate row purge or disarm first.
+        true
+    }
 }
 
 impl RepositoryObject {
@@ -194,6 +213,10 @@ impl RepositoryObject {
         }
 
         let durable = self.durable();
+        durable
+            .schedule_access_check(time)
+            .await
+            .map_err(CfRuntimeError::into_inner)?;
         let permission = request.permission;
         let operation = match request.operation {
             DashboardOperation::Summary { now_ms } => BridgeOperation::Summary {

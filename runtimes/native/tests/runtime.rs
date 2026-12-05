@@ -69,6 +69,7 @@ async fn spent_evidence_noops_survive_sqlite_reopen() {
         ("removal", Signal::Removal { installation: 456 }),
     ] {
         let db = directory.path().join(format!("{kind}.sqlite3"));
+        let now = platform::now_ms().unwrap();
         let gate = NativeExclusive::default();
         let alarm = NativeAlarm::default();
         {
@@ -82,9 +83,14 @@ async fn spent_evidence_noops_survive_sqlite_reopen() {
                 .accept(identity.clone(), "seed", Some(Signal::Pull(7)), 1)
                 .await
                 .unwrap();
+            // A removal only retires a binding that proved access; mark the
+            // seeded queue verified as a successful slice would.
+            let (revision, mut seeded) = durable.load().unwrap().unwrap();
+            seeded.binding_verified = true;
+            durable.checkpoint(revision, &seeded, 1).unwrap();
             for id in ["first", "second"] {
                 durable
-                    .accept(identity.clone(), id, Some(signal.clone()), 2)
+                    .accept(identity.clone(), id, Some(signal.clone()), now)
                     .await
                     .unwrap();
             }
@@ -92,7 +98,7 @@ async fn spent_evidence_noops_survive_sqlite_reopen() {
             // remain after the ordinary hint set is drained and SQLite closes.
             let (revision, mut snapshot) = durable.load().unwrap().unwrap();
             snapshot.pending.clear();
-            durable.checkpoint(revision, &snapshot, 3).unwrap();
+            durable.checkpoint(revision, &snapshot, now).unwrap();
         }
         let store = SqlStore::open(SqliteBackend::open(&db).unwrap()).unwrap();
         let durable = Durable {
@@ -101,14 +107,23 @@ async fn spent_evidence_noops_survive_sqlite_reopen() {
             alarm: &alarm,
         };
         durable
-            .accept(identity.clone(), "fresh-label", Some(label("bob")), 4)
+            .accept(identity.clone(), "fresh-label", Some(label("bob")), now + 1)
             .await
             .unwrap();
-        assert!(!durable.load().unwrap().unwrap().1.dormant);
+        let reopened = durable.load().unwrap().unwrap().1;
+        if kind == "removal" {
+            assert!(
+                reopened.dormant,
+                "a fresh label is evidence, not proof of restored access"
+            );
+            assert!(reopened.retention_deadline_ms.is_some());
+        } else {
+            assert!(!reopened.dormant);
+        }
         let before = store.load_state().unwrap();
         let writes = store.total_changes();
         durable
-            .accept(identity.clone(), "second", Some(signal), 5)
+            .accept(identity.clone(), "second", Some(signal), now + 2)
             .await
             .unwrap();
         assert_eq!(
@@ -1172,6 +1187,8 @@ async fn interrupted_squash_restarts_read_first_without_a_second_put() {
                     comment_probes: Default::default(),
                     comment_probe: false,
                     uninstalled_failures: 0,
+                    retention_deadline_ms: None,
+                    binding_verified: false,
                     terminal_comments: Default::default(),
                     spent_evidence: Default::default(),
                     delivery_log: Default::default(),

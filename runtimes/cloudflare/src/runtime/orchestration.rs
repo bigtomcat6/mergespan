@@ -7,11 +7,15 @@
 
 use std::rc::Rc;
 
-use mergespan_engine::orchestration::{Budget, Budgeted, Connector};
+use mergespan_engine::orchestration::{
+    probe_repository_token, route_repository_installation, Budget, Budgeted, Connector,
+    InstallationLookup, TokenPresence,
+};
 use mergespan_engine::platform::{self, LogSink};
 use mergespan_github::api::{GitHubApi, Method, Transport, TransportRequest, TransportResponse};
 use mergespan_github::auth::Signer;
 use mergespan_github::error::{SignerError, TransportError};
+use mergespan_github::model::Repo;
 use worker::{Env, Error};
 
 use crate::config::{GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY};
@@ -146,5 +150,30 @@ impl Connector for CloudflareConnector<'_> {
 
     fn budget_exhausted(&self) -> bool {
         self.budget.exhausted()
+    }
+
+    async fn repository_token_presence(
+        &self,
+        app_id: u64,
+        installation_id: u64,
+        repository_id: u64,
+        now_unix: u64,
+    ) -> TokenPresence {
+        let Ok(api) = self.api().await else {
+            return TokenPresence::Unknown;
+        };
+        probe_repository_token(&api, app_id, installation_id, repository_id, now_unix).await
+    }
+
+    async fn repository_installation_lookup(
+        &self,
+        app_id: u64,
+        repo: &Repo,
+        now_unix: u64,
+    ) -> InstallationLookup {
+        let Ok(api) = self.api().await else {
+            return InstallationLookup::Unknown;
+        };
+        route_repository_installation(&api, app_id, repo, now_unix).await
     }
 }

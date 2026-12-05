@@ -1,8 +1,9 @@
 # MergeSpan v0.1 — pull-request and queue-candidate CI
 #
 # Triggered by pull requests targeting main and by the candidate update push to
-# a `mergespan/queue/<number>` branch. The single `ci` job is the required
-# status check on main and the candidate check the queue verifies.
+# a `mergespan/queue/<number>` branch (or its `-r<nonce>` recovery sibling).
+# The single `ci` job is the required status check on main and the candidate
+# check the queue verifies.
 #
 # Runner:
 #   - A single `ci` job runs on the fixed GitHub-hosted `ubuntu-24.04`
