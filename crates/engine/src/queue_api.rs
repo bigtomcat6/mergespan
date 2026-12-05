@@ -8857,6 +8857,17 @@ mod tests {
         assert!(session.api.transport().merge_puts.borrow().is_empty());
         // The rename is the only change: the old pull request target, ref and
         // head were never reported as moved by the fixture.
+        assert!(
+            session
+                .api
+                .transport()
+                .base_reads
+                .borrow()
+                .iter()
+                .all(|sha| sha == &"a".repeat(40)),
+            "the bound base head stayed unchanged: {:?}",
+            session.api.transport().base_reads.borrow()
+        );
         assert!(session
             .api
             .transport()
