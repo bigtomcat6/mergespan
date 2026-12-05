@@ -31,13 +31,16 @@ use crate::platform;
 use crate::queue_api::{
     CommandExecution, CommentPermission, QueueSession, SessionContext, SquashCheckpoint,
 };
-use crate::store::{InboundCommit, ReceiptMeta, SqlExecutor, SqlStore, StateRecord, StoreError};
+use crate::store::{InboundCommit, SqlExecutor, SqlStore, StateRecord};
 
-/// Alarm backstop armed before every network call.
+/// Provisional wake for a side effect or an overlapping alarm delivery.
 pub const BACKSTOP_MS: u64 = 120_000;
 /// Minimum wakeup delay after a durable write, so a burst of accepted hints
 /// cannot spin the isolate.
 pub const SLICE_MS: u64 = 1_000;
+/// Hard cap on replay-safe reads batched into one alarm. The shared GitHub
+/// call budget still stops earlier when the serial prefix has spent it.
+const MAX_BATCH_READS: usize = 8;
 
 fn pending_comment(snapshot: &Snapshot, comment_id: u64) -> Option<&CommentCommand> {
     snapshot
@@ -80,12 +83,55 @@ pub trait Alarm {
 
     fn arm(&self, at_ms: u64, only_earlier: bool) -> impl Future<Output = Result<(), Self::Error>>;
 
+    fn backstop(&self, at_ms: u64) -> impl Future<Output = Result<(), Self::Error>> {
+        self.arm(at_ms, true)
+    }
+
+    fn settle(&self, at_ms: u64, _floor: u64) -> impl Future<Output = Result<(), Self::Error>> {
+        self.arm(at_ms, false)
+    }
+
+    fn consumed(&self) {}
+
     /// Removes any armed wakeup. Used only when a repository becomes
     /// dormant: a terminal failure or a matched installation removal must
     /// stop the timer entirely, not push it a day out. Runtimes that cannot
     /// cancel (or tests that do not care) keep this no-op default.
     fn disarm(&self) -> impl Future<Output = Result<(), Self::Error>> {
         async { Ok(()) }
+    }
+}
+
+/// The actual slot is authoritative, even when its timestamp is overdue.
+/// Only an explicitly owned provisional alarm can be replaced on settlement.
+#[derive(Clone, Copy)]
+pub enum AlarmSchedule {
+    Earlier,
+    Backstop,
+    Settle { retry_floor: u64 },
+}
+
+impl AlarmSchedule {
+    pub fn choose(self, actual: Option<u64>, owned: Option<u64>, at: u64) -> (u64, Option<u64>) {
+        let provisional = owned.is_some() && owned == actual;
+        match self {
+            Self::Backstop => (
+                actual.unwrap_or(at),
+                if actual.is_none() || provisional {
+                    Some(actual.unwrap_or(at))
+                } else {
+                    None
+                },
+            ),
+            Self::Earlier => (actual.map_or(at, |current| current.min(at)), None),
+            Self::Settle { retry_floor } => (
+                actual
+                    .filter(|_| !provisional)
+                    .map_or(at, |current| current.min(at))
+                    .max(retry_floor),
+                None,
+            ),
+        }
     }
 }
 
@@ -113,6 +159,123 @@ pub struct DeliveryMeta {
     pub action: Option<String>,
 }
 
+/// One step of the batched alarm driver. The variants carry the in-memory
+/// coordinator only across a single synchronous gate section, so the size is
+/// deliberate and short-lived.
+#[allow(clippy::large_enum_variant)]
+enum SliceStep {
+    /// A strictly replay-safe read. It runs without a pre-inflight checkpoint
+    /// so a crash can never leave a half-written read behind.
+    Read {
+        revision: u64,
+        latest: Snapshot,
+        coordinator: Coordinator,
+        work: Work,
+    },
+    /// A side effect. It keeps the original durable write-ahead mark and
+    /// backstop, and runs alone after the read prefix settles.
+    Effect {
+        coordinator: Coordinator,
+        work: Work,
+        intent_error: bool,
+    },
+}
+
+/// True when the read prefix may advance without crossing an unresolved
+/// side effect or evidence fence. A pending cleanup of an ambiguous DELETE,
+/// a blocked queue, or an outbox command (even one in backoff) is such a
+/// fence: later reads could observe a half-settled world and enqueue work
+/// that should have waited for the effect. The fence is about actual
+/// effects, not about a candidate merely being active.
+fn read_prefix_open(coordinator: &Coordinator) -> bool {
+    coordinator.state().blocked.is_none()
+        && coordinator.state().outbox.is_empty()
+        && coordinator.state().core.pending_cleanup.is_empty()
+}
+
+/// Reads whose re-execution after a crash only repeats the same authoritative
+/// GitHub observation. Nothing here writes a label, comment, check or merge.
+fn replay_safe_read(work: &Work) -> bool {
+    match &work.op {
+        WorkOp::ObservePullRequest { .. } | WorkOp::ObserveQueue | WorkOp::Comment { .. } => true,
+        WorkOp::Command(command) => matches!(
+            command.action,
+            Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. }
+        ),
+    }
+}
+
+/// During validation, repeating an identical successful scan/check read after
+/// recreation is harmless. Ignore only its scheduling cursors and refreshed
+/// timestamps; state transitions, different check/PR evidence, errors and
+/// non-check ingress still require the usual durable settlement.
+fn stable_validation_read(before: &Snapshot, after: &Snapshot) -> bool {
+    use mergespan_core::CandidatePhase::Validating;
+
+    let Some(old) = before.coordinator.as_ref() else {
+        return false;
+    };
+    let mut same = after.clone();
+    let Some(new) = same.coordinator.as_mut() else {
+        return false;
+    };
+    if !old
+        .core
+        .active
+        .as_ref()
+        .is_some_and(|active| active.phase == Validating)
+        || !old.outbox.is_empty()
+        || !new.outbox.is_empty()
+        || old.reconcile.is_some()
+        || new.reconcile.is_some()
+        || old.reconcile_requested_at_ms.is_some()
+        || !before
+            .pending
+            .iter()
+            .all(|signal| matches!(signal, Signal::Checks(_)))
+        || !same.pending.is_empty()
+    {
+        return false;
+    }
+    if let (Some(old), Some(new)) = (&old.core.active, &mut new.core.active) {
+        new.checks_seq = old.checks_seq;
+    }
+    if let (Some(old), Some(new)) = (&old.active_checks, &mut new.active_checks) {
+        new.seq = old.seq;
+    }
+    if let (Some(old), Some(new)) = (&old.active_poll, &mut new.active_poll) {
+        if old.last_error.is_none() && new.last_error.is_none() && !old.in_flight && !new.in_flight
+        {
+            new.next_at_ms = old.next_at_ms;
+        }
+    }
+    for (number, pr) in &mut new.core.pull_requests {
+        if let Some(previous) = old.core.pull_requests.get(number) {
+            pr.last_seq = previous.last_seq;
+        }
+    }
+    for (number, pr) in &mut new.observed_pull_requests {
+        if let Some(previous) = old.observed_pull_requests.get(number) {
+            pr.seq = previous.seq;
+            pr.observed_at_ms = previous.observed_at_ms;
+        }
+    }
+    for (number, pr) in &mut new.pr_info {
+        if let Some(previous) = old.pr_info.get(number) {
+            pr.updated_at_ms = previous.updated_at_ms;
+        }
+    }
+    new.next_seq = old.next_seq;
+    new.next_read_id = old.next_read_id;
+    if new.last_reconcile_result.as_deref() == Some("ok") {
+        new.last_reconcile_ms = old.last_reconcile_ms;
+        new.next_reconcile_at_ms = old.next_reconcile_at_ms;
+        new.next_plan_generation = old.next_plan_generation;
+    }
+    same.pending.clone_from(&before.pending);
+    same == *before
+}
+
 /// The portable durable driver for one repository.
 pub struct Durable<'a, B, G, A> {
     pub store: &'a SqlStore<B>,
@@ -132,6 +295,11 @@ where
             .load_state()
             .map_err(|_| G::Error::from_static("SQLite checkpoint read failed"))?
             .map(|row| {
+                if let Some((revision, snapshot)) = self.store.observed.lock().unwrap().as_ref() {
+                    if *revision == row.generation {
+                        return Ok((*revision, snapshot.clone()));
+                    }
+                }
                 let mut snapshot = serde_json::from_str::<Snapshot>(&row.state_json)
                     .map_err(|_| G::Error::from_static("invalid stored queue"))?;
                 snapshot.migrate_comment_probes();
@@ -158,14 +326,15 @@ where
     pub async fn backstop_overlap(&self, now_ms: u64) -> Result<(), G::Error> {
         self.gate
             .exclusive(async || {
-                if self
-                    .load()?
-                    .is_some_and(|(_, snapshot)| !snapshot.needs_alarm())
-                {
+                self.alarm.consumed();
+                let Some((_, snapshot)) = self.load()? else {
+                    return Ok(());
+                };
+                if !snapshot.needs_alarm() {
                     self.alarm.disarm().await
                 } else {
                     self.alarm
-                        .arm(now_ms.saturating_add(BACKSTOP_MS), true)
+                        .backstop(now_ms.saturating_add(BACKSTOP_MS).max(snapshot.retry_at))
                         .await
                 }
             })
@@ -193,7 +362,7 @@ where
         events: &[mergespan_core::QueueEvent],
         time_ms: u64,
     ) -> Result<(), G::Error> {
-        self.checkpoint_with_evidence(revision, snapshot, events, time_ms, None)
+        self.checkpoint_op(revision, snapshot, events, time_ms, None, "checkpoint")
     }
 
     fn checkpoint_with_evidence(
@@ -204,20 +373,63 @@ where
         time_ms: u64,
         evidence: Option<(u64, u64, &BaseCheckFailure)>,
     ) -> Result<(), G::Error> {
+        self.checkpoint_op(revision, snapshot, events, time_ms, evidence, "slice")
+    }
+
+    fn checkpoint_op(
+        &self,
+        revision: u64,
+        snapshot: &Snapshot,
+        events: &[QueueEvent],
+        time_ms: u64,
+        evidence: Option<(u64, u64, &BaseCheckFailure)>,
+        operation: &'static str,
+    ) -> Result<(), G::Error> {
         let rows = crate::events::rows_for(events, time_ms as i64)
             .map_err(|_| G::Error::from_static("invalid queue event"))?;
-        self.store
+        let base_json = serde_json::to_string(snapshot)
+            .map_err(|_| G::Error::from_static("invalid stored queue"))?;
+        // Metrics never justify a write of their own. Only fold the bounded
+        // counters into a checkpoint that another change already requires.
+        if rows.is_empty()
+            && evidence.is_none()
+            && self
+                .store
+                .state_json_equals(&base_json)
+                .map_err(|_| G::Error::from_static("SQLite checkpoint read failed"))?
+        {
+            return Ok(());
+        }
+        let mut measured = snapshot.clone();
+        let wall = self.fold_writes(&mut measured, time_ms);
+        let before = self.store.total_changes();
+        let result = self
+            .store
             .checkpoint_with_evidence(
                 StateRecord {
                     generation: revision + 1,
-                    state_json: serde_json::to_string(snapshot)
+                    state_json: serde_json::to_string(&measured)
                         .map_err(|_| G::Error::from_static("invalid stored queue"))?,
                     updated_at_ms: time_ms as i64,
                 },
                 &rows,
                 evidence,
             )
-            .map_err(|_| G::Error::from_static("SQLite checkpoint write failed"))
+            .map_err(|_| G::Error::from_static("SQLite checkpoint write failed"));
+        self.store
+            .record_sql(wall, before, operation, result.is_ok());
+        if result.is_ok() {
+            *self.store.observed.lock().unwrap() = None;
+        }
+        result
+    }
+
+    fn fold_writes(&self, snapshot: &mut Snapshot, fallback_ms: u64) -> u64 {
+        let wall = platform::now_ms().unwrap_or(fallback_ms);
+        let mut budget = self.store.sample_writes(snapshot.write_budget.take(), wall);
+        budget.folded_at_ms = Some(wall);
+        snapshot.write_budget = Some(budget);
+        wall
     }
 
     /// Accepts one deduplicated internal hint.
@@ -315,17 +527,11 @@ where
         signal: Option<Signal>,
         time_ms: u64,
     ) -> Result<AcceptOutcome, G::Error> {
-        let delivery_id = delivery_id.to_owned();
-        let meta = meta.clone();
         let is_removal = matches!(&signal, Some(Signal::Removal { .. }));
         self.gate
             .exclusive(async || {
-                let attempt = |result: &str| crate::store::DeliveryAttempt {
-                    delivery_id: delivery_id.clone(),
-                    at_ms: time_ms as i64,
-                    event: meta.event.clone(),
-                    action: meta.action.clone(),
-                    result: result.to_owned(),
+                let Some(signal) = signal else {
+                    return Ok(AcceptOutcome::Ignored);
                 };
                 let mut pending_installation = None;
                 let (revision, mut snapshot) = match self.load()? {
@@ -342,181 +548,237 @@ where
                         pending_installation = Some(identity.installation());
                         (revision, snapshot)
                     }
-                    Some(_) if is_removal => {
-                        // Removal evidence names an installation this object
-                        // no longer binds. Matching the current binding only:
-                        // an old or duplicated removal is a durable no-op.
-                        self.store
-                            .record_delivery_attempt(attempt("ignored"))
-                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
-                        return Ok(AcceptOutcome::Ignored);
-                    }
+                    // Removal evidence names an installation this object no
+                    // longer binds. An old or duplicated removal is a durable
+                    // no-op and never creates a snapshot.
+                    Some(_) if is_removal => return Ok(AcceptOutcome::Ignored),
                     Some(_) => return Ok(AcceptOutcome::IdentityMismatch),
-                    None if is_removal => {
-                        // No stored queue means no binding to remove. Never
-                        // create a snapshot just to record an absence.
-                        self.store
-                            .record_delivery_attempt(attempt("ignored"))
-                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
-                        return Ok(AcceptOutcome::Ignored);
-                    }
+                    None if is_removal => return Ok(AcceptOutcome::Ignored),
                     None => (0, Snapshot::new(identity)),
                 };
                 if let Some(installation) = pending_installation {
                     snapshot.pending_installation = Some(installation);
                 }
-                let Some(signal) = signal else {
-                    self.store
-                        .record_delivery_attempt(attempt("ignored"))
-                        .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
-                    return Ok(AcceptOutcome::Ignored);
+                let before = serde_json::to_string(&snapshot)
+                    .map_err(|_| G::Error::from_static("invalid stored queue"))?;
+
+                // Matched removal and label/actor evidence are keyed by the
+                // exact webhook delivery UUID. A spent or legacy marker means
+                // this evidence already contributed; suppress it without a
+                // write and without disturbing newer state or a restored
+                // installation (whose new deliveries use new UUIDs).
+                let spent_key = match &signal {
+                    Signal::Removal { .. } => Some(format!("removal:{delivery_id}")),
+                    Signal::PullLabel { .. } => Some(format!("label:{delivery_id}")),
+                    _ => None,
                 };
-                if let Signal::Removal { installation } = &signal {
-                    if *installation != snapshot.identity.installation() {
-                        self.store
-                            .record_delivery_attempt(attempt("ignored"))
-                            .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
-                        return Ok(AcceptOutcome::Ignored);
+                if let Some(key) = &spent_key {
+                    if snapshot.spent_evidence.contains(key) {
+                        return Ok(AcceptOutcome::Accepted);
                     }
-                    snapshot.dormant(DormantReason::Removed);
-                    snapshot.comment_probes.clear();
-                    snapshot.retry_at = 0;
-                    let state_json = serde_json::to_string(&snapshot)
-                        .map_err(|_| G::Error::from_static("invalid stored queue"))?;
-                    let receipt = ReceiptMeta {
-                        event: meta.event.clone(),
-                        action: meta.action.clone(),
-                    };
-                    match self.store.commit_inbound_meta(
-                        InboundCommit {
-                            delivery_id: delivery_id.clone(),
-                            received_at_ms: time_ms as i64,
-                            expected_generation: Some(revision),
-                            new_generation: revision + 1,
-                            state_json,
-                            outbox: Vec::new(),
-                        },
-                        &receipt,
-                    ) {
-                        Ok(_) => {
-                            // Commit first, then physically remove the alarm:
-                            // a crash between them leaves a dormant snapshot
-                            // that the next stray alarm disarms.
-                            self.alarm.disarm().await?;
-                            Ok(AcceptOutcome::Accepted)
-                        }
-                        Err(StoreError::DuplicateDelivery) => {
-                            self.store
-                                .record_delivery_attempt(attempt("duplicate"))
-                                .map_err(|_| {
-                                    G::Error::from_static("SQLite delivery attempt failed")
-                                })?;
-                            Ok(AcceptOutcome::Accepted)
-                        }
-                        Err(_) => Err(G::Error::from_static("SQLite delivery commit failed")),
-                    }
-                } else {
-                    if matches!(&signal, Signal::Comment(_)) {
-                        // A replay of an already-committed comment stays
-                        // idempotent even when the bounded queue is full.
-                        if self
-                            .store
-                            .delivery_receipt_exists(&delivery_id)
-                            .map_err(|_| G::Error::from_static("SQLite receipt read failed"))?
-                        {
-                            self.store
-                                .record_delivery_attempt(attempt("duplicate"))
-                                .map_err(|_| {
-                                    G::Error::from_static("SQLite delivery attempt failed")
-                                })?;
-                            return Ok(AcceptOutcome::Accepted);
-                        }
-                        // Count both stages: signals still folded in this
-                        // snapshot and commands already handed to the
-                        // coordinator. Reject before inserting a signal or
-                        // receipt so the ingress can leave it for redelivery.
-                        let pending_comments = snapshot
-                            .pending
-                            .iter()
-                            .filter(|signal| matches!(signal, Signal::Comment(_)))
-                            .count()
-                            + snapshot
-                                .coordinator
-                                .as_ref()
-                                .map_or(0, |coordinator| coordinator.pending_comments.len());
-                        if pending_comments >= MAX_PENDING_COMMENTS {
-                            self.store
-                                .record_delivery_attempt(attempt("busy"))
-                                .map_err(|_| {
-                                    G::Error::from_static("SQLite delivery attempt failed")
-                                })?;
-                            return Ok(AcceptOutcome::Busy);
-                        }
-                    }
-                    // Only work that can actually make a dormant repository runnable
-                    // may wake it. Unrelated hints stay durable but keep the queue
-                    // asleep, so a removed installation is never re-probed by a
-                    // check-run or an ordinary pull-request event. A comment gets
-                    // one auth probe: it must prove the App mention and write
-                    // permission before the queue is allowed to wake.
-                    if let Signal::Comment(command) = &signal {
-                        if snapshot.dormant && is_probe_command(command) {
-                            if snapshot.comment_probes.is_empty() {
-                                snapshot.retry_at = 0;
-                            }
-                            snapshot.comment_probes.insert(command.comment_id);
-                        }
-                    }
-                    let wake = !snapshot.dormant
-                        || crate::orchestration::signal_wakes_dormant(&snapshot, &signal);
-                    snapshot.pending.insert(signal);
-                    if wake {
-                        snapshot.wake();
-                    }
-                    // Acknowledged receipts always have a durable wakeup, even
-                    // if this isolate dies before returning the HTTP response.
-                    if snapshot.needs_alarm() {
-                        self.alarm
-                            .arm(
-                                snapshot.retry_at.max(time_ms.saturating_add(SLICE_MS)),
-                                true,
-                            )
-                            .await?;
-                    }
-                    let state_json = serde_json::to_string(&snapshot)
-                        .map_err(|_| G::Error::from_static("invalid stored queue"))?;
-                    let receipt = ReceiptMeta {
-                        event: meta.event.clone(),
-                        action: meta.action.clone(),
-                    };
-                    match self.store.commit_inbound_meta(
-                        InboundCommit {
-                            delivery_id: delivery_id.clone(),
-                            received_at_ms: time_ms as i64,
-                            expected_generation: Some(revision),
-                            new_generation: revision + 1,
-                            state_json,
-                            outbox: Vec::new(), // Commands live only in the coordinator document.
-                        },
-                        &receipt,
-                    ) {
-                        Ok(_) => Ok(AcceptOutcome::Accepted),
-                        Err(StoreError::DuplicateDelivery) => {
-                            // A replay never overwrites the original acceptance
-                            // or re-applies its actor. Only the diagnostic attempt
-                            // log records the replay.
-                            self.store
-                                .record_delivery_attempt(attempt("duplicate"))
-                                .map_err(|_| {
-                                    G::Error::from_static("SQLite delivery attempt failed")
-                                })?;
-                            Ok(AcceptOutcome::Accepted)
-                        }
-                        Err(_) => Err(G::Error::from_static("SQLite delivery commit failed")),
+                    // Read-only upgrade compatibility: a pre-write-budget
+                    // binary may have kept a legacy receipt for this delivery.
+                    if self
+                        .store
+                        .delivery_receipt_exists(delivery_id)
+                        .map_err(|_| G::Error::from_static("SQLite receipt read failed"))?
+                    {
+                        return Ok(AcceptOutcome::Accepted);
                     }
                 }
+
+                if let Signal::Removal { installation } = &signal {
+                    if *installation != snapshot.identity.installation() {
+                        return Ok(AcceptOutcome::Ignored);
+                    }
+                    if !snapshot.dormant
+                        || snapshot.dormant_reason != Some(DormantReason::Removed)
+                        || !snapshot.comment_probes.is_empty()
+                        || snapshot.retry_at != 0
+                    {
+                        snapshot.dormant(DormantReason::Removed);
+                        snapshot.comment_probes.clear();
+                        snapshot.retry_at = 0;
+                    }
+                    if let Some(key) = &spent_key {
+                        snapshot.spent_evidence.insert(key.clone());
+                    }
+                    record_delivery(&mut snapshot, delivery_id, meta, time_ms);
+                    self.commit_accept(revision, snapshot, time_ms)?;
+                    // Commit first, then physically remove the alarm: a crash
+                    // between them leaves a dormant snapshot that the next
+                    // stray alarm disarms.
+                    self.alarm.disarm().await?;
+                    return Ok(AcceptOutcome::Accepted);
+                }
+
+                if let Signal::Comment(command) = &signal {
+                    // The exact numeric comment ID is the execution key. A
+                    // terminal disposition or a command already queued (in
+                    // the pending set or the coordinator) makes a redelivery
+                    // a zero-write duplicate, even when the queue is full.
+                    let duplicate = snapshot.terminal_comments.contains(&command.comment_id)
+                        || snapshot.pending.iter().any(|pending| {
+                            matches!(pending, Signal::Comment(queued)
+                                if queued.comment_id == command.comment_id)
+                        })
+                        || snapshot.coordinator.as_ref().is_some_and(|coordinator| {
+                            coordinator
+                                .pending_comments
+                                .contains_key(&command.comment_id)
+                        });
+                    if duplicate {
+                        self.arm_without_write(&snapshot, time_ms).await?;
+                        return Ok(AcceptOutcome::Accepted);
+                    }
+                    // Upgrade compatibility: an older binary may already have
+                    // executed this command and kept only its legacy
+                    // command-only receipt. Reading it is free and prevents an
+                    // upgrade-era replay from redoing the effect.
+                    let legacy = format!("comment:{}", command.comment_id);
+                    if self
+                        .store
+                        .delivery_receipt_exists(&legacy)
+                        .map_err(|_| G::Error::from_static("SQLite receipt read failed"))?
+                    {
+                        return Ok(AcceptOutcome::Accepted);
+                    }
+                    // Count both stages: signals still folded in this snapshot
+                    // and commands already handed to the coordinator. Reject
+                    // before any write so ingress can leave it for redelivery.
+                    let pending_comments = snapshot
+                        .pending
+                        .iter()
+                        .filter(|signal| matches!(signal, Signal::Comment(_)))
+                        .count()
+                        + snapshot
+                            .coordinator
+                            .as_ref()
+                            .map_or(0, |coordinator| coordinator.pending_comments.len());
+                    if pending_comments >= MAX_PENDING_COMMENTS {
+                        return Ok(AcceptOutcome::Busy);
+                    }
+                }
+
+                if let Signal::Checks(head_sha) = &signal {
+                    // Established, matching observations by the GitHub
+                    // Actions producer are the primary authoritative wake for
+                    // the current candidate. They join the ordinary hint path
+                    // so the next slice performs the requested actual check
+                    // read, while the 180s timer remains only the fallback.
+                    //
+                    // A nonmatching SHA is advisory noise: 202 with no durable
+                    // hint, no state write and no alarm churn. In particular
+                    // it must not accelerate the 30-minute idle reconcile.
+                    let matching_candidate = snapshot
+                        .coordinator
+                        .as_ref()
+                        .and_then(|coordinator| coordinator.core.active.as_ref())
+                        .and_then(|active| active.candidate_sha.as_deref())
+                        == Some(head_sha.as_str());
+                    if !matching_candidate {
+                        return Ok(AcceptOutcome::Accepted);
+                    }
+                }
+
+                // Advisory duplicates need no receipt. For label actor/echo
+                // evidence, a distinct UUID must be spent even if its payload
+                // is already pending: after a drain it could affect attribution.
+                if spent_key.is_none() && snapshot.pending.contains(&signal) {
+                    self.arm_without_write(&snapshot, time_ms).await?;
+                    return Ok(AcceptOutcome::Accepted);
+                }
+
+                // Only work that can actually make a dormant repository
+                // runnable may wake it. Unrelated hints stay durable but keep
+                // the queue asleep, so a removed installation is never
+                // re-probed by a check-run or an ordinary pull-request event.
+                // A comment gets one auth probe: it must prove the App mention
+                // and write permission before the queue is allowed to wake.
+                if let Signal::Comment(command) = &signal {
+                    if snapshot.dormant && is_probe_command(command) {
+                        if snapshot.comment_probes.is_empty() {
+                            snapshot.retry_at = 0;
+                        }
+                        snapshot.comment_probes.insert(command.comment_id);
+                    }
+                }
+                let wake = !snapshot.dormant
+                    || crate::orchestration::signal_wakes_dormant(&snapshot, &signal);
+                snapshot.pending.insert(signal);
+                if wake {
+                    snapshot.wake();
+                }
+                let state_json = serde_json::to_string(&snapshot)
+                    .map_err(|_| G::Error::from_static("invalid stored queue"))?;
+                if spent_key.is_none() && state_json == before {
+                    self.arm_without_write(&snapshot, time_ms).await?;
+                    return Ok(AcceptOutcome::Accepted);
+                }
+                if let Some(key) = &spent_key {
+                    snapshot.spent_evidence.insert(key.clone());
+                }
+                record_delivery(&mut snapshot, delivery_id, meta, time_ms);
+                // Acknowledged work always has a durable wakeup, even if this
+                // isolate dies before returning the HTTP response.
+                self.arm_without_write(&snapshot, time_ms).await?;
+                self.commit_accept(revision, snapshot, time_ms)?;
+                Ok(AcceptOutcome::Accepted)
             })
             .await
+    }
+
+    /// Restores a consumed wakeup without touching the snapshot bytes. The
+    /// runtime compares the real alarm before writing; `only_earlier` keeps a
+    /// genuinely earlier concurrent wake. A dormant queue with no pending
+    /// probe arms nothing. No stored deadline is used as proof that the same
+    /// observation will actually run.
+    async fn arm_without_write(&self, snapshot: &Snapshot, time_ms: u64) -> Result<(), G::Error> {
+        if !snapshot.needs_alarm() {
+            return Ok(());
+        }
+        let at = snapshot.retry_at.max(time_ms.saturating_add(SLICE_MS));
+        if snapshot.retry_at > time_ms {
+            self.alarm.settle(at, snapshot.retry_at).await?;
+        } else {
+            self.alarm.arm(at, true).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes accepted state without a delivery receipt or diagnostic attempt.
+    /// No-op replays never reach this point because their encoded bytes are
+    /// compared before the write.
+    fn commit_accept(
+        &self,
+        revision: u64,
+        mut snapshot: Snapshot,
+        time_ms: u64,
+    ) -> Result<(), G::Error> {
+        let wall = self.fold_writes(&mut snapshot, time_ms);
+        let state_json = serde_json::to_string(&snapshot)
+            .map_err(|_| G::Error::from_static("invalid stored queue"))?;
+        let before = self.store.total_changes();
+        let result = self
+            .store
+            .commit_state(InboundCommit {
+                // The numeric comment ID or webhook delivery UUID is kept for
+                // the inert column only; it no longer deduplicates anything.
+                delivery_id: format!("state:{revision}:{}", time_ms),
+                received_at_ms: time_ms as i64,
+                expected_generation: Some(revision),
+                new_generation: revision + 1,
+                state_json,
+                outbox: Vec::new(),
+            })
+            .map(|_| ())
+            .map_err(|_| G::Error::from_static("SQLite delivery commit failed"));
+        self.store
+            .record_sql(wall, before, "inbound", result.is_ok());
+        if result.is_ok() {
+            *self.store.observed.lock().unwrap() = None;
+        }
+        result
     }
 
     /// Checkpoints the squash gate/handoff under the exclusive gate.
@@ -572,7 +834,7 @@ where
                 latest.coordinator = Some(coordinator.state().clone());
                 let time_ms =
                     platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
-                self.checkpoint(revision, &latest, time_ms)?;
+                self.checkpoint_op(revision, &latest, &[], time_ms, None, "squash")?;
                 Ok(true)
             })
             .await
@@ -631,14 +893,16 @@ where
                 match permission {
                     Some(CommentPermission::Allowed) => latest.wake(),
                     Some(CommentPermission::Denied | CommentPermission::Invalid) => {
-                        // Conclusive rejection is finished; an unavailable check
-                        // only consumes the dormant probe, not the accepted command.
+                        // Conclusive rejection is finished: keep the exact command
+                        // ID as a terminal spent marker in the same checkpoint so that
+                        // a reopen cannot re-execute it after permission change.
                         latest.pending.retain(
                             |signal| !matches!(signal, Signal::Comment(c) if c.comment_id == id),
                         );
                         if let Some(state) = &mut latest.coordinator {
                             state.pending_comments.remove(&id);
                         }
+                        latest.terminal_comments.insert(id);
                     }
                     _ => {}
                 }
@@ -650,7 +914,7 @@ where
                         .arm(latest.retry_at.max(now.saturating_add(SLICE_MS)), false)
                         .await?;
                 }
-                self.checkpoint(revision, &latest, now)?;
+                self.checkpoint_op(revision, &latest, &[], now, None, "probe")?;
                 if !latest.needs_alarm() {
                     self.alarm.disarm().await?;
                 }
@@ -678,7 +942,9 @@ where
                     return Ok(None::<(u64, Snapshot)>);
                 }
                 if snapshot.retry_at > time_ms {
-                    self.alarm.arm(snapshot.retry_at, false).await?;
+                    self.alarm
+                        .settle(snapshot.retry_at, snapshot.retry_at)
+                        .await?;
                     return Ok(None::<(u64, Snapshot)>);
                 }
                 if !snapshot.dormant
@@ -692,9 +958,6 @@ where
                     // running only that command.
                     return Ok(None::<(u64, Snapshot)>);
                 }
-                self.alarm
-                    .arm(time_ms.saturating_add(BACKSTOP_MS), false)
-                    .await?;
                 Ok(Some((revision, snapshot)))
             })
             .await?;
@@ -750,7 +1013,10 @@ where
                             // A stale 404 must not put newly accepted work back to sleep.
                             return self
                                 .alarm
-                                .arm(latest.retry_at.max(time_ms.saturating_add(SLICE_MS)), false)
+                                .settle(
+                                    latest.retry_at.max(time_ms.saturating_add(SLICE_MS)),
+                                    latest.retry_at,
+                                )
                                 .await;
                         }
                         if error.is_terminal_configuration() {
@@ -786,7 +1052,7 @@ where
                             self.alarm.disarm().await?;
                             return Ok(());
                         }
-                        self.alarm.arm(latest.retry_at, false).await?;
+                        self.alarm.settle(latest.retry_at, latest.retry_at).await?;
                         self.checkpoint(revision, &latest, time_ms)?;
                         Ok(())
                     })
@@ -795,7 +1061,12 @@ where
             }
         };
 
-        let Some((mut coordinator, work, intent_error)) = self
+        // One alarm may batch a serial prefix of strictly replay-safe reads.
+        // No pre-inflight checkpoint is written: a crash mid-read simply
+        // replays the same authoritative read on the next wake. The prefix
+        // stops before every effect, which keeps its durable write-ahead
+        // intent and backstop unchanged.
+        let mut next = self
             .gate
             .exclusive(async || {
                 let (revision, mut latest) = self
@@ -828,138 +1099,374 @@ where
                 }
                 latest.apply_signals(&mut coordinator, time_ms);
                 let work = coordinator.on_alarm(time_ms);
-                let intent_error = if let Some(Work {
-                    op: WorkOp::Command(command),
-                    ..
-                }) = &work
-                {
-                    session
-                        .record_intent(command, coordinator.session_mut())
-                        .is_err()
-                } else {
-                    false
-                };
-                latest.coordinator = Some(coordinator.state().clone());
-                let events = coordinator.take_events();
-                self.checkpoint_events(revision, &latest, &events, time_ms)?;
-                Ok(Some((coordinator, work, intent_error)))
-            })
-            .await?
-        else {
-            return Ok(());
-        };
-
-        let result = if let Some(work) = &work {
-            Some(
-                execute(
-                    &session,
-                    &auth,
-                    &mut coordinator,
-                    work,
-                    intent_error,
-                    async |stage, context| {
-                        self.checkpoint_squash(
-                            work,
-                            stage,
-                            context,
-                            session.app_id(),
-                            slice_lifecycle,
-                        )
-                        .await
-                        .unwrap_or(false)
-                    },
-                )
-                .await,
-            )
-        } else {
-            None
-        };
-
-        self.gate
-            .exclusive(async || {
-                let (revision, mut latest) = self
-                    .load()?
-                    .ok_or_else(|| G::Error::from_static("queue missing"))?;
-                if latest.lifecycle_generation != slice_lifecycle {
-                    // Fence the in-flight continuation: the result may already
-                    // have reached GitHub, but the queue must not apply a
-                    // stale settlement or re-arm over the newer lifecycle.
-                    if !latest.needs_alarm() {
-                        self.alarm.disarm().await?;
-                    }
-                    return Ok(());
-                }
-                let time_ms =
-                    platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
-                let state = latest
-                    .coordinator
-                    .take()
-                    .ok_or_else(|| G::Error::from_static("coordinator missing"))?;
-                let evidence = match (work.as_ref().map(|work| &work.op), &result) {
-                    (Some(WorkOp::Command(command)), Some(WorkResult::Command(Ok(
-                        CommandExecution::CheckFailureEvidence(Some(evidence)),
-                    )))) if matches!(&command.action, Action::Comment { check_failure: Some(notice), .. }
-                        if notice.name == evidence.name) => {
-                        Some((command.pr, command.generation, evidence.clone()))
-                    }
-                    _ => None,
-                };
-                let mut coordinator = match (work, result) {
-                    (Some(work), Some(result)) => Self::settle_work(
-                        state,
+                let Some(work) = work else {
+                    self.finish_slice(
+                        revision,
+                        latest,
                         coordinator,
-                        &work,
-                        result,
                         time_ms,
-                        session.app_id(),
-                    )?,
-                    (None, None) => Coordinator::from_state(state)
-                        .map_err(|_| G::Error::from_static("invalid coordinator state"))?,
-                    _ => unreachable!("work and result are paired"),
+                        connector,
+                        false,
+                        connecting_installation,
+                        &connect_snapshot.identity,
+                    )
+                    .await?;
+                    return Ok(None);
                 };
-                // Merge webhooks accepted during network awaits into the new snapshot.
-                coordinator.apply_pending_config(time_ms);
-                latest.apply_signals(&mut coordinator, time_ms);
-                latest.failures = 0;
-                latest.uninstalled_failures = 0;
-                latest.dormant_reason = None;
-                // A successful slice under a pending installation is the
-                // verified access that binds the new ID. The stored identity
-                // was protected until this point. If newer work recorded a
-                // different candidate during the network call, keep it: that
-                // candidate has not been verified yet.
-                if connecting_installation.is_some()
-                    && latest.pending_installation == connecting_installation
-                {
-                    latest.identity = connect_snapshot.identity.clone();
-                    latest.pending_installation = None;
-                }
-                latest.retry_at = connector.retry_at();
-                if let Some(next) = coordinator.next_alarm_at_ms(time_ms) {
+                if replay_safe_read(&work) {
+                    Ok(Some(SliceStep::Read {
+                        revision,
+                        latest,
+                        coordinator,
+                        work,
+                    }))
+                } else {
+                    let intent_error = if let WorkOp::Command(command) = &work.op {
+                        session
+                            .record_intent(command, coordinator.session_mut())
+                            .is_err()
+                    } else {
+                        false
+                    };
+                    latest.coordinator = Some(coordinator.state().clone());
+                    let events = coordinator.take_events();
                     self.alarm
-                        .arm(
-                            next.max(latest.retry_at)
-                                .max(time_ms.saturating_add(SLICE_MS)),
-                            false,
-                        )
+                        .backstop(time_ms.saturating_add(BACKSTOP_MS))
+                        .await?;
+                    self.checkpoint_events(revision, &latest, &events, time_ms)?;
+                    Ok(Some(SliceStep::Effect {
+                        coordinator,
+                        work,
+                        intent_error,
+                    }))
+                }
+            })
+            .await?;
+
+        let mut executed_keys: Vec<WorkKey> = Vec::new();
+        while let Some(step) = next {
+            match step {
+                SliceStep::Read {
+                    revision,
+                    mut latest,
+                    mut coordinator,
+                    work,
+                } => {
+                    executed_keys.push(work.key);
+                    let result = execute(
+                        &session,
+                        &auth,
+                        &mut coordinator,
+                        &work,
+                        false,
+                        async |stage, context| {
+                            self.checkpoint_squash(
+                                &work,
+                                stage,
+                                context,
+                                session.app_id(),
+                                slice_lifecycle,
+                            )
+                            .await
+                            .unwrap_or(false)
+                        },
+                    )
+                    .await;
+                    next = self
+                        .gate
+                        .exclusive(async || {
+                            let (stored_revision, mut stored) = self
+                                .load()?
+                                .ok_or_else(|| G::Error::from_static("queue missing"))?;
+                            // Any concurrent ingress, panel request, removal or
+                            // wake changes the revision or lifecycle. Discard
+                            // the in-memory prefix: every read in it is
+                            // replay-safe, so the next alarm redoes it rather
+                            // than write over newer state.
+                            if stored.lifecycle_generation != slice_lifecycle
+                                || stored_revision != revision
+                            {
+                                let now = platform::now_ms()
+                                    .ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+                                let retry_floor = connector.retry_at();
+                                if stored.lifecycle_generation == slice_lifecycle
+                                    && retry_floor > stored.retry_at
+                                {
+                                    // A 429/Retry-After observed by the
+                                    // discarded prefix is a real server
+                                    // deadline. Raise the floor on the newer
+                                    // revision; never replace its state with
+                                    // the stale in-memory prefix.
+                                    stored.retry_at = retry_floor;
+                                    self.checkpoint_op(
+                                        stored_revision,
+                                        &stored,
+                                        &[],
+                                        now,
+                                        None,
+                                        "retry-floor",
+                                    )?;
+                                }
+                                if stored.needs_alarm() {
+                                    // The newer revision is still durable even if an overlapping
+                                    // callback consumed its prompt wake. Re-select it rather than
+                                    // leaving only the provisional crash backstop.
+                                    self.alarm
+                                        .settle(
+                                            stored.retry_at.max(now.saturating_add(SLICE_MS)),
+                                            stored.retry_at,
+                                        )
+                                        .await?;
+                                } else {
+                                    self.alarm.disarm().await?;
+                                }
+                                return Ok(None);
+                            }
+                            let time_ms = platform::now_ms()
+                                .ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+                            // The carried coordinator is the only state that
+                            // holds this prefix; settled reads never left
+                            // memory before this point.
+                            coordinator
+                                .apply_work(time_ms, work.key, result)
+                                .map_err(|_| G::Error::from_static("read settlement failed"))?;
+                            if let WorkOp::Comment { comment_id } = &work.op {
+                                if !coordinator
+                                    .state()
+                                    .pending_comments
+                                    .contains_key(comment_id)
+                                {
+                                    latest.terminal_comments.insert(*comment_id);
+                                }
+                            }
+                            let config_changed =
+                                coordinator.apply_pending_config(time_ms).is_some();
+                            // Probe with a clone. `on_alarm` marks work as
+                            // issued/in-flight; when the next step is an effect
+                            // that mutation must NOT be persisted, or the effect
+                            // would run with its issuance-time logic skipped.
+                            let mut probe = coordinator.clone();
+                            let next_work = if config_changed || connector.budget_exhausted() {
+                                None
+                            } else {
+                                probe.on_alarm(time_ms)
+                            };
+                            if let Some(next_work) = next_work.filter(|work| {
+                                executed_keys.len() < MAX_BATCH_READS
+                                    && replay_safe_read(work)
+                                    && read_prefix_open(&probe)
+                                    && !executed_keys.contains(&work.key)
+                            }) {
+                                return Ok(Some(SliceStep::Read {
+                                    revision,
+                                    latest,
+                                    coordinator: probe,
+                                    work: next_work,
+                                }));
+                            }
+                            // Stop before any effect. The prefix settles in one
+                            // checkpoint and the effect runs with its own
+                            // durable write-ahead mark on the next alarm.
+                            self.finish_slice(
+                                revision,
+                                latest,
+                                coordinator,
+                                time_ms,
+                                connector,
+                                true,
+                                connecting_installation,
+                                &connect_snapshot.identity,
+                            )
+                            .await?;
+                            Ok(None)
+                        })
                         .await?;
                 }
-                if coordinator.history_prune_due(time_ms) {
-                    let cutoff = time_ms.saturating_sub(crate::coordinator::HISTORY_RETENTION_MS);
-                    let _ = self.store.prune_history(
-                        cutoff as i64,
-                        cutoff as i64,
-                        crate::coordinator::HISTORY_PRUNE_BATCH,
-                    );
-                    coordinator.note_history_pruned(time_ms);
+                SliceStep::Effect {
+                    mut coordinator,
+                    work,
+                    intent_error,
+                } => {
+                    let result = execute(
+                        &session,
+                        &auth,
+                        &mut coordinator,
+                        &work,
+                        intent_error,
+                        async |stage, context| {
+                            self.checkpoint_squash(
+                                &work,
+                                stage,
+                                context,
+                                session.app_id(),
+                                slice_lifecycle,
+                            )
+                            .await
+                            .unwrap_or(false)
+                        },
+                    )
+                    .await;
+                    self.gate
+                        .exclusive(async || {
+                            let (stored_revision, mut current) = self
+                                .load()?
+                                .ok_or_else(|| G::Error::from_static("queue missing"))?;
+                            if current.lifecycle_generation != slice_lifecycle {
+                                // Fence the in-flight continuation: the result
+                                // may already have reached GitHub, but the
+                                // queue must not apply a stale settlement or
+                                // re-arm over the newer lifecycle.
+                                if !current.needs_alarm() {
+                                    self.alarm.disarm().await?;
+                                }
+                                return Ok(());
+                            }
+                            let time_ms = platform::now_ms()
+                                .ok_or_else(|| G::Error::from_static("clock unavailable"))?;
+                            let state = current
+                                .coordinator
+                                .take()
+                                .ok_or_else(|| G::Error::from_static("coordinator missing"))?;
+                            let evidence = match (&work.op, &result) {
+                                (WorkOp::Command(command), WorkResult::Command(Ok(
+                                    CommandExecution::CheckFailureEvidence(Some(evidence)),
+                                ))) if matches!(&command.action, Action::Comment { check_failure: Some(notice), .. }
+                                    if notice.name == evidence.name) => {
+                                    Some((command.pr, command.generation, evidence.clone()))
+                                }
+                                _ => None,
+                            };
+                            let mut coordinator = Self::settle_work(
+                                state,
+                                coordinator,
+                                &work,
+                                result,
+                                time_ms,
+                                session.app_id(),
+                            )?;
+                            if let WorkOp::Comment { comment_id } = &work.op {
+                                if !coordinator
+                                    .state()
+                                    .pending_comments
+                                    .contains_key(comment_id)
+                                {
+                                    current.terminal_comments.insert(*comment_id);
+                                }
+                            }
+                            // Merge webhooks accepted during network awaits into
+                            // the new snapshot.
+                            coordinator.apply_pending_config(time_ms);
+                            current.apply_signals(&mut coordinator, time_ms);
+                            current.failures = 0;
+                            current.uninstalled_failures = 0;
+                            current.dormant_reason = None;
+                            // A successful slice under a pending installation is
+                            // the verified access that binds the new ID. The stored
+                            // identity was protected until this point. If newer work
+                            // recorded a different candidate during the network call,
+                            // keep it: that candidate has not been verified yet.
+                            if connecting_installation.is_some()
+                                && current.pending_installation == connecting_installation
+                            {
+                                current.identity = connect_snapshot.identity.clone();
+                                current.pending_installation = None;
+                            }
+                            current.retry_at = current.retry_at.max(connector.retry_at());
+                            if current.retry_at <= time_ms {
+                                current.retry_at = 0;
+                            }
+                            if let Some(next) = coordinator.next_alarm_at_ms(time_ms) {
+                                self.alarm
+                                    .settle(
+                                        next.max(current.retry_at)
+                                            .max(time_ms.saturating_add(SLICE_MS)),
+                                        current.retry_at,
+                                    )
+                                    .await?;
+                            }
+                            self.prune_history(&mut coordinator, time_ms);
+                            current.coordinator = Some(coordinator.state().clone());
+                            let events = coordinator.take_events();
+                            self.checkpoint_with_evidence(stored_revision, &current, &events, time_ms,
+                                evidence.as_ref().map(|(pr, generation, evidence)| (*pr, *generation, evidence)))?;
+                            Ok(())
+                        })
+                        .await?;
+                    next = None;
                 }
-                latest.coordinator = Some(coordinator.state().clone());
-                let events = coordinator.take_events();
-                self.checkpoint_with_evidence(revision, &latest, &events, time_ms,
-                    evidence.as_ref().map(|(pr, generation, evidence)| (*pr, *generation, evidence)))?;
-                Ok(())
-            })
-            .await
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists the applied read prefix exactly once and arms its next wake.
+    /// Events are written atomically with the state; a crash before this call
+    /// only loses replayable observations, never an external effect.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_slice<C: Connector>(
+        &self,
+        revision: u64,
+        mut latest: Snapshot,
+        mut coordinator: Coordinator,
+        time_ms: u64,
+        connector: &C,
+        read_prefix: bool,
+        connecting_installation: Option<u64>,
+        connect_identity: &Identity,
+    ) -> Result<(), G::Error> {
+        self.prune_history(&mut coordinator, time_ms);
+        latest.failures = 0;
+        latest.uninstalled_failures = 0;
+        latest.dormant_reason = None;
+        if connecting_installation.is_some()
+            && latest.pending_installation == connecting_installation
+        {
+            latest.identity = connect_identity.clone();
+            latest.pending_installation = None;
+        }
+        latest.retry_at = latest.retry_at.max(connector.retry_at());
+        if latest.retry_at <= time_ms {
+            latest.retry_at = 0;
+        }
+        if let Some(next) = coordinator.next_alarm_at_ms(time_ms) {
+            self.alarm
+                .settle(
+                    next.max(latest.retry_at)
+                        .max(time_ms.saturating_add(SLICE_MS)),
+                    latest.retry_at,
+                )
+                .await?;
+        } else if !latest.needs_alarm() {
+            self.alarm.disarm().await?;
+        }
+        // A read-only prefix that produced no byte change and no event skips
+        // the write entirely; the store compares the encoded snapshot.
+        latest.coordinator = Some(coordinator.state().clone());
+        let events = coordinator.take_events();
+        if read_prefix && events.is_empty() {
+            if let Some((current, before)) = self.load()? {
+                if current == revision && stable_validation_read(&before, &latest) {
+                    *self.store.observed.lock().unwrap() = Some((revision, latest));
+                    return Ok(());
+                }
+            }
+        }
+        self.checkpoint_with_evidence(revision, &latest, &events, time_ms, None)
+    }
+
+    fn prune_history(&self, coordinator: &mut Coordinator, time_ms: u64) {
+        if coordinator.history_prune_due(time_ms) {
+            let cutoff = time_ms.saturating_sub(crate::coordinator::HISTORY_RETENTION_MS);
+            let wall = platform::now_ms().unwrap_or(time_ms);
+            let before = self.store.total_changes();
+            let _ = self.store.prune_history(
+                cutoff as i64,
+                cutoff as i64,
+                crate::coordinator::HISTORY_PRUNE_BATCH,
+            );
+            self.store.record_sql(wall, before, "prune", false);
+            coordinator.note_history_pruned(time_ms);
+        }
     }
 
     fn settle_work(
@@ -1094,7 +1601,7 @@ where
                     latest.coordinator = Some(coordinator.state().clone());
                     let time_ms = platform::now_ms()
                         .ok_or_else(|| G::Error::from_static("clock unavailable"))?;
-                    self.checkpoint_events(revision, &latest, &events, time_ms)?;
+                    self.checkpoint_op(revision, &latest, &events, time_ms, None, "panel")?;
                 }
                 Ok(outcome)
             })
@@ -1184,7 +1691,7 @@ where
             .await?;
         let time_ms =
             platform::now_ms().ok_or_else(|| G::Error::from_static("clock unavailable"))?;
-        self.checkpoint_events(revision, &latest, &[event], time_ms)?;
+        self.checkpoint_op(revision, &latest, &[event], time_ms, None, "panel")?;
         Ok(crate::panel::PanelOutcome::Accepted(
             crate::panel::PanelAcceptance {
                 request_id: request.request_id,
@@ -1274,13 +1781,32 @@ where
             return Ok(None);
         };
         let dormant = dormant_reason(&snapshot);
-        let deliveries = crate::events::load_deliveries(self.store, crate::events::MAX_DELIVERIES)
-            .map_err(|_| G::Error::from_static("delivery history unavailable"))?;
+        let deliveries = if snapshot.delivery_log.is_empty() {
+            crate::events::load_deliveries(self.store, crate::events::MAX_DELIVERIES)
+                .map_err(|_| G::Error::from_static("delivery history unavailable"))?
+        } else {
+            snapshot
+                .delivery_log
+                .iter()
+                .map(|record| crate::events::DeliveryView {
+                    at_ms: record.at_ms,
+                    delivery_id: record.delivery_id.clone(),
+                    event: record.event.clone(),
+                    action: record.action.clone(),
+                    result: record.result.clone(),
+                })
+                .collect()
+        };
         let _ = permission;
+        let write_budget = Some(self.store.sample_writes(snapshot.write_budget, now_ms));
         match snapshot.coordinator.as_ref() {
-            Some(state) => Ok(Some(crate::read_model::diagnostics_view_with_dormant(
-                state, deliveries, now_ms, dormant,
-            ))),
+            Some(state) => {
+                let mut view = crate::read_model::diagnostics_view_with_dormant(
+                    state, deliveries, now_ms, dormant,
+                );
+                view.write_budget = write_budget;
+                Ok(Some(view))
+            }
             None if dormant.is_some() => Ok(Some(crate::read_model::DiagnosticsView {
                 deliveries,
                 reconcile: crate::read_model::ReconcileView {
@@ -1297,9 +1823,28 @@ where
                 manual_pause: None,
                 freeze: None,
                 dormant_reason: dormant,
+                write_budget,
             })),
             None => Ok(None),
         }
+    }
+}
+
+/// Append one accepted delivery to the bounded in-snapshot diagnostics log.
+/// Callers invoke this only on a path that already changes state, so a no-op
+/// replay adds neither bytes nor rows.
+fn record_delivery(snapshot: &mut Snapshot, delivery_id: &str, meta: &DeliveryMeta, time_ms: u64) {
+    snapshot
+        .delivery_log
+        .push_front(crate::orchestration::DeliveryRecord {
+            at_ms: time_ms,
+            delivery_id: delivery_id.to_owned(),
+            event: meta.event.clone(),
+            action: meta.action.clone(),
+            result: "processed".to_owned(),
+        });
+    while snapshot.delivery_log.len() > crate::orchestration::MAX_DELIVERY_LOG {
+        snapshot.delivery_log.pop_back();
     }
 }
 
@@ -1385,6 +1930,55 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct TimedAlarm {
+        at: Cell<Option<u64>>,
+        owned: Cell<Option<u64>>,
+    }
+
+    impl TimedAlarm {
+        fn schedule(&self, mode: AlarmSchedule, at: u64) {
+            let (at, owned) = mode.choose(self.at.get(), self.owned.get(), at);
+            self.at.set(Some(at));
+            self.owned.set(owned);
+        }
+
+        fn fire(&self, at: u64) {
+            assert_eq!(self.at.take(), Some(at));
+            self.consumed();
+            platform::set_test_now(Some(at));
+        }
+    }
+
+    impl Alarm for TimedAlarm {
+        type Error = TestError;
+
+        async fn arm(&self, at: u64, _: bool) -> Result<(), TestError> {
+            self.schedule(AlarmSchedule::Earlier, at);
+            Ok(())
+        }
+
+        async fn backstop(&self, at: u64) -> Result<(), TestError> {
+            self.schedule(AlarmSchedule::Backstop, at);
+            Ok(())
+        }
+
+        async fn settle(&self, at: u64, retry_floor: u64) -> Result<(), TestError> {
+            self.schedule(AlarmSchedule::Settle { retry_floor }, at);
+            Ok(())
+        }
+
+        fn consumed(&self) {
+            self.owned.set(None);
+        }
+
+        async fn disarm(&self) -> Result<(), TestError> {
+            self.at.set(None);
+            self.consumed();
+            Ok(())
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct SliceSigner;
 
@@ -1404,6 +1998,7 @@ mod tests {
         base_status: u16,
         cleanup_attempts: Cell<u32>,
         posted: RefCell<Vec<String>>,
+        before_post: Box<dyn Fn(&str)>,
     }
 
     fn json_response(status: u16, value: serde_json::Value) -> TransportResponse {
@@ -1478,6 +2073,7 @@ mod tests {
                     if request.method == Method::Post {
                         let post: serde_json::Value =
                             serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+                        (failure.before_post)(post["body"].as_str().unwrap());
                         failure
                             .posted
                             .borrow_mut()
@@ -1493,6 +2089,25 @@ mod tests {
                     serde_json::json!({
                         "token": "synthetic-token",
                         "expires_at": "2099-01-01T00:00:00Z"
+                    }),
+                ));
+            }
+            if url.ends_with("/app") {
+                return Ok(json_response(
+                    200,
+                    serde_json::json!({
+                        "id": 42,
+                        "slug": "mergespan",
+                        "login": "mergespan[bot]"
+                    }),
+                ));
+            }
+            if url.contains("/collaborators/") {
+                return Ok(json_response(
+                    200,
+                    serde_json::json!({
+                        "permission": "read",
+                        "user": {"id": 9001}
                     }),
                 ));
             }
@@ -1602,6 +2217,8 @@ mod tests {
 
     #[derive(Default)]
     struct ConfigFixture {
+        idle: bool,
+        complete_merge: bool,
         file_on_main: Cell<bool>,
         ready_label: bool,
         fail_rules_once: Cell<bool>,
@@ -1612,6 +2229,9 @@ mod tests {
         scans: Cell<usize>,
         green_gates: Cell<usize>,
         puts: Cell<usize>,
+        candidate_reads: Cell<usize>,
+        merge_readbacks: Cell<usize>,
+        cleanup_deletes: Cell<usize>,
     }
 
     #[derive(Clone)]
@@ -1718,13 +2338,23 @@ mod tests {
                 self.scans.set(self.scans.get() + 1);
                 if self.ready_label {
                     (200, json!([pull(7, "queue"), pull(8, "ready")]))
+                } else if self.idle || (self.complete_merge && self.puts.get() != 0) {
+                    (200, json!([]))
                 } else if self.file_on_main.get() {
                     (503, json!({}))
                 } else {
                     (200, json!([pull(7, "queue")]))
                 }
             } else if url.ends_with("/pulls/7") {
-                (200, pull(7, "queue"))
+                let mut body = pull(7, "queue");
+                if self.complete_merge && self.puts.get() != 0 {
+                    body["state"] = json!("closed");
+                    body["merged"] = json!(true);
+                    body["merge_commit_sha"] = json!(e);
+                }
+                (200, body)
+            } else if url.ends_with("/pulls/8") || url.ends_with("/pulls/9") {
+                (404, json!({}))
             } else if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
                 match self.branch.get() {
                     Some(sha) => (
@@ -1748,13 +2378,26 @@ mod tests {
                     200,
                     json!({"sha": c, "tree": {"sha": d}, "parents": [{"sha": a}, {"sha": b}]}),
                 )
+            } else if self.complete_merge && url.ends_with(&format!("/git/commits/{e}")) {
+                assert_eq!(self.puts.get(), 1);
+                self.merge_readbacks.set(self.merge_readbacks.get() + 1);
+                (
+                    200,
+                    json!({"sha": e, "tree": {"sha": d}, "parents": [{"sha": a}]}),
+                )
             } else if url.ends_with("/actions/runs") {
-                if self.green_ci.get() {
+                self.candidate_reads.set(self.candidate_reads.get() + 1);
+                if self.green_ci.get() || self.complete_merge {
+                    let (status, conclusion) = if self.green_ci.get() {
+                        ("completed", Some("success"))
+                    } else {
+                        ("in_progress", None)
+                    };
                     (
                         200,
                         json!({"total_count": 1, "workflow_runs": [{"id": 10, "workflow_id": 100,
                         "check_suite_id": 20, "head_sha": c, "head_branch": "mergespan/queue/7",
-                        "event": "push", "status": "completed", "conclusion": "success", "run_attempt": 1}]}),
+                        "event": "push", "status": status, "conclusion": conclusion, "run_attempt": 1}]}),
                     )
                 } else {
                     (200, json!({"total_count": 0, "workflow_runs": []}))
@@ -1766,10 +2409,15 @@ mod tests {
                     "head_sha": c, "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/3"}]}),
                 )
             } else if url.ends_with(&format!("/commits/{c}/check-runs")) {
+                let (status, conclusion) = if self.green_ci.get() || !self.complete_merge {
+                    ("completed", Some("success"))
+                } else {
+                    ("in_progress", None)
+                };
                 (
                     200,
                     json!({"total_count": 1, "check_runs": [{"id": 3, "name": "ci", "head_sha": c,
-                    "app": {"id": 15368}, "check_suite": {"id": 20}, "status": "completed", "conclusion": "success"}]}),
+                    "app": {"id": 15368}, "check_suite": {"id": 20}, "status": status, "conclusion": conclusion}]}),
                 )
             } else if url.ends_with(&format!("/commits/{b}/check-runs")) {
                 (200, json!({"total_count": 0, "check_runs": []}))
@@ -1787,6 +2435,16 @@ mod tests {
                 assert_eq!(request.method, Method::Put);
                 self.puts.set(self.puts.get() + 1);
                 (200, json!({"merged": true, "sha": e, "message": "merged"}))
+            } else if url.ends_with("/git/refs/heads/mergespan/queue/7") {
+                // A blocked/stale candidate is cleaned up normally. The
+                // squash test still proves no PUT and no green gate ran.
+                assert_eq!(request.method, Method::Delete);
+                self.cleanup_deletes.set(self.cleanup_deletes.get() + 1);
+                self.branch.set(None);
+                (204, json!({}))
+            } else if self.complete_merge && url.ends_with("/issues/7/labels/queue") {
+                assert_eq!(request.method, Method::Delete);
+                (200, json!([]))
             } else {
                 panic!("unexpected request {:?} {}", request.method, request.url);
             };
@@ -1817,6 +2475,626 @@ mod tests {
         platform::set_test_now(None);
         result.unwrap();
         durable.load().unwrap().unwrap().1.coordinator.unwrap()
+    }
+
+    #[test]
+    fn sqlite_write_budget_ignores_irrelevant_and_exact_pending_replays() {
+        let store = config_store(ConfigSource::File);
+        let alarm = TimedAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let start = store.backend().total_changes();
+        let before = store.load_state().unwrap();
+        futures_lite_block_on(durable.accept(identity(), "ignored", None, 2_000)).unwrap();
+        futures_lite_block_on(durable.accept(
+            identity(),
+            "stale",
+            Some(Signal::Checks("c".repeat(40))),
+            3_000,
+        ))
+        .unwrap();
+        assert_eq!(store.backend().total_changes() - start, 0);
+        assert_eq!(store.load_state().unwrap(), before);
+        assert_eq!(alarm.at.get(), None);
+        futures_lite_block_on(durable.accept(identity(), "first", Some(Signal::Pull(7)), 4_000))
+            .unwrap();
+        let before = store.load_state().unwrap();
+        let writes = store.backend().total_changes();
+        let armed = alarm.at.get();
+        futures_lite_block_on(durable.accept(identity(), "replay", Some(Signal::Pull(7)), 5_000))
+            .unwrap();
+        assert_eq!(store.backend().total_changes(), writes);
+        assert_eq!(store.load_state().unwrap(), before);
+        assert_eq!(alarm.at.get(), armed);
+    }
+
+    #[test]
+    fn sqlite_write_budget_batches_idle_observations() {
+        let store = config_store(ConfigSource::File);
+        for pr in [8, 9] {
+            futures_lite_block_on(
+                Durable {
+                    store: &store,
+                    gate: &Gate,
+                    alarm: &AlarmTarget,
+                }
+                .accept(identity(), &pr.to_string(), Some(Signal::Pull(pr)), 500),
+            )
+            .unwrap();
+        }
+        let fixture = Rc::new(ConfigFixture::default());
+        let start = store.backend().total_changes();
+        let state = config_slice(&store, &fixture, 2_000);
+        // One settlement checkpoint. It writes the state row plus the single
+        // `Enqueued` evidence row for PR 7 discovered by the scan; evidence
+        // must never be suppressed to make a counter look smaller. The three
+        // replay-safe reads (list, PR 8, PR 9) previously needed three
+        // separate alarm checkpoints.
+        let writes = store.backend().total_changes() - start;
+        assert_eq!(
+            writes, 2,
+            "one read settlement checkpoint plus its evidence"
+        );
+        assert!(state.hints.is_empty(), "both authoritative reads settled");
+        assert!(state.core.pull_requests.contains_key(&7));
+        assert_eq!(fixture.scans.get(), 1);
+    }
+
+    #[test]
+    fn sqlite_write_budget_clean_idle_full_rescan() {
+        let store = config_store(ConfigSource::File);
+        let alarm = TimedAlarm::default();
+        let fixture = Rc::new(ConfigFixture {
+            idle: true,
+            ..Default::default()
+        });
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        alarm.at.set(Some(1_000));
+        for n in 0..8 {
+            let at = alarm.at.get().unwrap();
+            let start = store.backend().total_changes();
+            alarm.fire(at);
+            futures_lite_block_on(durable.run_slice(&ConfigTransport(fixture.clone()))).unwrap();
+            let rows = store.backend().total_changes() - start;
+            assert!(rows <= 1, "clean idle rescan used {rows} SQL rows");
+            assert_eq!(fixture.scans.get(), n + 1);
+            if n == 7 {
+                assert_eq!(alarm.at.get(), Some(at + 1_800_000));
+                eprintln!("stable idle rescan: {rows} SQLite rows");
+            }
+        }
+        platform::set_test_now(None);
+    }
+
+    fn signed_event(event: &str, id: u64, mut payload: serde_json::Value) -> HintEnvelope {
+        use mergespan_github::webhook::{verify_and_parse_webhook, webhook_signature_256};
+        payload["repository"] = serde_json::json!({"id": 123, "full_name": "acme/demo", "name": "demo",
+            "owner": {"login": "acme"}, "default_branch": "main", "private": true});
+        payload["installation"] = serde_json::json!({"id": 456});
+        let body = serde_json::to_vec(&payload).unwrap();
+        let secret = b"synthetic-webhook-secret";
+        let signature = webhook_signature_256(secret, &body).unwrap();
+        HintEnvelope::from_webhook(
+            verify_and_parse_webhook(
+                secret,
+                event,
+                &format!("00000000-0000-4000-8000-{id:012}"),
+                &signature,
+                &body,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn signed_candidate_event(id: u64, sha: &str, green: bool) -> HintEnvelope {
+        let (status, conclusion) = if green {
+            ("completed", Some("success"))
+        } else {
+            ("in_progress", None)
+        };
+        let mut activity = serde_json::json!({"id": id, "name": "ci", "event": "push", "head_sha": sha, "status": status,
+            "conclusion": conclusion, "head_branch": "mergespan/queue/7", "app": {"id": 15368}});
+        let (event, action) = match id % 3 {
+            0 => {
+                activity["name"] = serde_json::json!("ci");
+                ("check_run", if green { "completed" } else { "created" })
+            }
+            1 => ("check_suite", if green { "completed" } else { "requested" }),
+            _ => {
+                activity["workflow_id"] = serde_json::json!(100);
+                (
+                    "workflow_run",
+                    if green { "completed" } else { "in_progress" },
+                )
+            }
+        };
+        signed_event(
+            event,
+            id,
+            serde_json::json!({"action": action, (event): activity}),
+        )
+    }
+
+    #[test]
+    fn sqlite_write_budget_tag_to_merge_stays_within_sixty_rows() {
+        use serde_json::json;
+        let store = config_store(ConfigSource::File);
+        let fixture = Rc::new(ConfigFixture {
+            complete_merge: true,
+            ..Default::default()
+        });
+        let alarm = TimedAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let start = store.backend().total_changes();
+        let state = || durable.load().unwrap().unwrap().1.coordinator.unwrap();
+        let fire = |at| {
+            alarm.fire(at);
+            futures_lite_block_on(durable.run_slice(&ConfigTransport(fixture.clone()))).unwrap();
+        };
+        let accept = |hint: &HintEnvelope, at| {
+            platform::set_test_now(Some(at));
+            assert_eq!(
+                futures_lite_block_on(durable.accept_hint(
+                    Identity::from_hint(hint).unwrap(),
+                    hint,
+                    at
+                )),
+                Ok(AcceptOutcome::Accepted)
+            );
+        };
+        let tag = signed_event(
+            "pull_request",
+            99,
+            json!({"action": "labeled", "number": 7,
+            "sender": {"login": "alice"}, "label": {"name": "queue"},
+            "pull_request": {"number": 7, "state": "open", "draft": false, "merged": false,
+                "labels": [{"name": "queue"}], "head": {"sha": "b".repeat(40), "ref": "topic", "repo": {"id": 123}},
+                "base": {"sha": "a".repeat(40), "ref": "main", "repo": {"id": 123}}}}),
+        );
+        accept(&tag, 1_000);
+        let mut candidate_at = None;
+        for _ in 0..20 {
+            let at = alarm.at.get().unwrap();
+            fire(at);
+            if fixture.candidate_reads.get() > 0 {
+                candidate_at = Some(at);
+                break;
+            }
+        }
+        let candidate_at = candidate_at.expect("candidate reached pending CI");
+        let candidate = state().core.active.unwrap().candidate_sha.unwrap();
+        assert_eq!(candidate, "c".repeat(40));
+        for id in 1..=20 {
+            let at = candidate_at + id * 90_000;
+            while let Some(next) = alarm.at.get().filter(|next| *next <= at) {
+                fire(next);
+                assert_eq!(fixture.puts.get(), 0, "candidate is still pending");
+            }
+            let green = id == 20;
+            fixture.green_ci.set(green);
+            let hint = signed_candidate_event(id, &candidate, green);
+            assert_eq!(
+                Signal::from_hint(&hint),
+                Some(Signal::Checks(candidate.clone()))
+            );
+            accept(&hint, at);
+            let next = alarm.at.get().unwrap();
+            assert!(next <= at + 1_000);
+            if id == 1 {
+                let before = store.load_state().unwrap();
+                let writes = store.backend().total_changes();
+                accept(&hint, at + 1);
+                assert_eq!(store.backend().total_changes() - writes, 0);
+                assert_eq!(store.load_state().unwrap(), before);
+                assert_eq!(alarm.at.get(), Some(next));
+            }
+            let reads = fixture.candidate_reads.get();
+            fire(next);
+            assert!(
+                fixture.candidate_reads.get() > reads,
+                "matching event {id} must actually read candidate checks"
+            );
+            assert_eq!(fixture.puts.get(), 0, "observation is not a squash handoff");
+        }
+        for _ in 0..20 {
+            if fixture.cleanup_deletes.get() == 1 && state().outbox.is_empty() {
+                break;
+            }
+            fire(alarm.at.get().unwrap());
+        }
+        platform::set_test_now(None);
+        let state = state();
+        assert_eq!(
+            fixture.green_gates.get(),
+            2,
+            "authorization and terminal check publication"
+        );
+        assert_eq!(fixture.puts.get(), 1);
+        assert_eq!(fixture.merge_readbacks.get(), 1);
+        assert_eq!(fixture.cleanup_deletes.get(), 1);
+        assert_eq!(fixture.branch.get(), None);
+        let merged = durable
+            .events(&crate::events::EventQuery {
+                kinds: vec!["merged".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .events;
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].result.as_deref(), Some("merged"));
+        assert_eq!(merged[0].detail["merge_sha"], "e".repeat(40));
+        assert!(state.core.active.is_none());
+        assert!(state.core.pending_cleanup.is_empty());
+        assert!(state.outbox.is_empty());
+        let writes = store.backend().total_changes() - start;
+        eprintln!("measured tag -> confirmed merge and cleanup: {writes} SQLite rows, {} check reads, {} scans",
+            fixture.candidate_reads.get(), fixture.scans.get());
+        assert!(
+            writes <= 60,
+            "tag -> merge write budget: measured {writes} SQLite rows, limit 60"
+        );
+    }
+
+    #[test]
+    fn candidate_wake_survives_overlapping_alarm_and_stale_read() {
+        for (earlier, rate_limited) in [(false, false), (true, false), (true, true)] {
+            let store = config_store(ConfigSource::File);
+            let fixture = Rc::new(ConfigFixture::default());
+            let inner = ConfigTransport(fixture.clone());
+            let alarm = TimedAlarm::default();
+            let durable = Durable {
+                store: &store,
+                gate: &Gate,
+                alarm: &alarm,
+            };
+            let accept_pull = |id, number, at| {
+                futures_lite_block_on(durable.accept(
+                    identity(),
+                    id,
+                    Some(Signal::Pull(number)),
+                    at,
+                ))
+                .unwrap();
+            };
+            accept_pull("queue", 7, 1_000);
+            for _ in 0..20 {
+                alarm.fire(alarm.at.get().unwrap());
+                futures_lite_block_on(durable.run_slice(&inner)).unwrap();
+                if fixture.candidate_reads.get() > 0 {
+                    break;
+                }
+            }
+            let candidate = durable
+                .load()
+                .unwrap()
+                .unwrap()
+                .1
+                .coordinator
+                .unwrap()
+                .core
+                .active
+                .unwrap()
+                .candidate_sha
+                .unwrap();
+            let at = platform::now_ms().unwrap() + 3_000;
+            accept_pull("other-pr", 8, at - 1_000);
+            alarm.fire(at);
+            let raced = Cell::new(false);
+            let connector = Scenario(
+                &async |request: TransportRequest| {
+                    if request.url.ends_with("/pulls/8") && !raced.replace(true) {
+                        assert_eq!(alarm.at.get(), None, "reads do not pre-arm");
+                        let checks = signed_candidate_event(1, &candidate, false);
+                        durable.accept_hint(identity(), &checks, at).await.unwrap();
+                        alarm.fire(at + 1_000);
+                        durable.backstop_overlap(at + 1_000).await.unwrap();
+                        assert_eq!(alarm.at.get(), Some(at + 121_000));
+                        if earlier {
+                            // A real earlier wake remains pending, even when overdue.
+                            alarm.arm(at + 1_000, true).await.unwrap();
+                        }
+                        platform::set_test_now(Some(at + 1_001));
+                        if rate_limited {
+                            let mut response = json_response(429, serde_json::json!({}));
+                            response.headers.push(("Retry-After".into(), "600".into()));
+                            return response;
+                        }
+                    }
+                    inner.send(request).await.unwrap()
+                },
+                Rc::default(),
+            );
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            assert!(raced.get());
+            let snapshot = durable.load().unwrap().unwrap().1;
+            assert!(snapshot.pending.contains(&Signal::Checks(candidate)));
+            let next = if rate_limited {
+                assert_eq!(snapshot.retry_at, at + 601_001);
+                snapshot.retry_at
+            } else if earlier {
+                at + 1_000
+            } else {
+                at + 2_001
+            };
+            assert_eq!(alarm.at.get(), Some(next));
+            let reads = fixture.candidate_reads.get();
+            alarm.fire(next);
+            futures_lite_block_on(durable.run_slice(&inner)).unwrap();
+            assert!(
+                fixture.candidate_reads.get() > reads,
+                "the recovered wake actually observes checks"
+            );
+            platform::set_test_now(None);
+        }
+    }
+
+    struct ConcurrentTransport {
+        inner: ConfigTransport,
+        store: Rc<SqlStore<Connection>>,
+        fired: Rc<Cell<bool>>,
+    }
+
+    impl Transport for ConcurrentTransport {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            let response = self.inner.send(request.clone()).await;
+            if !self.fired.get() && request.url.split('?').next().unwrap().ends_with("/pulls/8") {
+                self.fired.set(true);
+                // A concurrent ingress commit lands while the read is in
+                // flight. It bumps the generation and changes bytes without a
+                // lifecycle change.
+                let (revision, mut snapshot) = self
+                    .store
+                    .load_state()
+                    .ok()
+                    .flatten()
+                    .and_then(|row| {
+                        serde_json::from_str::<Snapshot>(&row.state_json)
+                            .ok()
+                            .map(|snapshot| (row.generation, snapshot))
+                    })
+                    .expect("stored snapshot");
+                snapshot.retry_at = 777;
+                self.store
+                    .commit_state(InboundCommit {
+                        delivery_id: "concurrent".into(),
+                        received_at_ms: 1_999,
+                        expected_generation: Some(revision),
+                        new_generation: revision + 1,
+                        state_json: serde_json::to_string(&snapshot).unwrap(),
+                        outbox: Vec::new(),
+                    })
+                    .unwrap();
+            }
+            response
+        }
+    }
+
+    struct ConcurrentConnector {
+        fixture: Rc<ConfigFixture>,
+        store: Rc<SqlStore<Connection>>,
+        fired: Rc<Cell<bool>>,
+    }
+
+    impl Connector for ConcurrentConnector {
+        type Error = ();
+        type Transport = ConcurrentTransport;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self::Transport, Self::Signer>, ()> {
+            Ok(GitHubApi::new(
+                ConcurrentTransport {
+                    inner: ConfigTransport(self.fixture.clone()),
+                    store: self.store.clone(),
+                    fired: self.fired.clone(),
+                },
+                SliceSigner,
+            ))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            0
+        }
+    }
+
+    struct CrashingTransport {
+        inner: ConfigTransport,
+        crashed: Rc<Cell<bool>>,
+    }
+
+    impl Transport for CrashingTransport {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            if !self.crashed.get() && request.url.split('?').next().unwrap().ends_with("/pulls/8") {
+                self.crashed.set(true);
+                panic!("simulated isolate crash during a replay-safe read");
+            }
+            self.inner.send(request).await
+        }
+    }
+
+    struct CrashingConnector {
+        fixture: Rc<ConfigFixture>,
+        crashed: Rc<Cell<bool>>,
+    }
+
+    impl Connector for CrashingConnector {
+        type Error = ();
+        type Transport = CrashingTransport;
+        type Signer = SliceSigner;
+
+        async fn api(&self) -> Result<GitHubApi<Self::Transport, Self::Signer>, ()> {
+            Ok(GitHubApi::new(
+                CrashingTransport {
+                    inner: ConfigTransport(self.fixture.clone()),
+                    crashed: self.crashed.clone(),
+                },
+                SliceSigner,
+            ))
+        }
+
+        fn app_id(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn retry_at(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn crash_during_a_read_leaves_no_checkpoint_and_the_next_slice_replays() {
+        let store = config_store(ConfigSource::File);
+        for pr in [8, 9] {
+            futures_lite_block_on(
+                Durable {
+                    store: &store,
+                    gate: &Gate,
+                    alarm: &AlarmTarget,
+                }
+                .accept(identity(), &pr.to_string(), Some(Signal::Pull(pr)), 500),
+            )
+            .unwrap();
+        }
+        let fixture = Rc::new(ConfigFixture::default());
+        let crashed = Rc::new(Cell::new(false));
+        let before = store.load_state().unwrap();
+        let writes = store.backend().total_changes();
+        platform::set_test_now(Some(2_000));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_lite_block_on(
+                Durable {
+                    store: &store,
+                    gate: &Gate,
+                    alarm: &AlarmTarget,
+                }
+                .run_slice(&CrashingConnector {
+                    fixture: fixture.clone(),
+                    crashed: crashed.clone(),
+                }),
+            )
+        }));
+        platform::set_test_now(None);
+        assert!(result.is_err(), "the simulated crash must unwind");
+        assert!(crashed.get());
+        // No pre-inflight checkpoint was written for the read prefix.
+        assert_eq!(store.load_state().unwrap(), before);
+        assert_eq!(store.backend().total_changes(), writes);
+
+        // A fresh slice replays the authoritative reads and settles once.
+        let settled_before = store.backend().total_changes();
+        platform::set_test_now(Some(2_000));
+        let result = futures_lite_block_on(
+            Durable {
+                store: &store,
+                gate: &Gate,
+                alarm: &AlarmTarget,
+            }
+            .run_slice(&ConfigTransport(fixture.clone())),
+        );
+        platform::set_test_now(None);
+        result.unwrap();
+        let state = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        }
+        .load()
+        .unwrap()
+        .unwrap()
+        .1
+        .coordinator
+        .unwrap();
+        assert!(state.hints.is_empty());
+        assert!(store.backend().total_changes() > settled_before);
+    }
+
+    #[test]
+    fn concurrent_ingress_during_a_read_discards_the_prefix_and_replays() {
+        let store = Rc::new(config_store(ConfigSource::File));
+        for pr in [8, 9] {
+            futures_lite_block_on(
+                Durable {
+                    store: &store,
+                    gate: &Gate,
+                    alarm: &AlarmTarget,
+                }
+                .accept(identity(), &pr.to_string(), Some(Signal::Pull(pr)), 500),
+            )
+            .unwrap();
+        }
+        let fixture = Rc::new(ConfigFixture::default());
+        let fired = Rc::new(Cell::new(false));
+        platform::set_test_now(Some(2_000));
+        let result = futures_lite_block_on(
+            Durable {
+                store: &store,
+                gate: &Gate,
+                alarm: &AlarmTarget,
+            }
+            .run_slice(&ConcurrentConnector {
+                fixture: fixture.clone(),
+                store: store.clone(),
+                fired: fired.clone(),
+            }),
+        );
+        platform::set_test_now(None);
+        result.unwrap();
+        assert!(fired.get());
+        // The concurrent commit is the only write; the read prefix was not
+        // settled over the newer revision.
+        let bytes: Snapshot =
+            serde_json::from_str(&store.load_state().unwrap().unwrap().state_json).unwrap();
+        assert!(bytes.pending.contains(&Signal::Pull(8)));
+        assert!(bytes.pending.contains(&Signal::Pull(9)));
+        assert_eq!(bytes.retry_at, 777);
+        assert!(bytes.coordinator.as_ref().unwrap().hints.is_empty());
+
+        // A fresh slice replays the reads and settles once.
+        platform::set_test_now(Some(2_000));
+        let result = futures_lite_block_on(
+            Durable {
+                store: &store,
+                gate: &Gate,
+                alarm: &AlarmTarget,
+            }
+            .run_slice(&ConfigTransport(fixture.clone())),
+        );
+        platform::set_test_now(None);
+        result.unwrap();
+        let state = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        }
+        .load()
+        .unwrap()
+        .unwrap()
+        .1
+        .coordinator
+        .unwrap();
+        assert!(state.hints.is_empty());
+        assert_eq!(fixture.scans.get(), 1);
     }
 
     #[test]
@@ -1885,8 +3163,8 @@ mod tests {
         );
         fixture.file_on_main.set(true);
         let scans_before = fixture.scans.get();
-        config_slice(&store, &fixture, 61_000); // Due Actions poll still sees pending CI.
-        let during_validation = config_slice(&store, &fixture, 62_000);
+        config_slice(&store, &fixture, 196_000); // Due 180s fallback poll still sees pending CI.
+        let during_validation = config_slice(&store, &fixture, 197_000);
         // The periodic scan reaches GitHub, but the temporary base has an
         // equal-valued file and the PR list returns 503 before observing any PR.
         assert!(fixture.scans.get() > scans_before);
@@ -1904,7 +3182,7 @@ mod tests {
         fixture.extra_rule.set(true);
         fixture.green_ci.set(true);
         let reads_before = fixture.rules_reads.get();
-        for now in [91_000, 92_000, 93_000] {
+        for now in [377_000, 378_000, 379_000] {
             config_slice(&store, &fixture, now);
         }
         assert_eq!(fixture.green_gates.get(), 0);
@@ -1996,6 +3274,10 @@ mod tests {
             comment_probes: Default::default(),
             comment_probe: false,
             uninstalled_failures: 0,
+            terminal_comments: Default::default(),
+            spent_evidence: Default::default(),
+            delivery_log: Default::default(),
+            write_budget: Default::default(),
         };
         store
             .commit_inbound(InboundCommit {
@@ -2031,7 +3313,9 @@ mod tests {
             gate: &gate,
             alarm: &alarm,
         };
+        platform::set_test_now(Some(500));
         let outcome = futures_lite_block_on(durable.panel(500, identity(), panel("req-1")));
+        platform::set_test_now(None);
         assert!(matches!(outcome, Ok(PanelOutcome::Accepted(_))));
 
         // The event is durable and the alarm was armed for the label command.
@@ -2062,6 +3346,9 @@ mod tests {
         assert_eq!(view.status, crate::read_model::Status::Idle);
         let diagnostics = durable.diagnostics(Permission::Read, 502).unwrap().unwrap();
         assert!(diagnostics.deliveries.is_empty());
+        let budget = diagnostics.write_budget.expect("write budget folded");
+        assert_eq!(budget.last_write_at_ms, Some(500));
+        assert_eq!(budget.hours[&0].operations["panel"], 2);
     }
 
     #[test]
@@ -2347,7 +3634,7 @@ mod tests {
         let events = queue.take_events();
 
         for base_status in [429, 200] {
-            let store = store_with_snapshot(snapshot.clone());
+            let store = Rc::new(store_with_snapshot(snapshot.clone()));
             let slice = Durable {
                 store: &store,
                 gate: &Gate,
@@ -2369,10 +3656,35 @@ mod tests {
             let before = event();
             assert_eq!(before.detail["reason"], "check_failed");
             assert!(before.detail.get("base_check_failure").is_none());
+            let id = before.id.parse().unwrap();
+            let inspect = store.clone();
             let failure = Rc::new(FailureFixture {
                 base_status,
                 cleanup_attempts: Cell::new(0),
                 posted: RefCell::new(vec![]),
+                before_post: Box::new(move |post| {
+                    let durable = Durable {
+                        store: &inspect,
+                        gate: &Gate,
+                        alarm: &AlarmTarget,
+                    };
+                    let snapshot = durable.load().unwrap().unwrap().1;
+                    assert!(snapshot.coordinator.unwrap().outbox.values().any(|entry| {
+                        matches!(&entry.command.action, Action::Comment { body, check_failure: None, .. }
+                            if post.starts_with(body))
+                    }), "final notification body must be durable before POST");
+                    let detail = durable.event_by_id(id).unwrap().unwrap().detail;
+                    if base_status == 200 {
+                        assert_eq!(detail["base_check_failure"]["name"], "ci");
+                        assert_eq!(detail["base_check_failure"]["base_sha"], "e".repeat(40));
+                        assert_eq!(
+                            detail["base_check_failure"]["details_url"],
+                            "https://ci.example/base/20"
+                        );
+                    } else {
+                        assert!(detail.get("base_check_failure").is_none());
+                    }
+                }),
             });
             let requests = Rc::new(RefCell::new(vec![]));
             let run = |time| {
@@ -2391,10 +3703,13 @@ mod tests {
                 run(time);
             }
             assert_eq!(failure.cleanup_attempts.get(), 1);
+            // The batched read prefix may run the ordinary reconcile scan
+            // (`/branches/main`); the failed-check notification comment must
+            // still wait for the durable dequeue effects.
             assert!(!requests
                 .borrow()
                 .iter()
-                .any(|url| url.ends_with("/branches/main") || url.ends_with("/comments")));
+                .any(|url| url.ends_with("/comments")));
             let urls = requests.borrow();
             assert!(urls.iter().any(|url| url.ends_with("/check-runs/99")));
             assert!(urls
@@ -2402,26 +3717,47 @@ mod tests {
                 .any(|url| url.ends_with("/issues/7/labels/queue")));
             drop(urls);
 
-            run(deadline + 120_000);
+            // Walk the remaining slices one at a time. The notification may
+            // only appear after the durable dequeue effects (cleanup, label
+            // removal, failing check-run patch) have been issued. When an
+            // active candidate is still present at issue time the comment
+            // deliberately uses its checkpointed fallback body instead of an
+            // extra advisory base-check read.
+            let mut posted = false;
+            for offset in 120_000..=140_000 {
+                run(deadline + offset);
+                if !failure.posted.borrow().is_empty() {
+                    // The notification must not appear before every durable
+                    // dequeue effect has been issued.
+                    assert_eq!(failure.cleanup_attempts.get(), 2);
+                    let urls = requests.borrow();
+                    assert!(urls.iter().any(|url| url.ends_with("/check-runs/99")));
+                    assert!(urls
+                        .iter()
+                        .any(|url| url.ends_with("/issues/7/labels/queue")));
+                    drop(urls);
+                    posted = true;
+                    break;
+                }
+            }
+            assert!(posted, "the failure notification must eventually post");
             assert_eq!(failure.cleanup_attempts.get(), 2);
+            assert_eq!(failure.posted.borrow().len(), 1);
+            let urls = requests.borrow();
+            assert!(urls.iter().any(|url| url.ends_with("/check-runs/99")));
+            assert!(urls
+                .iter()
+                .any(|url| url.ends_with("/issues/7/labels/queue")));
+            let saw_base_evidence = urls
+                .iter()
+                .any(|url| url.contains("check_name=ci") && url.contains(&"e".repeat(40)));
+            drop(urls);
             let state = slice.load().unwrap().unwrap().1.coordinator.unwrap();
-            assert!(state.core.pending_cleanup.is_empty());
-            assert!(state.core.active.is_none());
             assert!(state
                 .core
                 .pull_requests
                 .get(&7)
                 .is_none_or(|pr| pr.unlabel_pending.is_none()));
-
-            run(deadline + 121_000);
-            assert!(requests
-                .borrow()
-                .iter()
-                .any(|url| url.contains("check_name=ci") && url.contains(&"e".repeat(40))));
-            assert!(
-                failure.posted.borrow().is_empty(),
-                "checkpoint evidence and final body before POST"
-            );
             assert_eq!(
                 slice.load().unwrap().unwrap().1.retry_at,
                 0,
@@ -2430,7 +3766,6 @@ mod tests {
             let after = event();
             assert_eq!(after.id, before.id, "enrich the existing fallback decision");
 
-            run(deadline + 122_000);
             let posted = failure.posted.borrow();
             assert_eq!(posted.len(), 1);
             let body = posted[0].split("\n\n<!--").next().unwrap();
@@ -2439,6 +3774,10 @@ mod tests {
                 assert_eq!(body, "MergeSpan removed this pull request from the queue because a required check \
                     failed.\n\n- required check `ci` failed: https://ci.example/candidate/3\n\nFix the failure, then add the `queue` label again.");
             } else {
+                assert!(
+                    saw_base_evidence,
+                    "the base-check evidence read must happen before the notification POST"
+                );
                 assert_eq!(
                     after.detail["base_check_failure"]["base_sha"],
                     "e".repeat(40)
@@ -2699,6 +4038,271 @@ mod tests {
             comments[0],
             Signal::Comment(command) if command.comment_id == 99123
         ));
+    }
+
+    #[test]
+    fn matching_candidate_checks_schedule_the_requested_observation_not_coalesce() {
+        use crate::coordinator::coordinator_tests::create_and_reach_merge;
+        use crate::coordinator::ActivePoll;
+
+        let mut queue = Coordinator::new("acme/demo", config(), Some("a".repeat(40)));
+        let _ = create_and_reach_merge(&mut queue, 100);
+        let active = queue.state().core.active.as_ref().unwrap().clone();
+        let candidate = active.candidate_sha.clone().unwrap();
+        let generation = active.generation;
+        let mut state = queue.state().clone();
+        // A stored poll deadline is not proof that an actual wake is armed.
+        state.active_poll = Some(ActivePoll {
+            generation,
+            attempts: 0,
+            next_at_ms: 5_000,
+            in_flight: false,
+            last_error: None,
+        });
+        let mut snapshot = Snapshot::new(identity());
+        snapshot.coordinator = Some(state);
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let writes = store.backend().total_changes();
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "matching",
+                Some(Signal::Checks(candidate.clone())),
+                1_000,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        // The hint is durable and its actual observation is scheduled by this
+        // accepted wake, regardless of the old stored poll deadline.
+        assert!(store.backend().total_changes() > writes);
+        assert!(durable
+            .load()
+            .unwrap()
+            .unwrap()
+            .1
+            .pending
+            .contains(&Signal::Checks(candidate)));
+        assert_eq!(alarm.at_ms(), Some(2_000));
+    }
+
+    #[test]
+    fn nonmatching_checks_do_not_accelerate_a_far_idle_reconcile() {
+        let mut snapshot = Snapshot::new(identity());
+        let mut coordinator = Coordinator::new("acme/demo", config(), Some("a".repeat(40)));
+        coordinator.on_webhook_hint(1, WebhookHint::Reconcile);
+        let mut state = coordinator.state().clone();
+        state.next_reconcile_at_ms = 1_800_000;
+        snapshot.coordinator = Some(state);
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let before = store.load_state().unwrap();
+        let writes = store.backend().total_changes();
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "advisory",
+                Some(Signal::Checks("f".repeat(40))),
+                1_000,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        assert_eq!(store.backend().total_changes(), writes);
+        assert_eq!(store.load_state().unwrap(), before);
+        assert_eq!(alarm.at_ms(), None);
+    }
+
+    #[test]
+    fn spent_removal_uuid_survives_restore_and_does_not_stop_new_deliveries() {
+        let store = store_with_snapshot(dormant_snapshot(true));
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "removal-old",
+                Some(Signal::Removal { installation: 456 }),
+                500,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let after = durable.load().unwrap().unwrap().1;
+        assert!(after.dormant);
+        assert!(after.spent_evidence.contains("removal:removal-old"));
+
+        // A same-install restored queue is woken by fresh work.
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "fresh-label",
+                Some(label_signal("queue")),
+                600,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let awake = durable.load().unwrap().unwrap().1;
+        assert!(!awake.dormant);
+
+        // The old removal UUID is spent: replaying it must not put the
+        // restored installation back to sleep or write again.
+        let writes = store.backend().total_changes();
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "removal-old",
+                Some(Signal::Removal { installation: 456 }),
+                700,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        assert_eq!(store.backend().total_changes(), writes);
+        assert!(!durable.load().unwrap().unwrap().1.dormant);
+
+        // A fresh removal delivery for the same installation still sleeps it.
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "removal-new",
+                Some(Signal::Removal { installation: 456 }),
+                800,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        assert!(durable.load().unwrap().unwrap().1.dormant);
+    }
+
+    #[test]
+    fn spent_label_uuid_does_not_overwrite_fresh_actor_evidence() {
+        let store = seeded_store();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        };
+        let alice = Signal::PullLabel {
+            number: 7,
+            activity: LabelActivity {
+                login: Some("alice".into()),
+                added: true,
+                head_sha: "b".repeat(40),
+                label: Some("queue".into()),
+            },
+        };
+        assert_eq!(
+            futures_lite_block_on(durable.accept(identity(), "alice-1", Some(alice.clone()), 10)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let writes = store.backend().total_changes();
+        let before = store.load_state().unwrap();
+        // Replaying Alice's exact delivery UUID is spent evidence; it must not
+        // overwrite a later actor attribution.
+        assert_eq!(
+            futures_lite_block_on(durable.accept(identity(), "alice-1", Some(alice), 11)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        assert_eq!(store.backend().total_changes(), writes);
+        assert_eq!(store.load_state().unwrap(), before);
+
+        // A fresh Bob delivery for the same head/label is independent
+        // authority and is accepted normally.
+        let bob = Signal::PullLabel {
+            number: 7,
+            activity: LabelActivity {
+                login: Some("bob".into()),
+                added: true,
+                head_sha: "b".repeat(40),
+                label: Some("queue".into()),
+            },
+        };
+        assert_eq!(
+            futures_lite_block_on(durable.accept(identity(), "bob-1", Some(bob), 12)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let after = durable.load().unwrap().unwrap().1;
+        assert!(after.spent_evidence.contains("label:bob-1"));
+    }
+
+    #[test]
+    fn terminal_comment_id_survives_restart_and_replay_is_zero_write() {
+        let store = seeded_store();
+        let identity = Identity::from_hint(&comment_hint("c1")).unwrap();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        };
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(identity.clone(), &comment_hint("c1"), 10)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let connector = SliceConnector {
+            requests: Rc::new(RefCell::new(Vec::new())),
+            budget: Rc::new(Budget::default()),
+            failure: None,
+        };
+        platform::set_test_now(Some(20));
+        let result = futures_lite_block_on(durable.run_slice(&connector));
+        platform::set_test_now(None);
+        result.unwrap();
+
+        // A read-only authorization denial is a terminal disposition. The
+        // exact numeric comment ID and the reply intent settle atomically.
+        let (_, snapshot) = durable.load().unwrap().unwrap();
+        assert!(snapshot.terminal_comments.contains(&99123));
+        assert!(!snapshot
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .pending_comments
+            .contains_key(&99123));
+        assert!(
+            snapshot
+                .coordinator
+                .as_ref()
+                .unwrap()
+                .outbox
+                .values()
+                .any(|entry| matches!(
+                    entry.command.action,
+                    Action::Comment { .. } | Action::React { .. }
+                )),
+            "the denial reply must be a durable effect intent"
+        );
+
+        // Restart: a fresh driver over the same SQLite state. A replay with a
+        // new webhook delivery UUID is recognized by the terminal ID and
+        // changes neither bytes nor rows.
+        let writes = store.backend().total_changes();
+        let before = store.load_state().unwrap();
+        let restarted = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        };
+        assert_eq!(
+            futures_lite_block_on(restarted.accept_hint(
+                identity,
+                &comment_hint_id("c2", 99123),
+                30,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        assert_eq!(store.backend().total_changes(), writes);
+        assert_eq!(store.load_state().unwrap(), before);
     }
 
     #[test]
@@ -3099,15 +4703,27 @@ mod tests {
             futures_lite_block_on(durable.accept_hint(identity, &ignored, 2)),
             Ok(AcceptOutcome::Ignored)
         );
-        let deliveries = crate::events::load_deliveries(&store, 50).unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].action.as_deref(), Some("completed"));
-        assert_eq!(deliveries[0].result, "ignored");
+        // An unroutable delivery is a zero-write 202: no receipt, no
+        // diagnostic attempt row, no state generation bump.
+        assert!(crate::events::load_deliveries(&store, 50)
+            .unwrap()
+            .is_empty());
         assert_eq!(store.load_state().unwrap().unwrap().generation, 1);
+        assert_eq!(
+            store
+                .backend()
+                .query("SELECT COUNT(*) FROM delivery_receipts", &[])
+                .unwrap()
+                .first()
+                .map(|row| row.integer(0).unwrap())
+                .unwrap_or_default(),
+            1,
+            "only the pre-upgrade seed receipt remains"
+        );
     }
 
     #[test]
-    fn accepted_deliveries_record_event_metadata_and_duplicates_separately() {
+    fn accepted_deliveries_do_not_copy_into_legacy_diagnostics() {
         let store = seeded_store();
         let gate = Gate;
         let alarm = AlarmTarget;
@@ -3130,19 +4746,17 @@ mod tests {
             10,
         ))
         .unwrap();
+        // The exact pending duplicate changes no bytes: the generation stays
+        // put and the legacy diagnostic tables receive nothing.
         futures_lite_block_on(durable.accept_meta(identity, "d-1", &meta, signal, 11)).unwrap();
 
-        let deliveries = crate::events::load_deliveries(&store, 50).unwrap();
-        assert_eq!(deliveries.len(), 2);
-        assert_eq!(deliveries[0].result, "duplicate");
-        assert_eq!(deliveries[1].result, "processed");
-        assert_eq!(deliveries[1].event.as_deref(), Some("pull_request"));
-        assert_eq!(deliveries[1].action.as_deref(), Some("labeled"));
-        // The unique receipt was not overwritten.
+        assert!(crate::events::load_deliveries(&store, 50)
+            .unwrap()
+            .is_empty());
         let record = store.load_state().unwrap().unwrap();
-        assert_eq!(record.generation, 2);
+        assert_eq!(record.generation, 2, "one seed generation plus one accept");
 
-        // Legacy callers that pass no metadata leave both columns null.
+        // Legacy callers that pass no metadata still write no attempt rows.
         let store = seeded_store();
         let durable = Durable {
             store: &store,
@@ -3161,12 +4775,9 @@ mod tests {
             .backend()
             .query("SELECT event, action, result FROM delivery_attempts", &[])
             .unwrap();
-        assert_eq!(attempts.len(), 1);
-        assert!(attempts[0].optional_text(0).unwrap().is_none());
-        assert!(attempts[0].optional_text(1).unwrap().is_none());
-        assert_eq!(attempts[0].text(2).unwrap(), "processed");
+        assert!(attempts.is_empty());
 
-        // Sanity: the explicit attempt log helper accepts the same rows.
+        // The legacy diagnostic helper and its table survive for old readers.
         store
             .record_delivery_attempt(DeliveryAttempt {
                 delivery_id: "d-x".into(),
@@ -3176,6 +4787,7 @@ mod tests {
                 result: "ignored".into(),
             })
             .unwrap();
+        assert_eq!(crate::events::load_deliveries(&store, 50).unwrap().len(), 1);
     }
 
     #[test]
@@ -3764,17 +5376,36 @@ mod tests {
             assert_eq!(alarm_at, Some(500 + SLICE_MS));
         }
 
-        for signal in [
-            Signal::Pull(7),
-            Signal::Checks("b".repeat(40)),
-            label_signal("docs"),
-        ] {
+        for signal in [Signal::Pull(7), label_signal("docs")] {
             let (after, alarm_at) =
                 accept_signal_into_dormant(dormant_snapshot(true), signal.clone());
             assert!(after.dormant, "{signal:?} must not wake");
             assert_eq!(after.dormant_reason, Some(DormantReason::NotInstalled));
             assert_eq!(alarm_at, None, "{signal:?} must not arm");
         }
+
+        // A check hint cannot match any candidate here, so it is advisory
+        // noise: 202 with no durable hint and no alarm.
+        let store = store_with_snapshot(dormant_snapshot(true));
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "irrelevant-checks",
+                Some(Signal::Checks("b".repeat(40))),
+                500,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, after) = durable.load().unwrap().unwrap();
+        assert!(after.dormant);
+        assert!(after.pending.is_empty());
+        assert_eq!(alarm.at_ms(), None);
 
         // Before the first coordinator exists, the documented defaults decide.
         let (after, alarm_at) =

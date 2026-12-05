@@ -11,7 +11,7 @@
 //! retry/block policy depends on.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use mergespan_core::{
@@ -183,6 +183,158 @@ pub struct Snapshot {
     /// Older checkpoints omit the field and deserialize as zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub uninstalled_failures: u32,
+    /// Exact numeric comment IDs that reached a terminal disposition. The ID
+    /// replaces the generic delivery receipt as the comment execution key, so
+    /// a replay with a fresh webhook delivery UUID can never redo an effect.
+    /// Retained with the state (no age or count cutoff, matching the previous
+    /// retained receipts) and across restart, dormancy and removal.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub terminal_comments: BTreeSet<u64>,
+    /// Exact delivery UUIDs whose matched removal or label/actor evidence was
+    /// already spent. A replay is suppressed without a new receipt row; the
+    /// marker is written in the same transaction as the first accepted effect
+    /// or evidence. It is keyed by the webhook UUID, not by PR/head/login, so
+    /// a fresh delivery still contributes independent authority.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub spent_evidence: BTreeSet<String>,
+    /// Bounded in-snapshot delivery summary. This replaces the per-delivery
+    /// `delivery_attempts` rows for the current runtime: entries piggyback on
+    /// the state write an accepted delivery already needs, and no-op replays
+    /// append nothing. Older checkpoints omit the field.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub delivery_log: VecDeque<DeliveryRecord>,
+    /// Bounded, approximate write diagnostics. Counts are only folded into a
+    /// checkpoint that another change already requires, never written on their
+    /// own. Older checkpoints omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_budget: Option<WriteBudget>,
+}
+
+/// Maximum in-snapshot delivery entries retained for diagnostics.
+pub const MAX_DELIVERY_LOG: usize = 50;
+
+/// One accepted delivery summary, bounded in the snapshot for the console.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryRecord {
+    pub at_ms: u64,
+    pub delivery_id: String,
+    pub event: Option<String>,
+    pub action: Option<String>,
+    pub result: String,
+}
+
+/// Maximum hourly buckets retained for write diagnostics (25 = current hour
+/// plus the last 24 complete hours).
+pub const WRITE_BUDGET_HOURS: usize = 25;
+
+/// Approximate rows written, bucketed by UTC hour. `sql_rows` comes from the
+/// backend's cumulative counter (native `changes()`, Workers `rowsWritten`);
+/// `alarms` counts successful alarm sets separately from SQL rows. A live
+/// sample is folded into the next ordinary checkpoint, never its own write.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteBudget {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hours: BTreeMap<u64, WriteSample>,
+    /// Increments once per observed store lifetime, not on counter decreases.
+    #[serde(default)]
+    pub lifetime: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_write_at_ms: Option<u64>,
+    /// Samples after this instant are visible live but not crash-durable yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteSample {
+    #[serde(default)]
+    pub sql_rows: u64,
+    #[serde(default)]
+    pub alarms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    /// Actual SQL rows attributed to each engine operation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operations: BTreeMap<String, u64>,
+}
+
+const WRITE_HOUR_MS: u64 = 3_600_000;
+
+fn write_hour(now_ms: u64) -> u64 {
+    now_ms / WRITE_HOUR_MS * WRITE_HOUR_MS
+}
+
+fn first_write_hour(now_ms: u64) -> u64 {
+    write_hour(now_ms).saturating_sub((WRITE_BUDGET_HOURS as u64 - 1) * WRITE_HOUR_MS)
+}
+
+/// Process-local tail of one repository's store. Created empty on every
+/// reopen, even when the last persisted counters happened to be zero.
+#[derive(Default)]
+pub(crate) struct WriteMeter {
+    folded: bool,
+    live_since_ms: std::cell::Cell<Option<u64>>,
+    tail: WriteBudget,
+}
+
+impl WriteMeter {
+    pub fn record(&mut self, now: u64, sql_rows: u64, alarms: u64, operation: &str) {
+        if sql_rows == 0 && alarms == 0 {
+            return;
+        }
+        self.live_since_ms
+            .set(self.live_since_ms.get().or(Some(now)));
+        self.tail
+            .hours
+            .retain(|hour, _| *hour >= first_write_hour(now));
+        let sample = self.tail.hours.entry(write_hour(now)).or_default();
+        sample.sql_rows += sql_rows;
+        sample.alarms += alarms;
+        if sql_rows != 0 {
+            *sample.operations.entry(operation.to_owned()).or_default() += sql_rows;
+        }
+        self.tail.last_write_at_ms = Some(now);
+    }
+
+    pub fn sample(&self, previous: Option<WriteBudget>, now: u64) -> WriteBudget {
+        let live_since = self.live_since_ms.get().unwrap_or(now);
+        self.live_since_ms.set(Some(live_since));
+        let start = first_write_hour(now);
+        let end = write_hour(now);
+        let old = previous.is_some();
+        let mut view = previous.unwrap_or_default();
+        view.hours.retain(|hour, _| (start..=end).contains(hour));
+        if !self.folded {
+            view.lifetime = view.lifetime.saturating_add(1);
+            view.live_since_ms = Some(live_since);
+            let gap_through = write_hour(live_since).min(end);
+            let gap_start = if old {
+                write_hour(view.folded_at_ms.unwrap_or(start)).max(start)
+            } else {
+                gap_through
+            };
+            for hour in (gap_start..=gap_through).step_by(WRITE_HOUR_MS as usize) {
+                view.hours.entry(hour).or_default().partial = true;
+            }
+        }
+        for (&hour, delta) in self.tail.hours.range(start..=end) {
+            let row = view.hours.entry(hour).or_default();
+            row.sql_rows += delta.sql_rows;
+            row.alarms += delta.alarms;
+            for (operation, count) in &delta.operations {
+                *row.operations.entry(operation.clone()).or_default() += count;
+            }
+        }
+        view.last_write_at_ms = view.last_write_at_ms.max(self.tail.last_write_at_ms);
+        view
+    }
+
+    pub fn committed(&mut self) {
+        self.folded = true;
+        self.tail = WriteBudget::default();
+    }
 }
 
 /// Why the runtime stopped scheduling a repository. Persisted so diagnostics
@@ -240,6 +392,10 @@ impl Snapshot {
             comment_probes: BTreeSet::new(),
             comment_probe: false,
             uninstalled_failures: 0,
+            terminal_comments: BTreeSet::new(),
+            spent_evidence: BTreeSet::new(),
+            delivery_log: VecDeque::new(),
+            write_budget: None,
         }
     }
 
@@ -501,6 +657,13 @@ pub trait Connector {
 
     /// Rate-limit retry instant recorded by this slice's transport.
     fn retry_at(&self) -> u64;
+
+    /// True when the shared per-slice call budget has no room for another
+    /// GitHub request. Read batching stops before it issues a guaranteed
+    /// rejection; everything already read still settles in one checkpoint.
+    fn budget_exhausted(&self) -> bool {
+        false
+    }
 }
 
 /// Why [`connect`] could not build a session.
@@ -1762,6 +1925,122 @@ mod tests {
         );
     }
 
+    struct CountingTransport {
+        calls: Rc<Cell<u64>>,
+        fail: bool,
+    }
+
+    impl Transport for CountingTransport {
+        async fn send(
+            &self,
+            _request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            self.calls.set(self.calls.get().saturating_add(1));
+            if self.fail {
+                return Err(TransportError::new("synthetic send failure"));
+            }
+            Ok(TransportResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }
+    }
+
+    fn budget_request(follow_redirects: bool) -> TransportRequest {
+        TransportRequest {
+            method: mergespan_github::api::Method::Get,
+            url: "https://api.github.com/repos/acme/demo".into(),
+            headers: Vec::new(),
+            body: None,
+            follow_redirects,
+            observe_only: false,
+        }
+    }
+
+    #[test]
+    fn slice_budget_caps_actual_transport_sends_including_failures() {
+        let calls = Rc::new(Cell::new(0));
+        let budget = Rc::new(Budget::default());
+        let transport = Budgeted::new(
+            budget.clone(),
+            CountingTransport {
+                calls: calls.clone(),
+                fail: false,
+            },
+        );
+        for _ in 0..MAX_SLICE_CALLS {
+            run_ready(transport.send(budget_request(false))).unwrap();
+        }
+        assert_eq!(calls.get(), u64::from(MAX_SLICE_CALLS));
+        assert!(budget.exhausted());
+        let rejected = run_ready(transport.send(budget_request(false))).unwrap_err();
+        assert!(rejected.message().contains("budget"));
+        assert_eq!(calls.get(), u64::from(MAX_SLICE_CALLS));
+
+        // A redirect is rejected before any hidden send. A failed send is still
+        // admitted, so retries can never exceed the shared cap.
+        let redirect_calls = Rc::new(Cell::new(0));
+        let redirect_budget = Rc::new(Budget::default());
+        let redirect = Budgeted::new(
+            redirect_budget.clone(),
+            CountingTransport {
+                calls: redirect_calls.clone(),
+                fail: false,
+            },
+        );
+        assert!(run_ready(redirect.send(budget_request(true))).is_err());
+        assert_eq!(redirect_calls.get(), 0);
+
+        let failure_calls = Rc::new(Cell::new(0));
+        let failure_budget = Rc::new(Budget::default());
+        let failing = Budgeted::new(
+            failure_budget.clone(),
+            CountingTransport {
+                calls: failure_calls.clone(),
+                fail: true,
+            },
+        );
+        for _ in 0..MAX_SLICE_CALLS {
+            assert!(run_ready(failing.send(budget_request(false))).is_err());
+        }
+        assert_eq!(failure_calls.get(), u64::from(MAX_SLICE_CALLS));
+        assert!(failure_budget.exhausted());
+    }
+
+    #[test]
+    fn write_budget_samples_wall_hours_and_marks_zero_counter_recreation() {
+        let hour = WRITE_HOUR_MS;
+        let meter = WriteMeter::default();
+        let mut base = meter.sample(None, 10);
+        assert_eq!(base.lifetime, 1);
+        base.folded_at_ms = Some(10);
+        assert_eq!(base.hours[&0].sql_rows, 0);
+
+        // No counters rolled backwards: both old and new start at zero.
+        let mut meter = WriteMeter::default();
+        let reopened = meter.sample(Some(base.clone()), 2 * hour + 1);
+        assert_eq!(reopened.lifetime, 2);
+        assert_eq!(reopened.live_since_ms, Some(2 * hour + 1));
+        for at in [0, hour, 2 * hour] {
+            assert!(reopened.hours[&at].partial);
+        }
+        meter.record(3 * hour - 1, 5, 0, "prune");
+        meter.record(3 * hour + 1, 0, 1, "alarm");
+        meter.record(3 * hour + 2, 2, 0, "inbound");
+        let sampled = meter.sample(Some(base), 3 * hour + 3);
+        assert_eq!(sampled.hours[&(2 * hour)].operations["prune"], 5);
+        assert_eq!(sampled.hours[&(3 * hour)].operations["inbound"], 2);
+        assert_eq!(sampled.hours[&(3 * hour)].alarms, 1);
+        meter.committed();
+        assert_eq!(meter.sample(Some(sampled.clone()), 4 * hour), sampled);
+        let aged = meter.sample(Some(sampled), 29 * hour);
+        assert!(
+            aged.hours.is_empty(),
+            "sparse hours age out without new writes"
+        );
+    }
+
     #[test]
     fn snapshots_written_before_bootstrap_receipts_still_decode() {
         let json = r#"{"identity":{"id":1,"installation":2,"repo":"acme/demo"},
@@ -1769,6 +2048,7 @@ mod tests {
         let snapshot: Snapshot = serde_json::from_str(json).unwrap();
         assert!(snapshot.bootstrap_panel_requests.is_empty());
         assert!(!snapshot.dormant);
+        assert!(snapshot.write_budget.is_none());
         // An awake snapshot is written exactly as before, so a rollback to a
         // build without the field reads it unchanged.
         let written = serde_json::to_string(&snapshot).unwrap();

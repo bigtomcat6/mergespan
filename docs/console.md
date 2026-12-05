@@ -53,7 +53,8 @@ Reconcile is also used after configuration changes, to re-scan queue labels with
 
 The diagnostics page exposes:
 
-- **Deliveries** — recent webhook delivery attempts with event, action, result, and timestamp.
+- **Deliveries** — a bounded list of webhook activity captured with state changes, or legacy attempts when that list is empty. No per-delivery rows are written. An empty list is unknown, not proof of healthy delivery; use queue events for current activity.
+- **Write budget** — approximate SQL rows and successful Cloudflare `setAlarm` calls, shown separately by UTC hour over the last 24 hours (including partial boundary hours). The panel identifies the live counter lifetime and last durable fold. Writes after the last fold are visible live but may be lost on restart or eviction; hours with possible gaps are marked partial. No extra checkpoint is written for metrics.
 - **Outbox** — pending durable commands with phase, attempts, and last error.
 - **Reconcile** — last reconcile time, result, attempt count, next scheduled run, and the dormant reason when the queue is asleep (no next run is shown while dormant).
 - **Build** — running version and compiled full Git commit (`unknown` if the workspace had no Git metadata at build time).

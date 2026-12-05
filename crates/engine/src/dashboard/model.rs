@@ -372,6 +372,9 @@ pub struct DiagnosticsView {
     /// Why the repository is sleeping. Omitted while awake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dormant_reason: Option<String>,
+    /// Approximate write rows by hour. Omitted on old payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_budget: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

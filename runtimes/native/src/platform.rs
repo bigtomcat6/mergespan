@@ -172,6 +172,10 @@ impl SqlSession for SqliteBackend {
 }
 
 impl SqlExecutor for SqliteBackend {
+    fn total_changes(&self) -> u64 {
+        self.lock().map(|guard| guard.total_changes()).unwrap_or(0)
+    }
+
     fn transaction<T>(
         &self,
         body: &mut dyn FnMut(&dyn SqlSession) -> Result<T, StoreError>,

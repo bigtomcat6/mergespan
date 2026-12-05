@@ -143,4 +143,8 @@ impl Connector for CloudflareConnector<'_> {
     fn retry_at(&self) -> u64 {
         self.budget.retry_at()
     }
+
+    fn budget_exhausted(&self) -> bool {
+        self.budget.exhausted()
+    }
 }

@@ -137,6 +137,39 @@ test("known priorities translate and unknown priorities are preserved", () => {
   assert.equal(stats.priorityLabel("future"), "future");
 });
 
+test("write budget rows expose actual rows and alarms per operation", () => {
+  const rows = diagnostics.writeBudgetRows({
+    hours: {
+      3600000: {
+        sql_rows: 2,
+        alarms: 1,
+        operations: { checkpoint: 1, prune: 1 },
+      },
+      7200000: {
+        sql_rows: 5,
+        alarms: 0,
+        partial: true,
+        operations: { inbound: 3, checkpoint: 2 },
+      },
+    },
+    last_write_at_ms: 7300000,
+  });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].hour, 7200000);
+  assert.equal(rows[0].sql_rows, 5);
+  assert.equal(rows[0].partial, true);
+  assert.deepEqual(rows[0].operations, [
+    ["inbound", 3],
+    ["checkpoint", 2],
+  ]);
+  assert.deepEqual(rows[1].operations, [
+    ["checkpoint", 1],
+    ["prune", 1],
+  ]);
+  assert.equal(rows[1].alarms, 1);
+  assert.equal(diagnostics.writeBudgetRows(null).length, 0);
+});
+
 test("statistics numbers and percentages use the active locale", () => {
   assert.equal(stats.formatCount(1234), "1,234");
   assert.equal(stats.formatPercent(0.1234), "12.3%");

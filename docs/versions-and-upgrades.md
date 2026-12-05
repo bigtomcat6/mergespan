@@ -609,7 +609,37 @@ A dormant queue written by this lifecycle still decodes in an older reader: `dor
 - **Cloudflare:** a dormant Durable Object without pending authorization probes has had its alarm deleted, and an older reader does not know how to recreate it. After rollback, deliver a relevant event (a configured or default `queue`/`urgent` label activity, a recognized comment command, a base-branch push, or a console Reconcile) to recreate the alarm. A pre-lifecycle reader does not recognize dormant probe IDs; accepted comment commands remain in the queue document.
 - **Native:** the current runtime rediscovers a dormant snapshot on startup and only re-arms it if authorization probes are pending. Rolling back to the **pre-lifecycle v0.1 native reader** does not understand dormancy; its startup rediscovery re-arms every persisted repository, including a dormant one. Treat that rollback as turning a dormant queue back into polling until the old binary is replaced.
 
-No SQL migration is involved; queue, outbox and retained history are preserved.
+No SQL table or checkpoint format migration is involved; queue, outbox and retained history are preserved. The newer binary may idempotently drop five unused indexes (`queue_events_{a,b,c,s}_idx` and `delivery_receipts_received_idx`); an older binary recreates them on its next open because its schema still names them. That is harmless and only restores the old write cost.
+
+### Restricted rollback across the write-budget release
+
+The write-budget release stops writing generic `delivery_receipts` and
+`delivery_attempts` rows for the runtime. Comment idempotence moves into the
+snapshot as exact numeric `terminal_comments` IDs. `spent_evidence` stores
+only label evidence and matched removal delivery IDs. Advisory pending hints
+are deduplicated by content. An older binary can read the JSON, but cannot
+honor these markers and drops both `terminal_comments` and `spent_evidence`
+when it saves the snapshot. Re-upgrading does not recover them.
+
+Before rolling back to a pre-write-budget binary:
+
+1. **Quiesce ingress.** Stop forwarding new webhooks and drain already
+   accepted work before switching either writer.
+2. **Drain commands.** Wait until the dashboard shows an empty outbox, no
+   active candidate and no pending comment command. Do not roll back during a
+   squash handoff, a merge recovery or a pending comment reply.
+3. **Exclude old command and evidence replays.** Previously accepted comments,
+   label evidence and installation removals must not be redelivered to the
+   old writer or replayed later after re-upgrade. Drain delivery buffers and
+   exclude automatic and manual redeliveries of those events before resuming
+   ingress. If you cannot guarantee this, do not downgrade over live state.
+4. **Never acknowledge failed persistence.** The state document is capped at
+   1 MiB (`MAX_STATE_JSON_BYTES`); terminal comment IDs are retained without an
+   age or count cutoff, matching the previously retained receipts. If a
+   checkpoint or inbound commit fails (size, generation fence, SQLite error),
+   ingress returns an error and the delivery is not acknowledged. Do not retry
+   a failed persistence as if it had succeeded; fix the database or restore a
+   backup first.
 
 Downgrading to an older version that expects a lower `SCHEMA_VERSION` will fail on load with `StateError::Schema`. There is no downgrade path in v0.1. If you must downgrade across a schema version, restore from backup.
 

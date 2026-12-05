@@ -159,7 +159,15 @@ The `urgent` label moves a pull request to position `1` and interrupts the candi
 
 ## Idle and dormant queues
 
-A queue with no active candidate, no queued pull request and no outbox work is idle. After each complete successful idle rescan the next full scan backs off from 1 to 2, 4, 8, 16 and 30 minutes, then stays at 30 minutes. Any accepted relevant webhook hint, recognized comment command, console write or non-empty queue resets the schedule to the normal one-minute cadence. Active candidate check polling keeps its own 30-second schedule, and every network call keeps the ordinary 60-second alarm backstop, independent of the idle cadence.
+A queue with no active candidate, no queued pull request and no outbox work is idle. After each complete successful idle rescan the next full scan backs off from 1 to 2, 4, 8, 16 and 30 minutes, then stays at 30 minutes. Any accepted relevant webhook hint, recognized comment command, console write or non-empty queue resets the schedule to the normal one-minute cadence. A matching `check_run`, `check_suite` or `workflow_run` webhook for the active candidate SHA is the primary wake for check polling; the timer is only a 180-second fallback. The 120-second provisional alarm protects effects and overlapping alarm callbacks; ordinary reads do not pre-arm it.
+
+### Write budget
+
+One alarm batches a serial prefix of strictly replay-safe reads (queue list, single pull-request observations, check polling, comment authorization) in priority order. These reads write no pre-inflight checkpoint: if the isolate dies, the same authoritative read simply runs again. The prefix stops before every effect; an effect still runs alone with its durable write-ahead intent and backstop. The prefix settles with at most one checkpoint and schedules its next alarm; settlement replaces its own provisional backstop without burying earlier work or the retry floor.
+
+One slice shares a cap of **45 actual GitHub sends**, including installation-token exchange, failed sends, pages and retries. Hidden transport retries and redirects are disabled; the durable outbox owns retries. An incomplete read cannot authorize a merge. If even a fresh slice cannot finish a read, the queue fails closed rather than guessing.
+
+Irrelevant webhooks (for example a check event for a SHA that is not the active candidate) are acknowledged with HTTP 202 and zero writes. An exact duplicate already pending in the snapshot changes no bytes and writes nothing. Identical successful observations during validation can advance read cursors in memory; a restart may repeat those reads, never their effects. The diagnostics payload samples actual DML and successful Cloudflare `setAlarm` calls separately at the write. The live tail folds into existing checkpoints; a recreated store starts a new observation lifetime and marks hours where that tail may have been lost.
 
 A queue becomes **dormant** when retrying cannot help:
 
