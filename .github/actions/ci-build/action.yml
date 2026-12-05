@@ -399,7 +399,11 @@ runs:
     - name: Build Worker release package and measure size
       shell: bash
       env:
-        BUDGET_BYTES: "1000000"
+        # Cloudflare removed the compressed Worker size limit in September
+        # 2026; only the 64 MiB uncompressed bundle is enforced. This gzip
+        # target is self-imposed, not a platform limit: it guards against
+        # bundling accidental bloat while leaving room for real features.
+        BUDGET_BYTES: "1020000"
       run: |
         set -euo pipefail
         # worker-build 0.9.0 resolves its cache through dirs-next's

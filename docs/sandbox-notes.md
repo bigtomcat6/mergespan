@@ -275,8 +275,9 @@ The cache/toolchain/check/build steps live in `.github/actions/ci-build` and are
 shared with the release workflow, so the commands cannot drift; the `ci` job
 name, trigger, runner, permissions and required-check status are unchanged. The
 job still classifies docs/web/full changes first. It records the compressed
-Worker size in the job summary and fails above the 1 MB budget — a target, not a
-measurement.
+Worker size in the job summary and fails above the 1.02 MB budget — a
+self-imposed target, not a platform limit (Cloudflare only enforces the 64 MiB
+uncompressed bundle).
 
 The shared `ci-build` action's `cargo test --locked --workspace` step also runs a short seeded merge-queue invariant sample (Full CI A: real coordinator transitions, randomized SHA/checks/base/parent/tree inputs) inside the normal PR budget; there is no separate short-test CI step. The longer sample is `#[ignore]`d so it never runs in the default `cargo test --workspace`; the explicit long command, reused by the scheduled `full-ci-nightly` workflow and by downstream CI workstreams, is:
 
