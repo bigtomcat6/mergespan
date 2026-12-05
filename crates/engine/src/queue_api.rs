@@ -58,7 +58,7 @@ use mergespan_github::model::{
     Branch, CheckConclusion as GitHubConclusion, CheckRun, CheckRunIdentity, CheckRunOutput,
     CheckRunUpsert, CheckStatus as GitHubCheckStatus, CreateCheckRun, GitCommit, GitRef,
     IssueComment, IssueCommentRequest, MergeOutcome, MergePullRequest, PullRequest, UpdateCheckRun,
-    GITHUB_ACTIONS_APP_ID, MERGESPAN_CONFIG_PATH,
+    WorkflowJob, GITHUB_ACTIONS_APP_ID, MERGESPAN_CONFIG_PATH,
 };
 
 /// Maximum number of workflow attempt reads for one checks observation.
@@ -1362,7 +1362,24 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             return Ok(false);
         }
         runs.sort_by_key(|run| run.id);
-        let mut suites = BTreeSet::new();
+        let check_runs_url = format!(
+            "https://api.github.com/repos/{}/check-runs",
+            self.repo.full_name()
+        );
+        let attempt_job_check_id = |job: &WorkflowJob, run_id, attempt| {
+            if job.run_id != run_id
+                || job.head_sha != head_sha
+                || job.run_attempt.is_some_and(|number| number != attempt)
+            {
+                return None;
+            }
+            let (path, id) = job.check_run_url.rsplit_once('/')?;
+            if !path.eq_ignore_ascii_case(&check_runs_url) {
+                return None;
+            }
+            id.parse::<u64>().ok().filter(|id| *id != 0)
+        };
+        let mut suites = BTreeMap::new();
         let mut workflows = BTreeSet::new();
         let mut jobs = BTreeMap::new();
         for run in &runs {
@@ -1384,7 +1401,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 || attempt == 0
                 || run.id == 0
                 || run.workflow_id == 0
-                || !suites.insert(suite)
+                || suites.insert(suite, (run.id, attempt)).is_some()
                 || !workflows.insert(run.workflow_id)
             {
                 return Ok(false);
@@ -1399,24 +1416,9 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 Err(_) => return Ok(false),
             };
             for job in attempt_jobs {
-                let prefix = format!(
-                    "https://api.github.com/repos/{}/check-runs",
-                    self.repo.full_name()
-                );
-                let id = job.check_run_url.rsplit_once('/').and_then(|(path, id)| {
-                    path.eq_ignore_ascii_case(&prefix)
-                        .then(|| id.parse::<u64>().ok())
-                        .flatten()
-                });
-                let Some(id) = id.filter(|id| *id != 0) else {
+                let Some(id) = attempt_job_check_id(&job, run.id, attempt) else {
                     return Ok(false);
                 };
-                if job.run_id != run.id
-                    || job.head_sha != head_sha
-                    || job.run_attempt.is_some_and(|number| number != attempt)
-                {
-                    return Ok(false);
-                }
                 if jobs
                     .insert(id, (suite, job.name, completed, run.workflow_id))
                     .is_some()
@@ -1434,29 +1436,66 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             Ok(all) => all,
             Err(_) => return Ok(false),
         };
-        // No required-name check run on this commit may come from a workflow
-        // attempt we did not just verify. Otherwise a newer check from an
-        // unrelated workflow could hide an older failure.
-        let verified_suites: BTreeSet<u64> =
-            runs.iter().filter_map(|run| run.check_suite_id).collect();
-        for run in &all.runs {
-            if run.head_sha != head_sha {
+        // Suite IDs survive reruns. Checks can see a newer attempt before Actions
+        // does, so an unmatched required check needs independent older-job proof.
+        let mut unmatched = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut unmatched_ids = BTreeSet::new();
+        for check in &all.runs {
+            if check.head_sha != head_sha {
                 return Ok(false);
             }
-            if run.app.as_ref().map(|app| app.id) != Some(GITHUB_ACTIONS_APP_ID) {
+            if check.app.as_ref().map(|app| app.id) != Some(GITHUB_ACTIONS_APP_ID)
+                || !required.contains(&check.name)
+                || jobs.contains_key(&check.id)
+            {
                 continue;
             }
-            if required.contains(&run.name) && !jobs.contains_key(&run.id) {
-                // Only a check run from a superseded attempt of a verified
-                // run/workflow may be ignored. Any unknown producer fails
-                // closed instead of letting an older failure hide a newer one.
-                let unknown_producer = run
-                    .check_suite
-                    .as_ref()
-                    .is_none_or(|suite| !verified_suites.contains(&suite.id));
-                if unknown_producer {
+            let Some(&(run_id, attempt)) = check
+                .check_suite
+                .as_ref()
+                .and_then(|suite| suites.get(&suite.id))
+            else {
+                return Ok(false);
+            };
+            if attempt == 1 || check.id == 0 || !unmatched_ids.insert(check.id) {
+                return Ok(false);
+            }
+            unmatched
+                .entry((run_id, attempt))
+                .or_default()
+                .insert(check.id, check.name.as_str());
+        }
+
+        // Keep historical reads within the same total attempt-job budget.
+        let mut remaining_attempt_reads = MAX_PUSH_RUN_DETAILS - runs.len();
+        for ((run_id, latest_attempt), mut checks) in unmatched {
+            for attempt in (1..latest_attempt).rev() {
+                if remaining_attempt_reads == 0 {
                     return Ok(false);
                 }
+                remaining_attempt_reads -= 1;
+                let Ok(older_jobs) = self
+                    .api
+                    .list_workflow_attempt_jobs(&self.repo, run_id, attempt, auth)
+                    .await
+                else {
+                    return Ok(false);
+                };
+                let mut seen = BTreeSet::new();
+                for job in older_jobs {
+                    let Some(id) = attempt_job_check_id(&job, run_id, attempt) else {
+                        return Ok(false);
+                    };
+                    if !seen.insert(id) || checks.remove(&id).is_some_and(|name| name != job.name) {
+                        return Ok(false);
+                    }
+                }
+                if checks.is_empty() {
+                    break;
+                }
+            }
+            if !checks.is_empty() {
+                return Ok(false);
             }
         }
 
@@ -5248,7 +5287,7 @@ mod tests {
         reuse_merge_base_commit: Option<String>,
         /// Override the exact PR-head workflow runs/jobs/checks.
         reuse_runs: Option<Vec<serde_json::Value>>,
-        reuse_jobs: Option<Vec<serde_json::Value>>,
+        reuse_jobs: BTreeMap<u64, Vec<serde_json::Value>>,
         reuse_checks: Option<Vec<serde_json::Value>>,
         /// Serve workflow runs with an explicit `null` `pull_requests` key.
         /// Used to prove ordinary candidate polling accepts explicit null,
@@ -5509,7 +5548,17 @@ mod tests {
                 && url.contains("/actions/runs/10/attempts/")
                 && url.ends_with("/jobs")
             {
-                let jobs = self.reuse_jobs.clone().unwrap_or_else(|| {
+                let attempt = url
+                    .trim_end_matches("/jobs")
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                let jobs = self.reuse_jobs.get(&attempt).cloned().unwrap_or_else(|| {
+                    if attempt != 1 {
+                        return vec![];
+                    }
                     vec![
                         serde_json::json!({"name": "build", "run_id": 10, "run_attempt": 1,
                         "head_sha": b,
@@ -6018,6 +6067,13 @@ mod tests {
             .iter()
             .all(|(_, url)| !url.contains("mergespan%2Fqueue%2F7")));
         assert!(requests.iter().all(|(method, _)| *method == Method::Get));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, url)| url.ends_with("/jobs"))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -6100,7 +6156,7 @@ mod tests {
             },
             MergeFixture {
                 reuse: true,
-                reuse_jobs: Some(ambiguous_jobs),
+                reuse_jobs: BTreeMap::from([(1, ambiguous_jobs)]),
                 reuse_checks: Some(vec![success_a.clone(), success_b]),
                 ..Default::default()
             },
@@ -6332,12 +6388,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reuse_ignores_superseded_attempts_from_the_same_suite() {
-        // Old failed check runs from a previous attempt share the verified
-        // suite and must not hide a newer green attempt. Only checks owned by
-        // the latest attempt count; superseded ones are proven by suite id.
-        let fixture = MergeFixture {
+    fn reuse_with_unmatched_required_check(
+        attempt: u64,
+        unmatched_status: &str,
+        unmatched_conclusion: Option<&str>,
+    ) -> MergeFixture {
+        MergeFixture {
             reuse: true,
             reuse_runs: Some(vec![serde_json::json!({
                 "id": 10,
@@ -6348,15 +6404,18 @@ mod tests {
                 "event": "push",
                 "status": "completed",
                 "conclusion": "success",
-                "run_attempt": 2
+                "run_attempt": attempt
             })]),
-            reuse_jobs: Some(vec![serde_json::json!({
-                "name": "build",
-                "run_id": 10,
-                "run_attempt": 2,
-                "head_sha": "b".repeat(40),
-                "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/8"
-            })]),
+            reuse_jobs: BTreeMap::from([(
+                attempt,
+                vec![serde_json::json!({
+                    "name": "build",
+                    "run_id": 10,
+                    "run_attempt": attempt,
+                    "head_sha": "b".repeat(40),
+                    "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/8"
+                })],
+            )]),
             reuse_checks: Some(vec![
                 serde_json::json!({
                     "id": 9,
@@ -6364,8 +6423,8 @@ mod tests {
                     "head_sha": "b".repeat(40),
                     "app": {"id": 15368},
                     "check_suite": {"id": 20},
-                    "status": "completed",
-                    "conclusion": "failure"
+                    "status": unmatched_status,
+                    "conclusion": unmatched_conclusion
                 }),
                 serde_json::json!({
                     "id": 8,
@@ -6378,18 +6437,69 @@ mod tests {
                 }),
             ]),
             ..Default::default()
-        };
-        let (session, command) = reuse_proof_fixture(fixture);
+        }
+    }
+
+    #[test]
+    fn reuse_merge_rejects_a_pending_same_suite_check_ahead_of_actions() {
         let auth = Auth::installation_token("test-only");
-        let outcome =
-            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
-        assert!(
-            matches!(
+        for attempt in [1, 2] {
+            // Both Actions run reads would report the same green attempt,
+            // but Checks already exposes the next attempt's required job.
+            let mut fixture = reuse_with_unmatched_required_check(attempt, "pending", None);
+            fixture.merged_base = Some("main");
+            let (session, command, mut context) = reuse_merge_fixture(fixture);
+            let outcome = run_ready(session.execute_guarded(
+                &auth,
+                &command,
+                1,
+                &mut context,
+                false,
+                async |_, _| true,
+            ))
+            .unwrap();
+            assert_eq!(
                 outcome,
-                CommandExecution::Settle(CommandOutcome::PullRequestHeadReusable { .. })
-            ),
-            "{outcome:?}"
-        );
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable),
+                "Actions reported attempt {attempt}"
+            );
+            let transport = session.api.transport();
+            assert!(transport.gate_writes.borrow().is_empty());
+            assert!(transport.merge_puts.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn reuse_ignores_only_proven_superseded_attempts_from_the_same_suite() {
+        let auth = Auth::installation_token("test-only");
+        for (older_job_attempt, reusable) in [(Some(1), true), (None, false), (Some(2), false)] {
+            let mut fixture = reuse_with_unmatched_required_check(2, "completed", Some("failure"));
+            if let Some(attempt) = older_job_attempt {
+                fixture.reuse_jobs.insert(
+                    1,
+                    vec![serde_json::json!({
+                        "name": "build",
+                        "run_id": 10,
+                        "run_attempt": attempt,
+                        "head_sha": "b".repeat(40),
+                        "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/9"
+                    })],
+                );
+            }
+            let (session, command) = reuse_proof_fixture(fixture);
+            let outcome =
+                run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default()))
+                    .unwrap();
+            let actual = match outcome {
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReusable { .. }) => true,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable) => false,
+                other => panic!("unexpected outcome: {other:?}"),
+            };
+            assert_eq!(
+                actual, reusable,
+                "older job metadata: {older_job_attempt:?}"
+            );
+        }
     }
 
     #[test]
@@ -6410,13 +6520,16 @@ mod tests {
                 "conclusion": "success",
                 "run_attempt": 2
             })]),
-            reuse_jobs: Some(vec![serde_json::json!({
-                "name": "build",
-                "run_id": 10,
-                "run_attempt": 2,
-                "head_sha": "b".repeat(40),
-                "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/8"
-            })]),
+            reuse_jobs: BTreeMap::from([(
+                2,
+                vec![serde_json::json!({
+                    "name": "build",
+                    "run_id": 10,
+                    "run_attempt": 2,
+                    "head_sha": "b".repeat(40),
+                    "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/8"
+                })],
+            )]),
             reuse_checks: Some(vec![
                 serde_json::json!({
                     "id": 8,
@@ -6474,13 +6587,16 @@ mod tests {
                     "base": {"sha": "a".repeat(40)}
                 }]
             })]),
-            reuse_jobs: Some(vec![serde_json::json!({
-                "name": "build",
-                "run_id": 10,
-                "run_attempt": 1,
-                "head_sha": "b".repeat(40),
-                "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/7"
-            })]),
+            reuse_jobs: BTreeMap::from([(
+                1,
+                vec![serde_json::json!({
+                    "name": "build",
+                    "run_id": 10,
+                    "run_attempt": 1,
+                    "head_sha": "b".repeat(40),
+                    "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/7"
+                })],
+            )]),
             reuse_checks: Some(vec![serde_json::json!({
                 "id": 7,
                 "name": "build",
