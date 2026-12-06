@@ -66,6 +66,8 @@ on:
       - .github/scripts/fetch-previous-release.test.sh
       - .github/scripts/check-release-tools.sh
       - .github/scripts/check-release-tools.test.sh
+      - .github/scripts/check-worker-proof.py
+      - .github/scripts/check-worker-proof.test.sh
       - .github/scripts/reap-job-target.sh
       - .github/scripts/reap-job-target.test.sh
       - .github/scripts/checkpoint-smoke.sh
@@ -153,6 +155,7 @@ jobs:
           bash .github/scripts/fetch-release-artifacts.test.sh
           bash .github/scripts/fetch-previous-release.test.sh
           bash .github/scripts/check-release-tools.test.sh
+          bash .github/scripts/check-worker-proof.test.sh
           bash .github/scripts/release-evidence.test.sh
           bash .github/scripts/reap-job-target.test.sh
 
@@ -449,8 +452,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          worker_log="$RUNNER_TEMP/worker-checkpoint-smoke.log"
+          # pipefail keeps the harness exit status authoritative while tee
+          # captures the exact markers. The checker then requires one marker
+          # of every level in this same-version run.
           node .github/scripts/worker-checkpoint-smoke.mjs \
-            --tarball "dist/mergespan-worker-$VERSION.tar.gz"
+            --tarball "dist/mergespan-worker-$VERSION.tar.gz" 2>&1 | tee "$worker_log"
+          python3 .github/scripts/check-worker-proof.py \
+            --mode same-version --log "$worker_log"
 
       - name: Write release evidence
         if: needs.validate.outputs.mode != 'pull-request'
@@ -530,9 +539,16 @@ jobs:
           NATIVE_BIN="previous/$native_asset" \
           NEXT_BIN="dist/$native_asset" \
             bash .github/scripts/checkpoint-smoke.sh
+          worker_log="$RUNNER_TEMP/worker-upgrade-smoke.log"
+          # The previous package seeds the checkpoint and the candidate reads
+          # it back. pipefail keeps the harness exit status authoritative while
+          # tee captures the exact markers; the checker requires one upgrade
+          # marker of every level, so a partial log cannot become evidence.
           node .github/scripts/worker-checkpoint-smoke.mjs \
             --previous-tarball "$previous_worker" \
-            --tarball "dist/mergespan-worker-$VERSION.tar.gz"
+            --tarball "dist/mergespan-worker-$VERSION.tar.gz" 2>&1 | tee "$worker_log"
+          python3 .github/scripts/check-worker-proof.py \
+            --mode upgrade --log "$worker_log"
           test "${FULL_CI_LONG_RESULT:-}" = "passed" || {
             echo "BLOCKED: upgrade evidence needs this run's long Full CI A suite, which did not pass."
             echo "::error title=Upgrade evidence is BLOCKED::The long Full CI A suite did not run in this attempt, so I1-I4 cannot be claimed."
@@ -540,9 +556,10 @@ jobs:
           }
           gh api --paginate --slurp \
             "repos/$GITHUB_REPOSITORY/releases?per_page=100" >upgrade-releases.json
-          # A's long suite is recorded as i1..i4, but that is not real runtime
-          # evidence. The Worker harness proves only runtime I1/I2 here; I3/I4
-          # remain BLOCKED, so the upgrade gate cannot report PROVEN.
+          # A's long suite is recorded as i1..i4 and must have passed in this
+          # run. The verified Worker upgrade proof above is the only source of
+          # runtime I1-I4 and worker_resume; the checker aborted on any missing,
+          # repeated, malformed or wrong-mode marker.
           python3 .github/scripts/release-evidence.py upgrade-write \
             --releases-json upgrade-releases.json \
             --version "$VERSION" \
@@ -552,11 +569,11 @@ jobs:
             --source-run-attempt "$GITHUB_RUN_ATTEMPT" \
             --native-resume --worker-resume \
             --i1 --i2 --i3 --i4 \
-            --runtime-i1 --runtime-i2 \
+            --runtime-i1 --runtime-i2 --runtime-i3 --runtime-i4 \
             --output upgrade-evidence/upgrade-evidence.json
-          # A green A suite is not runtime I3/I4 proof. Enforce the gate in
-          # this run: partial runtime evidence must fail the job as BLOCKED,
-          # never present an upgrade artifact as a pass.
+          # Re-check the written evidence in this run. A missing runtime claim
+          # must fail the job as BLOCKED, never present an upgrade artifact as
+          # a pass.
           python3 .github/scripts/release-evidence.py upgrade-gate \
             --releases-json upgrade-releases.json \
             --version "$VERSION" \
