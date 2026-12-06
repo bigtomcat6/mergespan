@@ -372,6 +372,41 @@ pub struct PendingComment {
 }
 
 impl CoordinatorState {
+    pub(crate) fn rename_repository(&mut self, from: &str, to: &str, now_ms: u64) {
+        self.repo = to.to_owned();
+        let same_repo = |base: &str, head: &str| {
+            base.eq_ignore_ascii_case(from) && head.eq_ignore_ascii_case(from)
+        };
+        // Keep a fork's observed pair intact, even if its head name is now
+        // the base's new name. Rewriting the base alone would make it eligible.
+        self.observed_pull_requests.retain(|_, pr| {
+            if !pr.is_fresh(now_ms) {
+                return false;
+            }
+            if same_repo(&pr.base_repo_full_name, &pr.head_repo_full_name) {
+                pr.base_repo_full_name = to.to_owned();
+                pr.head_repo_full_name = to.to_owned();
+            } else if pr.head_repo_full_name.eq_ignore_ascii_case(to)
+                && (pr.base_repo_full_name.is_empty()
+                    || pr.base_repo_full_name.eq_ignore_ascii_case(to))
+            {
+                return false;
+            }
+            true
+        });
+        for pr in self.core.pull_requests.values_mut() {
+            if same_repo(&pr.base_repo_full_name, &pr.head_repo_full_name) {
+                pr.base_repo_full_name = to.to_owned();
+                pr.head_repo_full_name = to.to_owned();
+            } else if pr.head_repo_full_name.eq_ignore_ascii_case(to)
+                && (pr.base_repo_full_name.is_empty()
+                    || pr.base_repo_full_name.eq_ignore_ascii_case(to))
+            {
+                pr.head_repo_full_name.clear();
+            }
+        }
+    }
+
     /// True when a fail-closed block stops all work. A block that is waiting
     /// for the exact App gate revocation is not hard-blocked: that one
     /// command must keep running.

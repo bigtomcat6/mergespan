@@ -254,6 +254,12 @@ pub async fn webhook(State(state): State<AppState>, request: axum::extract::Requ
             Ok(AcceptOutcome::Busy) => {
                 return text_response(StatusCode::SERVICE_UNAVAILABLE, "queue busy");
             }
+            Ok(AcceptOutcome::SlugUnverified) => {
+                return text_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "repository slug could not be verified; redeliver the webhook",
+                );
+            }
             Err(error) if error.message() == SHUTTING_DOWN => {
                 return text_response(StatusCode::SERVICE_UNAVAILABLE, SHUTTING_DOWN);
             }

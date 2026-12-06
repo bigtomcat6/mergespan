@@ -306,8 +306,14 @@ export async function handleWebhook(request, env, now = Date.now) {
       if (signalFromHint(hint) === null) {
         continue;
       }
-      const accepted = await notifyQueue(env, hint, secret, now());
-      if (!accepted) {
+      const status = await notifyQueue(env, hint, secret, now());
+      if (status === 403) {
+        return errorResponse("identity mismatch", 403);
+      }
+      if (status === 503) {
+        return errorResponse("queue temporarily unavailable; redeliver the webhook", 503);
+      }
+      if (status < 200 || status >= 300) {
         return errorResponse("queue notification failed", 502);
       }
     }
@@ -643,7 +649,7 @@ export async function notifyQueue(env, hint, secret, timestampMs) {
     headers,
     body,
   });
-  return response.status >= 200 && response.status < 300;
+  return response.status;
 }
 
 export async function signInternalRequest(secret, timestampMs, body) {

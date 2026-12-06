@@ -43,6 +43,7 @@ pub enum EventKind {
     Frozen,
     Unfrozen,
     CommandRequested,
+    RepositoryRenamed,
 }
 
 /// Who caused the event.
@@ -211,6 +212,8 @@ pub enum EventDetail {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// GitHub confirmed a new slug for the existing numeric binding.
+    RepositoryRenamed { from: String, to: String },
     /// An operator action accepted by the engine. `reason` is set for a panel
     /// dequeue so the row still explains the dequeue.
     Panel {

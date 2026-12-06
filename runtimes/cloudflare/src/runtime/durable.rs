@@ -426,12 +426,16 @@ impl RepositoryObject {
         }
         let durable = self.durable();
         let outcome = durable
-            .accept_hint(identity, &hint, time)
+            .accept_hint(identity, &hint, time, &CloudflareConnector::new(&self.env))
             .await
             .map_err(CfRuntimeError::into_inner)?;
         match outcome {
             AcceptOutcome::IdentityMismatch => Response::error("identity mismatch", 403),
             AcceptOutcome::Busy => Response::error("queue busy", 503),
+            AcceptOutcome::SlugUnverified => Response::error(
+                "repository slug could not be verified; redeliver the webhook",
+                503,
+            ),
             AcceptOutcome::Accepted | AcceptOutcome::Duplicate | AcceptOutcome::Ignored => {
                 Response::empty()
             }

@@ -968,13 +968,13 @@ async fn actor_loop(
                     reply,
                 } = *accept;
                 let durable = core.durable();
+                let connector = NativeConnector::new(core.app_id, core.key.clone(), core.transport.clone());
                 let commit = durable.accept_hint(
                     identity,
                     &hint,
                     platform::now_ms().unwrap_or(0),
+                    &connector,
                 );
-                // A commit can wait for the gate, but once acquired it and the
-                // stop flag run on the same thread and cannot interleave.
                 let outcome = tokio::select! {
                     biased;
                     () = wait_for_stop(&mut stop) => Err(ServiceError::new(SHUTTING_DOWN)),
@@ -1554,7 +1554,16 @@ mod tests {
         rt.block_on(async {
             assert_eq!(
                 core.durable()
-                    .accept_hint(identity, &hint, platform::now_ms().unwrap())
+                    .accept_hint(
+                        identity,
+                        &hint,
+                        platform::now_ms().unwrap(),
+                        &NativeConnector::new(
+                            core.app_id,
+                            core.key.clone(),
+                            core.transport.clone()
+                        )
+                    )
                     .await
                     .unwrap(),
                 AcceptOutcome::Accepted
