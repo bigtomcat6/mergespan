@@ -324,3 +324,5 @@ This is verified in `runtimes/native/src/service.rs` (`dashboard_reconcile_initi
 - Webhook replay: duplicate delivery receipt; state unchanged.
 - Redeploy mid-check: persisted outbox recovers; next alarm re-arms.
 - Native legacy database file: startup refuses; no migration.
+
+<!-- CI docs-only probe marker; harmless and intentionally not rendered. -->
