@@ -1,5 +1,13 @@
 # MergeSpan v0.1 — pull-request and queue-candidate CI
 #
+# TEMPORARY target-reuse probe (measurement only, not for merge). On the three
+# artifact jobs this variation archives the cold target, recreates the checked
+# out commit with fresh source mtimes, restores the target archive and runs the
+# same composite phase again. A second, fresh-runner job downloads the same
+# archive and does the warm build there. It exists only to measure whether
+# caching the musl and Worker targets is worth the cache budget; it adds no
+# cache writer and restores caches exactly as before.
+#
 # Triggered by pull requests targeting main and by the candidate update push to
 # a `mergespan/queue/<number>` branch (or its `-r<nonce>` recovery sibling).
 # The final `ci` job is the single required status check on main and the exact
@@ -228,6 +236,71 @@ jobs:
         with:
           mode: full
           phase: native-amd64
+      # ---- TEMPORARY target-reuse probe (measurement only) ----------------
+      - name: "Probe: archive cold amd64 target"
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d target
+          archive="$RUNNER_TEMP/probe-target-amd64.tar.zst"
+          apparent=$(du -sb target | cut -f1)
+          start=$(date +%s%N)
+          tar --zstd -cf "$archive" target
+          end=$(date +%s%N)
+          bytes=$(stat -c %s "$archive")
+          printf 'probe_amd64_target_bytes=%s\n' "$apparent"
+          printf 'probe_amd64_archive_bytes=%s\n' "$bytes"
+          printf 'probe_amd64_archive_ms=%s\n' "$(( (end - start) / 1000000 ))"
+          du -sh target
+      - name: "Probe: upload cold amd64 target archive"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: probe-target-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/probe-target-amd64.tar.zst
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+      - name: "Probe: recreate source with fresh mtimes"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A fresh actions/checkout writes every tracked file with the current mtime.
+          # Stage the same commit with git archive and copy it over the working
+          # tree without preserving timestamps. Only tracked files are rewritten
+          # in place: .git and untracked build output stay, so nothing outside
+          # the checkout is removed.
+          fresh="$RUNNER_TEMP/probe-fresh-source"
+          rm -rf "$fresh"
+          mkdir -p "$fresh"
+          git -C "$GITHUB_WORKSPACE" archive HEAD | tar -x -C "$fresh"
+          cp -R --no-preserve=timestamps "$fresh/." "$GITHUB_WORKSPACE/"
+          rm -rf "$fresh"
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD
+          sample=$(git -C "$GITHUB_WORKSPACE" ls-files | head -n 1)
+          stat -c '%y %n' "$GITHUB_WORKSPACE/$sample"
+      - name: "Probe: restore cold amd64 target archive"
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/probe-target-amd64.tar.zst"
+          test -f "$archive"
+          test "$PWD" = "$GITHUB_WORKSPACE"
+          rm -rf -- target
+          start=$(date +%s%N)
+          tar --zstd -xf "$archive"
+          end=$(date +%s%N)
+          printf 'probe_amd64_extract_ms=%s\n' "$(( (end - start) / 1000000 ))"
+          du -sh target
+      - name: "Probe: warm rebuild with restored amd64 target"
+        uses: ./.github/actions/ci-build
+        with:
+          mode: full
+          phase: native-amd64
+      - name: "Probe: record warm amd64 target size"
+        shell: bash
+        run: |
+          set -euo pipefail
+          du -sh target
 
   musl_arm64:
     name: static musl arm64
@@ -245,6 +318,71 @@ jobs:
         with:
           mode: full
           phase: native-arm64
+      # ---- TEMPORARY target-reuse probe (measurement only) ----------------
+      - name: "Probe: archive cold arm64 target"
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d target
+          archive="$RUNNER_TEMP/probe-target-arm64.tar.zst"
+          apparent=$(du -sb target | cut -f1)
+          start=$(date +%s%N)
+          tar --zstd -cf "$archive" target
+          end=$(date +%s%N)
+          bytes=$(stat -c %s "$archive")
+          printf 'probe_arm64_target_bytes=%s\n' "$apparent"
+          printf 'probe_arm64_archive_bytes=%s\n' "$bytes"
+          printf 'probe_arm64_archive_ms=%s\n' "$(( (end - start) / 1000000 ))"
+          du -sh target
+      - name: "Probe: upload cold arm64 target archive"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: probe-target-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/probe-target-arm64.tar.zst
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+      - name: "Probe: recreate source with fresh mtimes"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A fresh actions/checkout writes every tracked file with the current mtime.
+          # Stage the same commit with git archive and copy it over the working
+          # tree without preserving timestamps. Only tracked files are rewritten
+          # in place: .git and untracked build output stay, so nothing outside
+          # the checkout is removed.
+          fresh="$RUNNER_TEMP/probe-fresh-source"
+          rm -rf "$fresh"
+          mkdir -p "$fresh"
+          git -C "$GITHUB_WORKSPACE" archive HEAD | tar -x -C "$fresh"
+          cp -R --no-preserve=timestamps "$fresh/." "$GITHUB_WORKSPACE/"
+          rm -rf "$fresh"
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD
+          sample=$(git -C "$GITHUB_WORKSPACE" ls-files | head -n 1)
+          stat -c '%y %n' "$GITHUB_WORKSPACE/$sample"
+      - name: "Probe: restore cold arm64 target archive"
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/probe-target-arm64.tar.zst"
+          test -f "$archive"
+          test "$PWD" = "$GITHUB_WORKSPACE"
+          rm -rf -- target
+          start=$(date +%s%N)
+          tar --zstd -xf "$archive"
+          end=$(date +%s%N)
+          printf 'probe_arm64_extract_ms=%s\n' "$(( (end - start) / 1000000 ))"
+          du -sh target
+      - name: "Probe: warm rebuild with restored arm64 target"
+        uses: ./.github/actions/ci-build
+        with:
+          mode: full
+          phase: native-arm64
+      - name: "Probe: record warm arm64 target size"
+        shell: bash
+        run: |
+          set -euo pipefail
+          du -sh target
 
   worker:
     name: Worker package
@@ -258,6 +396,173 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and measure Worker package
+        uses: ./.github/actions/ci-build
+        with:
+          mode: ${{ needs.scope.outputs.mode }}
+          phase: worker
+      # ---- TEMPORARY target-reuse probe (measurement only) ----------------
+      - name: "Probe: archive cold worker target"
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d target
+          archive="$RUNNER_TEMP/probe-target-worker.tar.zst"
+          apparent=$(du -sb target | cut -f1)
+          start=$(date +%s%N)
+          tar --zstd -cf "$archive" target
+          end=$(date +%s%N)
+          bytes=$(stat -c %s "$archive")
+          printf 'probe_worker_target_bytes=%s\n' "$apparent"
+          printf 'probe_worker_archive_bytes=%s\n' "$bytes"
+          printf 'probe_worker_archive_ms=%s\n' "$(( (end - start) / 1000000 ))"
+          du -sh target
+      - name: "Probe: upload cold worker target archive"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: probe-target-worker-${{ github.sha }}
+          path: ${{ runner.temp }}/probe-target-worker.tar.zst
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+      - name: "Probe: recreate source with fresh mtimes"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A fresh actions/checkout writes every tracked file with the current mtime.
+          # Stage the same commit with git archive and copy it over the working
+          # tree without preserving timestamps. Only tracked files are rewritten
+          # in place: .git and untracked build output stay, so nothing outside
+          # the checkout is removed.
+          fresh="$RUNNER_TEMP/probe-fresh-source"
+          rm -rf "$fresh"
+          mkdir -p "$fresh"
+          git -C "$GITHUB_WORKSPACE" archive HEAD | tar -x -C "$fresh"
+          cp -R --no-preserve=timestamps "$fresh/." "$GITHUB_WORKSPACE/"
+          rm -rf "$fresh"
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD
+          sample=$(git -C "$GITHUB_WORKSPACE" ls-files | head -n 1)
+          stat -c '%y %n' "$GITHUB_WORKSPACE/$sample"
+      - name: "Probe: restore cold worker target archive"
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/probe-target-worker.tar.zst"
+          test -f "$archive"
+          test "$PWD" = "$GITHUB_WORKSPACE"
+          rm -rf -- target
+          start=$(date +%s%N)
+          tar --zstd -xf "$archive"
+          end=$(date +%s%N)
+          printf 'probe_worker_extract_ms=%s\n' "$(( (end - start) / 1000000 ))"
+          du -sh target
+      - name: "Probe: warm rebuild with restored worker target"
+        uses: ./.github/actions/ci-build
+        with:
+          mode: ${{ needs.scope.outputs.mode }}
+          phase: worker
+      - name: "Probe: record warm worker target size"
+        shell: bash
+        run: |
+          set -euo pipefail
+          du -sh target
+
+  # ---- TEMPORARY target-reuse probe: restore on a fresh runner ------------
+  probe_reuse_musl_amd64:
+    name: reuse probe musl amd64
+    needs: [scope, musl_amd64]
+    if: github.event_name == 'pull_request' && needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: "Probe: download cold amd64 target archive"
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: probe-target-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/probe-artifact-amd64
+      - name: "Probe: restore downloaded amd64 target"
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/probe-artifact-amd64/probe-target-amd64.tar.zst"
+          test -f "$archive"
+          start=$(date +%s%N)
+          tar --zstd -xf "$archive"
+          end=$(date +%s%N)
+          printf 'probe_amd64_fresh_extract_ms=%s\n' "$(( (end - start) / 1000000 ))"
+          du -sh target
+      - name: "Probe: warm rebuild on a fresh runner"
+        uses: ./.github/actions/ci-build
+        with:
+          mode: full
+          phase: native-amd64
+
+  probe_reuse_musl_arm64:
+    name: reuse probe musl arm64
+    needs: [scope, musl_arm64]
+    if: github.event_name == 'pull_request' && needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: "Probe: download cold arm64 target archive"
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: probe-target-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/probe-artifact-arm64
+      - name: "Probe: restore downloaded arm64 target"
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/probe-artifact-arm64/probe-target-arm64.tar.zst"
+          test -f "$archive"
+          start=$(date +%s%N)
+          tar --zstd -xf "$archive"
+          end=$(date +%s%N)
+          printf 'probe_arm64_fresh_extract_ms=%s\n' "$(( (end - start) / 1000000 ))"
+          du -sh target
+      - name: "Probe: warm rebuild on a fresh runner"
+        uses: ./.github/actions/ci-build
+        with:
+          mode: full
+          phase: native-arm64
+
+  probe_reuse_worker:
+    name: reuse probe Worker
+    needs: [scope, worker]
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'web')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: "Probe: download cold worker target archive"
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: probe-target-worker-${{ github.sha }}
+          path: ${{ runner.temp }}/probe-artifact-worker
+      - name: "Probe: restore downloaded worker target"
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/probe-artifact-worker/probe-target-worker.tar.zst"
+          test -f "$archive"
+          start=$(date +%s%N)
+          tar --zstd -xf "$archive"
+          end=$(date +%s%N)
+          printf 'probe_worker_fresh_extract_ms=%s\n' "$(( (end - start) / 1000000 ))"
+          du -sh target
+      - name: "Probe: warm rebuild on a fresh runner"
         uses: ./.github/actions/ci-build
         with:
           mode: ${{ needs.scope.outputs.mode }}
