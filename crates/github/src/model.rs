@@ -145,6 +145,19 @@ pub struct BranchCommit {
     pub url: Option<String>,
 }
 
+/// A file entry in a commit comparison.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CommitFile {
+    /// Path of the file in the head (or new path for renames).
+    pub filename: String,
+    /// Previous path for renames.
+    #[serde(default)]
+    pub previous_filename: Option<String>,
+    /// Change status, such as `added`, `modified`, `removed` or `renamed`.
+    #[serde(default)]
+    pub status: String,
+}
+
 /// A commit comparison returned by `GET /repos/{owner}/{repo}/compare/{base}...{head}`.
 ///
 /// GitHub's response always includes `base_commit` and `merge_base_commit`,
@@ -166,6 +179,11 @@ pub struct CommitComparison {
     pub merge_base_commit: GitShaRef,
     /// The exact compared base commit.
     pub base_commit: GitShaRef,
+    /// Changed files from the first comparison page. `None` means GitHub did
+    /// not include the field; an empty list means the comparison changed no
+    /// files. The list is capped by GitHub at 300 entries.
+    #[serde(default)]
+    pub files: Option<Vec<CommitFile>>,
 }
 
 /// A Git ref returned by the refs API.
@@ -1520,13 +1538,38 @@ mod tests {
             "total_commits": 2,
             "base_commit": {"sha": a},
             "merge_base_commit": {"sha": a},
-            "commits": [{"sha": b}]
+            "commits": [{"sha": b}],
+            "files": [
+                {"filename": ".github/workflows/verify.yml", "status": "modified"},
+                {"filename": ".github/workflows/release.yml", "status": "renamed",
+                 "previous_filename": ".github/workflows/old-release.yml"}
+            ]
         });
         let comparison: CommitComparison = serde_json::from_value(official).unwrap();
         assert_eq!(comparison.status, "ahead");
         assert_eq!(comparison.ahead_by, 2);
         assert_eq!(comparison.base_commit.sha, a);
         assert_eq!(comparison.merge_base_commit.sha, a);
+        let files = comparison.files.expect("first-page files");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].filename, ".github/workflows/verify.yml");
+        assert_eq!(
+            files[1].previous_filename.as_deref(),
+            Some(".github/workflows/old-release.yml")
+        );
+
+        // A comparison without the optional first-page list stays parseable for
+        // callers that only need ancestry; absence is not an empty change set.
+        let without_files = serde_json::json!({
+            "status": "behind",
+            "ahead_by": 0,
+            "behind_by": 1,
+            "total_commits": 1,
+            "base_commit": {"sha": a},
+            "merge_base_commit": {"sha": a}
+        });
+        let comparison: CommitComparison = serde_json::from_value(without_files).unwrap();
+        assert!(comparison.files.is_none());
 
         // GitHub does not echo the compared head at the top level. A response
         // missing a proof field, or carrying an unexpected old head field, is

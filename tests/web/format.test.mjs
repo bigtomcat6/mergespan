@@ -10,6 +10,7 @@ import {
   duration,
   eventLabel,
   minutes,
+  outcomeForReason,
   outcomeLabel,
   pauseLabel,
   phaseLabel,
@@ -33,9 +34,16 @@ test("shared enum labels stay stable in English and translate in Chinese", () =>
   assert.equal(eventLabel("merged"), "Merged");
   assert.equal(sourceLabel("panel"), "Dashboard");
   assert.equal(reasonLabel("check_failed"), "A required check failed");
+  assert.equal(
+    reasonLabel("workflow_permission"),
+    "Workflow permission refusal",
+  );
   assert.equal(pauseLabel("post_merge_mismatch"), "Post-merge verification found a mismatch");
   assert.equal(phaseLabel("validating"), "Validating");
   assert.equal(outcomeLabel("timeout"), "Timeout");
+  assert.equal(outcomeLabel("workflow_permission"), "Workflow permission");
+  assert.equal(outcomeForReason("workflow_permission"), "workflow_permission");
+  assert.equal(outcomeForReason("merge_conflict"), "conflict");
   assert.equal(checkStatus({ status: "completed", conclusion: "success" }).label, "Passed");
   assert.equal(checkStatus({ status: "completed", conclusion: "failure" }).label, "Failed");
   assert.equal(checkStatus({ status: "completed", conclusion: "neutral" }).label, "Completed");
@@ -48,9 +56,11 @@ test("shared enum labels stay stable in English and translate in Chinese", () =>
   assert.equal(eventLabel("merged"), "已合并");
   assert.equal(sourceLabel("panel"), "仪表板");
   assert.equal(reasonLabel("check_failed"), "必需检查失败");
+  assert.equal(reasonLabel("workflow_permission"), "工作流权限被拒绝");
   assert.equal(pauseLabel("post_merge_mismatch"), "合并后验证发现不一致");
   assert.equal(phaseLabel("validating"), "正在验证");
   assert.equal(outcomeLabel("timeout"), "超时");
+  assert.equal(outcomeLabel("workflow_permission"), "工作流权限");
   assert.equal(checkStatus({ status: "completed", conclusion: "success" }).label, "通过");
   assert.equal(checkStatus({ status: "completed", conclusion: "failure" }).label, "失败");
   assert.equal(checkStatus({ status: "completed", conclusion: "neutral" }).label, "已完成");

@@ -18,7 +18,10 @@ pub mod machine;
 pub mod model;
 pub mod state;
 
-pub use command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
+pub use command::{
+    Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind, WorkflowOverlap,
+    WorkflowPermissionEvidence,
+};
 pub use config::{CiMode, Config, ConfigError, ConfigWarning};
 pub use event::{Event, ManualControl};
 pub use events::{

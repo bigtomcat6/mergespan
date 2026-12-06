@@ -42,7 +42,8 @@ use mergespan_core::{
     CheckConclusion as CoreConclusion, CheckObservation, CheckSource, CheckState,
     CheckStatus as CoreCheckStatus, ChecksObservation, CiMode, Command, CommandId, CommandOutcome,
     Config, ConfigError, Event, FailureKind, Generation, HeadActor, MergeReadinessObservation,
-    PrNumber, PrState, PullRequestObservation, Seq, Sha, CHECK_NAME,
+    PrNumber, PrState, PullRequestObservation, Seq, Sha, WorkflowOverlap,
+    WorkflowPermissionEvidence, CHECK_NAME,
 };
 use mergespan_github::api::{
     ApiRequest, GitHubApi, Transport, TransportRequest, TransportResponse,
@@ -56,9 +57,9 @@ use mergespan_github::endpoints;
 use mergespan_github::error::{Error as GitHubError, SignerError, TransportError};
 use mergespan_github::model::{
     Branch, CheckConclusion as GitHubConclusion, CheckRun, CheckRunIdentity, CheckRunOutput,
-    CheckRunUpsert, CheckStatus as GitHubCheckStatus, CreateCheckRun, GitCommit, GitRef,
-    IssueComment, IssueCommentRequest, MergeOutcome, MergePullRequest, PullRequest, UpdateCheckRun,
-    WorkflowJob, GITHUB_ACTIONS_APP_ID, MERGESPAN_CONFIG_PATH,
+    CheckRunUpsert, CheckStatus as GitHubCheckStatus, CommitComparison, CreateCheckRun, GitCommit,
+    GitRef, IssueComment, IssueCommentRequest, MergeOutcome, MergePullRequest, PullRequest,
+    UpdateCheckRun, WorkflowJob, GITHUB_ACTIONS_APP_ID, MERGESPAN_CONFIG_PATH,
 };
 
 /// Maximum number of workflow attempt reads for one checks observation.
@@ -1862,6 +1863,22 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     }
                 }
                 Err(error) if error.is_conflict() => {
+                    if let Some(refused_path) = workflow_permission_refusal(&error) {
+                        let evidence = workflow_permission_evidence(
+                            &self.api,
+                            &self.repo,
+                            base_sha,
+                            head_sha,
+                            &refused_path,
+                            auth,
+                        )
+                        .await;
+                        let branch =
+                            (selected == deterministic || owns_selected).then(|| selected.clone());
+                        return Ok(CommandExecution::Settle(
+                            CommandOutcome::WorkflowPermissionRefused { branch, evidence },
+                        ));
+                    }
                     let message = format!(
                         "candidate merge conflicted (HTTP {}): {}",
                         error.status().unwrap_or(0),
@@ -4014,6 +4031,9 @@ fn emit_command_result(
         result,
         Ok(CommandExecution::Settle(CommandOutcome::Failed { .. }))
             | Ok(CommandExecution::Settle(
+                CommandOutcome::WorkflowPermissionRefused { .. }
+            ))
+            | Ok(CommandExecution::Settle(
                 CommandOutcome::SquashRefused { .. }
             ))
             | Ok(CommandExecution::Retry(_))
@@ -4084,6 +4104,7 @@ fn outcome_kind(outcome: &CommandOutcome) -> &'static str {
         CommandOutcome::PullRequestHeadReusable { .. } => "pull_request_head_reusable",
         CommandOutcome::PullRequestHeadReuseUnavailable => "pull_request_head_reuse_unavailable",
         CommandOutcome::CandidateCreationFailed { .. } => "candidate_creation_failed",
+        CommandOutcome::WorkflowPermissionRefused { .. } => "workflow_permission_refused",
         CommandOutcome::CandidateCleaned => "candidate_cleaned",
         CommandOutcome::PullRequestMerged { .. } => "pull_request_merged",
         CommandOutcome::PostMergeMismatch { .. } => "post_merge_mismatch",
@@ -4107,6 +4128,12 @@ fn outcome_message(outcome: &CommandOutcome) -> String {
             "pull request head reuse was not proven".into()
         }
         CommandOutcome::CandidateCreationFailed { message, .. } => message.clone(),
+        CommandOutcome::WorkflowPermissionRefused { evidence, .. } => {
+            format!(
+                "workflow permission refused for {} (behind_by {:?})",
+                evidence.refused_path, evidence.behind_by
+            )
+        }
         CommandOutcome::CandidateCleaned => "candidate cleaned".into(),
         CommandOutcome::PullRequestMerged { merge_sha, .. } => {
             format!("pull request merged as {merge_sha}")
@@ -4735,6 +4762,203 @@ fn merge_failure_kind(error: &GitHubError) -> FailureKind {
     }
 }
 
+/// GitHub's documented first comparison page. A full page is treated as capped
+/// even when it happens to contain exactly this many files.
+const COMPARE_FILE_CAP: usize = 300;
+
+/// Whole wall-clock budget for all advisory compare reads after a recognized
+/// refusal. The refusal already settles the command; a slow diagnostic must
+/// never delay ref cleanup, label removal, the failure check or the comment.
+const WORKFLOW_EVIDENCE_DEADLINE_MS: u64 = 3_000;
+
+const WORKFLOW_REFUSAL_RULE: &str = "Repository rule violations found";
+const WORKFLOW_REFUSAL_PREFIX: &str =
+    "refusing to allow a GitHub App to create or update workflow ";
+const WORKFLOW_REFUSAL_SUFFIX: &str = " without workflows permission";
+
+/// Recognize only the candidate-merges refusal for the App's workflows
+/// permission. Any other 409, including a plain merge conflict, returns `None`
+/// and keeps the existing conflict classification and text. The raw GitHub
+/// message is deliberately not returned: publications render only the
+/// structured refusal and the validated path.
+fn workflow_permission_refusal(error: &GitHubError) -> Option<String> {
+    if !error.is_conflict() {
+        return None;
+    }
+    let GitHubError::Api(api) = error else {
+        return None;
+    };
+    let message = api.message.as_str();
+    if !message.contains(WORKFLOW_REFUSAL_RULE) {
+        return None;
+    }
+    let start = message.find(WORKFLOW_REFUSAL_PREFIX)? + WORKFLOW_REFUSAL_PREFIX.len();
+    let rest = message.get(start..)?;
+    let end = rest.find(WORKFLOW_REFUSAL_SUFFIX)?;
+    let path = rest
+        .get(..end)?
+        .trim()
+        .trim_matches(|character| matches!(character, '`' | '\'' | '"'));
+    is_workflow_file_path(path).then(|| path.to_owned())
+}
+
+/// A workflow file directly under `.github/workflows/`.
+fn is_workflow_file_path(path: &str) -> bool {
+    let Some(name) = path.strip_prefix(".github/workflows/") else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.contains('/')
+        && ((name.ends_with(".yml") && name.len() > 4)
+            || (name.ends_with(".yaml") && name.len() > 5))
+        && !name.chars().any(char::is_control)
+}
+
+/// Workflow paths from a complete first-page comparison.
+///
+/// `None` means the `files` field was absent or the page was capped, so the
+/// list cannot prove that no other workflow path changed.
+fn complete_comparison_workflow_paths(comparison: &CommitComparison) -> Option<BTreeSet<String>> {
+    let files = comparison.files.as_ref()?;
+    if files.len() >= COMPARE_FILE_CAP {
+        return None;
+    }
+    let mut paths = BTreeSet::new();
+    for file in files {
+        for path in std::iter::once(&file.filename).chain(file.previous_filename.iter()) {
+            if is_workflow_file_path(path) {
+                paths.insert(path.clone());
+            }
+        }
+    }
+    Some(paths)
+}
+
+/// Best-effort comparison facts for a recognized refusal.
+///
+/// Every failure keeps the refusal classification: a failed, rate-limited or
+/// timed-out compare only leaves `behind_by` or `overlap` unknown, and never
+/// turns the refusal into a text conflict or a fabricated overlap. The whole
+/// read is bounded by [`WORKFLOW_EVIDENCE_DEADLINE_MS`] and each request is
+/// marked observe-only, so a stalled Worker `fetch` or a 429 cannot delay the
+/// queued cleanup, label removal, failure check or comment.
+async fn workflow_permission_evidence<T, S>(
+    api: &GitHubApi<T, S>,
+    repo: &mergespan_github::model::Repo,
+    base_sha: &str,
+    head_sha: &str,
+    refused_path: &str,
+    auth: &Auth,
+) -> WorkflowPermissionEvidence
+where
+    T: Transport,
+    S: Signer,
+{
+    let mut evidence = WorkflowPermissionEvidence {
+        refused_path: refused_path.to_owned(),
+        behind_by: None,
+        overlap: WorkflowOverlap::Unknown,
+        overlapping_workflows: Vec::new(),
+    };
+
+    let Some(now) = now_ms() else {
+        return evidence;
+    };
+    let deadline = now.saturating_add(WORKFLOW_EVIDENCE_DEADLINE_MS);
+
+    let Some(comparison) = advisory_compare(api, repo, base_sha, head_sha, deadline, auth).await
+    else {
+        return evidence;
+    };
+    if comparison.base_commit.sha != base_sha {
+        return evidence;
+    }
+    let behind_by = match comparison.status.as_str() {
+        "diverged"
+            if comparison.ahead_by > 0
+                && comparison.behind_by > 0
+                && comparison.merge_base_commit.sha != base_sha =>
+        {
+            comparison.behind_by
+        }
+        "behind"
+            if comparison.ahead_by == 0
+                && comparison.behind_by > 0
+                && comparison.merge_base_commit.sha != base_sha =>
+        {
+            comparison.behind_by
+        }
+        "ahead"
+            if comparison.ahead_by > 0
+                && comparison.behind_by == 0
+                && comparison.merge_base_commit.sha == base_sha =>
+        {
+            0
+        }
+        "identical" if comparison.ahead_by == 0 && comparison.behind_by == 0 => 0,
+        _ => return evidence,
+    };
+    evidence.behind_by = Some(behind_by);
+    if behind_by == 0 {
+        return evidence;
+    }
+
+    let merge_base = comparison.merge_base_commit.sha.as_str();
+    let head_paths = complete_comparison_workflow_paths(&comparison);
+    let base_paths = if merge_base == base_sha {
+        Some(BTreeSet::new())
+    } else if !is_commit_sha(merge_base) {
+        None
+    } else {
+        match advisory_compare(api, repo, merge_base, base_sha, deadline, auth).await {
+            // The merge base must still be the common ancestor for both
+            // changed-file lists to describe the same two sides. Any other
+            // relationship leaves the overlap unknown.
+            Some(base_comparison)
+                if base_comparison.base_commit.sha == merge_base
+                    && base_comparison.merge_base_commit.sha == merge_base
+                    && base_comparison.behind_by == 0
+                    && base_comparison.ahead_by > 0 =>
+            {
+                complete_comparison_workflow_paths(&base_comparison)
+            }
+            _ => None,
+        }
+    };
+    let (Some(head_paths), Some(base_paths)) = (head_paths, base_paths) else {
+        return evidence;
+    };
+
+    let overlap: BTreeSet<String> = head_paths.intersection(&base_paths).cloned().collect();
+    evidence.overlap = if overlap.is_empty() {
+        WorkflowOverlap::Disjoint
+    } else {
+        WorkflowOverlap::Confirmed
+    };
+    evidence.overlapping_workflows = overlap.into_iter().collect();
+    evidence
+}
+
+/// One observe-only comparison bounded by the remaining whole-read budget.
+async fn advisory_compare<T, S>(
+    api: &GitHubApi<T, S>,
+    repo: &mergespan_github::model::Repo,
+    base_sha: &str,
+    head_sha: &str,
+    deadline_ms: u64,
+    auth: &Auth,
+) -> Option<CommitComparison>
+where
+    T: Transport,
+    S: Signer,
+{
+    let now = now_ms()?;
+    let remaining = (now < deadline_ms).then_some(deadline_ms - now)?;
+    api.compare_commits_advisory(repo, base_sha, head_sha, remaining, auth)
+        .await
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4742,7 +4966,7 @@ mod tests {
     use crate::coordinator::{WebhookHint, Work, WorkResult};
     use crate::platform::{set_test_now, take_test_logs};
     use mergespan_github::api::{Method, TransportRequest, TransportResponse};
-    use mergespan_github::error::{SignerError, TransportError};
+    use mergespan_github::error::{ApiError, ApiErrorKind, SignerError, TransportError};
     use mergespan_github::model::GitShaRef;
 
     struct UnmergedTransport(std::cell::RefCell<Vec<Method>>);
@@ -8443,6 +8667,72 @@ mod tests {
         merge_status: u16,
         merge_message: &'static str,
         prebuild_failure: Option<(&'static str, u16)>,
+        comparison: Option<CompareFixture>,
+        requests: std::cell::RefCell<Vec<(Method, String)>>,
+    }
+
+    #[derive(Clone)]
+    struct CompareFixture {
+        status: &'static str,
+        behind_by: u64,
+        merge_base: String,
+        /// `None` omits the entire `files` field.
+        head_files: Option<Vec<serde_json::Value>>,
+        /// `None` omits the entire `files` field.
+        base_files: Option<Vec<serde_json::Value>>,
+        fail_head: bool,
+        fail_base: bool,
+    }
+
+    impl CreateFixture {
+        fn comparison(
+            merge_base: &str,
+            status: &'static str,
+            behind_by: u64,
+            head_files: Option<Vec<serde_json::Value>>,
+            base_files: Option<Vec<serde_json::Value>>,
+        ) -> Self {
+            Self {
+                merge_status: 409,
+                merge_message: "Repository rule violations found refusing to allow a GitHub App \
+                                to create or update workflow .github/workflows/verify.yml \
+                                without workflows permission",
+                prebuild_failure: None,
+                comparison: Some(CompareFixture {
+                    status,
+                    behind_by,
+                    merge_base: merge_base.into(),
+                    head_files,
+                    base_files,
+                    fail_head: false,
+                    fail_base: false,
+                }),
+                requests: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    fn compare_response(
+        base_commit: &str,
+        merge_base: &str,
+        status: &str,
+        ahead_by: u64,
+        behind_by: u64,
+        files: &Option<Vec<serde_json::Value>>,
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "status": status,
+            "ahead_by": ahead_by,
+            "behind_by": behind_by,
+            "total_commits": ahead_by + behind_by,
+            "base_commit": {"sha": base_commit},
+            "merge_base_commit": {"sha": merge_base},
+            "commits": []
+        });
+        if let Some(files) = files {
+            body["files"] = serde_json::Value::Array(files.clone());
+        }
+        body
     }
 
     impl Transport for CreateFixture {
@@ -8451,6 +8741,9 @@ mod tests {
             request: TransportRequest,
         ) -> Result<TransportResponse, TransportError> {
             let url = request.url.split('?').next().unwrap();
+            self.requests
+                .borrow_mut()
+                .push((request.method, url.to_owned()));
             if let Some((path, status)) = self
                 .prebuild_failure
                 .filter(|(path, _)| url.ends_with(path))
@@ -8463,6 +8756,46 @@ mod tests {
                     } else {
                         vec![]
                     },
+                });
+            }
+            if let Some(comparison) = &self.comparison {
+                if let Some(requested) = url.split_once("/compare/").map(|(_, rest)| rest) {
+                    let Some((left, right)) = requested.split_once("...") else {
+                        panic!("unexpected compare shape {requested}");
+                    };
+                    let base_side = left == comparison.merge_base
+                        && right == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                    if (base_side && comparison.fail_base) || (!base_side && comparison.fail_head) {
+                        return Ok(TransportResponse {
+                            status: 500,
+                            body: br#"{"message":"comparison unavailable"}"#.to_vec(),
+                            headers: vec![],
+                        });
+                    }
+                    let body = if base_side {
+                        compare_response(left, left, "ahead", 1, 0, &comparison.base_files)
+                    } else {
+                        compare_response(
+                            left,
+                            &comparison.merge_base,
+                            comparison.status,
+                            1,
+                            comparison.behind_by,
+                            &comparison.head_files,
+                        )
+                    };
+                    return Ok(TransportResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&body).unwrap(),
+                        headers: vec![],
+                    });
+                }
+            }
+            if url.contains("/compare/") {
+                return Ok(TransportResponse {
+                    status: 500,
+                    body: br#"{"message":"comparison unavailable"}"#.to_vec(),
+                    headers: vec![],
                 });
             }
             let a = "a".repeat(40);
@@ -8913,17 +9246,26 @@ mod tests {
         Command,
         SessionContext,
     ) {
+        create_session(CreateFixture {
+            merge_status,
+            merge_message,
+            prebuild_failure: None,
+            comparison: None,
+            requests: std::cell::RefCell::new(Vec::new()),
+        })
+    }
+
+    fn create_session(
+        fixture: CreateFixture,
+    ) -> (
+        QueueSession<CreateFixture, NeverSign>,
+        Command,
+        SessionContext,
+    ) {
         let config =
             Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
         let session = QueueSession::new(
-            GitHubApi::new(
-                CreateFixture {
-                    merge_status,
-                    merge_message,
-                    prebuild_failure: None,
-                },
-                NeverSign,
-            ),
+            GitHubApi::new(fixture, NeverSign),
             mergespan_github::model::Repo::new("acme", "demo").unwrap(),
             5,
             config,
@@ -9767,6 +10109,8 @@ mod tests {
                         merge_status: 200,
                         merge_message: "",
                         prebuild_failure: Some((path, status)),
+                        comparison: None,
+                        requests: std::cell::RefCell::new(Vec::new()),
                     },
                     NeverSign,
                 ),
@@ -9810,6 +10154,404 @@ mod tests {
         assert_eq!(json["result"], "error");
         assert!(json["http_status"].is_null());
         assert!(json["x_github_request_id"].is_null());
+    }
+
+    #[test]
+    fn workflow_permission_refusal_matches_only_the_actual_sample() {
+        let exact = "Repository rule violations found refusing to allow a GitHub App to create or \
+                     update workflow .github/workflows/verify.yml without workflows permission";
+        assert_eq!(
+            workflow_permission_refusal(&api_conflict(409, exact)),
+            Some(".github/workflows/verify.yml".into())
+        );
+        assert_eq!(
+            workflow_permission_refusal(&api_conflict(
+                409,
+                "Repository rule violations found refusing to allow a GitHub App to create or \
+                 update workflow `.github/workflows/verify.yml` without workflows permission"
+            )),
+            Some(".github/workflows/verify.yml".into())
+        );
+
+        assert_eq!(
+            workflow_permission_refusal(&api_conflict(
+                409,
+                "Repository rule violations found refusing to allow a GitHub App to create or \
+                 update workflow .github/workflows/x.yml without workflows permission"
+            )),
+            Some(".github/workflows/x.yml".into())
+        );
+        assert_eq!(
+            workflow_permission_refusal(&api_conflict(
+                409,
+                "Repository rule violations found refusing to allow a GitHub App to create or \
+                 update workflow .github/workflows/x.yaml without workflows permission"
+            )),
+            Some(".github/workflows/x.yaml".into())
+        );
+
+        assert!(workflow_permission_refusal(&api_conflict(
+            409,
+            "Merge conflict between base and head"
+        ))
+        .is_none());
+        assert!(workflow_permission_refusal(&api_conflict(
+            409,
+            "Repository rule violations found refusing to allow a GitHub App to create or \
+                 update workflow .github/actions/verify.yml without workflows permission"
+        ))
+        .is_none());
+        assert!(workflow_permission_refusal(&api_conflict(
+            409,
+            "refusing to allow a GitHub App to create or update workflow \
+                 .github/workflows/verify.yml without workflows permission"
+        ))
+        .is_none());
+        assert!(
+            workflow_permission_refusal(&api_error(403, ApiErrorKind::Forbidden, exact)).is_none(),
+            "a non-409 response keeps its existing classification"
+        );
+        assert!(
+            workflow_permission_refusal(&api_error(422, ApiErrorKind::Unprocessable, exact))
+                .is_none()
+        );
+    }
+
+    fn api_error(status: u16, kind: ApiErrorKind, message: &str) -> GitHubError {
+        GitHubError::Api(ApiError {
+            status,
+            kind,
+            message: message.into(),
+            documentation_url: None,
+            retry_after_seconds: None,
+            rate_limit_reset: None,
+        })
+    }
+
+    fn api_conflict(status: u16, message: &str) -> GitHubError {
+        api_error(status, ApiErrorKind::Conflict, message)
+    }
+
+    fn workflow_files(paths: &[&str]) -> Vec<serde_json::Value> {
+        paths
+            .iter()
+            .map(|path| serde_json::json!({"filename": path, "status": "modified"}))
+            .collect()
+    }
+
+    #[test]
+    fn recognized_workflow_permission_refusal_compares_and_reports_overlap() {
+        let merge_base = "e".repeat(40);
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            2,
+            Some(workflow_files(&[
+                ".github/workflows/verify.yml",
+                ".github/workflows/only-head.yml",
+                "src/lib.rs",
+            ])),
+            Some(workflow_files(&[
+                ".github/workflows/verify.yml",
+                ".github/workflows/only-base.yml",
+            ])),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        match outcome {
+            CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+                branch,
+                evidence,
+            }) => {
+                assert_eq!(branch.as_deref(), Some("mergespan/queue/7"));
+                assert_eq!(evidence.refused_path, ".github/workflows/verify.yml");
+                assert_eq!(evidence.behind_by, Some(2));
+                assert_eq!(evidence.overlap, WorkflowOverlap::Confirmed);
+                assert_eq!(
+                    evidence.overlapping_workflows,
+                    [".github/workflows/verify.yml"]
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let requests = session.api.transport().requests.borrow();
+        let compares: Vec<&str> = requests
+            .iter()
+            .filter_map(|(_, url)| url.split_once("/compare/").map(|(_, rest)| rest))
+            .collect();
+        assert_eq!(
+            compares,
+            [
+                format!("{}...{}", "a".repeat(40), "b".repeat(40)),
+                format!("{}...{}", merge_base, "a".repeat(40)),
+            ]
+        );
+        assert!(
+            requests
+                .iter()
+                .filter(|(_, url)| url.contains("/compare/"))
+                .count()
+                == 2,
+            "both directions were compared"
+        );
+    }
+
+    #[test]
+    fn workflow_permission_refusal_with_a_capped_head_is_unknown_not_the_refused_path() {
+        let merge_base = "e".repeat(40);
+        let mut capped = workflow_files(&[".github/workflows/three-hundred.yml"]);
+        capped.resize(
+            300,
+            serde_json::json!({"filename": "file.txt", "status": "modified"}),
+        );
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            1,
+            Some(capped),
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.behind_by, Some(1));
+        assert_eq!(
+            evidence.overlap,
+            WorkflowOverlap::Unknown,
+            "the refused path alone is not evidence that the head changed it"
+        );
+        assert!(evidence.overlapping_workflows.is_empty());
+    }
+
+    #[test]
+    fn workflow_permission_refusal_with_a_capped_base_is_unknown() {
+        let merge_base = "e".repeat(40);
+        let mut capped = workflow_files(&[".github/workflows/three-hundred.yml"]);
+        capped.resize(
+            300,
+            serde_json::json!({"filename": "file.txt", "status": "modified"}),
+        );
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            1,
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+            Some(capped),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.overlap, WorkflowOverlap::Unknown);
+        assert!(evidence.overlapping_workflows.is_empty());
+    }
+
+    #[test]
+    fn workflow_permission_refused_path_alone_is_disjoint_when_both_lists_are_complete() {
+        let merge_base = "e".repeat(40);
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            1,
+            Some(workflow_files(&[".github/workflows/head-only.yml"])),
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.overlap, WorkflowOverlap::Disjoint);
+        assert!(evidence.overlapping_workflows.is_empty());
+    }
+
+    #[test]
+    fn workflow_permission_overlap_uses_actual_paths_in_both_directions() {
+        let merge_base = "e".repeat(40);
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            1,
+            Some(vec![serde_json::json!({
+                "filename": ".github/workflows/renamed.yml",
+                "previous_filename": ".github/workflows/shared.yml",
+                "status": "renamed"
+            })]),
+            Some(workflow_files(&[".github/workflows/shared.yml"])),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.overlap, WorkflowOverlap::Confirmed);
+        assert_eq!(
+            evidence.overlapping_workflows,
+            [".github/workflows/shared.yml"]
+        );
+    }
+
+    #[test]
+    fn workflow_permission_refusal_with_unknown_comparisons_never_fabricates_overlap_or_ancestry() {
+        let merge_base = "e".repeat(40);
+        let mut fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            2,
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+            None,
+        );
+        fixture.comparison.as_mut().unwrap().fail_base = true;
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.behind_by, Some(2));
+        assert_eq!(evidence.overlap, WorkflowOverlap::Unknown);
+        assert!(evidence.overlapping_workflows.is_empty());
+
+        let mut fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            2,
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+        );
+        fixture.comparison.as_mut().unwrap().fail_head = true;
+        let (session, command, mut context) = create_session(fixture);
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.behind_by, None);
+        assert_eq!(evidence.overlap, WorkflowOverlap::Unknown);
+        assert!(evidence.overlapping_workflows.is_empty());
+    }
+
+    #[test]
+    fn workflow_permission_refusal_with_complete_disjoint_lists_is_disjoint() {
+        let merge_base = "e".repeat(40);
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            1,
+            Some(workflow_files(&[".github/workflows/head.yml"])),
+            Some(workflow_files(&[".github/workflows/base.yml"])),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.overlap, WorkflowOverlap::Disjoint);
+        assert!(evidence.overlapping_workflows.is_empty());
+    }
+
+    #[test]
+    fn workflow_permission_refusal_with_current_head_records_zero_without_a_second_compare() {
+        let fixture = CreateFixture::comparison(
+            &"a".repeat(40),
+            "ahead",
+            0,
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+            None,
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.behind_by, Some(0));
+        assert_eq!(evidence.overlap, WorkflowOverlap::Unknown);
+        let requests = session.api.transport().requests.borrow();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, url)| url.contains("/compare/"))
+                .count(),
+            1,
+            "an identical/ahead comparison proves zero without a base-side compare"
+        );
+    }
+
+    #[test]
+    fn unrecognized_409_keeps_the_existing_conflict_class_without_comparing() {
+        let (session, command, mut context) = create_fixture(
+            409,
+            "Repository rule violations found refusing to allow a GitHub App to create or update \
+             workflow .github/actions/verify.yml without workflows permission",
+        );
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        match outcome {
+            CommandExecution::Settle(CommandOutcome::Failed { kind, message }) => {
+                assert_eq!(kind, FailureKind::MergeConflict);
+                assert!(message.contains("candidate merge conflicted (HTTP 409)"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .all(|(_, url)| !url.contains("/compare/")));
+    }
+
+    #[test]
+    fn recognized_workflow_permission_refusal_without_comparison_evidence_stays_a_refusal() {
+        let exact = "Repository rule violations found refusing to allow a GitHub App to create or \
+                     update workflow .github/workflows/verify.yml without workflows permission";
+        let (session, command, mut context) = create_fixture(409, exact);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert!(
+            evidence.behind_by.is_none(),
+            "recognized refusal without a compare mock remains unknown, not a conflict"
+        );
     }
 
     #[test]

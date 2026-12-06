@@ -141,6 +141,8 @@ pub enum HttpError {
         status: u16,
         body: String,
     },
+    /// The runtime aborted a fetch that exceeded its wall-clock bound.
+    Timeout,
     Transport,
 }
 
@@ -159,6 +161,7 @@ impl fmt::Display for HttpError {
             Self::InvalidHeader => f.write_str("invalid HTTP header"),
             Self::RateLimited { .. } => f.write_str("upstream rate limit reached"),
             Self::Status { status, .. } => write!(f, "upstream returned status {status}"),
+            Self::Timeout => f.write_str("upstream request timed out"),
             Self::Transport => f.write_str("HTTP transport failed"),
         }
     }
@@ -180,10 +183,19 @@ impl FetchClient {
 
     #[cfg(target_arch = "wasm32")]
     pub async fn send(&self, mut request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.send_with_timeout(&mut request, None).await
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn send_with_timeout(
+        &self,
+        request: &mut HttpRequest,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<HttpResponse, HttpError> {
         let mut redirects = 0u8;
         loop {
             let url = parse_https_url(&request.url)?;
-            let mut response = send_once(&request).await?;
+            let mut response = send_once(request, timeout).await?;
             let status = response.status_code();
 
             if is_redirect_status(status) {
@@ -207,7 +219,7 @@ impl FetchClient {
                 if !same_origin {
                     headers.retain(|(name, _)| !is_sensitive_header(name));
                 }
-                request = HttpRequest {
+                *request = HttpRequest {
                     method,
                     url: next.to_string(),
                     headers,
@@ -312,7 +324,10 @@ fn bounded_snippet(body: &[u8]) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn send_once(request: &HttpRequest) -> Result<worker::Response, HttpError> {
+async fn send_once(
+    request: &HttpRequest,
+    timeout: Option<std::time::Duration>,
+) -> Result<worker::Response, HttpError> {
     use worker::{Headers, Method, Request, RequestInit, RequestRedirect};
 
     let mut init = RequestInit::new();
@@ -341,10 +356,28 @@ async fn send_once(request: &HttpRequest) -> Result<worker::Response, HttpError>
     }
 
     let req = Request::new_with_init(&request.url, &init).map_err(|_| HttpError::InvalidUrl)?;
-    worker::Fetch::Request(req)
-        .send()
-        .await
-        .map_err(|_| HttpError::Transport)
+    let fetch = worker::Fetch::Request(req);
+    let Some(timeout) = timeout else {
+        return fetch.send().await.map_err(|_| HttpError::Transport);
+    };
+
+    // Workers `fetch` has no built-in timeout. Abort it explicitly so an
+    // advisory read cannot hold a command open indefinitely.
+    let controller = worker::AbortController::default();
+    let signal = controller.signal();
+    let request = fetch.send_with_signal(&signal);
+    futures_util::pin_mut!(request);
+    let timer = worker::Delay::from(timeout);
+    futures_util::pin_mut!(timer);
+    match futures_util::future::select(request, timer).await {
+        futures_util::future::Either::Left((response, _)) => {
+            response.map_err(|_| HttpError::Transport)
+        }
+        futures_util::future::Either::Right(((), _)) => {
+            controller.abort();
+            Err(HttpError::Timeout)
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -378,11 +411,14 @@ async fn read_bounded_body(
 // Preserve status and rate-limit headers for the GitHub adapter; never follow
 // redirects or expose a JS exception containing request data.
 #[cfg(target_arch = "wasm32")]
-pub async fn github_once(request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+pub async fn github_once(
+    request: &HttpRequest,
+    timeout: Option<std::time::Duration>,
+) -> Result<HttpResponse, HttpError> {
     if !request.url.starts_with("https://api.github.com/") {
         return Err(HttpError::InvalidUrl);
     }
-    let mut response = send_once(request).await?;
+    let mut response = send_once(request, timeout).await?;
     Ok(HttpResponse {
         status: response.status_code(),
         headers: collect_headers(&response),

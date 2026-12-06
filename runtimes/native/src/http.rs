@@ -86,7 +86,11 @@ impl Transport for NativeTransport {
             builder = builder.body(body);
         }
 
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, builder.send())
+        let timeout = request
+            .timeout_ms
+            .map(Duration::from_millis)
+            .map_or(REQUEST_TIMEOUT, |timeout| timeout.min(REQUEST_TIMEOUT));
+        let response = tokio::time::timeout(timeout, builder.send())
             .await
             .map_err(|_| TransportError::new("GitHub transport timed out"))?
             .map_err(|_| TransportError::new("GitHub transport failed"))?;
