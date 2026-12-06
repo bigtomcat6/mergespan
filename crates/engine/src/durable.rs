@@ -1462,7 +1462,14 @@ where
                     self.lifecycle_matches(slice_lifecycle)
                 })
                 .await?;
-            let (session, coordinator) = connect(api, &auth, app_id, &connect_snapshot).await?;
+            let (session, coordinator) = connect(
+                api,
+                &auth,
+                app_id,
+                &connect_snapshot,
+                connector.bot_identity_cache(),
+            )
+            .await?;
             Ok::<_, ConnectError>((session, auth, coordinator))
         }
         .await;
@@ -1985,6 +1992,9 @@ where
                     latest.session_mut().check_runs.remove(&key);
                 }
                 latest.merge_squash_result_context(command, context);
+                if let Some(entry) = &context.bot_identity {
+                    latest.session_mut().remember_bot_identity(app_id, entry);
+                }
                 executed = latest;
             } else if latest.next_seq != work.seq {
                 // A label write has no response state of its own. A dashboard
@@ -2845,7 +2855,12 @@ mod tests {
                     "base": {"sha": a, "ref": bound, "repo": {"id": 123, "full_name": repo}}
                 })
             };
-            let (status, body) = if url.ends_with("/access_tokens") {
+            let (status, body) = if url.ends_with("/app") {
+                // Attribution is advisory and fails open. This fixture does not
+                // model the bot identity, so the merge must proceed without a
+                // custom body.
+                (404, json!({"message": "Not Found"}))
+            } else if url.ends_with("/access_tokens") {
                 if self.canonical_repo.get().is_some() {
                     assert_eq!(
                         url,
@@ -3843,8 +3858,8 @@ mod tests {
             } else {
                 assert_eq!(
                     calls.get(),
-                    10 + job_pages + check_pages,
-                    "no sends into the unbudgeted tail"
+                    11 + job_pages + check_pages,
+                    "the advisory attribution read plus no sends into the unbudgeted tail"
                 );
                 assert!(
                     gate.is_empty(),
@@ -6300,6 +6315,65 @@ mod tests {
                     .iter()
                     .any(|e| e.kind == mergespan_core::EventKind::Merged));
             }
+        }
+    }
+
+    #[test]
+    fn squash_settlement_keeps_only_the_current_apps_newest_verified_bot_identity() {
+        use crate::coordinator::coordinator_tests::{
+            coordinator, create_and_reach_merge, record_merge_intent,
+        };
+        use crate::queue_api::{CachedBotIdentity, CommandExecution};
+        use mergespan_github::attribution::BotIdentity;
+
+        let app_id = 123;
+        let verified = CachedBotIdentity {
+            app_id,
+            identity: BotIdentity::new(42, "verified").unwrap(),
+            verified_at_ms: 201,
+        };
+        let newer = CachedBotIdentity {
+            identity: BotIdentity::new(43, "newer").unwrap(),
+            verified_at_ms: 202,
+            ..verified.clone()
+        };
+        let wrong_app = CachedBotIdentity {
+            app_id: 456,
+            ..newer.clone()
+        };
+        for (incoming, stored, expected) in [
+            (verified.clone(), None, Some(verified.clone())),
+            (newer.clone(), Some(verified.clone()), Some(newer.clone())),
+            (verified.clone(), Some(newer.clone()), Some(newer.clone())),
+            (wrong_app, Some(verified.clone()), Some(verified.clone())),
+        ] {
+            let store = seeded_store();
+            let durable = Durable {
+                store: &store,
+                gate: &Gate,
+                alarm: &AlarmTarget,
+            };
+            let mut executed = coordinator();
+            let (work, command) = create_and_reach_merge(&mut executed, 200);
+            record_merge_intent(&mut executed, &command);
+            let mut latest = executed.state().clone();
+            latest.session.bot_identity = stored;
+            executed.session_mut().bot_identity = Some(incoming);
+            let settled = Durable::<Connection, Gate, AlarmTarget>::settle_work(
+                latest,
+                executed,
+                &work,
+                WorkResult::Command(Ok(CommandExecution::Retry("retry squash".into()))),
+                203,
+                app_id,
+            )
+            .unwrap();
+
+            let (revision, mut snapshot) = durable.load().unwrap().unwrap();
+            snapshot.coordinator = Some(settled.state().clone());
+            durable.checkpoint(revision, &snapshot, 203).unwrap();
+            let (_, restored) = durable.load().unwrap().unwrap();
+            assert_eq!(restored.coordinator.unwrap().session.bot_identity, expected);
         }
     }
 

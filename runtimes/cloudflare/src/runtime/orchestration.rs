@@ -12,6 +12,7 @@ use mergespan_engine::orchestration::{
     InstallationLookup, TokenPresence,
 };
 use mergespan_engine::platform::{self, LogSink};
+use mergespan_engine::queue_api::BotIdentityCache;
 use mergespan_github::api::{GitHubApi, Method, Transport, TransportRequest, TransportResponse};
 use mergespan_github::auth::Signer;
 use mergespan_github::error::{SignerError, TransportError};
@@ -106,6 +107,14 @@ pub struct CloudflareConnector<'a> {
     budget: Rc<Budget>,
 }
 
+thread_local! {
+    /// Verified bot identity cache for this Worker isolate, keyed by App ID.
+    /// Workers do not share memory between isolates, so a cold isolate
+    /// resolves the identity again; the five-minute TTL still removes repeat
+    /// `/app` and `/users` reads from every slice handled by a warm isolate.
+    static BOT_IDENTITY_CACHE: Rc<BotIdentityCache> = Rc::new(BotIdentityCache::default());
+}
+
 impl<'a> CloudflareConnector<'a> {
     pub fn new(env: &'a Env) -> Self {
         Self {
@@ -148,6 +157,10 @@ impl Connector for CloudflareConnector<'_> {
 
     fn retry_at(&self) -> u64 {
         self.budget.retry_at()
+    }
+
+    fn bot_identity_cache(&self) -> Option<Rc<BotIdentityCache>> {
+        Some(BOT_IDENTITY_CACHE.with(Rc::clone))
     }
 
     fn budget_exhausted(&self) -> bool {

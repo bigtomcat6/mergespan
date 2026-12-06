@@ -56,6 +56,7 @@ use mergespan_engine::orchestration::{
 };
 use mergespan_engine::panel::PanelAction;
 use mergespan_engine::platform;
+use mergespan_engine::queue_api::BotIdentityCache;
 use mergespan_engine::store::SqlStore;
 use mergespan_github::api::{GitHubApi, Transport, TransportRequest, TransportResponse};
 use mergespan_github::error::TransportError;
@@ -80,6 +81,13 @@ pub const DRIVER_RETRY_MS: u64 = 10_000;
 static SYSTEM_CLOCK: SystemClock = SystemClock;
 static JSON_SINK: JsonLogSink = JsonLogSink;
 pub(crate) const SHUTTING_DOWN: &str = "service is shutting down";
+
+thread_local! {
+    /// Process-wide verified bot identity cache, keyed by the configured App
+    /// ID. Every repository slice runs on the service's LocalSet thread, so
+    /// this is shared across repositories for the process lifetime.
+    static BOT_IDENTITY_CACHE: Rc<BotIdentityCache> = Rc::new(BotIdentityCache::default());
+}
 
 async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
     // A ready stop must win even if this task has exhausted its coop budget.
@@ -304,6 +312,10 @@ impl Connector for NativeConnector {
 
     fn retry_at(&self) -> u64 {
         self.budget.retry_at()
+    }
+
+    fn bot_identity_cache(&self) -> Option<Rc<BotIdentityCache>> {
+        Some(BOT_IDENTITY_CACHE.with(Rc::clone))
     }
 
     fn budget_exhausted(&self) -> bool {
