@@ -2,7 +2,11 @@
 //! MergeSpan v0.1: no clock, no network, no async runtime.
 
 use crate::command::CheckFailureNotice;
-use crate::command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
+use crate::command::{
+    Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind,
+    WorkflowPermissionEvidence,
+};
+use crate::config::CiMode;
 use crate::event::Event;
 use crate::events::{
     DequeueReason, EventDetail, EventKind, EventShas, MergeExpectation, ObservationActor,
@@ -11,6 +15,7 @@ use crate::events::{
 use crate::model::{
     CHECK_NAME, CheckObservation, CheckSource, CheckStatus, ChecksObservation, CommandId,
     MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Sha, candidate_branch,
+    is_candidate_branch,
 };
 use crate::state::{
     ActiveCandidate, CandidatePhase, CleanupRef, ManualHold, PublishedCheck, QueuePause,
@@ -415,6 +420,7 @@ impl Reducer {
             record.queue = Some(QueuedPullRequest {
                 urgent,
                 interrupted: false,
+                reuse_pr_head_disallowed: false,
             });
         }
         let position = if urgent {
@@ -503,10 +509,16 @@ impl Reducer {
     }
 
     fn requeue_active(&mut self, cause: RequeueCause) {
+        self.requeue_active_with_cleanup(cause, true);
+    }
+
+    fn requeue_active_with_cleanup(&mut self, cause: RequeueCause, cleanup: bool) {
         let Some(active) = self.state.active.take() else {
             return;
         };
-        self.emit_cleanup(&active);
+        if cleanup {
+            self.emit_cleanup(&active);
+        }
         let urgent = self
             .state
             .pull_requests
@@ -515,10 +527,24 @@ impl Reducer {
         let generation = self.state.allocate_generation();
         let head_sha = active.pr_head_sha.clone();
         if let Some(record) = self.state.pull_requests.get_mut(&active.pr) {
+            let carried = record
+                .queue
+                .is_some_and(|queue| queue.reuse_pr_head_disallowed)
+                || active.reuse_pr_head
+                || active.reuse_pr_head_disallowed;
+            // Once a reused proof has been discarded, every subsequent requeue
+            // in this generation keeps the ordinary-only fallback. A base move
+            // invalidates the old proof but does not resurrect it: the next
+            // action must build a fresh candidate at the new base rather than
+            // re-probing the same head against a different ancestor. Only a
+            // brand-new enqueue (which allocates a fresh generation) resets
+            // the flag.
+            let reuse_pr_head_disallowed = carried;
             record.generation = generation;
             record.queue = Some(QueuedPullRequest {
                 urgent,
                 interrupted: matches!(cause, RequeueCause::Preempted { .. }),
+                reuse_pr_head_disallowed,
             });
         } else {
             return;
@@ -624,12 +650,22 @@ impl Reducer {
     }
 
     fn emit_cleanup(&mut self, active: &ActiveCandidate) {
+        // A reused pull request head, or a proof still in progress, has no
+        // candidate ref. Every abandonment or completion path must leave the
+        // PR ref alone while retiring only this generation's local intents.
+        let reuse_pr_head =
+            active.reuse_pr_head || matches!(active.phase, CandidatePhase::ProvingReuse { .. });
         let id = self.emit(
             active.pr,
             active.generation,
             Action::CleanupCandidate {
                 branch: active.branch.clone(),
-                candidate_sha: active.candidate_sha.clone(),
+                candidate_sha: if reuse_pr_head {
+                    None
+                } else {
+                    active.candidate_sha.clone()
+                },
+                reuse_pr_head,
             },
         );
         self.state.pending_cleanup.insert(
@@ -897,10 +933,42 @@ impl Reducer {
         reason: DequeueReason,
         check_failure: Option<CheckFailureNotice>,
     ) {
+        self.fail_active_with_cleanup(true, summary, details_url, comment, reason, check_failure);
+    }
+
+    /// Dequeue a failed candidate without deleting the deterministic ref.
+    ///
+    /// Used when candidate creation could not prove that this runtime created
+    /// or verified the ref. The ref is left untouched for its real owner and no
+    /// cleanup gate is installed for it.
+    fn fail_active_without_cleanup(
+        &mut self,
+        summary: String,
+        details_url: Option<String>,
+        comment: String,
+        reason: DequeueReason,
+        check_failure: Option<CheckFailureNotice>,
+    ) {
+        self.fail_active_with_cleanup(false, summary, details_url, comment, reason, check_failure);
+    }
+
+    fn fail_active_with_cleanup(
+        &mut self,
+        cleanup: bool,
+        summary: String,
+        details_url: Option<String>,
+        comment: String,
+        reason: DequeueReason,
+        check_failure: Option<CheckFailureNotice>,
+    ) {
         let Some(active) = self.state.active.clone() else {
             return;
         };
-        self.end_active_with_cleanup();
+        if cleanup {
+            self.end_active_with_cleanup();
+        } else {
+            self.state.active = None;
+        }
         self.remove_from_queue(active.pr);
         self.publish_check(
             active.pr,
@@ -1014,6 +1082,7 @@ impl Reducer {
                 head_sha: active.pr_head_sha.clone(),
                 base_sha,
                 candidate_sha,
+                reuse_pr_head: active.reuse_pr_head,
             },
         );
         if let Some(current) = &mut self.state.active {
@@ -1118,6 +1187,7 @@ impl Reducer {
                 validation_deadline_at_ms: active
                     .validation_started_at_ms
                     .map(|start| start.saturating_add(self.state.config.timeout_ms())),
+                reuse_pr_head: active.reuse_pr_head,
             },
         );
         if let Some(current) = &mut self.state.active {
@@ -1139,6 +1209,12 @@ impl Reducer {
         let command_id = settlement.command_id;
         if let Some(active) = self.state.active.clone() {
             match active.phase {
+                CandidatePhase::ProvingReuse {
+                    command_id: expected,
+                } if expected == command_id => {
+                    self.settle_reuse(active, settlement);
+                    return;
+                }
                 CandidatePhase::Creating {
                     command_id: expected,
                 } if expected == command_id => {
@@ -1175,7 +1251,245 @@ impl Reducer {
             .find_map(|(pr, record)| (record.unlabel_pending == Some(command_id)).then_some(*pr))
     }
 
-    fn settle_create(&mut self, active: ActiveCandidate, settlement: CommandSettlement) {
+    /// Persist the ref a runtime actually used for a candidate.
+    ///
+    /// Only the exact deterministic and `-r<nonce>` sibling shapes for this
+    /// pull request are accepted, so a malformed outcome cannot redirect later
+    /// reads, merges or cleanup to an unrelated branch.
+    fn adopt_active_branch(&mut self, pr: PrNumber, branch: &str) -> bool {
+        if !is_candidate_branch(pr, branch) {
+            return false;
+        }
+        let Some(current) = &mut self.state.active else {
+            return false;
+        };
+        if current.pr != pr {
+            return false;
+        }
+        current.branch = branch.to_owned();
+        true
+    }
+
+    fn settle_workflow_permission_refusal(
+        &mut self,
+        evidence: WorkflowPermissionEvidence,
+        cleanup: bool,
+    ) {
+        let detail = evidence.detail(&self.state.config.base, &self.state.config.queue_label);
+        let summary = format!("Workflow permission refusal: {detail}");
+        let body = format!(
+            "MergeSpan removed this pull request from the queue because GitHub refused the \
+             candidate merge on workflow-permission grounds.\n\n{summary}"
+        );
+        if cleanup {
+            self.fail_active(summary, None, body, DequeueReason::WorkflowPermission, None);
+        } else {
+            self.fail_active_without_cleanup(
+                summary,
+                None,
+                body,
+                DequeueReason::WorkflowPermission,
+                None,
+            );
+        }
+    }
+
+    fn settle_create_failure(&mut self, kind: FailureKind, message: String, cleanup: bool) {
+        match kind {
+            FailureKind::Stale => self.requeue_active_with_cleanup(RequeueCause::Stale, cleanup),
+            FailureKind::MergeConflict => {
+                let body = format!(
+                    "MergeSpan removed this pull request from the queue because the merge \
+                     candidate could not be created: the pull request conflicts with the base \
+                     branch.\n\n{message}"
+                );
+                if cleanup {
+                    self.fail_active(
+                        format!("Merge conflict while building candidate: {message}"),
+                        None,
+                        body,
+                        DequeueReason::MergeConflict,
+                        None,
+                    );
+                } else {
+                    self.fail_active_without_cleanup(
+                        format!("Merge conflict while building candidate: {message}"),
+                        None,
+                        body,
+                        DequeueReason::MergeConflict,
+                        None,
+                    );
+                }
+            }
+            FailureKind::Other => {
+                let summary = format!("Could not build a merge candidate: {message}");
+                let body = format!(
+                    "MergeSpan removed this pull request from the queue because it could not \
+                     build a merge candidate: {message}"
+                );
+                if cleanup {
+                    self.fail_active(summary, None, body, DequeueReason::CheckFailed, None);
+                } else {
+                    self.fail_active_without_cleanup(
+                        summary,
+                        None,
+                        body,
+                        DequeueReason::CheckFailed,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Select the ordinary candidate path for an active generation that has no
+    /// candidate ref yet, or whose reused-head proof is being discarded.
+    fn start_candidate_from_active(&mut self, active: ActiveCandidate) {
+        let Some(base_sha) = active.base_sha.clone().filter(|sha| !sha.is_empty()) else {
+            return;
+        };
+        // A discarded reused proof leaves a persisted merge intent behind even
+        // though no candidate ref exists. Retire it before the ordinary build
+        // records fresh evidence; this task never reads or writes a ref.
+        if active.reuse_pr_head {
+            self.emit_cleanup(&active);
+        }
+        let branch = active.branch.clone();
+        let base_ref = active.base_ref.clone();
+        let head_sha = active.pr_head_sha.clone();
+        let command_id = self.emit(
+            active.pr,
+            active.generation,
+            Action::CreateCandidate {
+                branch,
+                base_ref,
+                base_sha: base_sha.clone(),
+                head_sha: head_sha.clone(),
+            },
+        );
+        if let Some(current) = &mut self.state.active {
+            current.reuse_pr_head = false;
+            current.reuse_pr_head_disallowed = true;
+            current.candidate_sha = None;
+            current.candidate_tree_sha = None;
+            current.checks_seq = 0;
+            current.validation_started_at_ms = None;
+            current.phase = CandidatePhase::Creating { command_id };
+        }
+        self.publish_check(
+            active.pr,
+            active.generation,
+            &active.pr_head_sha,
+            CheckState::Validating,
+            "Validating merge candidate".to_owned(),
+            None,
+        );
+    }
+
+    /// Apply the durable result of the pull request head reuse proof.
+    ///
+    /// A successful proof installs B as the tested commit and hands directly to
+    /// the existing durable merge intent. Anything else, including an
+    /// unreadable proof, selects the ordinary candidate path in the same
+    /// generation. No branch intent or ref ownership is created here.
+    fn settle_reuse(&mut self, active: ActiveCandidate, settlement: CommandSettlement) {
+        match settlement.outcome {
+            CommandOutcome::PullRequestHeadReusable {
+                base_sha,
+                head_sha,
+                head_tree_sha,
+            } => {
+                let expected_base = active.base_sha.clone().unwrap_or_default();
+                if base_sha != expected_base
+                    || expected_base.is_empty()
+                    || head_sha != active.pr_head_sha
+                    || head_tree_sha.is_empty()
+                {
+                    self.start_candidate_from_active(active);
+                    return;
+                }
+                let deadline = settlement
+                    .at_ms
+                    .saturating_add(self.state.config.timeout_ms());
+                let command_id = self.emit(
+                    active.pr,
+                    active.generation,
+                    Action::MergePullRequest {
+                        branch: active.branch.clone(),
+                        head_sha: head_sha.clone(),
+                        base_sha: base_sha.clone(),
+                        candidate_sha: head_sha.clone(),
+                        candidate_tree_sha: head_tree_sha.clone(),
+                        validation_deadline_at_ms: Some(deadline),
+                        reuse_pr_head: true,
+                    },
+                );
+                if let Some(current) = &mut self.state.active {
+                    current.base_sha = Some(base_sha.clone());
+                    current.candidate_sha = Some(head_sha.clone());
+                    current.candidate_tree_sha = Some(head_tree_sha.clone());
+                    current.reuse_pr_head = true;
+                    current.reuse_pr_head_disallowed = false;
+                    current.validation_started_at_ms = Some(settlement.at_ms);
+                    current.checks_seq = 0;
+                    current.phase = CandidatePhase::PreparingMerge { command_id };
+                }
+                self.events.push(QueueEvent::system(
+                    EventKind::Verified,
+                    Some(active.pr),
+                    Some(active.generation),
+                    EventShas {
+                        a: Some(base_sha),
+                        b: Some(head_sha.clone()),
+                        c: Some(head_sha.clone()),
+                        ..EventShas::default()
+                    },
+                    EventDetail::Verified {
+                        candidate_sha: head_sha,
+                        candidate_tree_sha: head_tree_sha,
+                    },
+                ));
+                self.publish_check(
+                    active.pr,
+                    active.generation,
+                    &active.pr_head_sha,
+                    CheckState::Validating,
+                    "Reused the pull request head checks; merging".to_owned(),
+                    None,
+                );
+            }
+            // Every non-proof, including a failed or unreadable observation,
+            // takes the ordinary candidate path without creating a ref here.
+            _ => self.start_candidate_from_active(active),
+        }
+    }
+
+    fn settle_create(&mut self, active: ActiveCandidate, mut settlement: CommandSettlement) {
+        if let CommandOutcome::CandidateCreatedOnBranch {
+            base_sha,
+            candidate_sha,
+            candidate_tree_sha,
+            branch,
+        } = settlement.outcome
+        {
+            if !self.adopt_active_branch(active.pr, &branch) {
+                self.fail_active_without_cleanup(
+                    "Candidate used an unexpected branch".to_owned(),
+                    None,
+                    "MergeSpan removed this pull request from the queue because the merge \
+                     candidate reported an unexpected branch."
+                        .to_owned(),
+                    DequeueReason::CheckFailed,
+                    None,
+                );
+                return;
+            }
+            settlement.outcome = CommandOutcome::CandidateCreated {
+                base_sha,
+                candidate_sha,
+                candidate_tree_sha,
+            };
+        }
         match settlement.outcome {
             CommandOutcome::CandidateCreated {
                 base_sha,
@@ -1238,34 +1552,30 @@ impl Reducer {
                     Action::VerifyCandidateChecks { candidate_sha },
                 );
             }
-            CommandOutcome::Failed {
-                kind: FailureKind::Stale,
-                ..
-            } => self.requeue_active(RequeueCause::Stale),
-            CommandOutcome::Failed {
-                kind: FailureKind::MergeConflict,
-                message,
-            } => {
-                let body = format!(
-                    "MergeSpan removed this pull request from the queue because the merge \
-                     candidate could not be created: the pull request conflicts with the base \
-                     branch.\n\n{message}"
-                );
-                self.fail_active(
-                    format!("Merge conflict while building candidate: {message}"),
-                    None,
-                    body,
-                    DequeueReason::MergeConflict,
-                    None,
-                );
+            CommandOutcome::WorkflowPermissionRefused { branch, evidence } => {
+                // The refusal is definitive. Clean up only a ref this attempt
+                // actually created or verified; an absent branch means the
+                // deterministic ref was left untouched and must not be deleted.
+                let cleanup = branch
+                    .as_deref()
+                    .is_some_and(|branch| self.adopt_active_branch(active.pr, branch));
+                self.settle_workflow_permission_refusal(evidence, cleanup);
             }
-            CommandOutcome::Failed { message, .. } => {
-                let summary = format!("Could not build a merge candidate: {message}");
-                let body = format!(
-                    "MergeSpan removed this pull request from the queue because it could not \
-                     build a merge candidate: {message}"
-                );
-                self.fail_active(summary, None, body, DequeueReason::CheckFailed, None);
+            CommandOutcome::Failed { kind, message } => {
+                self.settle_create_failure(kind, message, true);
+            }
+            CommandOutcome::CandidateCreationFailed {
+                kind,
+                message,
+                branch,
+            } => {
+                // Cleanup is safe only for a ref this attempt actually created
+                // or verified. An absent branch means the deterministic ref
+                // was left untouched and must not be deleted.
+                let cleanup = branch
+                    .as_deref()
+                    .is_some_and(|branch| self.adopt_active_branch(active.pr, branch));
+                self.settle_create_failure(kind, message, cleanup);
             }
             _ => {}
         }
@@ -1297,6 +1607,10 @@ impl Reducer {
                     .is_some_and(|deadline| settlement.at_ms >= deadline);
                 if expired && unmerged_confirmed {
                     self.fail_squash_refusal(summary);
+                } else if active.reuse_pr_head {
+                    // There is no candidate ref to re-validate in place.
+                    // Discard the reused proof and rebuild C.
+                    self.start_candidate_from_active(active);
                 } else {
                     if let Some(current) = &mut self.state.active {
                         current.phase = CandidatePhase::Validating;
@@ -1318,6 +1632,23 @@ impl Reducer {
                         None,
                     );
                 }
+            }
+            CommandOutcome::RevalidateChecks
+                if active.reuse_pr_head
+                    && matches!(
+                        active.phase,
+                        CandidatePhase::PreparingMerge { .. } | CandidatePhase::Merging { .. }
+                    ) =>
+            {
+                // A reused proof is never revalidated in place: it has no
+                // candidate polling path. Rebuild and verify C instead.
+                self.start_candidate_from_active(active);
+            }
+            CommandOutcome::PullRequestHeadReuseUnavailable if active.reuse_pr_head => {
+                // The final head/tree/check read before green withdrew the
+                // reused proof. No gate was published, so select the ordinary
+                // candidate path in this generation without re-probing.
+                self.start_candidate_from_active(active);
             }
             CommandOutcome::RevalidateChecks
                 if matches!(
@@ -1427,12 +1758,17 @@ impl Reducer {
             },
         ));
         if is_match {
+            let summary = if active.reuse_pr_head {
+                format!("Reused the pull request head checks; merged as {merge_sha}")
+            } else {
+                format!("Merged as {merge_sha}")
+            };
             self.publish_check(
                 active.pr,
                 active.generation,
                 &active.pr_head_sha,
                 CheckState::Success,
-                format!("Merged as {merge_sha}"),
+                summary,
                 None,
             );
             return;
@@ -1637,37 +1973,58 @@ impl Reducer {
             let head_sha = record.head_sha.clone();
             let base_sha = record.base_sha.clone();
             let base_ref = self.state.config.base.clone();
+            let reuse = self.state.config.ci_mode == CiMode::PrAndQueue
+                && !record
+                    .queue
+                    .is_some_and(|queue| queue.reuse_pr_head_disallowed);
             self.state.queue.remove(0);
             if let Some(record) = self.state.pull_requests.get_mut(&pr) {
                 record.queue = None;
             }
 
             let branch = candidate_branch(pr);
-            let command_id = self.emit(
-                pr,
-                generation,
-                Action::CreateCandidate {
-                    branch: branch.clone(),
-                    base_ref: base_ref.clone(),
-                    base_sha: base_sha.clone(),
-                    head_sha: head_sha.clone(),
-                },
-            );
-            let mut active = ActiveCandidate::new(
-                pr,
-                generation,
-                base_ref,
-                head_sha.clone(),
-                CandidatePhase::Creating { command_id },
-            );
+            let (phase, summary) = if reuse {
+                let id = self.emit(
+                    pr,
+                    generation,
+                    Action::VerifyPullRequestHeadReuse {
+                        branch: branch.clone(),
+                        base_ref: base_ref.clone(),
+                        base_sha: base_sha.clone(),
+                        head_sha: head_sha.clone(),
+                    },
+                );
+                (
+                    CandidatePhase::ProvingReuse { command_id: id },
+                    "Validating merge candidate",
+                )
+            } else {
+                let id = self.emit(
+                    pr,
+                    generation,
+                    Action::CreateCandidate {
+                        branch: branch.clone(),
+                        base_ref: base_ref.clone(),
+                        base_sha: base_sha.clone(),
+                        head_sha: head_sha.clone(),
+                    },
+                );
+                (
+                    CandidatePhase::Creating { command_id: id },
+                    "Validating merge candidate",
+                )
+            };
+            let mut active =
+                ActiveCandidate::new(pr, generation, base_ref, head_sha.clone(), phase);
             active.base_sha = Some(base_sha);
+            active.reuse_pr_head_disallowed = !reuse;
             self.state.active = Some(active);
             self.publish_check(
                 pr,
                 generation,
                 &head_sha,
                 CheckState::Validating,
-                "Validating merge candidate".to_owned(),
+                summary.to_owned(),
                 None,
             );
             return;

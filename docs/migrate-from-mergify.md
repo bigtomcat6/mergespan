@@ -10,12 +10,12 @@ This guide maps a Mergify merge-queue setup to MergeSpan v0.1. It is intentional
 
 | Mergify concept | MergeSpan equivalent | Notes |
 | --- | --- | --- |
-| One queue for a base branch | Optional `.github/mergespan.toml` with `base` | v0.1 supports one base branch (bootstrapped from `main`). Without the file, the base is inferred as `main`. |
+| One queue for a base branch | Optional `.github/mergespan.toml` with `base` | One repository/base per queue. The base is the repository's default branch; without the file it is inferred, and an explicit `base` must equal it. |
 | Queue entry label / condition | `queue_label` (default `queue`) | MergeSpan uses a label, not a condition expression. Fileless setups use `queue`. |
 | `merge_method: squash` | Always squash | v0.1 has no merge-method setting. |
-| Required checks after the PR is up to date | `required_checks`, or inferred from active base rulesets | Exact GitHub Actions check names on candidate C. Without a config file, MergeSpan takes the required status check contexts from the active rulesets on `main`, excluding its own `mergespan` gate. |
+| Required checks after the PR is up to date | `required_checks`, or inferred from active base rulesets | Exact GitHub Actions check names on the exact tested commit: PR head B when its green checks are reused because it already contains the current base, otherwise candidate C. Without a config file, MergeSpan takes the required status check contexts from the active rulesets on `main`, excluding its own `mergespan` gate. |
 | Queue priority via label | `urgent_label` (default `urgent`) | Only a binary urgent label; no priority rule engine. Fileless setups use `urgent`. |
-| Queue timeout | `timeout_minutes` | Applies to candidate validation, not queue wait. Fileless default is 60 minutes. |
+| Queue timeout | `timeout_minutes` | Applies to candidate validation, not queue wait; a reused PR-head proof needs no candidate run. Fileless default is 60 minutes. |
 | Branch protection / ruleset check injection | Manual rulesets | MergeSpan does not inject rules; configure rulesets yourself. Fileless inference reads rulesets only, not classic branch protection. |
 
 ## Optional explicit translation
@@ -72,14 +72,14 @@ Mergify's public documentation describes queue rules, batching, and merge method
 
 ## Which old guards and bypass actors to retire
 
-Mergify's recommended setup asks for a bypass actor with the `exempt` mode on every ruleset that applies to the base or queue branches, because some merge methods update the base branch directly. MergeSpan does **not** need that bypass:
+Mergify's recommended setup asks for a bypass actor with the `exempt` mode on every ruleset that applies to the base or queue branches, because some merge methods update the base branch directly. That works, but it widens the set of actors who can move a base branch directly, and the guard workflows exist only to keep the bypass narrow. MergeSpan does **not** need that bypass:
 
-- **Base branch ruleset**: no bypass actors. MergeSpan merges through the pull request API with the App's `mergespan` check; a human or another App must not bypass the required check.
+- **Base branch ruleset**: no bypass actors. MergeSpan merges through the pull request API with the App's `mergespan` check; a human or another App must not bypass the required check. No guard workflow is needed to enforce the queue gate: the App publishes the check itself, and the required-check rule rejects any merge without it.
 - **`mergespan/queue/**` ruleset**: restrict creations, updates, and deletions to the MergeSpan App. This is an ownership restriction on temporary branches, not a bypass on the base branch.
 - **Remove Mergify's bypass actor** from every ruleset where it was added. If you keep Mergify installed for rollback, disable its queue behavior; do not leave its bypass active while MergeSpan is the queue.
 - **Retire guard workflows** whose only job is to emulate queue serialization or to gate merges for Mergify. If a workflow performs real validation, keep it and list its check name in `required_checks` (or require it on the base ruleset so inference picks it up). If it only waits on a queue label/comment or posts a duplicate status, remove it after MergeSpan is live.
-- **Turn off "Require branches to be up to date before merging"** on the base branch. MergeSpan validates the candidate itself; strict mode would invalidate the PR head whenever the base moves.
-- **Stop using auto-merge** for these pull requests. `gh pr merge --auto` bypasses MergeSpan's candidate check. This is an operational rule, not a repository setting MergeSpan can enforce.
+- **Turn off "Require branches to be up to date before merging"** on the base branch. MergeSpan verifies freshness itself, either from green checks on a current PR head or from a candidate it builds; strict mode would invalidate the PR head whenever the base moves.
+- **Stop using auto-merge** for these pull requests. `gh pr merge --auto` bypasses MergeSpan's verification. This is an operational rule, not a repository setting MergeSpan can enforce.
 
 ## Migration sequence
 
@@ -94,9 +94,9 @@ Mergify's recommended setup asks for a bypass actor with the `exempt` mode on ev
 3. **Prepare the repository before installing MergeSpan**:
    - Add the verification workflow to the base branch. It must run on `push` to `mergespan/queue/**` with `github.event.created == false`; see [Configuration → Verification workflow requirements](configuration.md#verification-workflow-requirements).
    - Create the labels you will use (default `queue` and `urgent`), or confirm they exist with the exact names.
-   - Prepare the base branch ruleset: require a pull request, allow squash only, leave strict up-to-date off, and use no bypass actors. Require each candidate check by its exact name. These required status check contexts are the fileless `required_checks`; the `mergespan` gate is excluded.
+   - Prepare the base branch ruleset: require a pull request, allow squash only, leave strict up-to-date off, and use no bypass actors. Require each candidate check by its exact name. These required status check contexts are the fileless `required_checks`; the `mergespan` gate is excluded. In the default `pr_and_queue` mode, green checks on the exact PR head can be reused when that head already contains the current base; otherwise MergeSpan builds a candidate and verifies the checks there.
    - Prepare the `mergespan/queue/**` ruleset: restrict creations, updates, and deletions to the MergeSpan App; no human bypass.
-   - Optionally add `.github/mergespan.toml` with the verified labels, checks, and `same_repo_only = true`, then merge it to the base branch. If you skip the file, inference uses base `main` and the ruleset contexts.
+   - Optionally add `.github/mergespan.toml` with the verified labels, checks, and `same_repo_only = true`, then merge it to the base branch. If you skip the file, inference uses the repository's default branch and the ruleset contexts.
    - Merge all of this to the base branch. These are pushes while Mergify may still be watching; ensure its queue behavior is disabled or cannot enqueue the preparatory changes.
 4. **Drain and stop Mergify before installation**:
    - Disable automatic queueing / remove `queue_rules` from the active Mergify config, or disable the Mergify app for this repository.
@@ -109,7 +109,7 @@ Mergify's recommended setup asks for a bypass actor with the `exempt` mode on ev
 6. **Initialize and verify setup**: from the [Console](console.md), click **Reconcile** so the repository initializes without waiting for a webhook. Setup must show either the explicit configuration or the **inferred** configuration with its source and exact required checks. If it shows an inference failure, fix the named ruleset/check and recheck; do not add a file blindly. Verify `config_loaded` before labeling anything.
 7. **Verify** with one non-draft pull request:
    - add the configured queue label (default `queue`);
-   - expect a `mergespan` check, `mergespan/queue/<n>`, checks on C, squash merge, branch deletion;
+   - expect a `mergespan` check and either a squash from reused green PR-head checks (no `mergespan/queue/<n>` branch) or a `mergespan/queue/<n>` branch, checks on C, squash merge, and branch deletion;
    - check the console event timeline.
 8. **Retire** the old guards and bypass actors listed above only after step 7 succeeds and no MergeSpan candidate branches remain.
 9. **Rollback plan ready** (next section) before you rely on the queue for critical merges.

@@ -205,11 +205,12 @@ pub struct StatsView {
 
 const SCOPE_NOTE: &str = "These are MergeSpan queue metrics only. Mergify retry budgets, batching, bisection and Fail First do not exist in MergeSpan and are intentionally omitted. Dequeue reasons are MergeSpan's own; history is retained for 90 days.";
 
-const OUTCOMES: [&str; 10] = [
+const OUTCOMES: [&str; 11] = [
     "merged",
     "check_failed",
     "timeout",
     "conflict",
+    "workflow_permission",
     "label_removed",
     "closed",
     "new_commits",
@@ -678,6 +679,9 @@ impl Tracker {
                         CandidateResult::Failed
                     }
                     (TerminalKind::Dequeued, Some("merge_conflict")) => CandidateResult::Failed,
+                    (TerminalKind::Dequeued, Some("workflow_permission")) => {
+                        CandidateResult::Failed
+                    }
                     _ => CandidateResult::Unknown,
                 };
                 if run.result == CandidateResult::Failed {
@@ -889,6 +893,7 @@ fn outcome_for(reason: Option<&str>) -> &'static str {
         Some("check_failed") => "check_failed",
         Some("timed_out") => "timeout",
         Some("merge_conflict") => "conflict",
+        Some("workflow_permission") => "workflow_permission",
         Some("label_removed") => "label_removed",
         Some("closed") => "closed",
         Some("external_push") => "new_commits",

@@ -83,6 +83,14 @@ pub fn list_open_pull_requests(repo: &crate::model::Repo, base: &str) -> Result<
         .with_query("per_page", "100")
 }
 
+/// `GET /repos/{owner}/{repo}`.
+///
+/// Used only to discover the repository's actual default branch. Every other
+/// queue decision still reads the branch it is bound to.
+pub fn get_repository(repo: &crate::model::Repo) -> Result<ApiRequest, Error> {
+    ApiRequest::get(repo_path(repo)?)
+}
+
 /// `GET /repos/{owner}/{repo}/branches/{branch}`.
 ///
 /// GitHub's branches route treats the branch name as one path parameter, so
@@ -191,6 +199,28 @@ pub fn merge_branch(
         ));
     }
     ApiRequest::post_json(format!("{}/merges", repo_path(repo)?), body)
+}
+
+/// `GET /repos/{owner}/{repo}/compare/{base}...{head}`.
+///
+/// Both sides must be immutable object IDs. Branch names are intentionally not
+/// accepted: the reuse proof compares the exact base and PR head SHAs it read.
+pub fn compare_commits(
+    repo: &crate::model::Repo,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<ApiRequest, Error> {
+    if !is_git_sha(base_sha) || !is_git_sha(head_sha) {
+        return Err(Error::InvalidRequest(
+            "compare shas are not git object ids".into(),
+        ));
+    }
+    ApiRequest::get(format!(
+        "{}/compare/{}...{}",
+        repo_path(repo)?,
+        base_sha,
+        head_sha
+    ))
 }
 
 /// `GET /repos/{owner}/{repo}/git/commits/{sha}`.
@@ -427,6 +457,28 @@ pub fn create_installation_token(
     )
 }
 
+/// `GET /repos/{owner}/{repo}/installation`.
+///
+/// Returns the installation that currently covers the repository, or 404 if
+/// the App is not installed on this repository.
+///
+/// This route is name-based. A rename, a transfer, or reuse of the old name
+/// makes a 404 ambiguous, so retention must not use it as deletion evidence.
+/// The documented 301 for a renamed repository is followed only when it stays
+/// on `api.github.com` and points at this same documented route shape.
+pub fn repository_installation(repo: &crate::model::Repo) -> Result<ApiRequest, Error> {
+    let path = format!("{}/installation", repo_path(repo)?);
+    Ok(ApiRequest::get(path)?.follow_same_origin_redirects(crate::api::MAX_SAME_ORIGIN_REDIRECTS))
+}
+
+/// `GET /installation/repositories`.
+///
+/// Uses the installation access token in the request `Authorization` header.
+/// Callers must follow every page before treating the result as complete.
+pub fn installation_repositories() -> Result<ApiRequest, Error> {
+    ApiRequest::get("/installation/repositories")?.with_query("per_page", "100")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,6 +491,27 @@ mod tests {
             request.url().unwrap(),
             "https://api.github.com/repos/acme/demo/pulls/42"
         );
+    }
+
+    #[test]
+    fn repository_installation_reads_the_repository_scoped_installation() {
+        let repo = crate::model::Repo::new("acme", "demo").unwrap();
+        let request = repository_installation(&repo).unwrap();
+        assert_eq!(
+            request.url().unwrap(),
+            "https://api.github.com/repos/acme/demo/installation"
+        );
+        assert_eq!(request.method(), crate::api::Method::Get);
+    }
+
+    #[test]
+    fn installation_repositories_uses_the_documented_installation_route() {
+        let request = installation_repositories().unwrap();
+        assert_eq!(
+            request.url().unwrap(),
+            "https://api.github.com/installation/repositories?per_page=100"
+        );
+        assert_eq!(request.method(), crate::api::Method::Get);
     }
 
     #[test]
@@ -487,6 +560,21 @@ mod tests {
         );
         let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
         assert_eq!(body["ref"], "refs/heads/mergespan/queue/1");
+    }
+
+    #[test]
+    fn compare_endpoint_uses_exact_sha_ranges_and_refuses_names() {
+        let repo = crate::model::Repo::new("acme", "demo").unwrap();
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let request = compare_commits(&repo, &base, &head).unwrap();
+        assert_eq!(
+            request.url().unwrap(),
+            format!("https://api.github.com/repos/acme/demo/compare/{base}...{head}")
+        );
+        assert_eq!(request.method(), crate::api::Method::Get);
+        assert!(compare_commits(&repo, "main", &head).is_err());
+        assert!(compare_commits(&repo, &base, "topic").is_err());
     }
 
     #[test]

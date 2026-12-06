@@ -256,6 +256,57 @@ fn repeated_pr_episodes_are_separate_and_later_enqueue_starts_again() {
 }
 
 #[test]
+fn workflow_permission_dequeue_is_a_distinct_failed_outcome() {
+    let store = seed_store(vec![
+        row(
+            1_000_100,
+            "enqueued",
+            Some(8),
+            "label",
+            r#"{"type":"enqueued","label":"queue","urgent":false,"position":1}"#,
+        ),
+        row(
+            1_000_200,
+            "candidate_created",
+            Some(8),
+            "system",
+            r#"{"type":"candidate_created"}"#,
+        ),
+        row(
+            1_001_100,
+            "dequeued",
+            Some(8),
+            "system",
+            r#"{"type":"dequeued","reason":"workflow_permission","message":"refused"}"#,
+        ),
+    ]);
+    let view = compute(
+        &store,
+        &query(1_000_000, 1_100_000, PriorityFilter::All),
+        1_100_000,
+    )
+    .unwrap();
+    assert_eq!(view.totals.dequeues, 1);
+    assert_eq!(view.totals.candidate_failures, 1);
+    assert_eq!(
+        view.outcomes
+            .iter()
+            .find(|outcome| outcome.outcome == "workflow_permission")
+            .unwrap()
+            .count,
+        1
+    );
+    assert_eq!(
+        view.outcomes
+            .iter()
+            .find(|outcome| outcome.outcome == "conflict")
+            .unwrap()
+            .count,
+        0
+    );
+}
+
+#[test]
 fn panel_intents_are_not_applied_effects() {
     let store = seed_store(vec![
         row(

@@ -176,8 +176,9 @@ pub enum Error {
     Serialization(String),
     /// GitHub returned a non-success HTTP status.
     Api(ApiError),
-    /// GitHub returned a redirect. The client never follows redirects, because
-    /// carrying `Authorization` across hosts or schemes is unsafe.
+    /// GitHub returned a redirect that was refused. The client only follows
+    /// same-origin redirects for documented GET routes that explicitly opt in;
+    /// everything else is refused so `Authorization` never crosses origins.
     RedirectRefused {
         /// Redirect status code.
         status: u16,

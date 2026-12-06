@@ -40,11 +40,12 @@ use std::rc::Rc;
 
 use crate::coordinator::{ConfigSource, SYNTHETIC_COMMAND_ID_BASE};
 use mergespan_core::{
-    candidate_branch, Action, BaseCheckFailure, CheckConclusion as CoreConclusion,
-    CheckObservation, CheckSource, CheckState, CheckStatus as CoreCheckStatus, ChecksObservation,
-    Command, CommandId, CommandOutcome, Config, ConfigError, Event, FailureKind, Generation,
-    HeadActor, MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Seq, Sha,
-    CHECK_NAME,
+    candidate_branch, candidate_sibling_branch, is_candidate_branch, Action, BaseCheckFailure,
+    CheckConclusion as CoreConclusion, CheckObservation, CheckSource, CheckState,
+    CheckStatus as CoreCheckStatus, ChecksObservation, CiMode, Command, CommandId, CommandOutcome,
+    Config, ConfigError, Event, FailureKind, Generation, HeadActor, MergeReadinessObservation,
+    PrNumber, PrState, PullRequestObservation, Seq, Sha, WorkflowOverlap,
+    WorkflowPermissionEvidence, CHECK_NAME,
 };
 use mergespan_github::api::{
     ApiRequest, GitHubApi, Transport, TransportRequest, TransportResponse,
@@ -59,9 +60,9 @@ use mergespan_github::endpoints;
 use mergespan_github::error::{Error as GitHubError, SignerError, TransportError};
 use mergespan_github::model::{
     Branch, CheckConclusion as GitHubConclusion, CheckRun, CheckRunIdentity, CheckRunOutput,
-    CheckRunUpsert, CheckStatus as GitHubCheckStatus, CreateCheckRun, GitCommit, GitRef,
-    IssueComment, IssueCommentRequest, MergeOutcome, MergePullRequest, PullRequest, UpdateCheckRun,
-    GITHUB_ACTIONS_APP_ID, MERGESPAN_CONFIG_PATH,
+    CheckRunUpsert, CheckStatus as GitHubCheckStatus, CommitComparison, CreateCheckRun, GitCommit,
+    GitRef, IssueComment, IssueCommentRequest, MergeOutcome, MergePullRequest, PullRequest,
+    UpdateCheckRun, WorkflowJob, GITHUB_ACTIONS_APP_ID, MERGESPAN_CONFIG_PATH,
 };
 
 /// Maximum number of workflow attempt reads for one checks observation.
@@ -151,6 +152,10 @@ pub enum CommandExecution {
     /// A checkpoint vetoed the PUT (or recovery revoked a possibly green
     /// gate before handoff). Unlike a check change, this is not invalidation.
     SquashPreflightVetoed,
+    /// The repository's actual default branch no longer matches the base this
+    /// queue is bound to. Fail closed without rebinding or guessing; the
+    /// coordinator holds the queue until the bound default is restored.
+    DefaultBranchDrift { bound: String, current: String },
     /// The command is complete; apply this outcome through
     /// [`mergespan_core::CommandSettlement`].
     Settle(CommandOutcome),
@@ -239,6 +244,10 @@ pub struct MergeIntent {
     /// The deadline elapsed during this command's handoff, before its PUT.
     #[serde(default)]
     pub deadline_skipped_put: bool,
+    /// The tested commit is the pull request head B; there is no candidate
+    /// branch to read, cancel or delete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_pr_head: bool,
 }
 
 fn legacy_gate_may_be_green() -> bool {
@@ -265,6 +274,7 @@ impl MergeIntent {
         base_sha: &str,
         candidate_sha: &str,
         candidate_tree_sha: &str,
+        reuse_pr_head: bool,
     ) -> bool {
         self.pr == pr
             && self.generation == generation
@@ -273,6 +283,7 @@ impl MergeIntent {
             && self.base_sha == base_sha
             && self.candidate_sha == candidate_sha
             && self.candidate_tree_sha == candidate_tree_sha
+            && self.reuse_pr_head == reuse_pr_head
     }
 }
 
@@ -316,6 +327,12 @@ pub struct SessionContext {
     /// per App with the same five-minute success TTL as `/app`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_identity: Option<CachedBotIdentity>,
+    /// Recovery sibling chosen for a deterministic candidate branch that was
+    /// already occupied by a ref this runtime could not prove it created.
+    /// Keyed by the deterministic branch name. Persisted so a retry keeps
+    /// using the same verified ref instead of inventing another one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recovery_branches: BTreeMap<String, String>,
 }
 
 impl SessionContext {
@@ -811,33 +828,48 @@ impl<T, S> QueueSession<T, S> {
 }
 
 impl<T: Transport, S: Signer> QueueSession<T, S> {
-    /// Load `owner/name`, the exact current base commit A and the effective
-    /// configuration at that exact commit.
+    /// Discover `owner/name`'s actual default branch, then load the exact
+    /// current base commit and the effective configuration at that commit.
     ///
-    /// The configuration file is read with `?ref=<A>`, never from a branch
-    /// name or the pull request head. Only a confirmed file absence at A
-    /// triggers inference from the branch's effective rules. Any other read
-    /// failure, invalid file, or unusable rules response stays a hard failure;
-    /// no empty default is ever manufactured.
+    /// The repository's default branch is read with the installation token and
+    /// validated as a ref path. An explicit `base` in the file must equal it;
+    /// an omitted `base` resolves to it. The configuration file is read with
+    /// `?ref=<A>`, never from a branch name or the pull request head. Only a
+    /// confirmed file absence at A triggers inference from that branch's
+    /// effective rules.
     pub async fn load(
         api: GitHubApi<T, S>,
         full_name: &str,
         app_id: u64,
-        base_ref: &str,
         auth: &Auth,
     ) -> Result<(Self, RepositoryBootstrap), QueueError> {
         let repo = mergespan_github::model::Repo::from_full_name(full_name)?;
-        let base_sha = fetch_branch_head(&api, &repo, base_ref, auth)
+        let default_branch = api.get_repository_default_branch(&repo, auth).await?;
+        Self::load_bound(api, repo, app_id, default_branch, auth).await
+    }
+
+    /// Load a queue bound to an already resolved base branch.
+    ///
+    /// Production callers discover the base with [`Self::load`]; tests and
+    /// persisted warm state use this to avoid an extra metadata read.
+    pub async fn load_bound(
+        api: GitHubApi<T, S>,
+        repo: mergespan_github::model::Repo,
+        app_id: u64,
+        base_ref: String,
+        auth: &Auth,
+    ) -> Result<(Self, RepositoryBootstrap), QueueError> {
+        let base_sha = fetch_branch_head(&api, &repo, &base_ref, auth)
             .await?
             .ok_or_else(|| {
                 QueueError::Invalid(format!("base branch `{base_ref}` does not exist"))
             })?;
         let (config, config_source) =
-            load_effective_config_at(&api, &repo, base_ref, &base_sha, auth).await?;
+            load_effective_config_at(&api, &repo, &base_ref, &base_sha, &base_ref, auth).await?;
         if config.base != base_ref {
             return Err(QueueError::ConfigMismatch {
                 declared: config.base.clone(),
-                expected: base_ref.to_owned(),
+                expected: base_ref,
             });
         }
         let bootstrap = RepositoryBootstrap {
@@ -856,21 +888,42 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
     /// This deliberately does not infer. Callers that must compare the
     /// effective configuration use [`Self::load_effective_config`].
     pub async fn load_config(&self, auth: &Auth, commit: &str) -> Result<Config, QueueError> {
-        load_config_at(&self.api, &self.repo, commit, auth).await
+        load_config_at(&self.api, &self.repo, commit, &self.config.base, auth).await
     }
 
     /// Derive the effective configuration at an exact base commit.
     ///
     /// A file at `commit` always wins. Only a confirmed absence falls through
     /// to the branch's effective rules; those rules are read from `base_ref`
-    /// because GitHub does not expose them at a historical commit.
+    /// because GitHub does not expose them at a historical commit. An omitted
+    /// TOML `base` resolves to the branch the session is bound to.
     pub async fn load_effective_config(
         &self,
         auth: &Auth,
         base_ref: &str,
         commit: &str,
     ) -> Result<(Config, ConfigSource), QueueError> {
-        load_effective_config_at(&self.api, &self.repo, base_ref, commit, auth).await
+        load_effective_config_at(
+            &self.api,
+            &self.repo,
+            base_ref,
+            commit,
+            &self.config.base,
+            auth,
+        )
+        .await
+    }
+
+    /// Fresh authoritative repository default branch.
+    ///
+    /// Used before advancing a reconciliation and again immediately before a
+    /// squash. A failure is a transient read failure, never proof that the
+    /// default changed.
+    pub async fn current_default_branch(&self, auth: &Auth) -> Result<String, QueueError> {
+        Ok(self
+            .api
+            .get_repository_default_branch(&self.repo, auth)
+            .await?)
     }
 
     /// Current head of the configured base branch.
@@ -1048,29 +1101,35 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 candidate_sha,
                 candidate_tree_sha,
                 validation_deadline_at_ms: _,
+                reuse_pr_head,
             } => {
                 ensure_candidate_branch(command.pr, branch)?;
                 ensure_commit_sha(head_sha, "merge head sha")?;
                 ensure_commit_sha(base_sha, "merge base sha")?;
                 ensure_commit_sha(candidate_sha, "candidate sha")?;
                 ensure_commit_sha(candidate_tree_sha, "candidate tree sha")?;
-                let branch_intent = context.branches.get(branch).ok_or_else(|| {
-                    QueueError::Invalid(
-                        "MergePullRequest requires the persisted candidate branch intent".into(),
-                    )
-                })?;
-                if branch_intent.pr != command.pr
-                    || branch_intent.generation != command.generation
-                    || branch_intent.base_sha != *base_sha
-                    || branch_intent.head_sha != *head_sha
-                    || branch_intent.candidate_sha.as_deref() != Some(candidate_sha.as_str())
-                    || branch_intent.candidate_tree_sha.as_deref()
-                        != Some(candidate_tree_sha.as_str())
-                {
-                    return Err(QueueError::Ambiguous(
-                        "MergePullRequest does not match the persisted candidate branch intent"
-                            .into(),
-                    ));
+                // A reused PR head has no candidate branch intent. Its durable
+                // intent is the exact action identity, created below.
+                if !reuse_pr_head {
+                    let branch_intent = context.branches.get(branch).ok_or_else(|| {
+                        QueueError::Invalid(
+                            "MergePullRequest requires the persisted candidate branch intent"
+                                .into(),
+                        )
+                    })?;
+                    if branch_intent.pr != command.pr
+                        || branch_intent.generation != command.generation
+                        || branch_intent.base_sha != *base_sha
+                        || branch_intent.head_sha != *head_sha
+                        || branch_intent.candidate_sha.as_deref() != Some(candidate_sha.as_str())
+                        || branch_intent.candidate_tree_sha.as_deref()
+                            != Some(candidate_tree_sha.as_str())
+                    {
+                        return Err(QueueError::Ambiguous(
+                            "MergePullRequest does not match the persisted candidate branch intent"
+                                .into(),
+                        ));
+                    }
                 }
                 match context.merges.get(&command.id) {
                     None => {
@@ -1087,6 +1146,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                                 accepted_sha: None,
                                 gate_may_be_green: false,
                                 deadline_skipped_put: false,
+                                reuse_pr_head: *reuse_pr_head,
                             },
                         );
                     }
@@ -1099,6 +1159,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                             base_sha,
                             candidate_sha,
                             candidate_tree_sha,
+                            *reuse_pr_head,
                         ) => {}
                     Some(_) => {
                         return Err(QueueError::Ambiguous(format!(
@@ -1111,19 +1172,40 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             Action::CleanupCandidate {
                 branch,
                 candidate_sha,
+                reuse_pr_head,
             } => {
                 ensure_candidate_branch(command.pr, branch)?;
                 if let Some(candidate_sha) = candidate_sha {
                     ensure_commit_sha(candidate_sha, "cleanup candidate sha")?;
                 }
-                if let Some(existing) = context.branches.get(branch) {
-                    if existing.pr != command.pr || existing.generation != command.generation {
-                        return Err(QueueError::Ambiguous(format!(
-                            "cleanup generation {} does not own branch `{branch}` (PR #{} generation {})",
-                            command.generation, existing.pr, existing.generation
-                        )));
+                // A reuse-only cleanup retires local intents. It never owned a
+                // candidate ref, so no ownership or remote check applies.
+                if !*reuse_pr_head {
+                    if let Some(existing) = context.branches.get(branch) {
+                        if existing.pr != command.pr || existing.generation != command.generation {
+                            return Err(QueueError::Ambiguous(format!(
+                                "cleanup generation {} does not own branch `{branch}` (PR #{} generation {})",
+                                command.generation, existing.pr, existing.generation
+                            )));
+                        }
                     }
                 }
+            }
+            Action::VerifyPullRequestHeadReuse {
+                branch,
+                base_ref,
+                base_sha,
+                head_sha,
+            } => {
+                ensure_candidate_branch(command.pr, branch)?;
+                if *base_ref != self.config.base {
+                    return Err(QueueError::Invalid(format!(
+                        "reuse base `{base_ref}` is not the configured base `{}`",
+                        self.config.base
+                    )));
+                }
+                ensure_commit_sha(base_sha, "reuse base sha")?;
+                ensure_commit_sha(head_sha, "reuse head sha")?;
             }
             Action::VerifyCandidateChecks { candidate_sha } => {
                 ensure_commit_sha(candidate_sha, "checks candidate sha")?;
@@ -1247,6 +1329,17 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 self.create_candidate(auth, command, branch, base_ref, base_sha, head_sha, context)
                     .await
             }
+            Action::VerifyPullRequestHeadReuse {
+                branch,
+                base_ref,
+                base_sha,
+                head_sha,
+            } => {
+                self.verify_pull_request_head_reuse(
+                    auth, command, branch, base_ref, base_sha, head_sha,
+                )
+                .await
+            }
             Action::VerifyCandidateChecks { candidate_sha } => {
                 self.observe_checks(auth, command, candidate_sha, seq, context)
                     .await
@@ -1257,6 +1350,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 head_sha,
                 base_sha,
                 candidate_sha,
+                reuse_pr_head: _,
             } => {
                 self.observe_readiness(
                     auth,
@@ -1278,6 +1372,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 candidate_sha,
                 candidate_tree_sha,
                 validation_deadline_at_ms,
+                reuse_pr_head,
             } => {
                 self.merge_pull_request(
                     auth,
@@ -1288,6 +1383,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     candidate_sha,
                     candidate_tree_sha,
                     *validation_deadline_at_ms,
+                    *reuse_pr_head,
                     context,
                     recovery,
                     checkpoint,
@@ -1297,9 +1393,17 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             Action::CleanupCandidate {
                 branch,
                 candidate_sha,
+                reuse_pr_head,
             } => {
-                self.cleanup_candidate(auth, command, branch, candidate_sha.as_deref(), context)
-                    .await
+                self.cleanup_candidate(
+                    auth,
+                    command,
+                    branch,
+                    candidate_sha.as_deref(),
+                    context,
+                    *reuse_pr_head,
+                )
+                .await
             }
             Action::RemoveLabel { label } => self.remove_label(auth, command.pr, label).await,
             Action::AddLabel { label } => self.add_labels(auth, command.pr, &[label], false).await,
@@ -1387,6 +1491,336 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         }
     }
 
+    /// Read-only proof that the exact pull request head B can be verified
+    /// directly, without creating a candidate ref.
+    ///
+    /// Reuse requires the current base A to be an ancestor of B and every
+    /// effective required check other than MergeSpan's own gate to have a
+    /// completed success run on exactly B. Missing, unreadable, ambiguous,
+    /// ineligible or any other failure returns a non-proof settlement so the
+    /// core selects the ordinary candidate path in the same generation.
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_pull_request_head_reuse(
+        &self,
+        auth: &Auth,
+        command: &Command,
+        branch: &str,
+        base_ref: &str,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<CommandExecution, QueueError> {
+        ensure_candidate_branch(command.pr, branch)?;
+        if base_ref != self.config.base {
+            return Ok(CommandExecution::Blocked(format!(
+                "reuse base `{base_ref}` is not the configured base `{}`",
+                self.config.base
+            )));
+        }
+        ensure_commit_sha(base_sha, "reuse base sha")?;
+        ensure_commit_sha(head_sha, "reuse head sha")?;
+        let unavailable = CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable);
+        if self.config.ci_mode != CiMode::PrAndQueue {
+            // queue_only must behave exactly as before: no proof reads at all.
+            return Ok(unavailable);
+        }
+
+        let pull = match fetch_pull_request(&self.api, &self.repo, command.pr, auth).await {
+            Ok(pull) => pull,
+            Err(_) => return Ok(unavailable),
+        };
+        if pull.number != command.pr {
+            return Ok(unavailable);
+        }
+        if self
+            .validate_create_pull(&pull, base_ref, head_sha)
+            .is_err()
+        {
+            return Ok(unavailable);
+        }
+        let current_base = match fetch_branch_head(&self.api, &self.repo, base_ref, auth).await {
+            Ok(Some(sha)) => sha,
+            Ok(None) | Err(_) => return Ok(unavailable),
+        };
+        if current_base != base_sha || base_sha == head_sha {
+            return Ok(unavailable);
+        }
+
+        let comparison = match self
+            .api
+            .compare_commits(&self.repo, base_sha, head_sha, auth)
+            .await
+        {
+            Ok(comparison) => comparison,
+            Err(_) => return Ok(unavailable),
+        };
+        let merge_base = comparison.merge_base_commit.sha.as_str();
+        if comparison.status != "ahead"
+            || comparison.ahead_by == 0
+            || comparison.ahead_by != comparison.total_commits
+            || comparison.behind_by != 0
+            || merge_base != base_sha
+            || comparison.base_commit.sha != base_sha
+        {
+            return Ok(unavailable);
+        }
+
+        let commit = match fetch_commit(&self.api, &self.repo, head_sha, auth).await {
+            Ok(commit) => commit,
+            Err(_) => return Ok(unavailable),
+        };
+        if !is_commit_sha(&commit.tree.sha) {
+            return Ok(unavailable);
+        }
+
+        // Keep at least one effective check other than the gate. The final
+        // merge preflight re-derives the configuration at A before green.
+        let required_reuse_checks: Vec<String> = self
+            .config
+            .required_checks
+            .iter()
+            .filter(|name| name.as_str() != CHECK_NAME)
+            .cloned()
+            .collect();
+        if required_reuse_checks.is_empty() {
+            return Ok(unavailable);
+        }
+        match self
+            .reuse_head_check_report(auth, &pull, &required_reuse_checks)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return Ok(unavailable),
+        }
+
+        Ok(CommandExecution::Settle(
+            CommandOutcome::PullRequestHeadReusable {
+                base_sha: base_sha.to_owned(),
+                head_sha: head_sha.to_owned(),
+                head_tree_sha: commit.tree.sha,
+            },
+        ))
+    }
+
+    /// True only when every reuse-required check has a completed success result
+    /// on exactly the pull request head, selected from workflow attempts that
+    /// belong to this pull request.
+    ///
+    /// The rules mirror candidate observation: every workflow run and job must
+    /// have an exact head/attempt identity, one suite/workflow per run, and one
+    /// job/check-run producer per required name. Any run, job, check run or
+    /// required-name producer that cannot be tied to this exact PR head fails
+    /// closed instead of letting a newer unrelated check hide an older failure.
+    async fn reuse_head_check_report(
+        &self,
+        auth: &Auth,
+        pull: &PullRequest,
+        required: &[String],
+    ) -> Result<bool, QueueError> {
+        let head_sha = pull.head.sha.as_str();
+        let head_branch = pull.head.ref_name.as_str();
+        if head_sha.is_empty() || head_branch.is_empty() || required.is_empty() {
+            return Ok(false);
+        }
+        let mut runs = match self
+            .api
+            .list_commit_workflow_runs(&self.repo, head_sha, auth)
+            .await
+        {
+            Ok(runs) => runs,
+            Err(_) => return Ok(false),
+        };
+        if runs.len() > MAX_PUSH_RUN_DETAILS {
+            return Ok(false);
+        }
+        runs.sort_by_key(|run| run.id);
+        let check_runs_url = format!(
+            "https://api.github.com/repos/{}/check-runs",
+            self.repo.full_name()
+        );
+        let attempt_job_check_id = |job: &WorkflowJob, run_id, attempt| {
+            if job.run_id != run_id
+                || job.head_sha != head_sha
+                || job.run_attempt.is_some_and(|number| number != attempt)
+            {
+                return None;
+            }
+            let (path, id) = job.check_run_url.rsplit_once('/')?;
+            if !path.eq_ignore_ascii_case(&check_runs_url) {
+                return None;
+            }
+            id.parse::<u64>().ok().filter(|id| *id != 0)
+        };
+        let mut suites = BTreeMap::new();
+        let mut workflows = BTreeSet::new();
+        let mut jobs = BTreeMap::new();
+        for run in &runs {
+            if run.head_sha != head_sha {
+                return Ok(false);
+            }
+            // Accept a push to this pull request's head branch in the same
+            // repository, or an explicitly associated pull_request run. Any
+            // other event on the same commit is not proof for this PR.
+            let associated_push = run.is_exact_push_run(head_sha, head_branch);
+            let associated_pull = run.is_pull_request_run(pull.number, head_sha);
+            if !associated_push && !associated_pull {
+                return Ok(false);
+            }
+            let (Some(suite), Some(attempt)) = (run.check_suite_id, run.run_attempt) else {
+                return Ok(false);
+            };
+            if suite == 0
+                || attempt == 0
+                || run.id == 0
+                || run.workflow_id == 0
+                || suites.insert(suite, (run.id, attempt)).is_some()
+                || !workflows.insert(run.workflow_id)
+            {
+                return Ok(false);
+            }
+            let completed = run.status == Some(GitHubCheckStatus::Completed);
+            let attempt_jobs = match self
+                .api
+                .list_workflow_attempt_jobs(&self.repo, run.id, attempt, auth)
+                .await
+            {
+                Ok(jobs) => jobs,
+                Err(_) => return Ok(false),
+            };
+            for job in attempt_jobs {
+                let Some(id) = attempt_job_check_id(&job, run.id, attempt) else {
+                    return Ok(false);
+                };
+                if jobs
+                    .insert(id, (suite, job.name, completed, run.workflow_id))
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let all = match self
+            .api
+            .list_actions_check_runs(&self.repo, head_sha, auth)
+            .await
+        {
+            Ok(all) => all,
+            Err(_) => return Ok(false),
+        };
+        // Suite IDs survive reruns. Checks can see a newer attempt before Actions
+        // does, so an unmatched required check needs independent older-job proof.
+        let mut unmatched = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut unmatched_ids = BTreeSet::new();
+        for check in &all.runs {
+            if check.head_sha != head_sha {
+                return Ok(false);
+            }
+            if check.app.as_ref().map(|app| app.id) != Some(GITHUB_ACTIONS_APP_ID)
+                || !required.contains(&check.name)
+                || jobs.contains_key(&check.id)
+            {
+                continue;
+            }
+            let Some(&(run_id, attempt)) = check
+                .check_suite
+                .as_ref()
+                .and_then(|suite| suites.get(&suite.id))
+            else {
+                return Ok(false);
+            };
+            if attempt == 1 || check.id == 0 || !unmatched_ids.insert(check.id) {
+                return Ok(false);
+            }
+            unmatched
+                .entry((run_id, attempt))
+                .or_default()
+                .insert(check.id, check.name.as_str());
+        }
+
+        // Keep historical reads within the same total attempt-job budget.
+        let mut remaining_attempt_reads = MAX_PUSH_RUN_DETAILS - runs.len();
+        for ((run_id, latest_attempt), mut checks) in unmatched {
+            for attempt in (1..latest_attempt).rev() {
+                if remaining_attempt_reads == 0 {
+                    return Ok(false);
+                }
+                remaining_attempt_reads -= 1;
+                let Ok(older_jobs) = self
+                    .api
+                    .list_workflow_attempt_jobs(&self.repo, run_id, attempt, auth)
+                    .await
+                else {
+                    return Ok(false);
+                };
+                let mut seen = BTreeSet::new();
+                for job in older_jobs {
+                    let Some(id) = attempt_job_check_id(&job, run_id, attempt) else {
+                        return Ok(false);
+                    };
+                    if !seen.insert(id) || checks.remove(&id).is_some_and(|name| name != job.name) {
+                        return Ok(false);
+                    }
+                }
+                if checks.is_empty() {
+                    break;
+                }
+            }
+            if !checks.is_empty() {
+                return Ok(false);
+            }
+        }
+
+        let mut filtered = Vec::new();
+        for mut run in all.runs {
+            let Some((suite, name, completed, _)) = jobs.get(&run.id) else {
+                continue;
+            };
+            if run.head_sha != head_sha
+                || run.name != *name
+                || run.app.as_ref().map(|app| app.id) != Some(GITHUB_ACTIONS_APP_ID)
+                || run.check_suite.as_ref().map(|suite| suite.id) != Some(*suite)
+            {
+                return Ok(false);
+            }
+            if !completed {
+                run.status = GitHubCheckStatus::InProgress;
+            }
+            filtered.push(run);
+        }
+
+        // Exactly one verified producer and one check run per required name.
+        for name in required {
+            let producers = jobs.values().filter(|(_, job, _, _)| job == name).count();
+            if producers != 1 || filtered.iter().filter(|run| run.name == *name).count() != 1 {
+                return Ok(false);
+            }
+        }
+
+        // A suite can stay unchanged while a rerun starts during the reads.
+        let mut latest = match self
+            .api
+            .list_commit_workflow_runs(&self.repo, head_sha, auth)
+            .await
+        {
+            Ok(runs) => runs,
+            Err(_) => return Ok(false),
+        };
+        latest.sort_by_key(|run| run.id);
+        if latest != runs {
+            return Ok(false);
+        }
+
+        let report = match evaluate_required_checks(required, &filtered, head_sha, true) {
+            Ok(report) => report,
+            Err(_) => return Ok(false),
+        };
+        Ok(report.complete
+            && report.checks.len() == required.len()
+            && report.checks.iter().all(|check| {
+                check.state == RequiredCheckState::Success && check.check_run_id.is_some()
+            }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn create_candidate(
         &self,
@@ -1463,98 +1897,184 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             Err(error) => return Err(error),
         }
 
-        let current = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
-        let current = match current {
-            Some(sha) => Some(sha),
-            None => {
-                match self
+        // A fresh runtime may find the deterministic ref already present in a
+        // repository whose local state was purged. Only durable evidence may
+        // reuse it: a verified create response for this ref at the exact base
+        // SHA. A matching base or candidate commit alone is not ownership.
+        // Anything else is left untouched and the candidate moves to a fresh
+        // `-r<nonce>` sibling.
+        let deterministic = branch.to_owned();
+        let mut selected = context
+            .recovery_branches
+            .get(&deterministic)
+            .cloned()
+            .unwrap_or_else(|| deterministic.clone());
+        let mut owns_selected = context
+            .recovery_branches
+            .get(&deterministic)
+            .is_some_and(|chosen| chosen == &selected);
+        let mut candidate: Option<(Sha, Sha)> = None;
+        let mut nonce = command.id.max(1);
+        let mut selection_attempts = 0u32;
+
+        loop {
+            selection_attempts = selection_attempts.saturating_add(1);
+            if selection_attempts > 8 {
+                return Ok(CommandExecution::Blocked(format!(
+                    "could not find a fresh recovery candidate branch for PR #{}",
+                    command.pr
+                )));
+            }
+            let current = fetch_branch_head(&self.api, &self.repo, &selected, auth).await?;
+            if current.is_none()
+                && revoke_missing_candidate(context, command, &deterministic, &selected)
+            {
+                // Persist the revocation through the ordinary retry checkpoint
+                // before sending another create that might be ambiguous.
+                return Ok(retry_missing_candidate(&selected));
+            }
+            let mut replace = false;
+            match current {
+                None => match self
                     .api
                     .send::<GitRef>(
-                        endpoints::create_branch_ref(&self.repo, branch, base_sha)?,
+                        endpoints::create_branch_ref(&self.repo, &selected, base_sha)?,
                         auth,
                     )
                     .await
                 {
                     Ok(response) => {
+                        if response.status != 201
+                            || response.body.ref_name != format!("refs/heads/{selected}")
+                        {
+                            return Ok(CommandExecution::Blocked(format!(
+                                "GitHub did not confirm creation of ref `{selected}`"
+                            )));
+                        }
                         if response.body.object.sha != base_sha {
                             return Ok(CommandExecution::Blocked(format!(
-                                "created ref `{branch}` at {}, expected {base_sha}",
+                                "created ref `{selected}` at {}, expected {base_sha}",
                                 response.body.object.sha
                             )));
                         }
-                        Some(base_sha.to_owned())
+                        // Persist ownership only after the create response
+                        // proves the exact base. A conflict or a lost response
+                        // is ambiguous and never establishes ownership.
+                        owns_selected = true;
+                        context
+                            .recovery_branches
+                            .insert(deterministic.clone(), selected.clone());
                     }
                     Err(error) if error.is_conflict() || error.status() == Some(422) => {
-                        // The ref may have been created by an earlier attempt.
-                        match fetch_branch_head(&self.api, &self.repo, branch, auth).await? {
-                            Some(sha) => Some(sha),
-                            None => {
-                                return Ok(CommandExecution::Retry(
-                                    "branch-create response was lost and the ref is not visible yet"
-                                        .into(),
-                                ));
-                            }
-                        }
+                        // Never adopt the ref an ambiguous create may have left
+                        // behind, even when it points at the expected base.
+                        replace = true;
                     }
                     Err(error) if is_transient(&error) => {
                         return Ok(CommandExecution::Retry(error.to_string()));
                     }
                     Err(error) => {
-                        return Ok(settle_failed(FailureKind::Other, error.to_string()));
+                        retire_candidate_generation(context, command, &selected);
+                        return Ok(settle_create_failed(
+                            FailureKind::Other,
+                            error.to_string(),
+                            None,
+                        ));
                     }
-                }
-            }
-        };
-
-        let mut candidate: Option<(Sha, Sha)> = None;
-        match current {
-            None => {
-                return Ok(CommandExecution::Retry(
-                    "candidate branch is not visible after creation".into(),
-                ));
-            }
-            Some(sha) if sha == base_sha => {
-                if intent.candidate_sha.is_some() {
-                    return Ok(CommandExecution::Blocked(format!(
-                        "candidate branch `{branch}` was reset to base {base_sha} after a \
-                         candidate commit had already been recorded"
-                    )));
-                }
-            }
-            Some(sha) => {
-                let commit = fetch_commit(&self.api, &self.repo, &sha, auth).await?;
-                match verified_candidate(&commit, base_sha, head_sha) {
-                    Some(tree) => {
-                        if let Some(recorded) = &intent.candidate_sha {
-                            if recorded != &sha {
-                                return Ok(CommandExecution::Blocked(format!(
-                                    "branch `{branch}` points at {sha}, persisted candidate is {recorded}"
-                                )));
-                            }
-                        }
-                        if let Some(recorded) = &intent.candidate_tree_sha {
-                            if recorded != &tree {
-                                return Ok(CommandExecution::Blocked(format!(
-                                    "branch `{branch}` has tree {tree}, persisted tree is {recorded}"
-                                )));
-                            }
-                        }
-                        candidate = Some((sha, tree));
-                    }
-                    None => {
+                },
+                Some(sha) if sha == base_sha => {
+                    let recorded = context
+                        .branches
+                        .get(&selected)
+                        .and_then(|intent| intent.candidate_sha.as_deref());
+                    if recorded.is_some() {
                         return Ok(CommandExecution::Blocked(format!(
-                            "ref `{branch}` points at unknown commit {sha}; expected base {base_sha} \
-                             or a verified merge of {base_sha} and {head_sha}"
+                            "candidate branch `{selected}` was reset to base {base_sha} after a \
+                             candidate commit had already been recorded"
                         )));
                     }
+                    // A pre-existing ref at the exact base is not proof of ownership on a
+                    // newly bootstrapped or purged queue. Reuse it only when a
+                    // prior verified create response was durably recorded.
+                    if !owns_selected {
+                        replace = true;
+                    }
+                }
+                Some(sha) => {
+                    let commit = fetch_commit(&self.api, &self.repo, &sha, auth).await?;
+                    let verified = verified_candidate(&commit, base_sha, head_sha);
+                    let recorded = context.branches.get(&selected).unwrap_or(&intent);
+                    // Matching parents or an exact tree is not ownership.
+                    // Reuse an existing ref only when this runtime durably
+                    // recorded a verified create for it.
+                    match verified {
+                        Some(_) if !owns_selected => {
+                            replace = true;
+                        }
+                        Some(tree) => {
+                            if let Some(recorded) = &recorded.candidate_sha {
+                                if recorded != &sha {
+                                    return Ok(CommandExecution::Blocked(format!(
+                                        "branch `{selected}` points at {sha}, persisted candidate is {recorded}"
+                                    )));
+                                }
+                            }
+                            if let Some(recorded) = &recorded.candidate_tree_sha {
+                                if recorded != &tree {
+                                    return Ok(CommandExecution::Blocked(format!(
+                                        "branch `{selected}` has tree {tree}, persisted tree is {recorded}"
+                                    )));
+                                }
+                            }
+                            candidate = Some((sha, tree));
+                        }
+                        None => {
+                            // Unknown, stale or tampered ref. Never update,
+                            // claim or delete it; use a fresh sibling.
+                            replace = true;
+                        }
+                    }
                 }
             }
+            if !replace {
+                break;
+            }
+            let Some(next) = self
+                .next_recovery_branch(
+                    auth,
+                    command.pr,
+                    &mut nonce,
+                    context
+                        .recovery_branches
+                        .get(&deterministic)
+                        .map(String::as_str),
+                )
+                .await?
+            else {
+                return Ok(CommandExecution::Blocked(format!(
+                    "no unused recovery candidate ref is available for PR #{}",
+                    command.pr
+                )));
+            };
+            selected = next;
+            owns_selected = false;
+            context
+                .branches
+                .entry(selected.clone())
+                .or_insert_with(|| BranchIntent {
+                    pr: command.pr,
+                    generation: command.generation,
+                    base_sha: base_sha.to_owned(),
+                    head_sha: head_sha.to_owned(),
+                    candidate_sha: None,
+                    candidate_tree_sha: None,
+                });
         }
 
         if candidate.is_none() {
             match self
                 .api
-                .merge_head_into_candidate(&self.repo, branch, head_sha, None, auth)
+                .merge_head_into_candidate(&self.repo, &selected, head_sha, None, auth)
                 .await
             {
                 Ok(MergeOutcome::Merged(merged)) => {
@@ -1571,25 +2091,33 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                              {base_sha} and {head_sha}"
                         )));
                     };
-                    let ref_now = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
+                    let ref_now = fetch_branch_head(&self.api, &self.repo, &selected, auth).await?;
+                    if ref_now.is_none() {
+                        revoke_missing_candidate(context, command, &deterministic, &selected);
+                        return Ok(retry_missing_candidate(&selected));
+                    }
                     if ref_now.as_deref() != Some(candidate_sha.as_str()) {
                         return Ok(CommandExecution::Blocked(format!(
-                            "ref `{branch}` is {}, expected merge commit {candidate_sha}",
+                            "ref `{selected}` is {}, expected merge commit {candidate_sha}",
                             ref_now.unwrap_or_else(|| "<missing>".into())
                         )));
                     }
                     candidate = Some((candidate_sha, tree));
                 }
                 Ok(MergeOutcome::AlreadyUpToDate) => {
-                    let ref_now = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
+                    let ref_now = fetch_branch_head(&self.api, &self.repo, &selected, auth).await?;
                     match ref_now {
+                        None => {
+                            revoke_missing_candidate(context, command, &deterministic, &selected);
+                            return Ok(retry_missing_candidate(&selected));
+                        }
                         Some(sha) if sha != base_sha => {
                             let commit = fetch_commit(&self.api, &self.repo, &sha, auth).await?;
                             match verified_candidate(&commit, base_sha, head_sha) {
                                 Some(tree) => candidate = Some((sha, tree)),
                                 None => {
                                     return Ok(CommandExecution::Blocked(format!(
-                                        "merge was already up to date but ref `{branch}` points \
+                                        "merge was already up to date but ref `{selected}` points \
                                          at unverified commit {sha}"
                                     )));
                                 }
@@ -1597,7 +2125,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                         }
                         _ => {
                             return Ok(CommandExecution::Blocked(format!(
-                                "merge API reported already up to date while `{branch}` still \
+                                "merge API reported already up to date while `{selected}` still \
                                  points at {base_sha}; refusing to adopt the base commit as the \
                                  candidate"
                             )));
@@ -1605,41 +2133,108 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     }
                 }
                 Err(error) if error.is_conflict() => {
-                    return Ok(settle_failed(
-                        FailureKind::MergeConflict,
-                        format!(
-                            "candidate merge conflicted (HTTP {}): {}",
-                            error.status().unwrap_or(0),
-                            github_detail(&error, auth.bearer())
-                        ),
-                    ));
+                    if let Some(refused_path) = workflow_permission_refusal(&error) {
+                        let evidence = workflow_permission_evidence(
+                            &self.api,
+                            &self.repo,
+                            base_sha,
+                            head_sha,
+                            &refused_path,
+                            auth,
+                        )
+                        .await;
+                        let branch =
+                            (selected == deterministic || owns_selected).then(|| selected.clone());
+                        return Ok(CommandExecution::Settle(
+                            CommandOutcome::WorkflowPermissionRefused { branch, evidence },
+                        ));
+                    }
+                    let message = format!(
+                        "candidate merge conflicted (HTTP {}): {}",
+                        error.status().unwrap_or(0),
+                        github_detail(&error, auth.bearer())
+                    );
+                    return Ok(if selected == deterministic {
+                        settle_failed(FailureKind::MergeConflict, message)
+                    } else {
+                        settle_create_failed(
+                            FailureKind::MergeConflict,
+                            message,
+                            owns_selected.then(|| selected.clone()),
+                        )
+                    });
                 }
                 Err(error) if is_transient(&error) => {
                     return Ok(CommandExecution::Retry(error.to_string()));
                 }
                 Err(error) => {
-                    return Ok(settle_failed(
-                        FailureKind::Other,
-                        format!(
-                            "candidate merge failed (HTTP {}): {}",
-                            error.status().unwrap_or(0),
-                            github_detail(&error, auth.bearer())
-                        ),
-                    ));
+                    let message = format!(
+                        "candidate merge failed (HTTP {}): {}",
+                        error.status().unwrap_or(0),
+                        github_detail(&error, auth.bearer())
+                    );
+                    return Ok(if selected == deterministic {
+                        settle_failed(FailureKind::Other, message)
+                    } else {
+                        settle_create_failed(FailureKind::Other, message, Some(selected.clone()))
+                    });
                 }
             }
         }
 
         let (candidate_sha, candidate_tree_sha) = candidate.expect("candidate set above");
-        if let Some(intent) = context.branches.get_mut(branch) {
-            intent.candidate_sha = Some(candidate_sha.clone());
-            intent.candidate_tree_sha = Some(candidate_tree_sha.clone());
+        context
+            .branches
+            .entry(selected.clone())
+            .or_insert_with(|| BranchIntent {
+                pr: command.pr,
+                generation: command.generation,
+                base_sha: base_sha.to_owned(),
+                head_sha: head_sha.to_owned(),
+                candidate_sha: None,
+                candidate_tree_sha: None,
+            })
+            .candidate_sha = Some(candidate_sha.clone());
+        if let Some(recorded) = context.branches.get_mut(&selected) {
+            recorded.candidate_tree_sha = Some(candidate_tree_sha.clone());
         }
-        Ok(CommandExecution::Settle(CommandOutcome::CandidateCreated {
-            base_sha: base_sha.to_owned(),
-            candidate_sha,
-            candidate_tree_sha,
-        }))
+        let outcome = if selected == deterministic {
+            CommandOutcome::CandidateCreated {
+                base_sha: base_sha.to_owned(),
+                candidate_sha,
+                candidate_tree_sha,
+            }
+        } else {
+            CommandOutcome::CandidateCreatedOnBranch {
+                base_sha: base_sha.to_owned(),
+                candidate_sha,
+                candidate_tree_sha,
+                branch: selected,
+            }
+        };
+        Ok(CommandExecution::Settle(outcome))
+    }
+
+    /// Next unused `-r<nonce>` sibling, excluding the owned ref already checked.
+    async fn next_recovery_branch(
+        &self,
+        auth: &Auth,
+        pr: PrNumber,
+        nonce: &mut u64,
+        owned: Option<&str>,
+    ) -> Result<Option<String>, QueueError> {
+        for _ in 0..8 {
+            let branch = candidate_sibling_branch(pr, *nonce);
+            *nonce = nonce.saturating_add(1);
+            if owned != Some(branch.as_str())
+                && fetch_branch_head(&self.api, &self.repo, &branch, auth)
+                    .await?
+                    .is_none()
+            {
+                return Ok(Some(branch));
+            }
+        }
+        Ok(None)
     }
 
     async fn observe_checks(
@@ -1651,7 +2246,19 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         context: &mut SessionContext,
     ) -> Result<CommandExecution, QueueError> {
         ensure_commit_sha(candidate_sha, "candidate sha")?;
-        let branch = candidate_branch(command.pr);
+        // A recovered candidate records its actual sibling ref. Prefer the
+        // intent whose exact candidate SHA matches, falling back to the
+        // deterministic branch for ordinary candidates and old checkpoints.
+        let branch = context
+            .branches
+            .iter()
+            .find(|(_, intent)| {
+                intent.pr == command.pr
+                    && intent.generation == command.generation
+                    && intent.candidate_sha.as_deref() == Some(candidate_sha)
+            })
+            .map(|(branch, _)| branch.clone())
+            .unwrap_or_else(|| candidate_branch(command.pr));
         let intent = context.branches.get(&branch).cloned().ok_or_else(|| {
             QueueError::Invalid("VerifyCandidateChecks requires a persisted branch intent".into())
         })?;
@@ -1955,6 +2562,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         candidate_sha: &str,
         candidate_tree_sha: &str,
         validation_deadline_at_ms: Option<u64>,
+        reuse_pr_head: bool,
         context: &mut SessionContext,
         recovery: bool,
         mut checkpoint: impl AsyncFnMut(SquashCheckpoint, &SessionContext) -> bool,
@@ -1971,6 +2579,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             base_sha,
             candidate_sha,
             candidate_tree_sha,
+            reuse_pr_head,
         ) {
             return Ok(CommandExecution::Blocked(
                 "merge command does not match the persisted merge intent".into(),
@@ -2003,19 +2612,21 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 )
                 .await;
         }
-        let branch_intent = context.branches.get(branch).cloned().ok_or_else(|| {
-            QueueError::Invalid("MergePullRequest requires the persisted branch intent".into())
-        })?;
-        if branch_intent.pr != command.pr
-            || branch_intent.generation != command.generation
-            || branch_intent.head_sha != head_sha
-            || branch_intent.base_sha != base_sha
-            || branch_intent.candidate_sha.as_deref() != Some(candidate_sha)
-            || branch_intent.candidate_tree_sha.as_deref() != Some(candidate_tree_sha)
-        {
-            return Ok(CommandExecution::Blocked(
-                "merge command does not match the persisted branch intent".into(),
-            ));
+        if !reuse_pr_head {
+            let branch_intent = context.branches.get(branch).cloned().ok_or_else(|| {
+                QueueError::Invalid("MergePullRequest requires the persisted branch intent".into())
+            })?;
+            if branch_intent.pr != command.pr
+                || branch_intent.generation != command.generation
+                || branch_intent.head_sha != head_sha
+                || branch_intent.base_sha != base_sha
+                || branch_intent.candidate_sha.as_deref() != Some(candidate_sha)
+                || branch_intent.candidate_tree_sha.as_deref() != Some(candidate_tree_sha)
+            {
+                return Ok(CommandExecution::Blocked(
+                    "merge command does not match the persisted branch intent".into(),
+                ));
+            }
         }
 
         if let Some(refusal) = known_refusal {
@@ -2081,54 +2692,106 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 ),
             ));
         }
-        let ref_now = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
-        if ref_now.as_deref() != Some(candidate_sha) {
-            return Ok(settle_failed(
-                FailureKind::Stale,
-                format!(
-                    "candidate ref `{branch}` is {}, expected {candidate_sha}",
-                    ref_now.unwrap_or_else(|| "<missing>".into())
-                ),
-            ));
-        }
-        let candidate_commit = fetch_commit(&self.api, &self.repo, candidate_sha, auth).await?;
-        match verified_candidate(&candidate_commit, base_sha, head_sha) {
-            Some(tree) if tree == candidate_tree_sha => {}
-            Some(tree) => {
-                return Ok(settle_failed(
-                    FailureKind::Stale,
-                    format!("candidate tree is {tree}, expected {candidate_tree_sha}"),
-                ));
-            }
-            None => {
-                return Ok(settle_failed(
-                    FailureKind::Stale,
-                    format!(
-                        "candidate {candidate_sha} does not have exactly the parents {base_sha} \
-                         and {head_sha}"
-                    ),
-                ));
-            }
-        }
-
         // Best-effort co-author attribution is resolved before the final
         // check and policy revalidation. Those reads must stay the last
         // evidence before the gate PATCH, so no attribution I/O may fall
         // between them and the guarded PUT; a failure here only loses the new
-        // trailer, never the merge.
-        let attributed_body = self
-            .prepare_squash_body(auth, &pull, head_sha, context)
-            .await;
-        // The candidate can have been rerun between the polling alarm and
-        // this preflight. Bind the final gate to the exact current push attempt.
-        let checks = self
-            .observe_checks(auth, command, candidate_sha, 0, context)
-            .await;
-        if !matches!(checks, Ok(CommandExecution::Event(Event::ChecksObserved(ref found)))
-            if self.config.required_checks.iter().all(|name| found.checks.iter().any(|check|
-                check.name == *name && matches!(check.status, CoreCheckStatus::Completed { conclusion: CoreConclusion::Success }))))
-        {
-            return Ok(CommandExecution::Settle(CommandOutcome::RevalidateChecks));
+        // trailer, never the merge. Resolve it in each candidate-verification
+        // branch, after the tree is proven and before the final check read.
+        let attributed_body;
+        if reuse_pr_head {
+            // The tested commit is B itself. Its tree is what the squash must
+            // reproduce; there is no candidate ref to read.
+            if candidate_sha != head_sha {
+                return Ok(settle_failed(
+                    FailureKind::Stale,
+                    "reused proof does not name the pull request head".into(),
+                ));
+            }
+            let head_commit = match fetch_commit(&self.api, &self.repo, head_sha, auth).await {
+                Ok(commit) => commit,
+                // A tree read failure before green is not a merge trigger.
+                // Discard the proof and rebuild the ordinary candidate.
+                Err(_) => {
+                    return Ok(CommandExecution::Settle(
+                        CommandOutcome::PullRequestHeadReuseUnavailable,
+                    ));
+                }
+            };
+            if !is_commit_sha(&head_commit.tree.sha) || head_commit.tree.sha != candidate_tree_sha {
+                return Ok(settle_failed(
+                    FailureKind::Stale,
+                    format!(
+                        "pull request head tree is {}, expected {candidate_tree_sha}",
+                        head_commit.tree.sha
+                    ),
+                ));
+            }
+            attributed_body = self
+                .prepare_squash_body(auth, &pull, head_sha, context)
+                .await;
+            let required: Vec<String> = self
+                .config
+                .required_checks
+                .iter()
+                .filter(|name| name.as_str() != CHECK_NAME)
+                .cloned()
+                .collect();
+            match self.reuse_head_check_report(auth, &pull, &required).await {
+                Ok(true) => {}
+                // A changed check state is not a merge trigger. Rebuild the
+                // ordinary candidate path instead.
+                Ok(false) | Err(_) => {
+                    return Ok(CommandExecution::Settle(
+                        CommandOutcome::PullRequestHeadReuseUnavailable,
+                    ));
+                }
+            }
+        } else {
+            let ref_now = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
+            if ref_now.as_deref() != Some(candidate_sha) {
+                return Ok(settle_failed(
+                    FailureKind::Stale,
+                    format!(
+                        "candidate ref `{branch}` is {}, expected {candidate_sha}",
+                        ref_now.unwrap_or_else(|| "<missing>".into())
+                    ),
+                ));
+            }
+            let candidate_commit = fetch_commit(&self.api, &self.repo, candidate_sha, auth).await?;
+            match verified_candidate(&candidate_commit, base_sha, head_sha) {
+                Some(tree) if tree == candidate_tree_sha => {}
+                Some(tree) => {
+                    return Ok(settle_failed(
+                        FailureKind::Stale,
+                        format!("candidate tree is {tree}, expected {candidate_tree_sha}"),
+                    ));
+                }
+                None => {
+                    return Ok(settle_failed(
+                        FailureKind::Stale,
+                        format!(
+                            "candidate {candidate_sha} does not have exactly the parents {base_sha} \
+                             and {head_sha}"
+                        ),
+                    ));
+                }
+            }
+
+            attributed_body = self
+                .prepare_squash_body(auth, &pull, head_sha, context)
+                .await;
+            // The candidate can have been rerun between the polling alarm and
+            // this preflight. Bind the final gate to the exact current push attempt.
+            let checks = self
+                .observe_checks(auth, command, candidate_sha, 0, context)
+                .await;
+            if !matches!(checks, Ok(CommandExecution::Event(Event::ChecksObserved(ref found)))
+                if self.config.required_checks.iter().all(|name| found.checks.iter().any(|check|
+                    check.name == *name && matches!(check.status, CoreCheckStatus::Completed { conclusion: CoreConclusion::Success }))))
+            {
+                return Ok(CommandExecution::Settle(CommandOutcome::RevalidateChecks));
+            }
         }
         // The persisted source describes the queue, not this candidate's
         // authorization. Resolve the policy at its exact base before green.
@@ -2155,6 +2818,26 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         // Best-effort co-author attribution was resolved before the final
         // check and policy revalidation, so the gate PATCH remains the last
         // GitHub call before the guarded PUT.
+        // The base this queue is bound to must still be the repository's
+        // actual default. This is a fresh read placed inside the gate flow,
+        // after every candidate/base check and before the gate can go green.
+        // A read failure only blocks this attempt through the normal retry;
+        // it is never proof of drift or permission to guess a base.
+        match self.current_default_branch(auth).await {
+            Ok(current) if current == self.config.base => {}
+            Ok(current) => {
+                return Ok(CommandExecution::DefaultBranchDrift {
+                    bound: self.config.base.clone(),
+                    current,
+                });
+            }
+            Err(error) => {
+                return Ok(CommandExecution::Retry(format!(
+                    "the repository default branch could not be verified before the merge gate: \
+                     {error}"
+                )));
+            }
+        }
         // Green is only ever a PATCH of a known ID, so restart can revoke the
         // exact check even when the PATCH response never arrives.
         let external_id = check_external_id(self.app_id, command.pr, head_sha);
@@ -2176,12 +2859,17 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             }
         }
         let check_run_id = context.check_runs[&external_id];
+        let gate_summary = if reuse_pr_head {
+            "Reused the pull request head checks; authorizing the guarded squash"
+        } else {
+            "Candidate verified; authorizing the guarded squash"
+        };
         let desired = desired_check_run(
             CHECK_NAME,
             head_sha,
             &external_id,
             &CheckState::Success,
-            "Candidate verified; authorizing the guarded squash",
+            gate_summary,
             None,
         )?;
         let CheckRunUpsert::Update { update, .. } =
@@ -2190,6 +2878,14 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             unreachable!("the gate check run ID is known");
         };
         let request = endpoints::update_check_run(&self.repo, check_run_id, &update)?;
+        // All variable-length evidence reads are done. Protect the fixed tail:
+        // green PATCH, four freshness reads, PUT, two read-back GETs and a
+        // revoke PATCH (with a fallback POST if the check vanished).
+        if !self.api.transport().has_capacity(10) {
+            return Ok(CommandExecution::Retry(
+                "Insufficient GitHub slice budget to authorize and verify squash".into(),
+            ));
+        }
         if !checkpoint(SquashCheckpoint::Gate, context).await {
             return Ok(CommandExecution::SquashPreflightVetoed);
         }
@@ -2218,10 +2914,11 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             {
                 return Ok::<_, QueueError>(false);
             }
-            if fetch_branch_head(&self.api, &self.repo, branch, auth)
-                .await?
-                .as_deref()
-                != Some(candidate_sha)
+            if !reuse_pr_head
+                && fetch_branch_head(&self.api, &self.repo, branch, auth)
+                    .await?
+                    .as_deref()
+                    != Some(candidate_sha)
             {
                 return Ok(false);
             }
@@ -2250,6 +2947,41 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     },
                 )
                 .await;
+        }
+        // Final pre-Handoff boundary: the App check may now be green, so a
+        // confirmed default change must revoke it before any squash can be
+        // sent. A failed read revokes and retries, never guesses drift. The
+        // Handoff checkpoint still fences ingress accepted during these reads.
+        match self.current_default_branch(auth).await {
+            Ok(current) if current == self.config.base => {}
+            Ok(current) => {
+                return self
+                    .revoke_merge_gate(
+                        auth,
+                        command,
+                        head_sha,
+                        context,
+                        CommandExecution::DefaultBranchDrift {
+                            bound: self.config.base.clone(),
+                            current,
+                        },
+                    )
+                    .await;
+            }
+            Err(error) => {
+                return self
+                    .revoke_merge_gate(
+                        auth,
+                        command,
+                        head_sha,
+                        context,
+                        CommandExecution::Retry(format!(
+                            "the repository default branch could not be re-verified before \
+                             handoff: {error}"
+                        )),
+                    )
+                    .await;
+            }
         }
         // The absolute validation window is owned by the core. Never start a
         // squash after it; a definitive earlier refusal keeps its saved
@@ -2405,6 +3137,10 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         if base.as_deref() != Some(intent.base_sha.as_str()) {
             return Ok(false);
         }
+        if intent.reuse_pr_head {
+            let pull = fetch_pull_request(&self.api, &self.repo, intent.pr, auth).await?;
+            return Ok(pull.head.sha == intent.head_sha);
+        }
         let candidate = fetch_branch_head(&self.api, &self.repo, &intent.branch, auth).await?;
         Ok(candidate.as_deref() == Some(intent.candidate_sha.as_str()))
     }
@@ -2480,7 +3216,9 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         if pull.mergeable == Some(false) {
             return Ok(settle_failed(
                 FailureKind::MergeConflict,
-                format!("GitHub refused the squash; the pull request is not mergeable (mergeable=false): {detail}"),
+                format!(
+                    "GitHub refused the squash; the pull request is not mergeable (mergeable=false): {detail}"
+                ),
             ));
         }
         Ok(CommandExecution::Settle(CommandOutcome::SquashRefused {
@@ -2539,7 +3277,10 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             || !actual_repo.eq_ignore_ascii_case(&expected_repo)
             || pull.head.sha != intent.head_sha
         {
-            return mismatch(format!("Expected target `{expected_repo}:{}` at head `{}`, got `{actual_repo}:{}` at head `{}`.", self.config.base, intent.head_sha, pull.base.ref_name, pull.head.sha));
+            return mismatch(format!(
+                "Expected target `{expected_repo}:{}` at head `{}`, got `{actual_repo}:{}` at head `{}`.",
+                self.config.base, intent.head_sha, pull.base.ref_name, pull.head.sha
+            ));
         }
         let Some(merge_sha) = pull
             .merge_commit_sha
@@ -2630,10 +3371,17 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         branch: &str,
         candidate_sha: Option<&str>,
         context: &mut SessionContext,
+        reuse_pr_head: bool,
     ) -> Result<CommandExecution, QueueError> {
         ensure_candidate_branch(command.pr, branch)?;
         if let Some(candidate_sha) = candidate_sha {
             ensure_commit_sha(candidate_sha, "cleanup candidate sha")?;
+        }
+        if reuse_pr_head {
+            // A pull-request-head attempt never owned a candidate ref. Retire
+            // only its local evidence; do not read, cancel or delete any ref.
+            retire_candidate_generation(context, command, branch);
+            return Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned));
         }
         if let Some(intent) = context.branches.get(branch) {
             if intent.pr != command.pr || intent.generation != command.generation {
@@ -2645,72 +3393,70 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         }
 
         let current = fetch_branch_head(&self.api, &self.repo, branch, auth).await?;
-        let mut candidate_for_runs = candidate_sha.map(str::to_owned);
-        let mut known_ref: Option<Sha> = None;
+        let Some(ref_sha) = current else {
+            // Nothing exists to delete or cancel. Retire only this
+            // generation's evidence so the next candidate is not blocked.
+            retire_candidate_generation(context, command, branch);
+            return Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned));
+        };
+        let Some(intent) = context.branches.get(branch).cloned() else {
+            // An existing ref without any persisted intent is not ours.
+            retire_candidate_generation(context, command, branch);
+            return Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned));
+        };
+        let deterministic = candidate_branch(command.pr);
+        let alias_owned = context
+            .recovery_branches
+            .get(&deterministic)
+            .is_some_and(|chosen| chosen == branch);
+        // An initial intent, an exact base ref, matching parents or an
+        // ambiguous API response is not ownership. Only a durably recorded
+        // verified create may delete the ref or cancel its runs.
+        if !alias_owned {
+            retire_candidate_generation(context, command, branch);
+            return Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned));
+        }
 
-        if let Some(ref_sha) = current {
-            let Some(intent) = context.branches.get(branch).cloned() else {
-                return Ok(CommandExecution::Blocked(format!(
-                    "ref `{branch}` exists at {ref_sha} without a persisted ownership intent"
-                )));
-            };
-            if ref_sha == intent.base_sha && intent.candidate_sha.is_none() {
-                if let Some(expected) = candidate_sha {
-                    if expected != ref_sha {
-                        return Ok(CommandExecution::Blocked(format!(
-                            "cleanup expected candidate {expected}, but `{branch}` is at base {ref_sha}"
-                        )));
-                    }
-                }
-                known_ref = Some(ref_sha);
-            } else {
-                let commit = fetch_commit(&self.api, &self.repo, &ref_sha, auth).await?;
-                let Some(tree) = verified_candidate(&commit, &intent.base_sha, &intent.head_sha)
-                else {
+        let mut candidate_for_runs = candidate_sha.map(str::to_owned);
+        if ref_sha == intent.base_sha && intent.candidate_sha.is_none() {
+            if let Some(expected) = candidate_sha {
+                if expected != ref_sha {
                     return Ok(CommandExecution::Blocked(format!(
-                        "ref `{branch}` points at unverified commit {ref_sha}; refusing to delete it"
+                        "cleanup expected candidate {expected}, but `{branch}` is at base {ref_sha}"
                     )));
-                };
-                if let Some(recorded) = &intent.candidate_sha {
-                    if recorded != &ref_sha {
-                        return Ok(CommandExecution::Blocked(format!(
-                            "ref `{branch}` is {ref_sha}, persisted candidate is {recorded}"
-                        )));
-                    }
                 }
-                if let Some(recorded) = &intent.candidate_tree_sha {
-                    if recorded != &tree {
-                        return Ok(CommandExecution::Blocked(format!(
-                            "ref `{branch}` has tree {tree}, persisted tree is {recorded}"
-                        )));
-                    }
-                }
-                if let Some(expected) = candidate_sha {
-                    if expected != ref_sha {
-                        return Ok(CommandExecution::Blocked(format!(
-                            "cleanup expected candidate {expected}, but `{branch}` is at {ref_sha}"
-                        )));
-                    }
-                }
-                candidate_for_runs = Some(ref_sha.clone());
-                known_ref = Some(ref_sha);
             }
         } else {
-            let intent_candidate = context
-                .branches
-                .get(branch)
-                .and_then(|intent| intent.candidate_sha.as_deref());
-            if let (Some(expected), Some(intent_candidate)) = (candidate_sha, intent_candidate) {
-                if expected != intent_candidate {
+            let commit = fetch_commit(&self.api, &self.repo, &ref_sha, auth).await?;
+            let Some(tree) = verified_candidate(&commit, &intent.base_sha, &intent.head_sha) else {
+                return Ok(CommandExecution::Blocked(format!(
+                    "ref `{branch}` points at unverified commit {ref_sha}; refusing to delete it"
+                )));
+            };
+            if let Some(recorded) = &intent.candidate_sha {
+                if recorded != &ref_sha {
                     return Ok(CommandExecution::Blocked(format!(
-                        "cleanup expected candidate {expected}, persisted candidate is {intent_candidate}"
+                        "ref `{branch}` is {ref_sha}, persisted candidate is {recorded}"
                     )));
                 }
             }
-            if candidate_for_runs.is_none() {
-                candidate_for_runs = intent_candidate.map(str::to_owned);
+            if let Some(recorded) = &intent.candidate_tree_sha {
+                if recorded != &tree {
+                    return Ok(CommandExecution::Blocked(format!(
+                        "ref `{branch}` has tree {tree}, persisted tree is {recorded}"
+                    )));
+                }
             }
+            if let Some(expected) = candidate_sha {
+                if expected != ref_sha {
+                    return Ok(CommandExecution::Blocked(format!(
+                        "cleanup expected candidate {expected}, but `{branch}` is at {ref_sha}"
+                    )));
+                }
+            }
+            candidate_for_runs = Some(ref_sha.clone());
         }
+        let known_ref = Some(ref_sha);
 
         if let Some(candidate) = candidate_for_runs {
             ensure_commit_sha(&candidate, "cleanup candidate sha")?;
@@ -2801,23 +3547,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             }
         }
 
-        match context.branches.get(branch) {
-            Some(intent) if intent.generation == command.generation => {
-                context.branches.remove(branch);
-            }
-            Some(intent) => {
-                return Ok(CommandExecution::Blocked(format!(
-                    "branch `{branch}` intent generation changed from {} to {} during cleanup",
-                    command.generation, intent.generation
-                )));
-            }
-            None => {}
-        }
-        context
-            .merges
-            .retain(|_, intent| intent.pr != command.pr || intent.generation != command.generation);
-        let refusal = refusal_key(command.pr, command.generation);
-        context.squash_refusals.remove(&refusal);
+        retire_candidate_generation(context, command, branch);
         Ok(CommandExecution::Settle(CommandOutcome::CandidateCleaned))
     }
 
@@ -3246,7 +3976,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 format!("pull request is no longer in `{repo}`"),
             ));
         }
-        if branch != candidate_branch(pull.number) || pull.number == 0 {
+        if !is_candidate_branch(pull.number, branch) || pull.number == 0 {
             return Err((
                 FailureKind::Stale,
                 format!(
@@ -3503,6 +4233,10 @@ pub(crate) struct ObservedTransport<'a, T> {
 }
 
 impl<T: Transport> Transport for ObservedTransport<'_, T> {
+    fn has_capacity(&self, requests: u8) -> bool {
+        self.inner.has_capacity(requests)
+    }
+
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
         let response = self.inner.send(request).await?;
         let observed = HttpObservation {
@@ -3591,6 +4325,11 @@ fn emit_command_result(
         ),
         Ok(CommandExecution::LabelRemoved) => ("settle", Some("completed"), String::new()),
         Ok(CommandExecution::SquashPreflightVetoed) => ("vetoed", None, String::new()),
+        Ok(CommandExecution::DefaultBranchDrift { bound, current }) => (
+            "blocked",
+            Some("default_branch_drift"),
+            format!("repository default `{current}` differs from bound `{bound}`"),
+        ),
         Ok(CommandExecution::Event(event)) => ("event", Some(event_kind(event)), String::new()),
         Ok(CommandExecution::CheckFailureEvidence(_)) => {
             ("settled", Some("notification_prepared"), String::new())
@@ -3603,10 +4342,14 @@ fn emit_command_result(
         result,
         Ok(CommandExecution::Settle(CommandOutcome::Failed { .. }))
             | Ok(CommandExecution::Settle(
+                CommandOutcome::WorkflowPermissionRefused { .. }
+            ))
+            | Ok(CommandExecution::Settle(
                 CommandOutcome::SquashRefused { .. }
             ))
             | Ok(CommandExecution::Retry(_))
             | Ok(CommandExecution::Blocked(_))
+            | Ok(CommandExecution::DefaultBranchDrift { .. })
             | Err(_)
     );
     let observed = if failed {
@@ -3668,6 +4411,11 @@ fn log_record(
 fn outcome_kind(outcome: &CommandOutcome) -> &'static str {
     match outcome {
         CommandOutcome::CandidateCreated { .. } => "candidate_created",
+        CommandOutcome::CandidateCreatedOnBranch { .. } => "candidate_created_on_branch",
+        CommandOutcome::PullRequestHeadReusable { .. } => "pull_request_head_reusable",
+        CommandOutcome::PullRequestHeadReuseUnavailable => "pull_request_head_reuse_unavailable",
+        CommandOutcome::CandidateCreationFailed { .. } => "candidate_creation_failed",
+        CommandOutcome::WorkflowPermissionRefused { .. } => "workflow_permission_refused",
         CommandOutcome::CandidateCleaned => "candidate_cleaned",
         CommandOutcome::PullRequestMerged { .. } => "pull_request_merged",
         CommandOutcome::PostMergeMismatch { .. } => "post_merge_mismatch",
@@ -3681,6 +4429,22 @@ fn outcome_kind(outcome: &CommandOutcome) -> &'static str {
 fn outcome_message(outcome: &CommandOutcome) -> String {
     match outcome {
         CommandOutcome::CandidateCreated { .. } => "candidate created".into(),
+        CommandOutcome::CandidateCreatedOnBranch { branch, .. } => {
+            format!("candidate created on recovery branch {branch}")
+        }
+        CommandOutcome::PullRequestHeadReusable { head_sha, .. } => {
+            format!("pull request head {head_sha} can reuse its checks")
+        }
+        CommandOutcome::PullRequestHeadReuseUnavailable => {
+            "pull request head reuse was not proven".into()
+        }
+        CommandOutcome::CandidateCreationFailed { message, .. } => message.clone(),
+        CommandOutcome::WorkflowPermissionRefused { evidence, .. } => {
+            format!(
+                "workflow permission refused for {} (behind_by {:?})",
+                evidence.refused_path, evidence.behind_by
+            )
+        }
         CommandOutcome::CandidateCleaned => "candidate cleaned".into(),
         CommandOutcome::PullRequestMerged { merge_sha, .. } => {
             format!("pull request merged as {merge_sha}")
@@ -3732,6 +4496,92 @@ fn merged_outcome(merge_sha: Sha, commit: &GitCommit) -> CommandOutcome {
 
 fn settle_failed(kind: FailureKind, message: String) -> CommandExecution {
     CommandExecution::Settle(CommandOutcome::Failed { kind, message })
+}
+
+/// Candidate-creation failure that names the ref this attempt owns.
+///
+/// `branch: None` means the deterministic ref was never proven to belong to
+/// this runtime, so the core must dequeue without emitting a cleanup/delete.
+fn settle_create_failed(
+    kind: FailureKind,
+    message: String,
+    branch: Option<String>,
+) -> CommandExecution {
+    CommandExecution::Settle(CommandOutcome::CandidateCreationFailed {
+        kind,
+        message,
+        branch,
+    })
+}
+
+/// Revoke ownership and exact replay evidence for a ref confirmed missing.
+fn revoke_missing_candidate(
+    context: &mut SessionContext,
+    command: &Command,
+    deterministic: &str,
+    branch: &str,
+) -> bool {
+    let owned = context
+        .recovery_branches
+        .get(deterministic)
+        .is_some_and(|alias| alias == branch);
+    if owned {
+        context.recovery_branches.remove(deterministic);
+    }
+    let mut had_evidence = false;
+    if let Some(intent) = context
+        .branches
+        .get_mut(branch)
+        .filter(|intent| intent.pr == command.pr && intent.generation == command.generation)
+    {
+        let sha = intent.candidate_sha.take();
+        let tree = intent.candidate_tree_sha.take();
+        had_evidence = sha.is_some() || tree.is_some();
+    }
+    owned || had_evidence
+}
+
+fn retry_missing_candidate(branch: &str) -> CommandExecution {
+    CommandExecution::Retry(format!(
+        "candidate ref `{branch}` is missing; prior ownership was revoked"
+    ))
+}
+
+/// Retire local evidence after cleanup or a terminal refusal with no owned ref.
+///
+/// Removing the deterministic intent lets the next generation record its own
+/// create intent. Evidence for other generations and PRs is left untouched.
+fn retire_candidate_generation(context: &mut SessionContext, command: &Command, branch: &str) {
+    let deterministic = candidate_branch(command.pr);
+    let same_generation =
+        |intent: &BranchIntent| intent.pr == command.pr && intent.generation == command.generation;
+    if context
+        .recovery_branches
+        .get(&deterministic)
+        .is_some_and(|alias| {
+            context.branches.get(alias).map_or_else(
+                || {
+                    alias == branch
+                        || context
+                            .branches
+                            .get(&deterministic)
+                            .is_some_and(same_generation)
+                },
+                same_generation,
+            )
+        })
+    {
+        context.recovery_branches.remove(&deterministic);
+    }
+    context
+        .branches
+        .retain(|_, intent| !same_generation(intent));
+    context
+        .merges
+        .retain(|_, intent| intent.pr != command.pr || intent.generation != command.generation);
+    context
+        .squash_refusals
+        .remove(&refusal_key(command.pr, command.generation));
 }
 
 /// Deterministic check-run external ID: stable per PR, exact head and App.
@@ -3996,6 +4846,7 @@ async fn load_config_at<T: Transport, S: Signer>(
     api: &GitHubApi<T, S>,
     repo: &mergespan_github::model::Repo,
     commit: &str,
+    default_base: &str,
     auth: &Auth,
 ) -> Result<Config, QueueError> {
     ensure_commit_sha(commit, "configuration commit")?;
@@ -4009,7 +4860,7 @@ async fn load_config_at<T: Transport, S: Signer>(
     };
     let source = String::from_utf8(bytes)
         .map_err(|_| QueueError::Invalid("mergespan.toml is not valid UTF-8".into()))?;
-    Ok(Config::from_toml(&source)?)
+    Ok(Config::from_toml_with_default_base(&source, default_base)?)
 }
 
 /// Resolve the configuration that actually governs `commit`.
@@ -4017,15 +4868,17 @@ async fn load_config_at<T: Transport, S: Signer>(
 /// The file is authoritative whenever it exists. Branch rules are consulted
 /// only after a confirmed 404 for the exact commit. Inference failures are
 /// reported as [`QueueError::ConfigInference`]; they never become an empty or
-/// guessed configuration.
+/// guessed configuration. An omitted TOML `base` resolves to `default_base`,
+/// the actual default branch the session is bound to; inference uses it too.
 async fn load_effective_config_at<T: Transport, S: Signer>(
     api: &GitHubApi<T, S>,
     repo: &mergespan_github::model::Repo,
     base_ref: &str,
     commit: &str,
+    default_base: &str,
     auth: &Auth,
 ) -> Result<(Config, ConfigSource), QueueError> {
-    match load_config_at(api, repo, commit, auth).await {
+    match load_config_at(api, repo, commit, default_base, auth).await {
         Ok(config) => Ok((config, ConfigSource::File)),
         Err(QueueError::ConfigMissing) => {
             // The contents route's 404 alone is ambiguous: the commit may be
@@ -4162,9 +5015,9 @@ fn ensure_candidate_branch(pr: PrNumber, branch: &str) -> Result<(), QueueError>
     if pr == 0 {
         return Err(QueueError::Invalid("pull request number is zero".into()));
     }
-    if branch != candidate_branch(pr) {
+    if !is_candidate_branch(pr, branch) {
         return Err(QueueError::Invalid(format!(
-            "branch `{branch}` is not the candidate branch for PR #{pr}"
+            "branch `{branch}` is not a candidate branch for PR #{pr}"
         )));
     }
     Ok(())
@@ -4220,6 +5073,203 @@ fn merge_failure_kind(error: &GitHubError) -> FailureKind {
     }
 }
 
+/// GitHub's documented first comparison page. A full page is treated as capped
+/// even when it happens to contain exactly this many files.
+const COMPARE_FILE_CAP: usize = 300;
+
+/// Whole wall-clock budget for all advisory compare reads after a recognized
+/// refusal. The refusal already settles the command; a slow diagnostic must
+/// never delay ref cleanup, label removal, the failure check or the comment.
+const WORKFLOW_EVIDENCE_DEADLINE_MS: u64 = 3_000;
+
+const WORKFLOW_REFUSAL_RULE: &str = "Repository rule violations found";
+const WORKFLOW_REFUSAL_PREFIX: &str =
+    "refusing to allow a GitHub App to create or update workflow ";
+const WORKFLOW_REFUSAL_SUFFIX: &str = " without workflows permission";
+
+/// Recognize only the candidate-merges refusal for the App's workflows
+/// permission. Any other 409, including a plain merge conflict, returns `None`
+/// and keeps the existing conflict classification and text. The raw GitHub
+/// message is deliberately not returned: publications render only the
+/// structured refusal and the validated path.
+fn workflow_permission_refusal(error: &GitHubError) -> Option<String> {
+    if !error.is_conflict() {
+        return None;
+    }
+    let GitHubError::Api(api) = error else {
+        return None;
+    };
+    let message = api.message.as_str();
+    if !message.contains(WORKFLOW_REFUSAL_RULE) {
+        return None;
+    }
+    let start = message.find(WORKFLOW_REFUSAL_PREFIX)? + WORKFLOW_REFUSAL_PREFIX.len();
+    let rest = message.get(start..)?;
+    let end = rest.find(WORKFLOW_REFUSAL_SUFFIX)?;
+    let path = rest
+        .get(..end)?
+        .trim()
+        .trim_matches(|character| matches!(character, '`' | '\'' | '"'));
+    is_workflow_file_path(path).then(|| path.to_owned())
+}
+
+/// A workflow file directly under `.github/workflows/`.
+fn is_workflow_file_path(path: &str) -> bool {
+    let Some(name) = path.strip_prefix(".github/workflows/") else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.contains('/')
+        && ((name.ends_with(".yml") && name.len() > 4)
+            || (name.ends_with(".yaml") && name.len() > 5))
+        && !name.chars().any(char::is_control)
+}
+
+/// Workflow paths from a complete first-page comparison.
+///
+/// `None` means the `files` field was absent or the page was capped, so the
+/// list cannot prove that no other workflow path changed.
+fn complete_comparison_workflow_paths(comparison: &CommitComparison) -> Option<BTreeSet<String>> {
+    let files = comparison.files.as_ref()?;
+    if files.len() >= COMPARE_FILE_CAP {
+        return None;
+    }
+    let mut paths = BTreeSet::new();
+    for file in files {
+        for path in std::iter::once(&file.filename).chain(file.previous_filename.iter()) {
+            if is_workflow_file_path(path) {
+                paths.insert(path.clone());
+            }
+        }
+    }
+    Some(paths)
+}
+
+/// Best-effort comparison facts for a recognized refusal.
+///
+/// Every failure keeps the refusal classification: a failed, rate-limited or
+/// timed-out compare only leaves `behind_by` or `overlap` unknown, and never
+/// turns the refusal into a text conflict or a fabricated overlap. The whole
+/// read is bounded by [`WORKFLOW_EVIDENCE_DEADLINE_MS`] and each request is
+/// marked observe-only, so a stalled Worker `fetch` or a 429 cannot delay the
+/// queued cleanup, label removal, failure check or comment.
+async fn workflow_permission_evidence<T, S>(
+    api: &GitHubApi<T, S>,
+    repo: &mergespan_github::model::Repo,
+    base_sha: &str,
+    head_sha: &str,
+    refused_path: &str,
+    auth: &Auth,
+) -> WorkflowPermissionEvidence
+where
+    T: Transport,
+    S: Signer,
+{
+    let mut evidence = WorkflowPermissionEvidence {
+        refused_path: refused_path.to_owned(),
+        behind_by: None,
+        overlap: WorkflowOverlap::Unknown,
+        overlapping_workflows: Vec::new(),
+    };
+
+    let Some(now) = now_ms() else {
+        return evidence;
+    };
+    let deadline = now.saturating_add(WORKFLOW_EVIDENCE_DEADLINE_MS);
+
+    let Some(comparison) = advisory_compare(api, repo, base_sha, head_sha, deadline, auth).await
+    else {
+        return evidence;
+    };
+    if comparison.base_commit.sha != base_sha {
+        return evidence;
+    }
+    let behind_by = match comparison.status.as_str() {
+        "diverged"
+            if comparison.ahead_by > 0
+                && comparison.behind_by > 0
+                && comparison.merge_base_commit.sha != base_sha =>
+        {
+            comparison.behind_by
+        }
+        "behind"
+            if comparison.ahead_by == 0
+                && comparison.behind_by > 0
+                && comparison.merge_base_commit.sha != base_sha =>
+        {
+            comparison.behind_by
+        }
+        "ahead"
+            if comparison.ahead_by > 0
+                && comparison.behind_by == 0
+                && comparison.merge_base_commit.sha == base_sha =>
+        {
+            0
+        }
+        "identical" if comparison.ahead_by == 0 && comparison.behind_by == 0 => 0,
+        _ => return evidence,
+    };
+    evidence.behind_by = Some(behind_by);
+    if behind_by == 0 {
+        return evidence;
+    }
+
+    let merge_base = comparison.merge_base_commit.sha.as_str();
+    let head_paths = complete_comparison_workflow_paths(&comparison);
+    let base_paths = if merge_base == base_sha {
+        Some(BTreeSet::new())
+    } else if !is_commit_sha(merge_base) {
+        None
+    } else {
+        match advisory_compare(api, repo, merge_base, base_sha, deadline, auth).await {
+            // The merge base must still be the common ancestor for both
+            // changed-file lists to describe the same two sides. Any other
+            // relationship leaves the overlap unknown.
+            Some(base_comparison)
+                if base_comparison.base_commit.sha == merge_base
+                    && base_comparison.merge_base_commit.sha == merge_base
+                    && base_comparison.behind_by == 0
+                    && base_comparison.ahead_by > 0 =>
+            {
+                complete_comparison_workflow_paths(&base_comparison)
+            }
+            _ => None,
+        }
+    };
+    let (Some(head_paths), Some(base_paths)) = (head_paths, base_paths) else {
+        return evidence;
+    };
+
+    let overlap: BTreeSet<String> = head_paths.intersection(&base_paths).cloned().collect();
+    evidence.overlap = if overlap.is_empty() {
+        WorkflowOverlap::Disjoint
+    } else {
+        WorkflowOverlap::Confirmed
+    };
+    evidence.overlapping_workflows = overlap.into_iter().collect();
+    evidence
+}
+
+/// One observe-only comparison bounded by the remaining whole-read budget.
+async fn advisory_compare<T, S>(
+    api: &GitHubApi<T, S>,
+    repo: &mergespan_github::model::Repo,
+    base_sha: &str,
+    head_sha: &str,
+    deadline_ms: u64,
+    auth: &Auth,
+) -> Option<CommitComparison>
+where
+    T: Transport,
+    S: Signer,
+{
+    let now = now_ms()?;
+    let remaining = deadline_ms.checked_sub(now).filter(|&ms| ms > 0)?;
+    api.compare_commits_advisory(repo, base_sha, head_sha, remaining, auth)
+        .await
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4227,7 +5277,7 @@ mod tests {
     use crate::coordinator::{WebhookHint, Work, WorkResult};
     use crate::platform::{set_test_now, take_test_logs};
     use mergespan_github::api::{Method, TransportRequest, TransportResponse};
-    use mergespan_github::error::{SignerError, TransportError};
+    use mergespan_github::error::{ApiError, ApiErrorKind, SignerError, TransportError};
     use mergespan_github::model::GitShaRef;
 
     struct UnmergedTransport(std::cell::RefCell<Vec<Method>>);
@@ -4733,6 +5783,17 @@ mod tests {
         base_reads: std::cell::RefCell<Vec<String>>,
         /// Serve the file as absent so the preflight falls through to rules.
         config_absent: bool,
+        /// Actual repository default served by `GET /repos/acme/demo`.
+        default_branch: Option<&'static str>,
+        /// Default branch served only after the App gate is green. Models a
+        /// rename that lands between the gate and the squash handoff.
+        default_after_green: Option<&'static str>,
+        /// HTTP status for the post-gate default read.
+        default_after_green_status: Option<u16>,
+        /// Base branch served by the branch/rules routes; defaults to `main`.
+        base_branch: Option<&'static str>,
+        /// HTTP status for `GET /repos/acme/demo`; `None` serves `default_branch`.
+        default_branch_status: Option<u16>,
         /// Required contexts returned for `main`; `None` defaults to `build`.
         inferred_checks: Option<Vec<&'static str>>,
         rules_status: Option<u16>,
@@ -4769,6 +5830,30 @@ mod tests {
         sequence: std::cell::RefCell<Vec<&'static str>>,
         /// Number of requests the budget decorator treated as advisory.
         advisory_requests: std::cell::Cell<usize>,
+        /// Serve the pull-request-head evidence paths used by reuse instead of
+        /// the ordinary candidate branch paths.
+        reuse: bool,
+        reuse_status: Option<&'static str>,
+        reuse_ahead_by: Option<u64>,
+        reuse_behind_by: Option<u64>,
+        reuse_total_commits: Option<u64>,
+        /// Override the comparison base/merge-base SHA to model divergence.
+        reuse_base_commit: Option<String>,
+        reuse_merge_base_commit: Option<String>,
+        /// Override the exact PR-head workflow runs/jobs/checks.
+        reuse_runs: Option<Vec<serde_json::Value>>,
+        reuse_jobs: BTreeMap<u64, Vec<serde_json::Value>>,
+        reuse_checks: Option<Vec<serde_json::Value>>,
+        /// Serve workflow runs with an explicit `null` `pull_requests` key.
+        /// Used to prove ordinary candidate polling accepts explicit null,
+        /// including `queue_only`.
+        workflow_pull_requests: Option<serde_json::Value>,
+        /// Override the tree served for the exact head commit.
+        reuse_head_tree: Option<String>,
+        /// Parent/tree for the squash read-back on the reuse path.
+        reuse_merge_parent: Option<String>,
+        reuse_merge_tree: Option<String>,
+        unreadable_head_commit: bool,
     }
 
     impl Transport for MergeFixture {
@@ -4784,6 +5869,29 @@ mod tests {
             self.requests
                 .borrow_mut()
                 .push((request.method, url.to_owned()));
+            let gate_green = self
+                .gate_writes
+                .borrow()
+                .iter()
+                .any(|gate| gate == "success");
+            if url.ends_with("/repos/acme/demo") {
+                if let Some(status) = self.default_branch_status {
+                    return Ok(TransportResponse {
+                        status,
+                        body: br#"{"message":"repository unavailable"}"#.to_vec(),
+                        headers: vec![],
+                    });
+                }
+                if gate_green {
+                    if let Some(status) = self.default_after_green_status {
+                        return Ok(TransportResponse {
+                            status,
+                            body: br#"{"message":"repository unavailable"}"#.to_vec(),
+                            headers: vec![],
+                        });
+                    }
+                }
+            }
             if url.ends_with("/contents/.github/mergespan.toml") && self.config_absent {
                 return Ok(TransportResponse {
                     status: 404,
@@ -4893,7 +6001,10 @@ mod tests {
                     headers: vec![],
                 });
             }
-            if url.ends_with("/rules/branches/main") {
+            if url.ends_with(&format!(
+                "/rules/branches/{}",
+                self.base_branch.unwrap_or("main")
+            )) {
                 return Ok(TransportResponse {
                     status: self.rules_status.unwrap_or(200),
                     body: serde_json::to_vec(&if self.rules_status.is_some() {
@@ -4938,9 +6049,12 @@ mod tests {
                 } else {
                     "success"
                 });
-            let workflow = serde_json::json!({"id": 10, "workflow_id": 100, "check_suite_id": 20,
+            let mut workflow = serde_json::json!({"id": 10, "workflow_id": 100, "check_suite_id": 20,
                 "head_sha": c, "head_branch": "mergespan/queue/7", "event": "push", "status": status,
                 "conclusion": conclusion, "run_attempt": attempt});
+            if let Some(pull_requests) = &self.workflow_pull_requests {
+                workflow["pull_requests"] = pull_requests.clone();
+            }
             let expect_revoke = self.expect_revoke_first.replace(false);
             if expect_revoke {
                 assert_eq!(request.method, Method::Patch);
@@ -4989,6 +6103,19 @@ mod tests {
                     return Err(TransportError::new("revocation response lost"));
                 }
                 serde_json::json!({"id": 99, "name": "mergespan", "status": "completed", "head_sha": b})
+            } else if url.ends_with("/repos/acme/demo") {
+                let default = if gate_green {
+                    self.default_after_green
+                        .or(self.default_branch)
+                        .unwrap_or("main")
+                } else {
+                    self.default_branch.unwrap_or("main")
+                };
+                serde_json::json!({
+                    "id": 1,
+                    "full_name": "acme/demo",
+                    "default_branch": default
+                })
             } else if url.ends_with("/contents/.github/mergespan.toml") {
                 self.sequence.borrow_mut().push("config");
                 serde_json::json!({
@@ -5022,8 +6149,8 @@ mod tests {
                     "title": "Test PR", "commits": self.pr_commit_count.unwrap_or(1),
                     "user": {"login": "alice", "id": 1},
                     "labels": [{"name": "queue"}], "head": {"sha": head, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
-                    "base": {"sha": a, "ref": base.unwrap_or("main"), "repo": {"id": 1, "full_name": "acme/demo"}}})
-            } else if url.ends_with("/branches/main") {
+                    "base": {"sha": a, "ref": base.unwrap_or(self.base_branch.unwrap_or("main")), "repo": {"id": 1, "full_name": "acme/demo"}}})
+            } else if url.ends_with(&format!("/branches/{}", self.base_branch.unwrap_or("main"))) {
                 let main = if self.stale_base
                     || (self.move_base_after_green
                         && self
@@ -5043,7 +6170,75 @@ mod tests {
                 serde_json::json!({"name": "mergespan/queue/7", "commit": {"sha": candidate_ref}})
             } else if url.ends_with("/actions/runs") {
                 self.sequence.borrow_mut().push("checks");
-                serde_json::json!({"total_count": 1, "workflow_runs": [workflow]})
+                if self.reuse {
+                    let runs = self.reuse_runs.clone().unwrap_or_else(|| {
+                        let run_status = if self.queued { "queued" } else { "completed" };
+                        let run_conclusion = (!self.queued).then_some("success");
+                        vec![
+                            serde_json::json!({"id": 10, "workflow_id": 100, "check_suite_id": 20,
+                            "head_sha": b, "head_branch": "topic", "event": "push",
+                            "status": run_status, "conclusion": run_conclusion, "run_attempt": 1}),
+                        ]
+                    });
+                    serde_json::json!({"total_count": runs.len(), "workflow_runs": runs})
+                } else {
+                    serde_json::json!({"total_count": 1, "workflow_runs": [workflow]})
+                }
+            } else if self.reuse
+                && url.contains("/actions/runs/10/attempts/")
+                && url.ends_with("/jobs")
+            {
+                let attempt = url
+                    .trim_end_matches("/jobs")
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                let jobs = self.reuse_jobs.get(&attempt).cloned().unwrap_or_else(|| {
+                    if attempt != 1 {
+                        return vec![];
+                    }
+                    vec![
+                        serde_json::json!({"name": "build", "run_id": 10, "run_attempt": 1,
+                        "head_sha": b,
+                        "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/7"}),
+                    ]
+                });
+                serde_json::json!({"total_count": jobs.len(), "jobs": jobs})
+            } else if url.ends_with(&format!("/commits/{b}/check-runs")) && self.reuse {
+                let checks = self.reuse_checks.clone().unwrap_or_else(|| {
+                    vec![serde_json::json!({"id": 7, "name": "build", "head_sha": b,
+                        "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+                        "status": "completed", "conclusion": "success"})]
+                });
+                serde_json::json!({"total_count": checks.len(), "check_runs": checks})
+            } else if url.contains("/compare/") {
+                let status = self.reuse_status.unwrap_or("ahead");
+                let ahead = self
+                    .reuse_ahead_by
+                    .unwrap_or(if status == "ahead" { 1 } else { 0 });
+                let behind = self.reuse_behind_by.unwrap_or(0);
+                let total = self.reuse_total_commits.unwrap_or(ahead);
+                let base_commit = self.reuse_base_commit.clone().unwrap_or_else(|| a.clone());
+                let merge_base = self
+                    .reuse_merge_base_commit
+                    .clone()
+                    .unwrap_or_else(|| base_commit.clone());
+                serde_json::json!({"status": status, "ahead_by": ahead, "behind_by": behind,
+                    "total_commits": total, "base_commit": {"sha": base_commit},
+                    "merge_base_commit": {"sha": merge_base},
+                    "commits": [{"sha": b}]})
+            } else if self.reuse && url.ends_with(&b) {
+                if self.unreadable_head_commit {
+                    return Err(TransportError::new("head commit read lost"));
+                }
+                let head_tree = self.reuse_head_tree.clone().unwrap_or_else(|| tree.clone());
+                serde_json::json!({
+                    "sha": b,
+                    "tree": {"sha": head_tree},
+                    "parents": [{"sha": a}]
+                })
             } else if url.ends_with(&format!("/actions/runs/10/attempts/{attempt}/jobs")) {
                 let id = if attempt == 1 { 3 } else { 4 };
                 let job = |name, id| {
@@ -5065,7 +6260,7 @@ mod tests {
                     checks.push(check("lint", 5, "failure"));
                 }
                 serde_json::json!({"total_count": checks.len(), "check_runs": checks})
-            } else if url.ends_with(&c) {
+            } else if url.ends_with(&format!("/git/commits/{c}")) {
                 let parents = self
                     .candidate_parents
                     .clone()
@@ -5086,8 +6281,24 @@ mod tests {
                 if self.unreadable_merge_commit {
                     return Err(TransportError::new("commit read lost"));
                 }
-                let parent = self.merge_parent_sha.clone().unwrap_or_else(|| a.clone());
-                let merge_tree = self.merge_tree_sha.clone().unwrap_or_else(|| tree.clone());
+                let parent = if self.reuse {
+                    self.reuse_merge_parent.clone()
+                } else {
+                    self.merge_parent_sha.clone()
+                }
+                .unwrap_or_else(|| a.clone());
+                let merge_tree = if self.reuse {
+                    self.reuse_merge_tree.clone()
+                } else {
+                    self.merge_tree_sha.clone()
+                }
+                .unwrap_or_else(|| {
+                    if self.reuse {
+                        self.reuse_head_tree.clone().unwrap_or_else(|| tree.clone())
+                    } else {
+                        tree.clone()
+                    }
+                });
                 serde_json::json!({"sha": merge, "tree": {"sha": merge_tree}, "parents": [{"sha": parent}]})
             } else {
                 panic!("unexpected request {url}");
@@ -5155,6 +6366,7 @@ mod tests {
                 candidate_sha: c.clone(),
                 candidate_tree_sha: tree.clone(),
                 validation_deadline_at_ms: Some(u64::MAX),
+                reuse_pr_head: false,
             },
         };
         let mut context = SessionContext::default();
@@ -5174,6 +6386,72 @@ mod tests {
         (session, command, context)
     }
 
+    /// One no-ref merge command: the pull request head B is the tested commit.
+    fn reuse_merge_fixture(
+        transport: MergeFixture,
+    ) -> (
+        QueueSession<MergeFixture, TestMergeSign>,
+        Command,
+        SessionContext,
+    ) {
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(transport, TestMergeSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let (a, b, tree) = ("a".repeat(40), "b".repeat(40), "d".repeat(40));
+        let branch = candidate_branch(7);
+        let command = Command {
+            id: 4,
+            pr: 7,
+            generation: 2,
+            action: Action::MergePullRequest {
+                branch: branch.clone(),
+                head_sha: b.clone(),
+                base_sha: a.clone(),
+                candidate_sha: b.clone(),
+                candidate_tree_sha: tree,
+                validation_deadline_at_ms: Some(u64::MAX),
+                reuse_pr_head: true,
+            },
+        };
+        let mut context = SessionContext::default();
+        context.check_runs.insert(check_external_id(5, 7, &b), 99);
+        session.record_intent(&command, &mut context).unwrap();
+        (session, command, context)
+    }
+
+    fn reuse_proof_fixture(
+        transport: MergeFixture,
+    ) -> (QueueSession<MergeFixture, NeverSign>, Command) {
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(transport, NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let command = Command {
+            id: 3,
+            pr: 7,
+            generation: 2,
+            action: Action::VerifyPullRequestHeadReuse {
+                branch: candidate_branch(7),
+                base_ref: "main".into(),
+                base_sha: a,
+                head_sha: b,
+            },
+        };
+        (session, command)
+    }
+
     /// Drive the real coordinator to an eligible ready candidate, freeze it,
     /// then unfreeze it. Returns the exact merge command the coordinator issues
     /// after the release.
@@ -5181,8 +6459,10 @@ mod tests {
         use crate::coordinator::{Coordinator, PullRequestFetch, WebhookHint, WorkOp, WorkResult};
         use crate::panel::{PanelAction, PanelOutcome, PanelRequest, Permission};
 
-        let config =
-            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let config = Config::from_toml(
+            "required_checks = ['build']\nsame_repo_only = true\nci_mode = 'queue_only'",
+        )
+        .unwrap();
         let mut queue = Coordinator::new("acme/demo", config, Some("f".repeat(40)));
         let (a, b, c, tree) = (
             "a".repeat(40),
@@ -5415,6 +6695,662 @@ mod tests {
             .unwrap();
             assert!(
                 matches!(outcome, CommandExecution::Event(Event::ChecksObserved(ref report)) if report.checks.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn pr_head_reuse_proof_accepts_exact_head_evidence_without_ref_reads() {
+        let auth = Auth::installation_token("test-only");
+        let (session, command) = reuse_proof_fixture(MergeFixture {
+            reuse: true,
+            ..Default::default()
+        });
+        let outcome =
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReusable {
+                    ref base_sha,
+                    ref head_sha,
+                    ref head_tree_sha,
+                }) if base_sha == &"a".repeat(40)
+                    && head_sha == &"b".repeat(40)
+                    && head_tree_sha == &"d".repeat(40)
+            ),
+            "{outcome:?}"
+        );
+        let requests = session.api.transport().requests.borrow();
+        assert!(requests.iter().any(|(method, url)| *method == Method::Get
+            && url.contains(&format!("/compare/{}...{}", "a".repeat(40), "b".repeat(40)))));
+        assert!(requests
+            .iter()
+            .all(|(_, url)| !url.contains("mergespan%2Fqueue%2F7")));
+        assert!(requests.iter().all(|(method, _)| *method == Method::Get));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, url)| url.ends_with("/jobs"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn pr_head_reuse_proof_rejects_behind_or_non_ancestor_comparisons() {
+        let auth = Auth::installation_token("test-only");
+        for fixture in [
+            MergeFixture {
+                reuse: true,
+                reuse_status: Some("behind"),
+                reuse_ahead_by: Some(0),
+                reuse_behind_by: Some(1),
+                reuse_total_commits: Some(1),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_behind_by: Some(1),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_merge_base_commit: Some("f".repeat(40)),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_base_commit: Some("f".repeat(40)),
+                ..Default::default()
+            },
+        ] {
+            let (session, command) = reuse_proof_fixture(fixture);
+            let outcome =
+                run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default()))
+                    .unwrap();
+            assert_eq!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn pr_head_reuse_proof_rejects_pending_failed_missing_and_ambiguous_head_checks() {
+        let auth = Auth::installation_token("test-only");
+        let pending = serde_json::json!({"id": 7, "name": "build", "head_sha": "b".repeat(40),
+            "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+            "status": "in_progress", "conclusion": null});
+        let failed = serde_json::json!({"id": 7, "name": "build", "head_sha": "b".repeat(40),
+            "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+            "status": "completed", "conclusion": "failure"});
+        let success_a = serde_json::json!({"id": 7, "name": "build", "head_sha": "b".repeat(40),
+            "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+            "status": "completed", "conclusion": "success"});
+        let success_b = serde_json::json!({"id": 8, "name": "build", "head_sha": "b".repeat(40),
+            "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+            "status": "completed", "conclusion": "success"});
+        let ambiguous_jobs = vec![
+            serde_json::json!({"name": "build", "run_id": 10, "run_attempt": 1,
+                "head_sha": "b".repeat(40),
+                "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/7"}),
+            serde_json::json!({"name": "build", "run_id": 10, "run_attempt": 1,
+                "head_sha": "b".repeat(40),
+                "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/8"}),
+        ];
+        for fixture in [
+            MergeFixture {
+                reuse: true,
+                reuse_checks: Some(vec![pending.clone()]),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_checks: Some(vec![failed.clone()]),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_checks: Some(vec![]),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                reuse_jobs: BTreeMap::from([(1, ambiguous_jobs)]),
+                reuse_checks: Some(vec![success_a.clone(), success_b]),
+                ..Default::default()
+            },
+            // An unowned required-name check must not be hidden by an owned
+            // success from another workflow.
+            MergeFixture {
+                reuse: true,
+                reuse_checks: Some(vec![success_a, failed.clone()]),
+                ..Default::default()
+            },
+        ] {
+            let (session, command) = reuse_proof_fixture(fixture);
+            let outcome =
+                run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default()))
+                    .unwrap();
+            assert_eq!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable),
+                "{}",
+                session.api.transport().requests.borrow().len()
+            );
+        }
+    }
+
+    #[test]
+    fn queue_only_never_reads_pull_request_head_evidence() {
+        let auth = Auth::installation_token("test-only");
+        let config = Config::from_toml(
+            "required_checks = ['build']\nsame_repo_only = true\nci_mode = 'queue_only'",
+        )
+        .unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(MergeFixture::default(), NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let command = Command {
+            id: 3,
+            pr: 7,
+            generation: 2,
+            action: Action::VerifyPullRequestHeadReuse {
+                branch: candidate_branch(7),
+                base_ref: "main".into(),
+                base_sha: "a".repeat(40),
+                head_sha: "b".repeat(40),
+            },
+        };
+        let outcome =
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
+        assert_eq!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable)
+        );
+        assert!(session.api.transport().requests.borrow().is_empty());
+    }
+
+    #[test]
+    fn pr_head_reuse_merge_verifies_tree_and_merges_without_candidate_refs() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (session, command, mut context) = reuse_merge_fixture(MergeFixture {
+            reuse: true,
+            merged_base: Some("main"),
+            ..Default::default()
+        });
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged {
+                    ref parent_sha,
+                    ref tree_sha,
+                    ..
+                }) if parent_sha == &"a".repeat(40) && tree_sha == &"d".repeat(40)
+            ),
+            "{outcome:?} {:?}",
+            session.api.transport().requests.borrow()
+        );
+        let transport = session.api.transport();
+        assert_eq!(transport.sent.get(), 1);
+        assert_eq!(transport.merge_puts.borrow().len(), 1);
+        assert_eq!(
+            transport.merge_puts.borrow()[0]["sha"],
+            serde_json::json!("b".repeat(40)),
+            "the merge must guard the exact pull request head"
+        );
+        assert!(transport
+            .requests
+            .borrow()
+            .iter()
+            .all(|(_, url)| !url.contains("mergespan%2Fqueue%2F7")));
+        assert!(transport
+            .gate_writes
+            .borrow()
+            .iter()
+            .any(|conclusion| conclusion == "success"));
+    }
+
+    #[test]
+    fn pr_head_reuse_merge_withdraws_changed_evidence_before_green() {
+        let auth = Auth::installation_token("test-only");
+        let failed = serde_json::json!({"id": 7, "name": "build", "head_sha": "b".repeat(40),
+            "app": {"id": GITHUB_ACTIONS_APP_ID}, "check_suite": {"id": 20},
+            "status": "completed", "conclusion": "failure"});
+        for fixture in [
+            MergeFixture {
+                reuse: true,
+                reuse_checks: Some(vec![failed.clone()]),
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                unreadable_head_commit: true,
+                ..Default::default()
+            },
+        ] {
+            let (session, command, mut context) = reuse_merge_fixture(fixture);
+            let outcome = run_ready(session.execute_guarded(
+                &auth,
+                &command,
+                1,
+                &mut context,
+                false,
+                async |_, _| true,
+            ))
+            .unwrap();
+            assert_eq!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable)
+            );
+            let transport = session.api.transport();
+            assert_eq!(transport.sent.get(), 0);
+            assert!(transport.gate_writes.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn pr_head_reuse_merge_detects_base_move_and_head_change_without_put() {
+        let auth = Auth::installation_token("test-only");
+        for fixture in [
+            MergeFixture {
+                reuse: true,
+                stale_base: true,
+                ..Default::default()
+            },
+            MergeFixture {
+                reuse: true,
+                stale_pr: true,
+                ..Default::default()
+            },
+        ] {
+            let (session, command, mut context) = reuse_merge_fixture(fixture);
+            let outcome = run_ready(session.execute_guarded(
+                &auth,
+                &command,
+                1,
+                &mut context,
+                false,
+                async |_, _| true,
+            ))
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    CommandExecution::Settle(CommandOutcome::Failed {
+                        kind: FailureKind::Stale,
+                        ..
+                    })
+                ),
+                "{outcome:?}"
+            );
+            let transport = session.api.transport();
+            assert_eq!(transport.sent.get(), 0);
+            assert!(!transport
+                .gate_writes
+                .borrow()
+                .iter()
+                .any(|conclusion| conclusion == "success"));
+        }
+    }
+
+    #[test]
+    fn pr_head_reuse_merge_corrects_a_parent_that_moved_after_final_preflight() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (session, command, mut context) = reuse_merge_fixture(MergeFixture {
+            reuse: true,
+            merged_base: Some("main"),
+            reuse_merge_parent: Some("f".repeat(40)),
+            ..Default::default()
+        });
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged {
+                    ref parent_sha,
+                    ref tree_sha,
+                    ..
+                }) if parent_sha == &"f".repeat(40) && tree_sha == &"d".repeat(40)
+            ),
+            "{outcome:?}"
+        );
+        let transport = session.api.transport();
+        assert_eq!(transport.sent.get(), 1);
+        let writes = transport.gate_writes.borrow();
+        assert_eq!(writes.iter().filter(|write| *write == "success").count(), 1);
+        assert!(
+            writes.iter().any(|write| write == "failure"),
+            "the post-merge mismatch must revoke the green gate: {writes:?}"
+        );
+    }
+
+    fn reuse_with_unmatched_required_check(
+        attempt: u64,
+        unmatched_status: &str,
+        unmatched_conclusion: Option<&str>,
+    ) -> MergeFixture {
+        MergeFixture {
+            reuse: true,
+            reuse_runs: Some(vec![serde_json::json!({
+                "id": 10,
+                "workflow_id": 100,
+                "check_suite_id": 20,
+                "head_sha": "b".repeat(40),
+                "head_branch": "topic",
+                "event": "push",
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": attempt
+            })]),
+            reuse_jobs: BTreeMap::from([(
+                attempt,
+                vec![serde_json::json!({
+                    "name": "build",
+                    "run_id": 10,
+                    "run_attempt": attempt,
+                    "head_sha": "b".repeat(40),
+                    "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/8"
+                })],
+            )]),
+            reuse_checks: Some(vec![
+                serde_json::json!({
+                    "id": 9,
+                    "name": "build",
+                    "head_sha": "b".repeat(40),
+                    "app": {"id": 15368},
+                    "check_suite": {"id": 20},
+                    "status": unmatched_status,
+                    "conclusion": unmatched_conclusion
+                }),
+                serde_json::json!({
+                    "id": 8,
+                    "name": "build",
+                    "head_sha": "b".repeat(40),
+                    "app": {"id": 15368},
+                    "check_suite": {"id": 20},
+                    "status": "completed",
+                    "conclusion": "success"
+                }),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reuse_merge_rejects_a_pending_same_suite_check_ahead_of_actions() {
+        let auth = Auth::installation_token("test-only");
+        for attempt in [1, 2] {
+            // Both Actions run reads would report the same green attempt,
+            // but Checks already exposes the next attempt's required job.
+            let mut fixture = reuse_with_unmatched_required_check(attempt, "pending", None);
+            fixture.merged_base = Some("main");
+            let (session, command, mut context) = reuse_merge_fixture(fixture);
+            let outcome = run_ready(session.execute_guarded(
+                &auth,
+                &command,
+                1,
+                &mut context,
+                false,
+                async |_, _| true,
+            ))
+            .unwrap();
+            assert_eq!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable),
+                "Actions reported attempt {attempt}"
+            );
+            let transport = session.api.transport();
+            assert!(transport.gate_writes.borrow().is_empty());
+            assert!(transport.merge_puts.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn reuse_ignores_only_proven_superseded_attempts_from_the_same_suite() {
+        let auth = Auth::installation_token("test-only");
+        for (older_job_attempt, reusable) in [(Some(1), true), (None, false), (Some(2), false)] {
+            let mut fixture = reuse_with_unmatched_required_check(2, "completed", Some("failure"));
+            if let Some(attempt) = older_job_attempt {
+                fixture.reuse_jobs.insert(
+                    1,
+                    vec![serde_json::json!({
+                        "name": "build",
+                        "run_id": 10,
+                        "run_attempt": attempt,
+                        "head_sha": "b".repeat(40),
+                        "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/9"
+                    })],
+                );
+            }
+            let (session, command) = reuse_proof_fixture(fixture);
+            let outcome =
+                run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default()))
+                    .unwrap();
+            let actual = match outcome {
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReusable { .. }) => true,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable) => false,
+                other => panic!("unexpected outcome: {other:?}"),
+            };
+            assert_eq!(
+                actual, reusable,
+                "older job metadata: {older_job_attempt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reuse_rejects_an_unowned_required_check_with_a_distinct_id() {
+        // `filter=all` exposes an old failure from a different suite/attempt.
+        // A distinct unowned check-run id must fail closed even though a
+        // latest green attempt exists for another check run.
+        let fixture = MergeFixture {
+            reuse: true,
+            reuse_runs: Some(vec![serde_json::json!({
+                "id": 10,
+                "workflow_id": 100,
+                "check_suite_id": 20,
+                "head_sha": "b".repeat(40),
+                "head_branch": "topic",
+                "event": "push",
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": 2
+            })]),
+            reuse_jobs: BTreeMap::from([(
+                2,
+                vec![serde_json::json!({
+                    "name": "build",
+                    "run_id": 10,
+                    "run_attempt": 2,
+                    "head_sha": "b".repeat(40),
+                    "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/8"
+                })],
+            )]),
+            reuse_checks: Some(vec![
+                serde_json::json!({
+                    "id": 8,
+                    "name": "build",
+                    "head_sha": "b".repeat(40),
+                    "app": {"id": 15368},
+                    "check_suite": {"id": 20},
+                    "status": "completed",
+                    "conclusion": "success"
+                }),
+                serde_json::json!({
+                    "id": 9,
+                    "name": "build",
+                    "head_sha": "b".repeat(40),
+                    "app": {"id": 15368},
+                    "check_suite": {"id": 21},
+                    "status": "completed",
+                    "conclusion": "failure"
+                }),
+            ]),
+            ..Default::default()
+        };
+        let (session, command) = reuse_proof_fixture(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome =
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReuseUnavailable)
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn reuse_accepts_an_open_pr_run_with_realistic_actions_metadata() {
+        // Same-repository pull_request runs are the reuse source; model a
+        // realistic open-PR Actions payload with `pull_requests` metadata.
+        let fixture = MergeFixture {
+            reuse: true,
+            reuse_runs: Some(vec![serde_json::json!({
+                "id": 10,
+                "workflow_id": 100,
+                "check_suite_id": 20,
+                "head_sha": "b".repeat(40),
+                "head_branch": "topic",
+                "event": "pull_request",
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": 1,
+                "pull_requests": [{
+                    "number": 7,
+                    "head": {"sha": "b".repeat(40)},
+                    "base": {"sha": "a".repeat(40)}
+                }]
+            })]),
+            reuse_jobs: BTreeMap::from([(
+                1,
+                vec![serde_json::json!({
+                    "name": "build",
+                    "run_id": 10,
+                    "run_attempt": 1,
+                    "head_sha": "b".repeat(40),
+                    "check_run_url": "https://api.github.com/repos/acme/demo/check-runs/7"
+                })],
+            )]),
+            reuse_checks: Some(vec![serde_json::json!({
+                "id": 7,
+                "name": "build",
+                "head_sha": "b".repeat(40),
+                "app": {"id": 15368},
+                "check_suite": {"id": 20},
+                "status": "completed",
+                "conclusion": "success"
+            })]),
+            ..Default::default()
+        };
+        let (session, command) = reuse_proof_fixture(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome =
+            run_ready(session.execute(&auth, &command, 1, &mut SessionContext::default())).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestHeadReusable { .. })
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn candidate_polling_accepts_explicit_null_pull_requests_including_queue_only() {
+        // GitHub sometimes echoes `"pull_requests": null` on push runs. The
+        // typed model must treat that as "no association" rather than a
+        // deserialization error, and ordinary candidate polling (including
+        // queue_only) must still succeed on such payloads.
+        for ci_mode in [CiMode::PrAndQueue, CiMode::QueueOnly] {
+            let config = Config::from_toml(&format!(
+                "required_checks = ['build']\nsame_repo_only = true\nci_mode = '{}'",
+                match ci_mode {
+                    CiMode::PrAndQueue => "pr_and_queue",
+                    CiMode::QueueOnly => "queue_only",
+                }
+            ))
+            .unwrap();
+            let session = QueueSession::new_with_source(
+                GitHubApi::new(
+                    MergeFixture {
+                        attempt: 1,
+                        workflow_pull_requests: Some(serde_json::Value::Null),
+                        ..Default::default()
+                    },
+                    NeverSign,
+                ),
+                mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+                5,
+                config,
+                ConfigSource::File,
+            )
+            .unwrap();
+            let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+            let branch = candidate_branch(7);
+            let command = Command {
+                id: 4,
+                pr: 7,
+                generation: 2,
+                action: Action::VerifyCandidateChecks {
+                    candidate_sha: c.clone(),
+                },
+            };
+            let mut context = SessionContext::default();
+            context.branches.insert(
+                branch,
+                BranchIntent {
+                    pr: 7,
+                    generation: 2,
+                    base_sha: a,
+                    head_sha: b,
+                    candidate_sha: Some(c.clone()),
+                    candidate_tree_sha: Some("d".repeat(40)),
+                },
+            );
+            session.record_intent(&command, &mut context).unwrap();
+            let auth = Auth::installation_token("test-only");
+            let outcome = run_ready(session.observe_checks(
+                &auth,
+                &command,
+                &"c".repeat(40),
+                1,
+                &mut context,
+            ))
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    CommandExecution::Event(Event::ChecksObserved(ref report))
+                        if report.checks.iter().any(|check| check.name == "build")
+                ),
+                "{ci_mode:?}: explicit null pull_requests must not break candidate polling: {outcome:?}"
             );
         }
     }
@@ -5848,6 +7784,7 @@ mod tests {
                 (Method::Get, "/pulls/7"),
                 (Method::Get, "/branches/mergespan%2Fqueue%2F7"),
                 (Method::Get, "/branches/main"),
+                (Method::Get, ""),
                 (Method::Put, "/pulls/7/merge"),
             ]
         );
@@ -6529,6 +8466,7 @@ mod tests {
                 candidate_sha: c.clone(),
                 candidate_tree_sha: tree.clone(),
                 validation_deadline_at_ms: Some(u64::MAX),
+                reuse_pr_head: false,
             },
         };
         let mut context = SessionContext::default();
@@ -6941,7 +8879,10 @@ mod tests {
     #[test]
     fn only_sha_and_branch_shapes_pass_validation() {
         assert!(ensure_candidate_branch(12, "mergespan/queue/12").is_ok());
+        assert!(ensure_candidate_branch(12, "mergespan/queue/12-r4").is_ok());
         assert!(ensure_candidate_branch(12, "mergespan/queue/13").is_err());
+        assert!(ensure_candidate_branch(12, "mergespan/queue/12-r").is_err());
+        assert!(ensure_candidate_branch(12, "mergespan/queue/12/extra").is_err());
         assert!(ensure_commit_sha(&"a".repeat(40), "sha").is_ok());
         assert!(ensure_commit_sha(&"a".repeat(64), "sha").is_ok());
         assert!(ensure_commit_sha("main", "sha").is_err());
@@ -7668,6 +9609,72 @@ mod tests {
         merge_status: u16,
         merge_message: &'static str,
         prebuild_failure: Option<(&'static str, u16)>,
+        comparison: Option<CompareFixture>,
+        requests: std::cell::RefCell<Vec<(Method, String)>>,
+    }
+
+    #[derive(Clone)]
+    struct CompareFixture {
+        status: &'static str,
+        behind_by: u64,
+        merge_base: String,
+        /// `None` omits the entire `files` field.
+        head_files: Option<Vec<serde_json::Value>>,
+        /// `None` omits the entire `files` field.
+        base_files: Option<Vec<serde_json::Value>>,
+        fail_head: bool,
+        fail_base: bool,
+    }
+
+    impl CreateFixture {
+        fn comparison(
+            merge_base: &str,
+            status: &'static str,
+            behind_by: u64,
+            head_files: Option<Vec<serde_json::Value>>,
+            base_files: Option<Vec<serde_json::Value>>,
+        ) -> Self {
+            Self {
+                merge_status: 409,
+                merge_message: "Repository rule violations found refusing to allow a GitHub App \
+                                to create or update workflow .github/workflows/verify.yml \
+                                without workflows permission",
+                prebuild_failure: None,
+                comparison: Some(CompareFixture {
+                    status,
+                    behind_by,
+                    merge_base: merge_base.into(),
+                    head_files,
+                    base_files,
+                    fail_head: false,
+                    fail_base: false,
+                }),
+                requests: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    fn compare_response(
+        base_commit: &str,
+        merge_base: &str,
+        status: &str,
+        ahead_by: u64,
+        behind_by: u64,
+        files: &Option<Vec<serde_json::Value>>,
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "status": status,
+            "ahead_by": ahead_by,
+            "behind_by": behind_by,
+            "total_commits": ahead_by + behind_by,
+            "base_commit": {"sha": base_commit},
+            "merge_base_commit": {"sha": merge_base},
+            "commits": []
+        });
+        if let Some(files) = files {
+            body["files"] = serde_json::Value::Array(files.clone());
+        }
+        body
     }
 
     impl Transport for CreateFixture {
@@ -7676,6 +9683,9 @@ mod tests {
             request: TransportRequest,
         ) -> Result<TransportResponse, TransportError> {
             let url = request.url.split('?').next().unwrap();
+            self.requests
+                .borrow_mut()
+                .push((request.method, url.to_owned()));
             if let Some((path, status)) = self
                 .prebuild_failure
                 .filter(|(path, _)| url.ends_with(path))
@@ -7688,6 +9698,46 @@ mod tests {
                     } else {
                         vec![]
                     },
+                });
+            }
+            if let Some(comparison) = &self.comparison {
+                if let Some(requested) = url.split_once("/compare/").map(|(_, rest)| rest) {
+                    let Some((left, right)) = requested.split_once("...") else {
+                        panic!("unexpected compare shape {requested}");
+                    };
+                    let base_side = left == comparison.merge_base
+                        && right == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                    if (base_side && comparison.fail_base) || (!base_side && comparison.fail_head) {
+                        return Ok(TransportResponse {
+                            status: 500,
+                            body: br#"{"message":"comparison unavailable"}"#.to_vec(),
+                            headers: vec![],
+                        });
+                    }
+                    let body = if base_side {
+                        compare_response(left, left, "ahead", 1, 0, &comparison.base_files)
+                    } else {
+                        compare_response(
+                            left,
+                            &comparison.merge_base,
+                            comparison.status,
+                            1,
+                            comparison.behind_by,
+                            &comparison.head_files,
+                        )
+                    };
+                    return Ok(TransportResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&body).unwrap(),
+                        headers: vec![],
+                    });
+                }
+            }
+            if url.contains("/compare/") {
+                return Ok(TransportResponse {
+                    status: 500,
+                    body: br#"{"message":"comparison unavailable"}"#.to_vec(),
+                    headers: vec![],
                 });
             }
             let a = "a".repeat(40);
@@ -7723,6 +9773,190 @@ mod tests {
         }
     }
 
+    /// Serves the deterministic candidate ref as an old, unverified SHA and a
+    /// fresh `-r<nonce>` sibling once the runtime creates it.
+    struct RecoveryRefFixture {
+        merge_status: u16,
+        deterministic: String,
+        deterministic_missing: std::cell::Cell<bool>,
+        create_ref_failure: std::cell::Cell<Option<u16>>,
+        sibling: std::cell::RefCell<Option<String>>,
+        requests: std::cell::RefCell<Vec<(Method, String)>>,
+    }
+
+    impl RecoveryRefFixture {
+        fn new(merge_status: u16) -> Self {
+            Self::with_deterministic(merge_status, "9".repeat(40))
+        }
+
+        fn with_deterministic(merge_status: u16, deterministic: String) -> Self {
+            Self {
+                merge_status,
+                deterministic,
+                deterministic_missing: std::cell::Cell::new(false),
+                create_ref_failure: std::cell::Cell::new(None),
+                sibling: std::cell::RefCell::new(None),
+                requests: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Transport for RecoveryRefFixture {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            let url = request.url.split('?').next().unwrap().to_owned();
+            self.requests
+                .borrow_mut()
+                .push((request.method, url.clone()));
+            let a = "a".repeat(40);
+            let b = "b".repeat(40);
+            let c = "c".repeat(40);
+            let d = "d".repeat(40);
+            let old = self.deterministic.clone();
+            let sibling = self.sibling.borrow().clone();
+            let (status, body) = if url.ends_with("/pulls/7") {
+                (
+                    200,
+                    serde_json::json!({
+                        "number": 7, "state": "open", "draft": false, "merged": false,
+                        "labels": [{"name": "queue"}],
+                        "head": {"sha": b, "ref": "topic", "repo": {"id": 1, "full_name": "acme/demo"}},
+                        "base": {"sha": a, "ref": "main", "repo": {"id": 1, "full_name": "acme/demo"}}
+                    }),
+                )
+            } else if url.ends_with("/contents/.github/mergespan.toml") {
+                (
+                    200,
+                    serde_json::json!({
+                        "type": "file", "encoding": "base64",
+                        "content": "cmVxdWlyZWRfY2hlY2tzID0gWydidWlsZCddCnNhbWVfcmVwb19vbmx5ID0gdHJ1ZQo=",
+                        "sha": "f".repeat(40), "path": ".github/mergespan.toml", "size": 51
+                    }),
+                )
+            } else if url.ends_with("/branches/main") {
+                (
+                    200,
+                    serde_json::json!({"name": "main", "commit": {"sha": a}}),
+                )
+            } else if url.ends_with("/branches/mergespan%2Fqueue%2F7")
+                && self.deterministic_missing.get()
+            {
+                (404, serde_json::json!({"message": "Not Found"}))
+            } else if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
+                (
+                    200,
+                    serde_json::json!({
+                        "name": "mergespan/queue/7",
+                        "commit": {"sha": old}
+                    }),
+                )
+            } else if request.method == Method::Post && url.ends_with("/git/refs") {
+                if let Some(status) = self.create_ref_failure.take() {
+                    return Ok(TransportResponse {
+                        status,
+                        body: br#"{"message":"ref creation failed"}"#.to_vec(),
+                        headers: vec![],
+                    });
+                }
+                let payload: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap_or_default()).unwrap();
+                let ref_name = payload["ref"]
+                    .as_str()
+                    .and_then(|name| name.strip_prefix("refs/heads/"))
+                    .expect("branch ref")
+                    .to_owned();
+                assert!(
+                    ref_name.starts_with("mergespan/queue/7-r"),
+                    "recovery must not create or move the deterministic ref: {ref_name}"
+                );
+                *self.sibling.borrow_mut() = Some(ref_name.clone());
+                (
+                    201,
+                    serde_json::json!({"ref": payload["ref"], "object": {"sha": a}}),
+                )
+            } else if let Some(sibling) = &sibling {
+                let encoded = sibling.replace('/', "%2F");
+                if url.ends_with(&format!("/branches/{encoded}")) {
+                    (
+                        200,
+                        serde_json::json!({"name": sibling, "commit": {"sha": c}}),
+                    )
+                } else if url.ends_with(&format!("/git/commits/{c}")) {
+                    (
+                        200,
+                        serde_json::json!({
+                            "sha": c, "tree": {"sha": d},
+                            "parents": [{"sha": a}, {"sha": b}]
+                        }),
+                    )
+                } else if url.ends_with("/actions/runs") {
+                    (
+                        200,
+                        serde_json::json!({"total_count": 0, "workflow_runs": []}),
+                    )
+                } else if request.method == Method::Delete
+                    && url.ends_with(&format!("/git/refs/heads/{sibling}"))
+                {
+                    *self.sibling.borrow_mut() = None;
+                    (204, serde_json::json!({}))
+                } else if request.method == Method::Post && url.ends_with("/merges") {
+                    let payload: serde_json::Value =
+                        serde_json::from_slice(request.body.as_deref().unwrap_or_default())
+                            .unwrap();
+                    assert_eq!(
+                        payload["base"].as_str(),
+                        Some(sibling.as_str()),
+                        "the merge must target the recovered sibling ref"
+                    );
+                    if self.merge_status == 201 {
+                        (201, serde_json::json!({"sha": c}))
+                    } else {
+                        (
+                            self.merge_status,
+                            serde_json::json!({"message": "candidate merge conflicted"}),
+                        )
+                    }
+                } else {
+                    panic!("unexpected request {url}");
+                }
+            } else if url.ends_with(&format!("/git/commits/{old}")) {
+                let (parent_base, parent_head) = if old == c {
+                    (a, b)
+                } else {
+                    ("7".repeat(40), "8".repeat(40))
+                };
+                (
+                    200,
+                    serde_json::json!({
+                        "sha": old, "tree": {"sha": d},
+                        "parents": [{"sha": parent_base}, {"sha": parent_head}]
+                    }),
+                )
+            } else if url.ends_with("/branches/mergespan%2Fqueue%2F7-r4") {
+                // A stale sibling from an earlier retired episode must be
+                // skipped rather than claimed.
+                (
+                    200,
+                    serde_json::json!({
+                        "name": "mergespan/queue/7-r4",
+                        "commit": {"sha": old}
+                    }),
+                )
+            } else if url.contains("/branches/mergespan%2Fqueue%2F7-r") {
+                (404, serde_json::json!({"message": "Not Found"}))
+            } else {
+                panic!("unexpected request {url}");
+            };
+            Ok(TransportResponse {
+                status,
+                body: serde_json::to_vec(&body).unwrap(),
+                headers: vec![],
+            })
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     enum TreeProof {
         #[default]
@@ -7739,6 +9973,10 @@ mod tests {
         rules: std::cell::RefCell<Vec<&'static str>>,
         calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
         proof: TreeProof,
+        /// Actual repository default served by `GET /repos/acme/demo`.
+        default_branch: Option<&'static str>,
+        /// Base branch served by the branch and rules routes.
+        base_branch: Option<&'static str>,
     }
 
     impl Transport for ConfigDriftTransport {
@@ -7750,7 +9988,13 @@ mod tests {
             self.calls.borrow_mut().push(url.to_owned());
             let a = "a".repeat(40);
             let b = "b".repeat(40);
-            let (status, body) = if url.ends_with("/pulls/7") {
+            let (status, body) = if url.ends_with("/repos/acme/demo") {
+                (
+                    200,
+                    serde_json::json!({"id": 1, "full_name": "acme/demo",
+                        "default_branch": self.default_branch.unwrap_or("main")}),
+                )
+            } else if url.ends_with("/pulls/7") {
                 (
                     200,
                     serde_json::json!({
@@ -7839,7 +10083,10 @@ mod tests {
                 } else {
                     (404, serde_json::json!({"message": "Not Found"}))
                 }
-            } else if url.ends_with("/rules/branches/main") {
+            } else if url.ends_with(&format!(
+                "/rules/branches/{}",
+                self.base_branch.unwrap_or("main")
+            )) {
                 (
                     200,
                     serde_json::json!([{
@@ -7855,10 +10102,10 @@ mod tests {
                         }
                     }]),
                 )
-            } else if url.ends_with("/branches/main") {
+            } else if url.ends_with(&format!("/branches/{}", self.base_branch.unwrap_or("main"))) {
                 (
                     200,
-                    serde_json::json!({"name": "main", "commit": {"sha": a}}),
+                    serde_json::json!({"name": self.base_branch.unwrap_or("main"), "commit": {"sha": a}}),
                 )
             } else if url.contains("/branches/mergespan%2Fqueue%2F7") {
                 (
@@ -7894,6 +10141,8 @@ mod tests {
                     rules: std::cell::RefCell::new(vec!["build"]),
                     calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
                     proof: TreeProof::Absent,
+                    default_branch: None,
+                    base_branch: None,
                 },
                 NeverSign,
             ),
@@ -7939,17 +10188,26 @@ mod tests {
         Command,
         SessionContext,
     ) {
+        create_session(CreateFixture {
+            merge_status,
+            merge_message,
+            prebuild_failure: None,
+            comparison: None,
+            requests: std::cell::RefCell::new(Vec::new()),
+        })
+    }
+
+    fn create_session(
+        fixture: CreateFixture,
+    ) -> (
+        QueueSession<CreateFixture, NeverSign>,
+        Command,
+        SessionContext,
+    ) {
         let config =
             Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
         let session = QueueSession::new(
-            GitHubApi::new(
-                CreateFixture {
-                    merge_status,
-                    merge_message,
-                    prebuild_failure: None,
-                },
-                NeverSign,
-            ),
+            GitHubApi::new(fixture, NeverSign),
             mergespan_github::model::Repo::new("acme", "demo").unwrap(),
             5,
             config,
@@ -7969,6 +10227,9 @@ mod tests {
             },
         };
         let mut context = SessionContext::default();
+        context
+            .recovery_branches
+            .insert(branch.clone(), branch.clone());
         context.branches.insert(
             branch,
             BranchIntent {
@@ -7984,6 +10245,526 @@ mod tests {
         (session, command, context)
     }
 
+    fn recovery_fixture(
+        merge_status: u16,
+    ) -> (
+        QueueSession<RecoveryRefFixture, NeverSign>,
+        Command,
+        SessionContext,
+        Sha,
+        Sha,
+    ) {
+        recovery_session(RecoveryRefFixture::new(merge_status))
+    }
+
+    fn recovery_session(
+        fixture: RecoveryRefFixture,
+    ) -> (
+        QueueSession<RecoveryRefFixture, NeverSign>,
+        Command,
+        SessionContext,
+        Sha,
+        Sha,
+    ) {
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        let session = QueueSession::new(
+            GitHubApi::new(fixture, NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config,
+        )
+        .unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let branch = candidate_branch(7);
+        let command = Command {
+            id: 4,
+            pr: 7,
+            generation: 2,
+            action: Action::CreateCandidate {
+                branch: branch.clone(),
+                base_ref: "main".into(),
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+            },
+        };
+        let mut context = SessionContext::default();
+        session.record_intent(&command, &mut context).unwrap();
+        (session, command, context, a, b)
+    }
+
+    #[test]
+    fn unowned_deterministic_ref_is_left_alone_and_uses_a_fresh_sibling() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, command, mut context, a, b) = recovery_fixture(201);
+        let branch = candidate_branch(7);
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &command,
+            &branch,
+            "main",
+            &a,
+            &b,
+            &mut context,
+        ))
+        .unwrap();
+        let CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch {
+            base_sha,
+            candidate_sha,
+            candidate_tree_sha,
+            branch: recovered,
+        }) = outcome
+        else {
+            panic!("expected a recovered candidate, got {outcome:?}");
+        };
+        assert_eq!(base_sha, a);
+        assert_eq!(candidate_sha, "c".repeat(40));
+        assert_eq!(candidate_tree_sha, "d".repeat(40));
+        assert_eq!(recovered, "mergespan/queue/7-r5");
+        assert_eq!(
+            session.api.transport().sibling.borrow().as_deref(),
+            Some(recovered.as_str())
+        );
+        let requests = session.api.transport().requests.borrow();
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put)),
+            "recovery must never move or delete the pre-existing ref: {requests:?}"
+        );
+        assert!(requests.iter().any(|(method, url)| *method == Method::Get
+            && url.ends_with("/branches/mergespan%2Fqueue%2F7")));
+        assert_eq!(
+            context
+                .branches
+                .get(&recovered)
+                .and_then(|intent| intent.candidate_sha.as_deref()),
+            Some(candidate_sha.as_str())
+        );
+        assert_eq!(
+            context.recovery_branches.get(&branch).map(String::as_str),
+            Some(recovered.as_str())
+        );
+    }
+
+    #[test]
+    fn exact_base_deterministic_ref_without_ownership_evidence_is_untouched() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, command, mut context, a, b) =
+            recovery_session(RecoveryRefFixture::with_deterministic(201, "a".repeat(40)));
+        let branch = candidate_branch(7);
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &command,
+            &branch,
+            "main",
+            &a,
+            &b,
+            &mut context,
+        ))
+        .unwrap();
+        let CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch {
+            branch: recovered,
+            ..
+        }) = outcome
+        else {
+            panic!("an exact-base ref without durable ownership must use a sibling");
+        };
+        assert_eq!(recovered, "mergespan/queue/7-r5");
+        let requests = session.api.transport().requests.borrow();
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put)),
+            "the pre-existing exact-base ref must stay untouched: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn recorded_ownership_replays_an_exact_base_ref_without_a_sibling() {
+        // `create_fixture` seeds the durable create-ownership record and only
+        // serves the deterministic ref. A sibling attempt would panic.
+        let (session, command, mut context) =
+            create_fixture(409, "Merge conflict between base and head");
+        assert!(context.recovery_branches.contains_key(&candidate_branch(7)));
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::Failed {
+                kind: FailureKind::MergeConflict,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn missing_owned_ref_revokes_evidence_before_ambiguous_recreate() {
+        let auth = Auth::installation_token("test-only");
+        let c = "c".repeat(40);
+        let (session, create, mut context, _, _) =
+            recovery_session(RecoveryRefFixture::with_deterministic(201, c.clone()));
+        let branch = candidate_branch(7);
+        let prior = context.branches.get_mut(&branch).unwrap();
+        prior.candidate_sha = Some(c.clone());
+        prior.candidate_tree_sha = Some("d".repeat(40));
+        context
+            .recovery_branches
+            .insert(branch.clone(), branch.clone());
+        let transport = session.api.transport();
+        transport.deterministic_missing.set(true);
+        transport.create_ref_failure.set(Some(503));
+
+        let missing = run_ready(session.execute(&auth, &create, 1, &mut context)).unwrap();
+        assert!(matches!(missing, CommandExecution::Retry(_)));
+        assert!(
+            transport
+                .requests
+                .borrow()
+                .iter()
+                .all(|(method, _)| *method == Method::Get),
+            "revocation must be checkpointed before attempting to recreate"
+        );
+        assert!(!context.recovery_branches.contains_key(&branch));
+        assert!(context.branches[&branch].candidate_sha.is_none());
+        assert!(context.branches[&branch].candidate_tree_sha.is_none());
+
+        let reload = |context: &SessionContext| -> SessionContext {
+            serde_json::from_slice(&serde_json::to_vec(context).unwrap()).unwrap()
+        };
+        let mut context = reload(&context);
+        let ambiguous =
+            run_ready(session.execute_with_recovery(&auth, &create, 2, &mut context, true))
+                .unwrap();
+        assert!(matches!(ambiguous, CommandExecution::Retry(_)));
+        assert!(transport.create_ref_failure.get().is_none());
+        // Someone else restores the old exact candidate, not just its parents or tree.
+        transport.deterministic_missing.set(false);
+        let mut context = reload(&context);
+        transport.requests.borrow_mut().clear();
+        let cleanup = Command {
+            id: 9,
+            pr: 7,
+            generation: 2,
+            action: Action::CleanupCandidate {
+                branch: branch.clone(),
+                candidate_sha: Some(c),
+                reuse_pr_head: false,
+            },
+        };
+        let cleaned = run_ready(session.execute(&auth, &cleanup, 3, &mut context.clone())).unwrap();
+        assert!(matches!(
+            cleaned,
+            CommandExecution::Settle(CommandOutcome::CandidateCleaned)
+        ));
+        assert!(transport
+            .requests
+            .borrow()
+            .iter()
+            .all(|(method, url)| { *method == Method::Get && !url.contains("/actions/") }));
+
+        let replay =
+            run_ready(session.execute_with_recovery(&auth, &create, 4, &mut context, true))
+                .unwrap();
+        assert!(matches!(
+            replay,
+            CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch { branch, .. })
+                if branch == "mergespan/queue/7-r5"
+        ));
+    }
+
+    #[test]
+    fn terminal_create_refusal_retires_local_generation_without_remote_cleanup() {
+        let auth = Auth::installation_token("test-only");
+        let (session, mut create, mut context, _, _) = recovery_fixture(201);
+        let deterministic = candidate_branch(7);
+        let old_sibling = "mergespan/queue/7-r4".to_owned();
+        let prior = context.branches[&deterministic].clone();
+        context.branches.insert(old_sibling.clone(), prior);
+        context
+            .recovery_branches
+            .insert(deterministic.clone(), old_sibling);
+        let transport = session.api.transport();
+        transport.create_ref_failure.set(Some(403));
+
+        let refusal = run_ready(session.execute(&auth, &create, 1, &mut context)).unwrap();
+        assert!(matches!(
+            refusal,
+            CommandExecution::Settle(CommandOutcome::CandidateCreationFailed {
+                kind: FailureKind::Other,
+                branch: None,
+                ..
+            })
+        ));
+        assert!(transport.requests.borrow().iter().all(|(method, url)| {
+            !matches!(method, Method::Delete | Method::Patch | Method::Put)
+                && !url.contains("/actions/")
+        }));
+
+        let mut context: SessionContext =
+            serde_json::from_slice(&serde_json::to_vec(&context).unwrap()).unwrap();
+        create.id = 10;
+        create.generation = 3;
+        session.record_intent(&create, &mut context).unwrap();
+        assert!(!context.recovery_branches.contains_key(&deterministic));
+        assert!(context
+            .branches
+            .values()
+            .all(|intent| intent.generation != 2));
+        let next = run_ready(session.execute(&auth, &create, 2, &mut context)).unwrap();
+        assert!(matches!(
+            next,
+            CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch { branch, .. })
+                if branch == "mergespan/queue/7-r10"
+        ));
+    }
+
+    #[test]
+    fn prebuild_retirement_leaves_an_unowned_exact_base_orphan_untouched() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, _create, mut context, a, b) =
+            recovery_session(RecoveryRefFixture::with_deterministic(201, "a".repeat(40)));
+        let branch = candidate_branch(7);
+        let cleanup = Command {
+            id: 9,
+            pr: 7,
+            generation: 2,
+            action: Action::CleanupCandidate {
+                branch: branch.clone(),
+                candidate_sha: None,
+                reuse_pr_head: false,
+            },
+        };
+        let outcome = run_ready(session.cleanup_candidate(
+            &auth,
+            &cleanup,
+            &branch,
+            None,
+            &mut context,
+            false,
+        ))
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::CandidateCleaned)
+        ));
+        assert!(!context.branches.contains_key(&branch));
+        let requests = session.api.transport().requests.borrow();
+        assert!(
+            !requests
+                .iter()
+                .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put)),
+            "the unowned orphan must not be deleted: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|(_, url)| url.ends_with("/actions/runs")),
+            "the unowned orphan's runs must not be read or cancelled: {requests:?}"
+        );
+        drop(requests);
+
+        // The next generation can record its own intent and re-reconcile.
+        let create = Command {
+            id: 10,
+            pr: 7,
+            generation: 3,
+            action: Action::CreateCandidate {
+                branch: branch.clone(),
+                base_ref: "main".into(),
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+            },
+        };
+        session.record_intent(&create, &mut context).unwrap();
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &create,
+            &branch,
+            "main",
+            &a,
+            &b,
+            &mut context,
+        ))
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch { .. })
+        ));
+    }
+
+    #[test]
+    fn prebuild_retirement_leaves_a_matching_parents_orphan_untouched() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, _create, mut context, _a, _b) =
+            recovery_session(RecoveryRefFixture::with_deterministic(201, "c".repeat(40)));
+        let branch = candidate_branch(7);
+        let cleanup = Command {
+            id: 9,
+            pr: 7,
+            generation: 2,
+            action: Action::CleanupCandidate {
+                branch: branch.clone(),
+                candidate_sha: None,
+                reuse_pr_head: false,
+            },
+        };
+        let outcome = run_ready(session.cleanup_candidate(
+            &auth,
+            &cleanup,
+            &branch,
+            None,
+            &mut context,
+            false,
+        ))
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::CandidateCleaned)
+        ));
+        let requests = session.api.transport().requests.borrow();
+        assert!(!requests
+            .iter()
+            .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put)));
+        assert!(!requests
+            .iter()
+            .any(|(_, url)| url.ends_with("/actions/runs")));
+    }
+
+    #[test]
+    fn sibling_cleanup_retires_its_alias_and_intents_for_the_next_generation() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, _create, mut context, a, b) = recovery_session(RecoveryRefFixture::new(201));
+        let branch = candidate_branch(7);
+        let sibling = "mergespan/queue/7-r5".to_owned();
+        *session.api.transport().sibling.borrow_mut() = Some(sibling.clone());
+        context.branches.insert(
+            sibling.clone(),
+            BranchIntent {
+                pr: 7,
+                generation: 2,
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+                candidate_sha: Some("c".repeat(40)),
+                candidate_tree_sha: Some("d".repeat(40)),
+            },
+        );
+        context
+            .recovery_branches
+            .insert(branch.clone(), sibling.clone());
+        let other = candidate_branch(8);
+        context.branches.insert(
+            other.clone(),
+            BranchIntent {
+                pr: 8,
+                generation: 2,
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+                candidate_sha: Some("e".repeat(40)),
+                candidate_tree_sha: Some("f".repeat(40)),
+            },
+        );
+
+        let cleanup = Command {
+            id: 9,
+            pr: 7,
+            generation: 2,
+            action: Action::CleanupCandidate {
+                branch: sibling.clone(),
+                candidate_sha: Some("c".repeat(40)),
+                reuse_pr_head: false,
+            },
+        };
+        let outcome = run_ready(session.cleanup_candidate(
+            &auth,
+            &cleanup,
+            &sibling,
+            Some(&"c".repeat(40)),
+            &mut context,
+            false,
+        ))
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CommandExecution::Settle(CommandOutcome::CandidateCleaned)
+        ));
+        assert!(!context.branches.contains_key(&branch));
+        assert!(!context.branches.contains_key(&sibling));
+        assert!(!context.recovery_branches.contains_key(&branch));
+        assert!(
+            context.branches.contains_key(&other),
+            "unaffected PR intent must survive sibling retirement"
+        );
+
+        let create = Command {
+            id: 11,
+            pr: 7,
+            generation: 3,
+            action: Action::CreateCandidate {
+                branch: branch.clone(),
+                base_ref: "main".into(),
+                base_sha: a.clone(),
+                head_sha: b.clone(),
+            },
+        };
+        session.record_intent(&create, &mut context).unwrap();
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &create,
+            &branch,
+            "main",
+            &a,
+            &b,
+            &mut context,
+        ))
+        .unwrap();
+        let CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch {
+            branch: recovered,
+            ..
+        }) = outcome
+        else {
+            panic!("the next generation must create its own sibling");
+        };
+        assert_eq!(recovered, "mergespan/queue/7-r11");
+    }
+
+    #[test]
+    fn recovery_merge_conflict_reports_the_owned_sibling_for_cleanup() {
+        let auth = Auth::installation_token("opaque!secret");
+        let (session, command, mut context, a, b) = recovery_fixture(409);
+        let branch = candidate_branch(7);
+        let outcome = run_ready(session.create_candidate(
+            &auth,
+            &command,
+            &branch,
+            "main",
+            &a,
+            &b,
+            &mut context,
+        ))
+        .unwrap();
+        let CommandExecution::Settle(CommandOutcome::CandidateCreationFailed {
+            kind,
+            branch: Some(recovered),
+            ..
+        }) = outcome
+        else {
+            panic!("expected an owned recovery failure, got {outcome:?}");
+        };
+        assert_eq!(kind, FailureKind::MergeConflict);
+        assert_eq!(recovered, "mergespan/queue/7-r5");
+        assert!(
+            !session
+                .api
+                .transport()
+                .requests
+                .borrow()
+                .iter()
+                .any(|(method, _)| matches!(method, Method::Delete | Method::Patch | Method::Put)),
+            "the old deterministic ref must not be moved or deleted"
+        );
+    }
+
     #[test]
     fn absent_file_loads_defaults_and_checks_from_branch_rules() {
         let auth = Auth::installation_token("opaque!secret");
@@ -7994,12 +10775,13 @@ mod tests {
                     rules: std::cell::RefCell::new(vec!["build", "lint"]),
                     calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
                     proof: TreeProof::Absent,
+                    default_branch: None,
+                    base_branch: None,
                 },
                 NeverSign,
             ),
             "acme/demo",
             5,
-            "main",
             &auth,
         ))
         .unwrap();
@@ -8034,12 +10816,13 @@ mod tests {
                         rules: std::cell::RefCell::new(rules),
                         calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
                         proof: TreeProof::Absent,
+                        default_branch: None,
+                        base_branch: None,
                     },
                     NeverSign,
                 ),
                 "acme/demo",
                 5,
-                "main",
                 &auth,
             ));
             assert!(matches!(result, Err(QueueError::ConfigInference(_))));
@@ -8063,12 +10846,13 @@ mod tests {
                         rules: std::cell::RefCell::new(vec!["build"]),
                         calls: std::rc::Rc::clone(&calls),
                         proof,
+                        default_branch: None,
+                        base_branch: None,
                     },
                     NeverSign,
                 ),
                 "acme/demo",
                 5,
-                "main",
                 &auth,
             ));
             assert!(
@@ -8090,12 +10874,13 @@ mod tests {
                     rules: std::cell::RefCell::new(vec!["build"]),
                     calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
                     proof: TreeProof::Present,
+                    default_branch: None,
+                    base_branch: None,
                 },
                 NeverSign,
             ),
             "acme/demo",
             5,
-            "main",
             &auth,
         ));
         assert!(matches!(result, Err(QueueError::ConfigInference(_))));
@@ -8111,12 +10896,13 @@ mod tests {
                     rules: std::cell::RefCell::new(vec![]),
                     calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
                     proof: TreeProof::Absent,
+                    default_branch: None,
+                    base_branch: None,
                 },
                 NeverSign,
             ),
             "acme/demo",
             5,
-            "main",
             &auth,
         ))
         .unwrap();
@@ -8129,12 +10915,13 @@ mod tests {
             rules: std::cell::RefCell::new(vec!["build"]),
             calls: std::rc::Rc::clone(&calls),
             proof: TreeProof::Absent,
+            default_branch: None,
+            base_branch: None,
         };
         let result = run_ready(QueueSession::load(
             GitHubApi::new(transport, NeverSign),
             "acme/demo",
             5,
-            "main",
             &auth,
         ));
         assert!(matches!(result, Err(QueueError::Config(_))));
@@ -8264,6 +11051,8 @@ mod tests {
                         merge_status: 200,
                         merge_message: "",
                         prebuild_failure: Some((path, status)),
+                        comparison: None,
+                        requests: std::cell::RefCell::new(Vec::new()),
                     },
                     NeverSign,
                 ),
@@ -8307,6 +11096,425 @@ mod tests {
         assert_eq!(json["result"], "error");
         assert!(json["http_status"].is_null());
         assert!(json["x_github_request_id"].is_null());
+    }
+
+    #[test]
+    fn workflow_permission_refusal_matches_only_the_actual_sample() {
+        let exact = "Repository rule violations found refusing to allow a GitHub App to create or \
+                     update workflow .github/workflows/verify.yml without workflows permission";
+        assert_eq!(
+            workflow_permission_refusal(&api_conflict(409, exact)),
+            Some(".github/workflows/verify.yml".into())
+        );
+        assert_eq!(
+            workflow_permission_refusal(&api_conflict(
+                409,
+                "Repository rule violations found refusing to allow a GitHub App to create or \
+                 update workflow `.github/workflows/verify.yml` without workflows permission"
+            )),
+            Some(".github/workflows/verify.yml".into())
+        );
+
+        assert_eq!(
+            workflow_permission_refusal(&api_conflict(
+                409,
+                "Repository rule violations found refusing to allow a GitHub App to create or \
+                 update workflow .github/workflows/x.yml without workflows permission"
+            )),
+            Some(".github/workflows/x.yml".into())
+        );
+        assert_eq!(
+            workflow_permission_refusal(&api_conflict(
+                409,
+                "Repository rule violations found refusing to allow a GitHub App to create or \
+                 update workflow .github/workflows/x.yaml without workflows permission"
+            )),
+            Some(".github/workflows/x.yaml".into())
+        );
+
+        assert!(workflow_permission_refusal(&api_conflict(
+            409,
+            "Merge conflict between base and head"
+        ))
+        .is_none());
+        assert!(workflow_permission_refusal(&api_conflict(
+            409,
+            "Repository rule violations found refusing to allow a GitHub App to create or \
+                 update workflow .github/actions/verify.yml without workflows permission"
+        ))
+        .is_none());
+        assert!(workflow_permission_refusal(&api_conflict(
+            409,
+            "refusing to allow a GitHub App to create or update workflow \
+                 .github/workflows/verify.yml without workflows permission"
+        ))
+        .is_none());
+        assert!(
+            workflow_permission_refusal(&api_error(403, ApiErrorKind::Forbidden, exact)).is_none(),
+            "a non-409 response keeps its existing classification"
+        );
+        assert!(
+            workflow_permission_refusal(&api_error(422, ApiErrorKind::Unprocessable, exact))
+                .is_none()
+        );
+    }
+
+    fn api_error(status: u16, kind: ApiErrorKind, message: &str) -> GitHubError {
+        GitHubError::Api(ApiError {
+            status,
+            kind,
+            message: message.into(),
+            documentation_url: None,
+            retry_after_seconds: None,
+            rate_limit_reset: None,
+        })
+    }
+
+    fn api_conflict(status: u16, message: &str) -> GitHubError {
+        api_error(status, ApiErrorKind::Conflict, message)
+    }
+
+    fn workflow_files(paths: &[&str]) -> Vec<serde_json::Value> {
+        paths
+            .iter()
+            .map(|path| serde_json::json!({"filename": path, "status": "modified"}))
+            .collect()
+    }
+
+    #[test]
+    fn workflow_permission_advisory_compare_skips_expired_and_zero_budget() {
+        let api = GitHubApi::new(LabelTransport::new(vec![]), NeverSign);
+        let repo = mergespan_github::model::Repo::new("acme", "demo").unwrap();
+        let auth = Auth::installation_token("test-only");
+        set_test_now(Some(1_000));
+        for deadline in [999, 1_000] {
+            assert!(run_ready(advisory_compare(
+                &api,
+                &repo,
+                &"a".repeat(40),
+                &"b".repeat(40),
+                deadline,
+                &auth,
+            ))
+            .is_none());
+        }
+        set_test_now(None);
+        assert!(api.transport().requests.borrow().is_empty());
+    }
+
+    #[test]
+    fn recognized_workflow_permission_refusal_compares_and_reports_overlap() {
+        let merge_base = "e".repeat(40);
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            2,
+            Some(workflow_files(&[
+                ".github/workflows/verify.yml",
+                ".github/workflows/only-head.yml",
+                "src/lib.rs",
+            ])),
+            Some(workflow_files(&[
+                ".github/workflows/verify.yml",
+                ".github/workflows/only-base.yml",
+            ])),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        match outcome {
+            CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+                branch,
+                evidence,
+            }) => {
+                assert_eq!(branch.as_deref(), Some("mergespan/queue/7"));
+                assert_eq!(evidence.refused_path, ".github/workflows/verify.yml");
+                assert_eq!(evidence.behind_by, Some(2));
+                assert_eq!(evidence.overlap, WorkflowOverlap::Confirmed);
+                assert_eq!(
+                    evidence.overlapping_workflows,
+                    [".github/workflows/verify.yml"]
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let requests = session.api.transport().requests.borrow();
+        let compares: Vec<&str> = requests
+            .iter()
+            .filter_map(|(_, url)| url.split_once("/compare/").map(|(_, rest)| rest))
+            .collect();
+        assert_eq!(
+            compares,
+            [
+                format!("{}...{}", "a".repeat(40), "b".repeat(40)),
+                format!("{}...{}", merge_base, "a".repeat(40)),
+            ]
+        );
+        assert!(
+            requests
+                .iter()
+                .filter(|(_, url)| url.contains("/compare/"))
+                .count()
+                == 2,
+            "both directions were compared"
+        );
+    }
+
+    #[test]
+    fn workflow_permission_refusal_with_a_capped_head_is_unknown_not_the_refused_path() {
+        let merge_base = "e".repeat(40);
+        let mut capped = workflow_files(&[".github/workflows/three-hundred.yml"]);
+        capped.resize(
+            300,
+            serde_json::json!({"filename": "file.txt", "status": "modified"}),
+        );
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            1,
+            Some(capped),
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.behind_by, Some(1));
+        assert_eq!(
+            evidence.overlap,
+            WorkflowOverlap::Unknown,
+            "the refused path alone is not evidence that the head changed it"
+        );
+        assert!(evidence.overlapping_workflows.is_empty());
+    }
+
+    #[test]
+    fn workflow_permission_refusal_with_a_capped_base_is_unknown() {
+        let merge_base = "e".repeat(40);
+        let mut capped = workflow_files(&[".github/workflows/three-hundred.yml"]);
+        capped.resize(
+            300,
+            serde_json::json!({"filename": "file.txt", "status": "modified"}),
+        );
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            1,
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+            Some(capped),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.overlap, WorkflowOverlap::Unknown);
+        assert!(evidence.overlapping_workflows.is_empty());
+    }
+
+    #[test]
+    fn workflow_permission_refused_path_alone_is_disjoint_when_both_lists_are_complete() {
+        let merge_base = "e".repeat(40);
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            1,
+            Some(workflow_files(&[".github/workflows/head-only.yml"])),
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.overlap, WorkflowOverlap::Disjoint);
+        assert!(evidence.overlapping_workflows.is_empty());
+    }
+
+    #[test]
+    fn workflow_permission_overlap_uses_actual_paths_in_both_directions() {
+        let merge_base = "e".repeat(40);
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            1,
+            Some(vec![serde_json::json!({
+                "filename": ".github/workflows/renamed.yml",
+                "previous_filename": ".github/workflows/shared.yml",
+                "status": "renamed"
+            })]),
+            Some(workflow_files(&[".github/workflows/shared.yml"])),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.overlap, WorkflowOverlap::Confirmed);
+        assert_eq!(
+            evidence.overlapping_workflows,
+            [".github/workflows/shared.yml"]
+        );
+    }
+
+    #[test]
+    fn workflow_permission_refusal_with_unknown_comparisons_never_fabricates_overlap_or_ancestry() {
+        let merge_base = "e".repeat(40);
+        let mut fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            2,
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+            None,
+        );
+        fixture.comparison.as_mut().unwrap().fail_base = true;
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.behind_by, Some(2));
+        assert_eq!(evidence.overlap, WorkflowOverlap::Unknown);
+        assert!(evidence.overlapping_workflows.is_empty());
+
+        let mut fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            2,
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+        );
+        fixture.comparison.as_mut().unwrap().fail_head = true;
+        let (session, command, mut context) = create_session(fixture);
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.behind_by, None);
+        assert_eq!(evidence.overlap, WorkflowOverlap::Unknown);
+        assert!(evidence.overlapping_workflows.is_empty());
+    }
+
+    #[test]
+    fn workflow_permission_refusal_with_complete_disjoint_lists_is_disjoint() {
+        let merge_base = "e".repeat(40);
+        let fixture = CreateFixture::comparison(
+            &merge_base,
+            "diverged",
+            1,
+            Some(workflow_files(&[".github/workflows/head.yml"])),
+            Some(workflow_files(&[".github/workflows/base.yml"])),
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.overlap, WorkflowOverlap::Disjoint);
+        assert!(evidence.overlapping_workflows.is_empty());
+    }
+
+    #[test]
+    fn workflow_permission_refusal_with_current_head_records_zero_without_a_second_compare() {
+        let fixture = CreateFixture::comparison(
+            &"a".repeat(40),
+            "ahead",
+            0,
+            Some(workflow_files(&[".github/workflows/verify.yml"])),
+            None,
+        );
+        let (session, command, mut context) = create_session(fixture);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert_eq!(evidence.behind_by, Some(0));
+        assert_eq!(evidence.overlap, WorkflowOverlap::Unknown);
+        let requests = session.api.transport().requests.borrow();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, url)| url.contains("/compare/"))
+                .count(),
+            1,
+            "an identical/ahead comparison proves zero without a base-side compare"
+        );
+    }
+
+    #[test]
+    fn unrecognized_409_keeps_the_existing_conflict_class_without_comparing() {
+        let (session, command, mut context) = create_fixture(
+            409,
+            "Repository rule violations found refusing to allow a GitHub App to create or update \
+             workflow .github/actions/verify.yml without workflows permission",
+        );
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        match outcome {
+            CommandExecution::Settle(CommandOutcome::Failed { kind, message }) => {
+                assert_eq!(kind, FailureKind::MergeConflict);
+                assert!(message.contains("candidate merge conflicted (HTTP 409)"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .all(|(_, url)| !url.contains("/compare/")));
+    }
+
+    #[test]
+    fn recognized_workflow_permission_refusal_without_comparison_evidence_stays_a_refusal() {
+        let exact = "Repository rule violations found refusing to allow a GitHub App to create or \
+                     update workflow .github/workflows/verify.yml without workflows permission";
+        let (session, command, mut context) = create_fixture(409, exact);
+        let auth = Auth::installation_token("test-only");
+        let outcome = run_ready(session.execute(&auth, &command, 1, &mut context)).unwrap();
+        let CommandExecution::Settle(CommandOutcome::WorkflowPermissionRefused {
+            evidence, ..
+        }) = outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        assert!(
+            evidence.behind_by.is_none(),
+            "recognized refusal without a compare mock remains unknown, not a conflict"
+        );
     }
 
     #[test]
@@ -8354,8 +11562,10 @@ mod tests {
         let legacy = r#"{"branches":{},"merges":{},"check_runs":{}}"#;
         let context: SessionContext = serde_json::from_str(legacy).unwrap();
         assert!(context.squash_refusals.is_empty());
+        assert!(context.recovery_branches.is_empty());
         let encoded = serde_json::to_string(&context).unwrap();
         assert!(encoded.contains("\"squash_refusals\":{}"));
+        assert!(!encoded.contains("recovery_branches"));
     }
 
     #[test]
@@ -8936,6 +12146,7 @@ mod tests {
                 candidate_sha: c.into(),
                 candidate_tree_sha: tree.into(),
                 validation_deadline_at_ms: Some(u64::MAX),
+                reuse_pr_head: false,
             },
         };
         let mut context = SessionContext::default();
@@ -9375,5 +12586,303 @@ mod tests {
             );
             assert!(session.api.transport().merge_puts.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn load_discovers_non_main_default_for_omitted_and_explicit_base() {
+        let auth = Auth::installation_token("opaque!secret");
+
+        // Omitted TOML base resolves to the repository's actual default and
+        // fileless inference reads that branch's rules.
+        let transport = ConfigDriftTransport {
+            file: std::cell::RefCell::new(None),
+            rules: std::cell::RefCell::new(vec!["build"]),
+            calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            proof: TreeProof::Absent,
+            default_branch: Some("trunk"),
+            base_branch: Some("trunk"),
+        };
+        let (_, bootstrap) = run_ready(QueueSession::load(
+            GitHubApi::new(transport, NeverSign),
+            "acme/demo",
+            5,
+            &auth,
+        ))
+        .unwrap();
+        assert_eq!(bootstrap.config_source, ConfigSource::Inferred);
+        assert_eq!(bootstrap.config.base, "trunk");
+        assert_eq!(bootstrap.base_ref, "trunk");
+        assert_eq!(bootstrap.config.required_checks, vec!["build".to_string()]);
+
+        // An explicit file without `base` resolves the same way.
+        let transport = ConfigDriftTransport {
+            file: std::cell::RefCell::new(Some(LINT_CONFIG_BASE64)),
+            rules: std::cell::RefCell::new(vec![]),
+            calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            proof: TreeProof::Absent,
+            default_branch: Some("trunk"),
+            base_branch: Some("trunk"),
+        };
+        let (_, bootstrap) = run_ready(QueueSession::load(
+            GitHubApi::new(transport, NeverSign),
+            "acme/demo",
+            5,
+            &auth,
+        ))
+        .unwrap();
+        assert_eq!(bootstrap.config_source, ConfigSource::File);
+        assert_eq!(bootstrap.config.base, "trunk");
+    }
+
+    #[test]
+    fn explicit_base_mismatch_against_the_actual_default_fails_closed() {
+        let auth = Auth::installation_token("opaque!secret");
+        let transport = ConfigDriftTransport {
+            file: std::cell::RefCell::new(Some("YmFzZSA9ICdtYWluJwpyZXF1aXJlZF9jaGVja3MgPSBbJ2J1aWxkJ10Kc2FtZV9yZXBvX29ubHkgPSB0cnVlCg==")),
+            rules: std::cell::RefCell::new(vec!["build"]),
+            calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            proof: TreeProof::Absent,
+            default_branch: Some("trunk"),
+            base_branch: Some("trunk"),
+        };
+        let result = run_ready(QueueSession::load(
+            GitHubApi::new(transport, NeverSign),
+            "acme/demo",
+            5,
+            &auth,
+        ));
+        match result {
+            Err(QueueError::ConfigMismatch { declared, expected }) => {
+                assert_eq!(declared, "main");
+                assert_eq!(expected, "trunk");
+            }
+            other => panic!(
+                "expected a config mismatch, got {}",
+                other
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_default()
+            ),
+        }
+    }
+
+    #[test]
+    fn non_main_default_merges_only_after_a_fresh_default_proof() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
+        let config = Config::inferred("trunk", vec!["build".into()]);
+
+        let (session, mut context) = merge_session_with_source(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("trunk"),
+                config_absent: true,
+                inferred_checks: Some(vec!["build"]),
+                default_branch: Some("trunk"),
+                base_branch: Some("trunk"),
+                ..Default::default()
+            },
+            config,
+            ConfigSource::Inferred,
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged { .. })
+            ),
+            "{outcome:?} {:?}",
+            session.api.transport().requests.borrow()
+        );
+        assert_eq!(session.api.transport().sent.get(), 1);
+        assert!(session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .any(|(_, url)| url.ends_with("/repos/acme/demo")));
+    }
+
+    #[test]
+    fn renamed_default_branch_blocks_the_merge_even_with_the_old_ref_present() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                default_branch: Some("trunk"),
+                ..Default::default()
+            },
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert_eq!(
+            outcome,
+            CommandExecution::DefaultBranchDrift {
+                bound: "main".into(),
+                current: "trunk".into()
+            }
+        );
+        assert_eq!(
+            session.api.transport().sent.get(),
+            0,
+            "no squash PUT is issued after drift"
+        );
+        assert!(
+            session.api.transport().gate_writes.borrow().is_empty(),
+            "the gate must not go green before the default proof"
+        );
+    }
+
+    #[test]
+    fn default_branch_read_failure_retries_instead_of_guessing_drift() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                default_branch_status: Some(401),
+                ..Default::default()
+            },
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(&outcome, CommandExecution::Retry(message) if message.contains("default branch")),
+            "{outcome:?}"
+        );
+        assert_eq!(session.api.transport().sent.get(), 0);
+        assert!(session.api.transport().gate_writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn default_change_after_gate_revokes_and_never_sends_the_squash() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                default_after_green: Some("trunk"),
+                ..Default::default()
+            },
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert_eq!(
+            outcome,
+            CommandExecution::DefaultBranchDrift {
+                bound: "main".into(),
+                current: "trunk".into()
+            }
+        );
+        assert_eq!(
+            *session.api.transport().gate_writes.borrow(),
+            vec!["success".to_string(), "failure".to_string()],
+            "the green gate is revoked after the post-gate proof"
+        );
+        assert_eq!(
+            session.api.transport().sent.get(),
+            0,
+            "no squash is sent after the default changes"
+        );
+        assert!(session.api.transport().merge_puts.borrow().is_empty());
+        // The rename is the only change: the old pull request target, ref and
+        // head were never reported as moved by the fixture.
+        assert!(
+            session
+                .api
+                .transport()
+                .base_reads
+                .borrow()
+                .iter()
+                .all(|sha| sha == &"a".repeat(40)),
+            "the bound base head stayed unchanged: {:?}",
+            session.api.transport().base_reads.borrow()
+        );
+        assert!(session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .any(|(_, url)| url.ends_with("/pulls/7")));
+    }
+
+    #[test]
+    fn default_read_failure_after_gate_revokes_and_retries() {
+        set_test_now(Some(302));
+        let auth = Auth::installation_token("test-only");
+        let (_queue, _work, command) = ready_merge_after_unfreeze();
+        let (session, mut context) = merge_session(
+            &command,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                default_after_green_status: Some(503),
+                ..Default::default()
+            },
+        );
+        let outcome = run_ready(session.execute_guarded(
+            &auth,
+            &command,
+            1,
+            &mut context,
+            false,
+            async |_, _| true,
+        ))
+        .unwrap();
+        assert!(
+            matches!(&outcome, CommandExecution::Retry(message)
+                if message.contains("re-verified before handoff")),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            *session.api.transport().gate_writes.borrow(),
+            vec!["success".to_string(), "failure".to_string()],
+            "an unconfirmed default read revokes the green gate"
+        );
+        assert_eq!(session.api.transport().sent.get(), 0);
+        assert!(session.api.transport().merge_puts.borrow().is_empty());
     }
 }

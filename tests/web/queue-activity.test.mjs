@@ -396,6 +396,37 @@ assert.match(homeZh, /bob/);
 assert.match(homeZh, /#7/);
 assert.doesNotMatch(homeZh, /Jump/);
 
+// --- Home: default-branch drift hold ---------------------------------------
+const driftState = {
+  status: "paused",
+  paused: {
+    reason: "default_branch_drift",
+    message:
+      "the repository default branch is `trunk` but this queue is bound to `main`; MergeSpan never rebinds automatically. Restore the default branch or move this repository to a deployment/queue bound to `trunk`.",
+  },
+  queue: [],
+  active: null,
+  blocked: [],
+};
+const driftEn = renderHomeAt("en", {
+  state: driftState,
+  statusKey: "paused",
+}).textContent;
+assert.match(driftEn, /Queue paused/);
+assert.match(driftEn, /bound to `main`/);
+assert.match(driftEn, /`trunk`/);
+assert.match(driftEn, /Restore the default branch/);
+assert.match(driftEn, /never rebinds/);
+assert.doesNotMatch(driftEn, /Starting the next candidate/);
+assert.doesNotMatch(driftEn, /Queue is clear/);
+
+const driftZh = renderHomeAt("zh-CN", {
+  state: driftState,
+  statusKey: "paused",
+}).textContent;
+assert.match(driftZh, /队列已暂停/);
+assert.match(driftZh, /bound to `main`/);
+
 // --- Activity ---------------------------------------------------------------
 const eventsEn = renderEventsAt("en").textContent;
 assert.match(eventsEn, /Activity/);
@@ -601,6 +632,38 @@ test("passed setup keeps only the repository configuration evidence visible", ()
   };
   visitLegacy(legacyNode);
   assert.deepEqual(legacyRowIds, []);
+  setLocale("en");
+});
+
+test("setup renders ignored configuration settings and suggestions as text", () => {
+  setLocale("en");
+  const detail =
+    "Mock base `main` configuration is valid. Ignored unknown setting(s): " +
+    "`requird_checks` (Did you mean `required_checks`?), " +
+    "`<img src=x onerror=\"window.__xss=1\">`. They do not change queue policy.";
+  const node = renderSetup({
+    setup: {
+      summary: "passed",
+      checks: [
+        {
+          id: "repository_config",
+          label: "Base configuration",
+          status: "passed",
+          detail,
+          remediation: "No action needed.",
+        },
+      ],
+    },
+    onRecheck: noop,
+  });
+  assert.match(node.textContent, /Ignored unknown setting\(s\)/);
+  assert.match(node.textContent, /requird_checks/);
+  assert.match(node.textContent, /Did you mean `required_checks`\?/);
+  assert.match(node.textContent, /<img src=x onerror="window\.__xss=1">/);
+  const findTag = (current, tag) =>
+    String(current?.tagName || "").toLowerCase() === tag ||
+    [...(current?.childNodes || [])].some((child) => findTag(child, tag));
+  assert.equal(findTag(node, "img"), false);
   setLocale("en");
 });
 

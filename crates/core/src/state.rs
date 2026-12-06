@@ -58,6 +58,12 @@ pub struct QueuedPullRequest {
     /// it. A fresh enqueue clears it.
     #[serde(default)]
     pub interrupted: bool,
+    /// A green pull request-head reuse proof was discarded after the base or
+    /// head moved. The rest of this queue attempt must rebuild the ordinary
+    /// candidate instead of discarding another proof. A fresh enqueue clears
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_pr_head_disallowed: bool,
 }
 
 /// A check status already requested from the runtime.
@@ -79,6 +85,8 @@ pub struct PublishedCheck {
 pub struct ActiveCandidate {
     pub pr: PrNumber,
     pub generation: Generation,
+    /// Exact candidate ref in use. Normally [`candidate_branch`], but a
+    /// recovered generation may persist a verified `-r<nonce>` sibling.
     pub branch: String,
     pub base_ref: String,
     /// Pull request head at candidate start, B.
@@ -89,6 +97,15 @@ pub struct ActiveCandidate {
     pub candidate_sha: Option<Sha>,
     /// Tree of C, used for fail-closed post-merge reconciliation.
     pub candidate_tree_sha: Option<Sha>,
+    /// The tested commit is the pull request head B, not a candidate branch.
+    /// No candidate ref exists, so no cleanup may be emitted for this attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_pr_head: bool,
+    /// This generation already fell back from the pull request-head proof.
+    /// Later requeues keep the ordinary candidate path until a fresh enqueue
+    /// or an authoritative base refresh makes a new proof meaningful.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_pr_head_disallowed: bool,
     pub phase: CandidatePhase,
     /// Highest checks observation sequence applied.
     pub checks_seq: Seq,
@@ -113,6 +130,8 @@ impl ActiveCandidate {
             base_sha: None,
             candidate_sha: None,
             candidate_tree_sha: None,
+            reuse_pr_head: false,
+            reuse_pr_head_disallowed: false,
             phase,
             checks_seq: 0,
             validation_started_at_ms: None,
@@ -124,6 +143,11 @@ impl ActiveCandidate {
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum CandidatePhase {
     Creating {
+        command_id: CommandId,
+    },
+    /// Proving the pull request head can be verified directly, before any
+    /// candidate ref mutation is planned.
+    ProvingReuse {
         command_id: CommandId,
     },
     Validating,

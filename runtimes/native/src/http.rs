@@ -41,6 +41,10 @@ impl NativeTransport {
             .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            // The durable outbox owns retries. Disable the HTTP/2 transport's
+            // implicit retry (and any future default) so one call can never
+            // bill more than one send under the shared slice cap.
+            .retry(reqwest::retry::never())
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
@@ -63,6 +67,15 @@ impl Transport for NativeTransport {
             return Err(TransportError::new("GitHub request body exceeds the limit"));
         }
 
+        self.send_validated(request).await
+    }
+}
+
+impl NativeTransport {
+    async fn send_validated(
+        &self,
+        request: TransportRequest,
+    ) -> Result<TransportResponse, TransportError> {
         let method = match request.method {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
@@ -82,10 +95,17 @@ impl Transport for NativeTransport {
             builder = builder.body(body);
         }
 
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, builder.send())
-            .await
-            .map_err(|_| TransportError::new("GitHub transport timed out"))?
-            .map_err(|_| TransportError::new("GitHub transport failed"))?;
+        let timeout = request
+            .timeout_ms
+            .map(Duration::from_millis)
+            .map_or(REQUEST_TIMEOUT, |timeout| timeout.min(REQUEST_TIMEOUT));
+        let response = builder.timeout(timeout).send().await.map_err(|error| {
+            if error.is_timeout() {
+                TransportError::new("GitHub transport timed out")
+            } else {
+                TransportError::new("GitHub transport failed")
+            }
+        })?;
 
         let status = response.status().as_u16();
         let headers = response
@@ -123,11 +143,13 @@ impl Transport for NativeTransport {
 async fn read_bounded(response: reqwest::Response) -> Result<Vec<u8>, TransportError> {
     let mut response = response;
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| TransportError::new("GitHub response body read failed"))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            TransportError::new("GitHub response body timed out")
+        } else {
+            TransportError::new("GitHub response body read failed")
+        }
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             return Err(TransportError::new(
                 "GitHub response body exceeds the limit",
@@ -175,5 +197,42 @@ mod tests {
     fn body_limits_are_fixed() {
         assert_eq!(MAX_RESPONSE_BYTES, 2 * 1024 * 1024);
         assert_eq!(MAX_REQUEST_BYTES, 2 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn request_timeout_covers_stalled_response_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let transport = NativeTransport {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let request = TransportRequest {
+            method: Method::Get,
+            url: format!("http://{addr}/"),
+            headers: vec![],
+            body: None,
+            follow_redirects: false,
+            observe_only: true,
+            timeout_ms: Some(250),
+        };
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), transport.send_validated(request)).await;
+        server.abort();
+        let Err(error) = result.expect("request deadline did not cover the stalled body") else {
+            panic!("incomplete response unexpectedly succeeded");
+        };
+        assert_eq!(error.to_string(), "GitHub response body timed out");
     }
 }

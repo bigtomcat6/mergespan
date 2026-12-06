@@ -18,12 +18,14 @@ use crate::dashboard::gateway::{
     GatewayError, GitHubGateway, RepoGrant, RepoListLimits, RepoPage, RepoRef, UserIdentity,
 };
 use crate::dashboard::http::Request;
+use crate::dashboard::model::{EventKind, EventShas, EventSource, EventView};
 use crate::dashboard::oauth::CounterEntropy;
 use crate::dashboard::policy::Permission;
 use crate::dashboard::service::Dashboard;
 use crate::dashboard::session::{Session, SessionSigner};
 use crate::dashboard::setup::{SetupCheck, FAILED, PASSED};
 use crate::dashboard::{MAX_REPOSITORY_CURSOR_BYTES, MAX_REPOSITORY_CURSOR_STATE_BYTES};
+use mergespan_core::ConfigWarning;
 
 fn block_on<F: Future>(future: F) -> F::Output {
     struct ThreadWake;
@@ -63,6 +65,28 @@ fn repo_grant(repo: RepoRef, permission: Permission) -> RepoGrant {
         repository_id: 1,
         repo,
         permission,
+    }
+}
+
+fn rename_event(from: &str, to: &str) -> EventView {
+    EventView {
+        id: "1".into(),
+        at_ms: NOW,
+        kind: EventKind::RepositoryRenamed,
+        pr: None,
+        generation: None,
+        source: EventSource::System,
+        actor: None,
+        request_id: None,
+        shas: EventShas::default(),
+        detail: serde_json::json!({
+            "type": "repository_renamed",
+            "from": from,
+            "to": to,
+        }),
+        title: None,
+        author: None,
+        result: None,
     }
 }
 
@@ -902,6 +926,71 @@ fn diagnostics_has_zero_counters_for_empty_backend() {
 }
 
 #[test]
+fn diagnostics_reports_cached_setup_warnings_on_cold_call() {
+    let repo = RepoRef::new(REPO.0, REPO.1);
+    let warning = ConfigWarning {
+        field: "requird_checks".into(),
+        suggestion: Some("required_checks".into()),
+    };
+    let gateway = StubGateway::new()
+        .allow(7, "alice", repo.clone(), Permission::Read)
+        .with_grants(vec![repo_grant(repo, Permission::Read)])
+        .with_setup_checks(vec![SetupCheck::new(
+            "repository_config",
+            "Base configuration",
+            PASSED,
+            "valid",
+            "none",
+        )
+        .with_warnings(vec![warning.clone()])]);
+    let dashboard = Dashboard::new(
+        config(),
+        StubBackend::idle(Permission::Read),
+        gateway.clone(),
+        NoAssets,
+    )
+    .unwrap();
+    let entropy = CounterEntropy::new();
+
+    let first = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/diagnostics",
+            Some(("alice", "csrf")),
+        ),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(first.status, 200);
+    let fields = json(&first)["ignored_fields"].clone();
+    assert_eq!(fields[0]["field"], "requird_checks");
+    assert_eq!(fields[0]["suggestion"], "required_checks");
+    assert_eq!(
+        gateway.setup_calls(),
+        1,
+        "cold diagnostics performs one setup read"
+    );
+
+    let second = block_on(dashboard.handle(
+        request(
+            "GET",
+            "/api/v1/repos/acme/demo/diagnostics",
+            Some(("alice", "csrf")),
+        ),
+        NOW + 1_000,
+        &entropy,
+    ));
+    assert_eq!(second.status, 200);
+    let fields = json(&second)["ignored_fields"].clone();
+    assert_eq!(fields[0]["field"], "requird_checks");
+    assert_eq!(
+        gateway.setup_calls(),
+        1,
+        "warm diagnostics reuses the cache"
+    );
+}
+
+#[test]
 fn diagnostics_reports_build_metadata_for_initialized_and_uninitialized_repositories() {
     let repo = RepoRef::new(REPO.0, REPO.1);
     let gateway = StubGateway::new()
@@ -1692,4 +1781,37 @@ fn unknown_or_expired_event_id_is_404_after_read_permission() {
     ));
     assert_eq!(response.status, 404);
     assert_eq!(json(&response)["error"]["code"], "not_found");
+}
+
+#[test]
+fn activity_accepts_and_filters_a_repository_renamed_row() {
+    let repo = RepoRef::new(REPO.0, REPO.1);
+    let gateway = StubGateway::new().allow(7, "alice", repo, Permission::Read);
+    let backend = StubBackend::idle(Permission::Read)
+        .with_events(vec![rename_event("acme/demo", "acme/demo")]);
+    let dashboard = Dashboard::new(config(), backend, gateway, NoAssets).unwrap();
+    let entropy = CounterEntropy::new();
+    let cookie = session_cookie(&SessionSigner::new(SESSION_SECRET).unwrap(), "csrf");
+    let get = |path: &str| {
+        Request::new("GET", path).with_header("cookie", format!("mergespan_session={cookie}"))
+    };
+
+    let response = block_on(dashboard.handle(
+        get("/api/v1/repos/acme/demo/events?kinds=repository_renamed"),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(response.status, 200);
+    let body = json(&response);
+    assert_eq!(body["events"][0]["kind"], "repository_renamed");
+    assert_eq!(body["events"][0]["detail"]["from"], "acme/demo");
+    assert_eq!(body["events"][0]["detail"]["to"], "acme/demo");
+
+    let response = block_on(dashboard.handle(
+        get("/api/v1/repos/acme/demo/events?kinds=repository_renamed,not_a_kind"),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(response.status, 400);
+    assert_eq!(json(&response)["error"]["code"], "invalid_request");
 }

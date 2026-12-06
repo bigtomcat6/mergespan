@@ -7,12 +7,16 @@
 
 use std::rc::Rc;
 
-use mergespan_engine::orchestration::{Budget, Budgeted, Connector};
+use mergespan_engine::orchestration::{
+    probe_repository_token, route_repository_installation, Budget, Budgeted, Connector,
+    InstallationLookup, TokenPresence,
+};
 use mergespan_engine::platform::{self, LogSink};
 use mergespan_engine::queue_api::BotIdentityCache;
 use mergespan_github::api::{GitHubApi, Method, Transport, TransportRequest, TransportResponse};
 use mergespan_github::auth::Signer;
 use mergespan_github::error::{SignerError, TransportError};
+use mergespan_github::model::Repo;
 use worker::{Env, Error};
 
 use crate::config::{GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY};
@@ -57,7 +61,8 @@ impl Transport for FetchTransport {
         request: TransportRequest,
     ) -> std::result::Result<TransportResponse, TransportError> {
         let token_exchange = token_marker::is_token_exchange(request.method, &request.url);
-        let response = github_once(&HttpRequest {
+        let timeout = request.timeout_ms.map(std::time::Duration::from_millis);
+        let http = HttpRequest {
             method: match request.method {
                 Method::Get => HttpMethod::Get,
                 Method::Post => HttpMethod::Post,
@@ -68,9 +73,10 @@ impl Transport for FetchTransport {
             url: request.url,
             headers: request.headers,
             body: request.body,
-        })
-        .await
-        .map_err(|_| TransportError::new("GitHub transport failed"))?;
+        };
+        let response = github_once(&http, timeout)
+            .await
+            .map_err(|_| TransportError::new("GitHub transport failed"))?;
         let response = TransportResponse {
             status: response.status,
             headers: response.headers,
@@ -155,5 +161,34 @@ impl Connector for CloudflareConnector<'_> {
 
     fn bot_identity_cache(&self) -> Option<Rc<BotIdentityCache>> {
         Some(BOT_IDENTITY_CACHE.with(Rc::clone))
+    }
+
+    fn budget_exhausted(&self) -> bool {
+        self.budget.exhausted()
+    }
+
+    async fn repository_token_presence(
+        &self,
+        app_id: u64,
+        installation_id: u64,
+        repository_id: u64,
+        now_unix: u64,
+    ) -> TokenPresence {
+        let Ok(api) = self.api().await else {
+            return TokenPresence::Unknown;
+        };
+        probe_repository_token(&api, app_id, installation_id, repository_id, now_unix).await
+    }
+
+    async fn repository_installation_lookup(
+        &self,
+        app_id: u64,
+        repo: &Repo,
+        now_unix: u64,
+    ) -> InstallationLookup {
+        let Ok(api) = self.api().await else {
+            return InstallationLookup::Unknown;
+        };
+        route_repository_installation(&api, app_id, repo, now_unix).await
     }
 }

@@ -17,10 +17,12 @@ use mergespan_engine::dashboard::backend::BackendError;
 use mergespan_engine::dashboard::bridge::{self, DashboardOperation as BridgeOperation};
 use mergespan_engine::dashboard::relay::do_relay_signer;
 use mergespan_engine::dashboard::RepoRef;
-use mergespan_engine::durable::{AcceptOutcome, Alarm, Durable, Exclusive, RuntimeError};
+use mergespan_engine::durable::{
+    AcceptOutcome, Alarm, AlarmSchedule, Durable, Exclusive, RuntimeError,
+};
 use std::cell::Cell;
 use wasm_bindgen::JsValue;
-use worker::{DurableObject, Env, Request, Response, ScheduledTime, State, Storage};
+use worker::{DurableObject, Env, Request, Response, ScheduledTime, State};
 
 #[worker::durable_object(alarm)]
 pub struct RepositoryObject {
@@ -29,6 +31,8 @@ pub struct RepositoryObject {
     store: SqlStore<WorkerSql>,
     checkpoint_lock: Mutex<()>,
     running: Cell<bool>,
+    /// Successful `setAlarm` calls, one billed storage row each.
+    provisional_alarm: Cell<Option<u64>>,
 }
 
 /// Runtime error passed through the engine's durable driver. The wrapped
@@ -68,10 +72,21 @@ impl Exclusive for RepositoryObject {
 impl Alarm for RepositoryObject {
     type Error = CfRuntimeError;
 
-    async fn arm(&self, at_ms: u64, only_earlier: bool) -> Result<(), CfRuntimeError> {
-        arm(&self.state.storage(), at_ms, only_earlier)
+    async fn arm(&self, at_ms: u64, _: bool) -> Result<(), CfRuntimeError> {
+        self.schedule(at_ms, AlarmSchedule::Earlier).await
+    }
+
+    async fn backstop(&self, at_ms: u64) -> Result<(), CfRuntimeError> {
+        self.schedule(at_ms, AlarmSchedule::Backstop).await
+    }
+
+    async fn settle(&self, at_ms: u64, retry_floor: u64) -> Result<(), CfRuntimeError> {
+        self.schedule(at_ms, AlarmSchedule::Settle { retry_floor })
             .await
-            .map_err(CfRuntimeError::from)
+    }
+
+    fn consumed(&self) {
+        self.provisional_alarm.set(None);
     }
 
     async fn disarm(&self) -> Result<(), CfRuntimeError> {
@@ -79,11 +94,51 @@ impl Alarm for RepositoryObject {
             .storage()
             .delete_alarm()
             .await
+            .map_err(CfRuntimeError::from)?;
+        self.provisional_alarm.set(None);
+        Ok(())
+    }
+
+    async fn purge_store(&self) -> Result<(), CfRuntimeError> {
+        // `delete_all` is one atomic operation over the object's storage keys
+        // AND its SQLite tables, and it clears the alarm with them. Nothing is
+        // deleted or disarmed beforehand. Recreate the schema only on the
+        // next request, not as a second fallible step of the purge.
+        self.state
+            .storage()
+            .delete_all()
+            .await
             .map_err(CfRuntimeError::from)
+    }
+
+    fn purge_owns_store(&self) -> bool {
+        // `deleteAll` removed the SQL tables and the alarm with the keys.
+        // The store recreates its idempotent schema on the next read, so the
+        // engine must not run a separate row purge or disarm first.
+        true
     }
 }
 
 impl RepositoryObject {
+    async fn schedule(&self, at: u64, mode: AlarmSchedule) -> Result<(), CfRuntimeError> {
+        let storage = self.state.storage();
+        let existing = storage.get_alarm().await?.map(|at| at as u64);
+        let (next, owned) = mode.choose(existing, self.provisional_alarm.get(), at);
+        let next = next.min(8_640_000_000_000_000);
+        if existing != Some(next) {
+            storage
+                .set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(
+                    next as f64,
+                ))))
+                .await?;
+            if let Ok(wall) = now() {
+                self.store.record_alarm_set(wall);
+            }
+        }
+        self.provisional_alarm.set(owned.map(|at| at.min(next)));
+        Ok(())
+    }
+
     /// Signed, already-authorized dashboard read/action relay.
     ///
     /// The Worker resolves the browser session and collaborator permission
@@ -158,6 +213,10 @@ impl RepositoryObject {
         }
 
         let durable = self.durable();
+        durable
+            .schedule_access_check(time)
+            .await
+            .map_err(CfRuntimeError::into_inner)?;
         let permission = request.permission;
         let operation = match request.operation {
             DashboardOperation::Summary { now_ms } => BridgeOperation::Summary {
@@ -221,7 +280,6 @@ impl RepositoryObject {
                 acknowledged,
             } => BridgeOperation::action(
                 action.into_action(),
-                identity,
                 actor,
                 request_id,
                 permission.into(),
@@ -229,7 +287,7 @@ impl RepositoryObject {
                 time,
             ),
         };
-        match bridge::dispatch(&durable, operation).await {
+        match bridge::dispatch(&durable, identity, operation).await {
             Ok(value) => dashboard_response(value),
             Err(error) => backend_response(error),
         }
@@ -249,6 +307,7 @@ impl DurableObject for RepositoryObject {
             store,
             checkpoint_lock: Mutex::new(()),
             running: Cell::new(false),
+            provisional_alarm: Cell::new(None),
         }
     }
 
@@ -309,6 +368,10 @@ impl DurableObject for RepositoryObject {
             return Response::empty();
         }
         let _running = Running(&self.running);
+        {
+            let _gate = self.checkpoint_lock.lock().await;
+            self.consumed();
+        }
         let durable = Durable {
             store: &self.store,
             gate: self,
@@ -362,12 +425,16 @@ impl RepositoryObject {
         }
         let durable = self.durable();
         let outcome = durable
-            .accept_hint(identity, &hint, time)
+            .accept_hint(identity, &hint, time, &CloudflareConnector::new(&self.env))
             .await
             .map_err(CfRuntimeError::into_inner)?;
         match outcome {
             AcceptOutcome::IdentityMismatch => Response::error("identity mismatch", 403),
             AcceptOutcome::Busy => Response::error("queue busy", 503),
+            AcceptOutcome::SlugUnverified => Response::error(
+                "repository slug could not be verified; redeliver the webhook",
+                503,
+            ),
             AcceptOutcome::Accepted | AcceptOutcome::Duplicate | AcceptOutcome::Ignored => {
                 Response::empty()
             }
@@ -381,21 +448,4 @@ impl RepositoryObject {
             alarm: self,
         }
     }
-}
-
-async fn arm(storage: &Storage, at: u64, only_earlier: bool) -> worker::Result<()> {
-    let at = at.min(8_640_000_000_000_000);
-    if only_earlier
-        && storage
-            .get_alarm()
-            .await?
-            .is_some_and(|existing| existing <= at as i64)
-    {
-        return Ok(());
-    }
-    storage
-        .set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(
-            at as f64,
-        ))))
-        .await
 }

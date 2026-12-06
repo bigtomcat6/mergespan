@@ -1,6 +1,6 @@
 # MergeSpan
 
-MergeSpan is a GitHub App merge queue for one repository and one target branch. A non-draft pull request enters the queue by carrying the configured label (the default is `queue`). MergeSpan creates a temporary branch from the current base commit plus the pull request's head, runs the repository's configured checks against that exact candidate commit, and then squash-merges the pull request when the candidate is green and the base has not moved.
+MergeSpan is a GitHub App merge queue for one repository and one target branch. A non-draft pull request enters the queue by carrying the configured label (the default is `queue`). In the default `pr_and_queue` mode, when the pull request head already contains the current base and every required check has a completed `success` run on that exact head, MergeSpan can reuse those checks and squash without a candidate branch. Otherwise (and always in `queue_only`), it creates a temporary branch from the current base commit plus the pull request's head, runs the repository's configured checks against that exact candidate commit, and then squash-merges the pull request when the tested commit is green and the base has not moved.
 
 This page is the book landing page. Start with the [Quick Start](quick-start.md), or read [How It Works](how-it-works.md) for the full state machine.
 
@@ -12,7 +12,7 @@ Without a queue, a pull request's checks run against an old base. Two pull reque
 
 ## What MergeSpan does in one sentence
 
-For a single base branch, MergeSpan builds the candidate commit (base tip + pull request head), waits for the configured checks on that candidate's SHA, and squash-merges only if the candidate is green and the base has not moved.
+For a single base branch, MergeSpan verifies the commit that will be merged: it reuses green required checks on the exact pull request head when that head already contains the current base, and otherwise builds a candidate commit (base tip + pull request head) and waits for the configured checks on that candidate's SHA. It squash-merges only if the tested commit is green and the base has not moved.
 
 ## Design constraints (v0.1)
 
@@ -23,7 +23,7 @@ v0.1 is deliberately narrow:
 - **No batching.** One pull request is verified at a time; there is no merge batch or speculative batch validation.
 - **No speculative parallel candidates.** MergeSpan does not build speculative candidates for multiple queued pull requests in parallel; it serializes.
 - **No fork pull requests.** With `same_repo_only = true` (required by the v0.1 runtime), only same-repository heads are admitted. Fork heads are not queued.
-- **No workflow writes.** The App does not request the Workflows permission; it does not modify repository workflow files.
+- **Workflows permission for candidate merges.** The App requires Workflows read and write so a candidate merge can create workflow content that already exists in the pull request head. MergeSpan never changes App settings and does not otherwise modify workflow files.
 - **No Administration permission.** MergeSpan does not request or use Administration.
 
 ## Status and release
@@ -48,7 +48,7 @@ v0.1 is early software. The release workflow builds and publishes tagged artifac
 | Concern | Path |
 | --- | --- |
 | Configuration parser and defaults | `crates/core/src/config.rs` |
-| Queue reducer (candidate, checks, merge) | `crates/core/src/machine.rs` |
+| Queue reducer (validation path, checks, merge) | `crates/core/src/machine.rs` |
 | Durable coordinator (outbox, reconciliation) | `crates/engine/src/coordinator.rs` |
 | GitHub API client and webhook models | `crates/github/src/` |
 | Cloudflare Worker runtime | `runtimes/cloudflare/src/` |

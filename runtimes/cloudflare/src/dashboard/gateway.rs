@@ -77,7 +77,8 @@ struct DashboardTransport;
 
 impl Transport for DashboardTransport {
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
-        let response = github_once(&HttpRequest {
+        let timeout = request.timeout_ms.map(std::time::Duration::from_millis);
+        let http = HttpRequest {
             method: match request.method {
                 Method::Get => HttpMethod::Get,
                 Method::Post => HttpMethod::Post,
@@ -88,9 +89,10 @@ impl Transport for DashboardTransport {
             url: request.url,
             headers: request.headers,
             body: request.body,
-        })
-        .await
-        .map_err(|_| TransportError::new("dashboard GitHub transport failed"))?;
+        };
+        let response = github_once(&http, timeout)
+            .await
+            .map_err(|_| TransportError::new("dashboard GitHub transport failed"))?;
         Ok(TransportResponse {
             status: response.status,
             headers: response.headers,
