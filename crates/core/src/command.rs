@@ -491,7 +491,7 @@ fn code_span(value: &str) -> String {
         .max()
         .unwrap_or(0);
     let fence = "`".repeat(longest + 1);
-    if value.starts_with(' ') || value.ends_with(' ') {
+    if value.starts_with([' ', '`']) || value.ends_with([' ', '`']) {
         format!("{fence} {value} {fence}")
     } else {
         format!("{fence}{value}{fence}")
@@ -736,6 +736,10 @@ mod tests {
         );
         assert!(detail.contains("``.github/workflows/odd`name.yml``"));
         assert!(detail.contains("``queue`label``"));
+
+        let detail = evidence.detail("`release", "queue`");
+        assert!(detail.contains("`` `release ``"));
+        assert!(detail.contains("`` queue` ``"));
     }
 
     #[test]

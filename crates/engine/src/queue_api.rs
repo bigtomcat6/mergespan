@@ -4953,7 +4953,7 @@ where
     S: Signer,
 {
     let now = now_ms()?;
-    let remaining = (now < deadline_ms).then_some(deadline_ms - now)?;
+    let remaining = deadline_ms.checked_sub(now).filter(|&ms| ms > 0)?;
     api.compare_commits_advisory(repo, base_sha, head_sha, remaining, auth)
         .await
         .ok()
@@ -10237,6 +10237,27 @@ mod tests {
             .iter()
             .map(|path| serde_json::json!({"filename": path, "status": "modified"}))
             .collect()
+    }
+
+    #[test]
+    fn workflow_permission_advisory_compare_skips_expired_and_zero_budget() {
+        let api = GitHubApi::new(LabelTransport::new(vec![]), NeverSign);
+        let repo = mergespan_github::model::Repo::new("acme", "demo").unwrap();
+        let auth = Auth::installation_token("test-only");
+        set_test_now(Some(1_000));
+        for deadline in [999, 1_000] {
+            assert!(run_ready(advisory_compare(
+                &api,
+                &repo,
+                &"a".repeat(40),
+                &"b".repeat(40),
+                deadline,
+                &auth,
+            ))
+            .is_none());
+        }
+        set_test_now(None);
+        assert!(api.transport().requests.borrow().is_empty());
     }
 
     #[test]

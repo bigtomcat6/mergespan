@@ -96,10 +96,21 @@ export function github(publicKey) {
       case "GET /pulls/7": return json(200, world.pull());
       case `GET /pulls/${FRESH.pr}`: return json(200, world.pull(FRESH.pr));
       case `GET /compare/${SQUASH}...${FRESH.head}`:
-      case `GET /compare/${BASE}...${HEAD}`: return json(200, {
-        status: "diverged", ahead_by: 1, behind_by: 1, total_commits: 1,
-        base_commit: { sha: route.includes(SQUASH) ? SQUASH : BASE }, merge_base_commit: { sha: OTHER },
-      });
+      case `GET /compare/${BASE}...${HEAD}`: {
+        if (world.workflowRefused && world.creates) {
+          return new Response(new ReadableStream({
+            start(controller) {
+              world.stalledCompareAt = Date.now();
+              // Flush headers and part of the JSON, but never finish the body.
+              controller.enqueue(new TextEncoder().encode('{"status":'));
+            },
+          }), { headers: { "content-type": "application/json" } });
+        }
+        return json(200, {
+          status: "diverged", ahead_by: 1, behind_by: 1, total_commits: 1,
+          base_commit: { sha: route.includes(SQUASH) ? SQUASH : BASE }, merge_base_commit: { sha: OTHER },
+        });
+      }
       case `GET /branches/${BRANCH}`: return world.branch ? json(200, { name: BRANCH, commit: { sha: world.branch } }) : json(404);
       case `GET /branches/${FRESH.branch}`:
         return fresh.branch ? json(200, { name: FRESH.branch, commit: { sha: fresh.branch } }) : json(404);
@@ -131,6 +142,7 @@ export function github(publicKey) {
         assert.equal(world.branch, BASE);
         world.creates++;
         if (world.createConflict) return json(409, { message: "Merge conflict creating candidate" });
+        if (world.workflowRefused) return json(409, { message: "Repository rule violations found refusing to allow a GitHub App to create or update workflow .github/workflows/verify.yml without workflows permission" });
         world.branch = CANDIDATE;
         return json(201, { sha: CANDIDATE });
       }

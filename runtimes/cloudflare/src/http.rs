@@ -183,19 +183,10 @@ impl FetchClient {
 
     #[cfg(target_arch = "wasm32")]
     pub async fn send(&self, mut request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        self.send_with_timeout(&mut request, None).await
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    async fn send_with_timeout(
-        &self,
-        request: &mut HttpRequest,
-        timeout: Option<std::time::Duration>,
-    ) -> Result<HttpResponse, HttpError> {
         let mut redirects = 0u8;
         loop {
             let url = parse_https_url(&request.url)?;
-            let mut response = send_once(request, timeout).await?;
+            let mut response = send_once(&request, None).await?;
             let status = response.status_code();
 
             if is_redirect_status(status) {
@@ -219,7 +210,7 @@ impl FetchClient {
                 if !same_origin {
                     headers.retain(|(name, _)| !is_sensitive_header(name));
                 }
-                *request = HttpRequest {
+                request = HttpRequest {
                     method,
                     url: next.to_string(),
                     headers,
@@ -326,7 +317,7 @@ fn bounded_snippet(body: &[u8]) -> String {
 #[cfg(target_arch = "wasm32")]
 async fn send_once(
     request: &HttpRequest,
-    timeout: Option<std::time::Duration>,
+    signal: Option<&worker::AbortSignal>,
 ) -> Result<worker::Response, HttpError> {
     use worker::{Headers, Method, Request, RequestInit, RequestRedirect};
 
@@ -357,27 +348,11 @@ async fn send_once(
 
     let req = Request::new_with_init(&request.url, &init).map_err(|_| HttpError::InvalidUrl)?;
     let fetch = worker::Fetch::Request(req);
-    let Some(timeout) = timeout else {
-        return fetch.send().await.map_err(|_| HttpError::Transport);
-    };
-
-    // Workers `fetch` has no built-in timeout. Abort it explicitly so an
-    // advisory read cannot hold a command open indefinitely.
-    let controller = worker::AbortController::default();
-    let signal = controller.signal();
-    let request = fetch.send_with_signal(&signal);
-    futures_util::pin_mut!(request);
-    let timer = worker::Delay::from(timeout);
-    futures_util::pin_mut!(timer);
-    match futures_util::future::select(request, timer).await {
-        futures_util::future::Either::Left((response, _)) => {
-            response.map_err(|_| HttpError::Transport)
-        }
-        futures_util::future::Either::Right(((), _)) => {
-            controller.abort();
-            Err(HttpError::Timeout)
-        }
+    match signal {
+        Some(signal) => fetch.send_with_signal(signal).await,
+        None => fetch.send().await,
     }
+    .map_err(|_| HttpError::Transport)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -418,12 +393,32 @@ pub async fn github_once(
     if !request.url.starts_with("https://api.github.com/") {
         return Err(HttpError::InvalidUrl);
     }
-    let mut response = send_once(request, timeout).await?;
-    Ok(HttpResponse {
-        status: response.status_code(),
-        headers: collect_headers(&response),
-        body: read_bounded_body(&mut response, DEFAULT_MAX_RESPONSE_BYTES).await?,
-    })
+
+    let send = async |signal| {
+        let mut response = send_once(request, signal).await?;
+        Ok(HttpResponse {
+            status: response.status_code(),
+            headers: collect_headers(&response),
+            body: read_bounded_body(&mut response, DEFAULT_MAX_RESPONSE_BYTES).await?,
+        })
+    };
+    let Some(timeout) = timeout else {
+        return send(None).await;
+    };
+
+    // Keep the same deadline after fetch returns headers, through the body read.
+    let controller = worker::AbortController::default();
+    let signal = controller.signal();
+    let response = send(Some(&signal));
+    let timer = worker::Delay::from(timeout);
+    futures_util::pin_mut!(response, timer);
+    match futures_util::future::select(timer, response).await {
+        futures_util::future::Either::Left(((), _)) => {
+            controller.abort();
+            Err(HttpError::Timeout)
+        }
+        futures_util::future::Either::Right((result, _)) => result,
+    }
 }
 
 #[cfg(test)]
