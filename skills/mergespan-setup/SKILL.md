@@ -13,9 +13,11 @@ This skill covers v0.1: squash, same-repository pull requests, and GitHub Action
 check runs on one repository and its base branch — the repository's actual
 default branch (commonly `main`). Another explicit `base` is not supported
 at initialization; renaming the default later fails closed until restored.
-The default CI mode is PR-plus-queue. Queue-only CI is an explicit option only
-where the running release includes it; v0.1.0 and older reject `ci_mode`, so
-never write it against them. If a working gate already exists, use
+The commands below write `main`; when the default branch is another name, such
+as `master`, use that name instead. The default CI mode is PR-plus-queue.
+Queue-only CI is an explicit option only where the running release includes it
+(v0.2.0 and newer); v0.1.0 and older reject `ci_mode`, so never write it
+against them. If a working gate already exists, use
 `mergespan-pr` and `mergespan-usage` instead. Do not deploy, create or install
 the App, or ask for the private key or webhook secret.
 
@@ -108,7 +110,7 @@ protection.
 
 ## 2. Confirm the scope and get the App ID
 
-- `main` only: `base = "<other>"` fails with `ConfigMismatch`; there is no valid workaround. Stop.
+- Default branch only: the queue binds to the repository's actual default branch, whatever its name (`main`, `master`, ...). A `base` that differs from it fails with `ConfigMismatch` and there is no valid workaround; stop only if the user needs a non-default base.
 - Squash only; there is no merge-method setting.
 - Same-repository pull requests only; fork pull requests are never queued.
 - CI mode: the default `pr_and_queue` runs checks on pull requests and
@@ -216,8 +218,8 @@ against this list instead of relying on a typo being ignored.
 **Do not add `ci_mode` or `min_version` unless the running deployment includes
 them.** v0.1.0 and older reject either key as unknown and stop initialization.
 `min_version` is itself unavailable on those releases, so it cannot make them
-accept a newer key. The v0.1.0 tag predates both features; no later release is
-tagged in this tree, and a release note or tag does not prove what is running.
+accept a newer key. v0.2.0 is the first release with both features, and a release
+note or tag does not prove what is running.
 Read the running build's `version` and `commit` from the diagnostics payload
 (for example `GET /api/v1/repos/<owner>/<repo>/diagnostics`), which also lists
 ignored top-level keys and any close-key suggestion. If you cannot determine the
@@ -231,6 +233,7 @@ candidate list and make the mode explicit:
 
 ```toml
 ci_mode = "queue_only"
+min_version = "0.2.0"
 required_checks = ["verify / fast", "verify / integration"]
 same_repo_only = true
 ```
