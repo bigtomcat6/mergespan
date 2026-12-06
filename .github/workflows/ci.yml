@@ -276,7 +276,7 @@ jobs:
           cp -R --no-preserve=timestamps "$fresh/." "$GITHUB_WORKSPACE/"
           rm -rf "$fresh"
           git -C "$GITHUB_WORKSPACE" rev-parse HEAD
-          sample=$(git -C "$GITHUB_WORKSPACE" ls-files | head -n 1)
+          sample=$(git -C "$GITHUB_WORKSPACE" ls-files | sed -n '1p')
           stat -c '%y %n' "$GITHUB_WORKSPACE/$sample"
       - name: "Probe: restore cold amd64 target archive"
         shell: bash
@@ -358,7 +358,7 @@ jobs:
           cp -R --no-preserve=timestamps "$fresh/." "$GITHUB_WORKSPACE/"
           rm -rf "$fresh"
           git -C "$GITHUB_WORKSPACE" rev-parse HEAD
-          sample=$(git -C "$GITHUB_WORKSPACE" ls-files | head -n 1)
+          sample=$(git -C "$GITHUB_WORKSPACE" ls-files | sed -n '1p')
           stat -c '%y %n' "$GITHUB_WORKSPACE/$sample"
       - name: "Probe: restore cold arm64 target archive"
         shell: bash
@@ -440,7 +440,7 @@ jobs:
           cp -R --no-preserve=timestamps "$fresh/." "$GITHUB_WORKSPACE/"
           rm -rf "$fresh"
           git -C "$GITHUB_WORKSPACE" rev-parse HEAD
-          sample=$(git -C "$GITHUB_WORKSPACE" ls-files | head -n 1)
+          sample=$(git -C "$GITHUB_WORKSPACE" ls-files | sed -n '1p')
           stat -c '%y %n' "$GITHUB_WORKSPACE/$sample"
       - name: "Probe: restore cold worker target archive"
         shell: bash
