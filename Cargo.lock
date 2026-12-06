@@ -862,7 +862,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mergespan-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "semver",
  "serde",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "mergespan-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hmac",
  "mergespan-core",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "mergespan-github"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "mergespan-runtime-cloudflare"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "mergespan-runtime-native"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "clap",
