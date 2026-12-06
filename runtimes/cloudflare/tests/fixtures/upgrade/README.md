@@ -18,6 +18,7 @@ PUT. This is deliberately frozen: do not regenerate it to make a new format
 pass. A schema change that cannot read it is a migration, not a routine
 release.
 
-I1 is exercised again by changing only the synthetic merged commit's tree, and
-again by changing only its parent; the Worker must pause with
-`PostMergeMismatch` rather than report success.
+The harness reports this as `legacy-v1` compatibility. Its I1 cases use
+separate, unseeded stores: the running writer applies one squash with its
+reply withheld, then the reader verifies the correct parent and tree or
+records `post_merge_mismatch` after either one is changed.
