@@ -71,6 +71,8 @@ on:
       - .github/scripts/reap-job-target.sh
       - .github/scripts/reap-job-target.test.sh
       - .github/scripts/checkpoint-smoke.sh
+      - .github/scripts/checkpoint-smoke-rows.py
+      - .github/scripts/checkpoint-smoke-rows.test.py
       - .github/scripts/worker-checkpoint-smoke.mjs
       - .github/scripts/upgrade-smoke.sh
       - crates/engine/tests/fixtures/upgrade/**
@@ -156,6 +158,7 @@ jobs:
           bash .github/scripts/fetch-previous-release.test.sh
           bash .github/scripts/check-release-tools.test.sh
           bash .github/scripts/check-worker-proof.test.sh
+          python3 .github/scripts/checkpoint-smoke-rows.test.py
           bash .github/scripts/release-evidence.test.sh
           bash .github/scripts/reap-job-target.test.sh
 

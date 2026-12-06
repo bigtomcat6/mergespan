@@ -16,7 +16,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { github, BASE, HEAD, CANDIDATE, TREE, SQUASH, OTHER } from "./worker-smoke-github.mjs";
+import { github, BASE, HEAD, CANDIDATE, TREE, SQUASH, OTHER, FRESH } from "./worker-smoke-github.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = path.join(here, "../../runtimes/cloudflare/tests/fixtures/upgrade/checkpoint-v1-merge.json");
@@ -119,10 +119,10 @@ with sqlite3.connect(sys.argv[1]) as db:
 }
 
 const coordinator = (state) => state?.snapshot.coordinator;
-const terminal = (state) => state?.events.filter((event) => event.pr === 7 && ["merged", "dequeued"].includes(event.kind)) ?? [];
+const terminal = (state, pr = 7) => state?.events.filter((event) => event.pr === pr && ["merged", "dequeued"].includes(event.kind)) ?? [];
 
-function onlyTerminal(state, kind, expected) {
-  const events = terminal(state);
+function onlyTerminal(state, kind, expected, pr = 7) {
+  const events = terminal(state, pr);
   assert.equal(events.length, 1, "expected exactly one durable PR terminal event");
   const [event] = events;
   assert.equal(event.kind, kind);
@@ -159,8 +159,62 @@ function assertHandoff(state) {
   assert.equal(terminal(state).length, 0);
 }
 
+async function upgradeCleanup(run, recovered) {
+  const g = run.github;
+  const oldRef = [g.branch, g.refCreates, g.creates, g.refDeletes];
+  const oldTerminal = terminal(recovered)[0];
+  const fresh = g.fresh = { branch: null, label: true, closed: false, refCreates: 0, refDeletes: 0 };
+  const lastInput = await run.send("fresh-pr", "labeled", FRESH.pr);
+  const validating = await run.wait((s) => {
+    const c = coordinator(s);
+    return c?.core.active?.pr === FRESH.pr && c.core.active.phase.phase === "validating" &&
+      !c.reconcile && c.next_reconcile_at_ms > Date.now() &&
+      !Object.keys(c.hints).length && !Object.keys(c.outbox).length;
+  }, "fresh PR validating before the next reconciliation alarm");
+  const c = coordinator(validating);
+  const { generation } = c.core.active;
+  assert.equal(validating.database, recovered.database);
+  assert(validating.revision > recovered.revision && generation > oldTerminal.generation);
+  assert.equal(c.core.active.branch, FRESH.branch);
+  assert.equal(c.core.active.candidate_sha, FRESH.candidate);
+  assert.equal(c.session.recovery_branches[FRESH.branch], FRESH.branch, "fresh ref ownership must be durable");
+  assert.equal(fresh.branch, FRESH.candidate);
+  assert.equal(fresh.refCreates, 1);
+  assert.equal(fresh.refDeletes, 0);
+  assert.equal(terminal(validating, FRESH.pr).length, 0);
+  const offset = g.requests.length;
+  const closedAt = Date.now();
+  // Close only in GitHub, withholding the webhook. Workerd must discover
+  // the close, settle, and delete the owned ref on its own alarms.
+  fresh.closed = true;
+  const settled = await run.wait((s) => {
+    const event = terminal(s, FRESH.pr)[0];
+    return event && idle(s) && !Object.keys(coordinator(s).pending_comments ?? {}).length &&
+      coordinator(s).last_reconcile_result === "ok" && coordinator(s).last_reconcile_ms > lastInput &&
+      coordinator(s).last_reconcile_ms >= event.at;
+  }, "post-upgrade alarm cleanup and successful post-input reconciliation", ALARM_WAIT);
+  assert.equal(settled.database, recovered.database);
+  const event = onlyTerminal(settled, "dequeued", { reason: "closed" }, FRESH.pr);
+  assert.equal(event.generation, generation);
+  assert(event.at >= closedAt);
+  const readsAndWrites = g.requests.slice(offset);
+  const observation = readsAndWrites.indexOf(`GET /pulls/${FRESH.pr}`);
+  const deletion = `DELETE /git/refs/heads/${FRESH.branch}`;
+  assert(observation >= 0 && readsAndWrites.lastIndexOf(deletion) > observation, "alarm must observe the close before deleting its ref");
+  assert.equal(fresh.refDeletes, 1);
+  assert.equal(fresh.branch, null);
+  assert.deepEqual([g.branch, g.refCreates, g.creates, g.refDeletes], oldRef, "old ref must remain untouched");
+  assert.deepEqual(terminal(settled), [oldTerminal]);
+  assert.equal(g.puts, 1, "the original handoff must still be the only squash PUT");
+  console.log(`ok: upgrade I3 PR #${FRESH.pr} generation=${generation} alarm observed close, ${deletion}, reconciled; unowned PR #7 ref untouched`);
+  return event;
+}
+
 async function recovery(run, writer, next, outcome) {
   const g = run.github;
+  // Give the normal one-minute reconcile room to observe the withheld close
+  // before validation times out. Keep the independent timeout case at 1m.
+  if (writer !== next && outcome === "correct") g.timeoutMinutes = 2;
   g.check = "success";
   g.squash = outcome;
   await run.start(writer);
@@ -194,24 +248,19 @@ async function recovery(run, writer, next, outcome) {
     "alarm-driven terminal, cleanup and successful post-input reconciliation", ALARM_WAIT);
     matched(settled);
     assert.equal(g.puts, 1);
-    // I3: the candidate ref must have really existed (not just an empty SQLite
-    // cleanup field). Deletion is only safe when the reader owns a durably
-    // recorded create (recovery_branches). A cross-version seed from a binary
-    // that predates that evidence must fail closed and leave the ref, so the
-    // adapter delete count and the ref state must always agree.
+    // The ref must have really existed; an empty SQLite cleanup field is not proof.
     assert(g.refCreates > 0, "I3: candidate ref was never created");
     assert.equal(g.refDeletes > 0, g.branch === null, "I3: delete count disagrees with ref state");
     if (writer === next) {
       assert(g.refDeletes > 0, "I3: candidate-owned ref must be really deleted");
       assert.equal(g.branch, null, "I3: candidate-owned ref still exists after convergence");
     } else {
-      // Cross-version seed: the old binary created the ref without ownership
-      // evidence, so fail-closed cleanup must not delete it. This is a known
-      // cross-version limitation, reported, not silently claimed as I3.
+      // Old refs without durable ownership must be left alone. Exercise I3
+      // with a fresh candidate-owned ref on this same reopened DO instead.
       assert.equal(g.branch, CANDIDATE, "cross-version ref should remain under fail-closed ownership");
       assert.equal(g.refDeletes, 0, "cross-version reader must not delete an unowned ref");
+      return upgradeCleanup(run, settled);
     }
-    assert.equal(Object.keys(coordinator(settled).core.pending_cleanup).length, 0, "I3: orphan cleanup left behind");
   } else {
     const pause = coordinator(state).core.paused;
     assert.equal(pause.reason, "post_merge_mismatch");
@@ -352,9 +401,9 @@ function checkout(miniflare, name, mode, root) {
       if (current) await current.dispose();
       g.assertClean();
     },
-    async send(id, action = "labeled") {
+    async send(id, action = "labeled", number = 7) {
       const body = JSON.stringify({
-        action, number: 7, label: { name: "queue" }, pull_request: g.pull(),
+        action, number, label: { name: "queue" }, pull_request: g.pull(number),
         repository: g.repository, installation: { id: 456 }, sender: { login: "alice" },
       });
       const sentAt = Date.now();
@@ -395,8 +444,10 @@ async function main() {
     if (previous) assert.notEqual(previous.build, next.build, "upgrade requires distinct packages");
     const writer = previous || next;
     const mode = previous ? "upgrade" : "same-version";
+    let upgradeI3;
     const cases = [
-      ...["correct", "wrong-parent", "wrong-tree"].map((outcome) => [`handoff-${outcome}`, (run) => recovery(run, writer, next, outcome)]),
+      ["handoff-correct", async (run) => { upgradeI3 = await recovery(run, writer, next, "correct"); }],
+      ...["wrong-parent", "wrong-tree"].map((outcome) => [`handoff-${outcome}`, (run) => recovery(run, writer, next, outcome)]),
       ["external-push", (run) => dequeue(run, next, "external-push", "external_push", writer, !!previous)],
       ...[["check-failed", "check_failed"], ["create-conflict", "merge_conflict"], ["squash-conflict", "merge_conflict"],
         ["closed", "closed"], ["timed-out", "timed_out"]].map(([name, reason]) => [name, (run) => dequeue(run, next, name, reason)]),
@@ -427,6 +478,7 @@ async function main() {
     }));
     const errors = results.filter((r) => r.status === "rejected").map((r) => r.reason.message);
     if (errors.length) throw new Error(errors.join("\n"));
+    if (previous) assert(upgradeI3, "upgrade I3 did not observe cleanup of a fresh candidate-owned ref on the reopened DO");
     for (const level of ["resume", "I1", "I2", "I3", "I4", "legacy-v1"]) {
       console.log(`WORKER_PROOF ${mode} ${level} PASS`);
     }

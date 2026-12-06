@@ -48,6 +48,7 @@
 
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 binary=${NATIVE_BIN:-}
 next_binary=${NEXT_BIN:-}
 data_dir=${DATA_DIR:-}
@@ -410,6 +411,7 @@ if not database.exists():
     sys.exit(0)
 connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2)
 try:
+    connection.execute("BEGIN")
     receipts = connection.execute(
         "SELECT COUNT(*) FROM delivery_receipts WHERE delivery_id = ?", (delivery,)
     ).fetchone()[0]
@@ -422,15 +424,15 @@ try:
     ]
     # Full tables: a generic row under another delivery ID or a state:… key
     # must not hide behind a delivery-scoped count.
-    all_receipts = [
-        row[0]
-        for row in connection.execute("SELECT delivery_id FROM delivery_receipts ORDER BY delivery_id")
-    ]
     all_attempts = [
         list(row)
         for row in connection.execute(
-            "SELECT delivery_id, result FROM delivery_attempts ORDER BY id"
+            "SELECT id, delivery_id, at_ms, event, action, result FROM delivery_attempts ORDER BY id"
         )
+    ]
+    all_receipts = [
+        list(row)
+        for row in connection.execute("SELECT delivery_id, received_at_ms FROM delivery_receipts ORDER BY delivery_id")
     ]
     row = connection.execute(
         "SELECT generation, state_json FROM repository_state WHERE singleton = 1"
@@ -533,6 +535,7 @@ stop_service
 # exited and before the next starts, so the next process alone must write a
 # strictly newer checkpoint with observable retry/failure progress.
 baseline=$(inspect_sqlite baseline)
+python3 "$script_dir/checkpoint-smoke-rows.py" old-exit "$seed" "$baseline"
 python3 - "$baseline" "$tmp/restart-baseline.json" <<'PY'
 import json
 import sys
@@ -548,6 +551,7 @@ PY
 start_service "$tmp/service-restart.log" "$next_binary"
 wait_for_alarm_progress "$(cat "$tmp/restart-baseline.json")"
 restart=$(inspect_sqlite restart)
+python3 "$script_dir/checkpoint-smoke-rows.py" restart "$baseline" "$restart"
 python3 - "$restart" "$baseline" <<'PY'
 import json
 import sys
@@ -613,51 +617,16 @@ PY
 # retry inside the window must fail, not be reported as silently deduped.
 wait_for_quiet_window
 replay_before=$(inspect_sqlite replay-before "$delivery")
+python3 "$script_dir/checkpoint-smoke-rows.py" quiet-window "$baseline" "$replay_before"
 code=$(send_delivery "$tmp/response-replay" "$delivery" "$signature" "$payload")
 [[ $code == 202 ]] || die "replay delivery returned HTTP $code, expected 202"
 replay=$(inspect_sqlite replay "$delivery")
-python3 - "$replay" "$replay_before" "$delivery" <<'PY'
+python3 "$script_dir/checkpoint-smoke-rows.py" replay "$replay_before" "$replay" "$delivery"
+python3 - "$replay" "$replay_before" <<'PY'
 import json
 import sys
 value = json.loads(sys.argv[1])
 before = json.loads(sys.argv[2])
-before_delivery = sys.argv[3]
-# A legacy receipt means the restarted writer may append one `duplicate`
-# diagnostic row. That is dedupe evidence, not a second operation. Any other
-# extra result, and any new receipt, would mean the delivery ran twice.
-if value["receipts"] != before["receipts"]:
-    raise SystemExit(f"replay created new receipt: {before['receipts']} -> {value['receipts']}")
-prefix = len(before["attempts"])
-if value["attempts"][:prefix] != before["attempts"]:
-    raise SystemExit(f"replay changed the legacy attempt prefix: {before['attempts']} -> {value['attempts']}")
-extra = value["attempts"][prefix:]
-if any(result != "duplicate" for result in extra):
-    raise SystemExit(f"replay appended a non-dedupe attempt: {extra}")
-# Full tables: the only permitted new row is the legacy duplicate diagnostic
-# for the original delivery. Any other delivery ID, or a state:… key, is a
-# generic row the delivery-scoped view would hide.
-added_receipts = [row for row in value["all_receipts"] if row not in before["all_receipts"]]
-if added_receipts:
-    raise SystemExit(f"replay added receipt rows: {added_receipts}")
-added_attempts = [row for row in value["all_attempts"] if row not in before["all_attempts"]]
-unexpected_attempts = [
-    row for row in added_attempts
-    if not (row[0] == before_delivery and row[1] == "duplicate")
-]
-if unexpected_attempts:
-    raise SystemExit(f"replay added non-legacy attempt rows: {unexpected_attempts}")
-removed_receipts = [row for row in before["all_receipts"] if row not in value["all_receipts"]]
-removed_attempts = [row for row in before["all_attempts"] if row not in value["all_attempts"]]
-if removed_receipts or removed_attempts:
-    raise SystemExit(f"replay removed legacy rows: {removed_receipts} {removed_attempts}")
-before_state = json.loads(before["state_json"])
-after_state = json.loads(value["state_json"])
-if before_state.get("identity") != after_state.get("identity"):
-    raise SystemExit("replay changed the persisted repository identity")
-if before_state.get("pending") != after_state.get("pending"):
-    raise SystemExit("replay changed persisted pending signals")
-if before_state.get("coordinator") != after_state.get("coordinator"):
-    raise SystemExit("replay changed the persisted coordinator")
 # Inside the quiet window nothing is due: the exact replay must leave the
 # checkpoint byte-identical. A generation/state change here means a retry
 # slipped into the window and this run cannot attribute dedupe.
@@ -666,15 +635,13 @@ if value["generation"] != before["generation"]:
         f"replay advanced generation inside the quiet window: "
         f"{before['generation']} -> {value['generation']}; a retry slipped, do not accept as dedupe"
     )
-if value["state_sha256"] != before["state_sha256"]:
+if value["state_json"] != before["state_json"]:
     raise SystemExit(
         f"replay changed state inside the quiet window: "
         f"{before['state_sha256'][:16]} -> {value['state_sha256'][:16]}; a retry slipped"
     )
-if value["pending_numbers"] != before["pending_numbers"]:
-    raise SystemExit(f"replay changed pending: {before['pending_numbers']} -> {value['pending_numbers']}")
 print("ok: exact delivery replay deduplicated with NO second operation inside a quiet retry window")
-if extra:
+if value["attempts"] != before["attempts"]:
     print(f"  legacy dedupe diagnostic preserved: {before['attempts']} -> {value['attempts']}")
 else:
     print(f"  legacy evidence unchanged: {value['attempts']}")
@@ -689,57 +656,17 @@ continuation_signature=$(sign_payload "$continuation_payload")
 code=$(send_delivery "$tmp/response-continue" "$continued_delivery" "$continuation_signature" "$continuation_payload")
 [[ $code == 202 ]] || die "post-restart distinct delivery returned HTTP $code, expected 202"
 continued=$(inspect_sqlite continued "$continued_delivery")
-original_after=$(inspect_sqlite original-after "$delivery")
-python3 - "$continued" "$original_after" "$replay" "$LEGACY_EVIDENCE" "$continued_delivery" "$delivery" <<'PY'
+python3 "$script_dir/checkpoint-smoke-rows.py" distinct "$replay" "$continued"
+python3 - "$continued" "$replay" <<'PY'
 import json
 import sys
 value = json.loads(sys.argv[1])
-original = json.loads(sys.argv[2])
-before = json.loads(sys.argv[3])
-legacy = sys.argv[4] == "1"
-continued_delivery = sys.argv[5]
-before_delivery = sys.argv[6]
+before = json.loads(sys.argv[2])
 # No new generic receipt/attempt for the distinct delivery (post #14).
 if value["receipts"] != 0:
     raise SystemExit(f"distinct delivery created a generic receipt: {value['receipts']}")
 if value["attempts"]:
     raise SystemExit(f"distinct delivery created a generic attempt: {value['attempts']}")
-# Full tables: no receipt or attempt may appear for the distinct delivery,
-# and no state:… diagnostic may hide in another delivery ID's rows.
-if continued_delivery in value["all_receipts"]:
-    raise SystemExit(f"distinct delivery created a generic receipt row: {continued_delivery}")
-if any(row[0] == continued_delivery for row in value["all_attempts"]):
-    raise SystemExit(f"distinct delivery created a generic attempt row: {continued_delivery}")
-if any(row[0].startswith("state:") for row in value["all_attempts"]):
-    raise SystemExit(f"state:… diagnostic row found in attempts: {value['all_attempts']}")
-if any(row.startswith("state:") for row in value["all_receipts"]):
-    raise SystemExit(f"state:… diagnostic row found in receipts: {value['all_receipts']}")
-# The original evidence must still be there, and a legacy receipt may gain at
-# most a dedupe diagnostic. No new processed row is required.
-if legacy:
-    if original["receipts"] != 1:
-        raise SystemExit(f"original legacy receipt disappeared: {original['receipts']}")
-    prefix = len(before["attempts"])
-    if original["attempts"][:prefix] != before["attempts"]:
-        raise SystemExit(
-            f"original legacy attempts changed: {before['attempts']} -> {original['attempts']}"
-        )
-    if any(result != "duplicate" for result in original["attempts"][prefix:]):
-        raise SystemExit(f"original delivery gained a non-dedupe attempt: {original['attempts']}")
-else:
-    if original["receipts"] != 0 or original["attempts"]:
-        raise SystemExit(f"write-budget seed gained legacy rows: {original}")
-# Full-table diff vs replay: legacy rows preserved, no new generic rows. The
-# only permitted addition is the legacy duplicate diagnostic for the original
-# delivery; any other row, including a state:… key, is rejected.
-added_receipts = [row for row in original["all_receipts"] if row not in before["all_receipts"]]
-added_attempts = [row for row in original["all_attempts"] if row not in before["all_attempts"]]
-unexpected = [
-    row for row in added_attempts
-    if not (legacy and row[0] == before_delivery and row[1] == "duplicate")
-]
-if added_receipts or unexpected:
-    raise SystemExit(f"distinct input added rows beyond legacy evidence: {added_receipts} {unexpected}")
 # Generation must advance.
 if value["generation"] is None or before["generation"] is None:
     raise SystemExit(f"missing checkpoint generation: {value}")
@@ -756,7 +683,7 @@ if 7 not in value["pending_numbers"]:
 print("ok: restarted binary resumed and checkpointed distinct actionable input")
 print(f"  generation={value['generation']} pending={value['pending_numbers']} state_sha={value['state_sha256'][:16]}")
 print(f"  distinct delivery receipts={value['receipts']} attempts={value['attempts']} (post #14: none required)")
-print(f"  original receipts={original['receipts']} attempts={original['attempts']}")
+print(f"  original receipts={before['receipts']} attempts={before['attempts']} (unchanged)")
 PY
 
 stop_service

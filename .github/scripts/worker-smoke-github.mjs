@@ -7,9 +7,9 @@ import crypto from "node:crypto";
 export const [BASE, HEAD, CANDIDATE, TREE, SQUASH, OTHER] = [..."abcdef"].map((hex) => hex.repeat(40));
 const REPO = "/repos/acme/demo";
 const BRANCH = "mergespan/queue/7";
+export const FRESH = { pr: 8, branch: "mergespan/queue/8", head: "1".repeat(40), candidate: "2".repeat(40) };
 const TOKEN = "synthetic-installation-token";
 const WHEN = "2026-11-28T00:00:00Z";
-const config = "required_checks = ['ci']\ntimeout_minutes = 1\nsame_repo_only = true\n";
 const commit = (sha, tree, parents) => ({ sha, tree: { sha: tree }, parents: parents.map((sha) => ({ sha })) });
 const json = (status, body = {}) => Response.json(body, { status });
 const empty = () => new Response(null, { status: 204 });
@@ -17,12 +17,21 @@ const empty = () => new Response(null, { status: 204 });
 export function github(publicKey) {
   const repository = { id: 123, name: "demo", full_name: "acme/demo", owner: { login: "acme" }, private: true, default_branch: "main" };
   const world = {
-    repository, requests: [], puts: 0, creates: 0, applied: false, closed: false,
+    repository, requests: [], puts: 0, creates: 0, applied: false, closed: false, timeoutMinutes: 1,
     // A candidate ref is only cleaned up if it really existed and was really
     // deleted; an empty SQLite cleanup field alone does not prove I3.
     refCreates: 0, refDeletes: 0,
     head: HEAD, branch: null, label: true, check: "pending", squash: "correct", createConflict: false,
-    pull() {
+    pull(number = 7) {
+      if (number === FRESH.pr) {
+        assert(world.fresh && world.applied, "PR #8 belongs to the post-upgrade case");
+        return {
+          ...world.pull(), number, state: world.fresh.closed ? "closed" : "open", merged: false, merge_commit_sha: null, merged_at: null,
+          head: { sha: FRESH.head, ref: "topic-8", repo: repository },
+          labels: world.fresh.label ? [{ name: "queue" }] : [],
+        };
+      }
+      assert.equal(number, 7);
       return {
         number: 7, state: world.closed || world.applied ? "closed" : "open",
         draft: false, merged: world.applied, mergeable: world.squash !== "conflict",
@@ -48,7 +57,7 @@ export function github(publicKey) {
   };
   let unexpected;
   const checks = new Map();
-  const comments = [];
+  const comments = { 7: [], 8: [] };
   const checkRun = {
     id: 3, name: "ci", head_sha: CANDIDATE, app: { id: 15368 }, check_suite: { id: 20 },
     status: "completed", started_at: new Date().toISOString(),
@@ -69,27 +78,41 @@ export function github(publicKey) {
     assert(url.pathname === REPO || url.pathname.startsWith(`${REPO}/`) || url.pathname === "/installation/repositories", "outside synthetic repository");
     assert.equal(auth, `Bearer ${TOKEN}`);
     const status = world.check;
+    const fresh = world.fresh;
     switch (route) {
       case "GET ": return json(200, repository);
       case "GET /installation/repositories": return json(200, { total_count: 1, repositories: [repository] });
       case "GET /branches/main": return json(200, { name: "main", commit: { sha: world.applied ? SQUASH : BASE } });
       case "GET /contents/.github/mergespan.toml": {
         assert([BASE, SQUASH].includes(url.searchParams.get("ref")), "config must be pinned to the base");
+        const config = `required_checks = ['ci']\ntimeout_minutes = ${world.timeoutMinutes}\nsame_repo_only = true\n`;
         return json(200, { type: "file", encoding: "base64", content: Buffer.from(config).toString("base64"), path: ".github/mergespan.toml", sha: TREE, size: config.length });
       }
       case "GET /rules/branches/main": return json(200, [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "ci", integration_id: 15368 }], strict_required_status_checks_policy: false } }]);
       case "GET /pulls":
         assert.equal(url.searchParams.get("base"), "main");
         assert.equal(url.searchParams.get("state"), "open");
-        return json(200, world.pull().state === "open" ? [world.pull()] : []);
+        return json(200, [world.pull(), ...(fresh ? [world.pull(FRESH.pr)] : [])].filter((pr) => pr.state === "open"));
       case "GET /pulls/7": return json(200, world.pull());
+      case `GET /pulls/${FRESH.pr}`: return json(200, world.pull(FRESH.pr));
+      case `GET /compare/${SQUASH}...${FRESH.head}`:
       case `GET /compare/${BASE}...${HEAD}`: return json(200, {
         status: "diverged", ahead_by: 1, behind_by: 1, total_commits: 1,
-        base_commit: { sha: BASE }, merge_base_commit: { sha: OTHER },
+        base_commit: { sha: route.includes(SQUASH) ? SQUASH : BASE }, merge_base_commit: { sha: OTHER },
       });
       case `GET /branches/${BRANCH}`: return world.branch ? json(200, { name: BRANCH, commit: { sha: world.branch } }) : json(404);
+      case `GET /branches/${FRESH.branch}`:
+        return fresh.branch ? json(200, { name: FRESH.branch, commit: { sha: fresh.branch } }) : json(404);
       case "POST /git/refs": {
-        assert.deepEqual(await request.json(), { ref: `refs/heads/${BRANCH}`, sha: BASE });
+        const body = await request.json();
+        if (body.ref === `refs/heads/${FRESH.branch}`) {
+          assert.deepEqual(body, { ref: `refs/heads/${FRESH.branch}`, sha: SQUASH });
+          assert.equal(fresh.branch, null);
+          fresh.branch = SQUASH;
+          fresh.refCreates++;
+          return json(201, { ref: body.ref, object: { sha: SQUASH, type: "commit" } });
+        }
+        assert.deepEqual(body, { ref: `refs/heads/${BRANCH}`, sha: BASE });
         assert.equal(world.branch, null);
         world.branch = BASE;
         world.refCreates++;
@@ -97,6 +120,12 @@ export function github(publicKey) {
       }
       case "POST /merges": {
         const body = await request.json();
+        if (body.base === FRESH.branch) {
+          assert.equal(body.head, FRESH.head);
+          assert.equal(fresh.branch, SQUASH);
+          fresh.branch = FRESH.candidate;
+          return json(201, { sha: FRESH.candidate });
+        }
         assert.equal(body.base, BRANCH);
         assert.equal(body.head, HEAD);
         assert.equal(world.branch, BASE);
@@ -108,6 +137,9 @@ export function github(publicKey) {
       case `GET /git/commits/${CANDIDATE}`:
         assert.equal(world.branch, CANDIDATE);
         return json(200, commit(CANDIDATE, TREE, [BASE, HEAD]));
+      case `GET /git/commits/${FRESH.candidate}`:
+        assert.equal(fresh.branch, FRESH.candidate);
+        return json(200, commit(FRESH.candidate, TREE, [SQUASH, FRESH.head]));
       case `GET /git/commits/${SQUASH}`:
         assert(world.applied);
         return json(200, commit(SQUASH, world.squash === "wrong-tree" ? OTHER : TREE, [world.squash === "wrong-parent" ? OTHER : BASE]));
@@ -115,7 +147,7 @@ export function github(publicKey) {
       case `GET /git/trees/${SQUASH}`: return json(200, { sha: endpointSha(route), truncated: false, tree: [] });
       case "GET /actions/runs": {
         const head = url.searchParams.get("head_sha");
-        assert([CANDIDATE, BASE, HEAD, SQUASH].includes(head));
+        assert([CANDIDATE, BASE, HEAD, SQUASH, FRESH.head, FRESH.candidate].includes(head));
         const runs = head === CANDIDATE && status !== "pending" ? [{
           id: 10, workflow_id: 100, check_suite_id: 20, head_sha: CANDIDATE, head_branch: BRANCH,
           event: "push", status: "completed", conclusion: status, run_attempt: 1,
@@ -127,6 +159,8 @@ export function github(publicKey) {
         status: "completed", conclusion: status, check_run_url: `https://api.github.com${REPO}/check-runs/3`,
       }] });
       case `GET /commits/${CANDIDATE}/check-runs`:
+      case `GET /commits/${FRESH.candidate}/check-runs`:
+      case `GET /commits/${FRESH.head}/check-runs`:
       case `GET /commits/${BASE}/check-runs`:
       case `GET /commits/${HEAD}/check-runs`:
       case `GET /commits/${OTHER}/check-runs`:
@@ -142,7 +176,7 @@ export function github(publicKey) {
       case "POST /check-runs": {
         const body = await request.json();
         assert.equal(body.name, "mergespan");
-        assert([HEAD, OTHER].includes(body.head_sha));
+        assert([HEAD, OTHER, ...(fresh ? [FRESH.head] : [])].includes(body.head_sha));
         const record = { ...body, id: 555 + checks.size, app: { id: 42 } };
         checks.set(record.id, record);
         return json(201, record);
@@ -162,13 +196,22 @@ export function github(publicKey) {
         world.branch = null;
         world.refDeletes++;
         return empty();
+      case `DELETE /git/refs/heads/${FRESH.branch}`:
+        assert.equal(fresh.branch, FRESH.candidate);
+        fresh.branch = null;
+        fresh.refDeletes++;
+        return empty();
       case "DELETE /issues/7/labels/queue": world.label = false; return empty();
-      case "GET /issues/7/comments": return json(200, comments);
-      case "POST /issues/7/comments": {
+      case "DELETE /issues/8/labels/queue": fresh.label = false; return empty();
+      case "GET /issues/7/comments": return json(200, comments[7]);
+      case "GET /issues/8/comments": return json(200, comments[8]);
+      case "POST /issues/7/comments":
+      case "POST /issues/8/comments": {
+        const thread = comments[route.split("/")[2]];
         const { body } = await request.json();
         assert.equal(typeof body, "string");
-        const comment = { id: 789 + comments.length, body };
-        comments.push(comment);
+        const comment = { id: 789 + thread.length, body };
+        thread.push(comment);
         return json(201, comment);
       }
       default: {
