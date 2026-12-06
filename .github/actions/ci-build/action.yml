@@ -1,25 +1,38 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Shared CI build/check steps. Both `.github/workflows/ci.yml` and the release
-# workflow's build job call this one implementation, so a release cannot drift
-# from the required CI checks. The caller performs the checkout first; this
-# action intentionally owns the cache/toolchain/check/build steps and nothing
-# related to release packing or publishing.
+# Shared CI build/check steps. `.github/workflows/ci.yml`, the main-only cache
+# warmer `.github/workflows/ci-cache.yml`, and the release workflow's build job
+# call this one implementation, so a release cannot drift from the required CI
+# checks. The caller performs the checkout; this action intentionally owns the
+# toolchain/check/build steps and nothing related to release packing/publishing.
 #
-# CI job name, status, runner, trigger and permission are owned by the calling
-# workflow. Do not add repository settings, secrets or write permissions here.
+# Ref and cache isolation:
+#   - Ordinary pull-request and queue-candidate runs may only restore caches.
+#     They use actions/cache/restore (never a full actions/cache or /save), so
+#     a fork or candidate commit cannot create a cache entry even when the
+#     repository is public. Cache contents are build inputs, not a secrecy
+#     boundary.
+#   - The only cache writer is .github/workflows/ci-cache.yml, which runs only
+#     on a push to main and therefore only from trusted main history.
+#   - release.yml always calls this action with cache: false. A release never
+#     restores a cache written by another run: its executable artifacts come
+#     from that build, and its tool/target directories stay under RUNNER_TEMP.
 #
-# The optional `mode` input lets ci.yml avoid unrelated work for a frontend-only
-# pull request. `full` (the default, and the only mode used by a release) keeps
-# every check. `web` runs the dashboard tests and still builds the native and
-# Worker artifacts because both embed or deploy `web/`; it skips fmt, clippy,
-# Cargo tests, the ingress JS test, the wasm package check and the arm64 binary.
+# The optional `phase` input selects a reusable step group:
+#   all           every step in release order (the default; used by release)
+#   lint-test     fmt, clippy, Cargo tests, Node tests, wasm check
+#   native-amd64  static linux-musl amd64 build and verification
+#   native-arm64  static linux-musl arm64 build and verification
+#   worker        worker-build 0.9.0 install, Worker build and size budget
+#   web-inputs    dashboard tests plus frontend packaging-input checks
+#   warm          lint/test target plus worker-build binary for the main warmer
 #
-# Caches are disabled for public repositories. A fork runs untrusted workspace
-# code on the same hosted runner class, so a cache key must never be treated as
-# a secrecy boundary. Release/publishing jobs must not restore caches written
-# from untrusted workspace or tool input; skipping the cache steps also skips
-# their save post-step.
+# `web` mode keeps the original frontend-only semantics: dashboard tests,
+# amd64 native artifact, Worker artifact and packaging-input checks; it skips
+# fmt, clippy, Cargo tests, the ingress JS test, the wasm package check and the
+# arm64 binary. CI job name, status, runner, trigger and permission are owned
+# by the calling workflow. Do not add repository settings, secrets or write
+# permissions here.
 
 name: MergeSpan common build and checks
 description: Cached Rust, JS, wasm, static-musl and Worker checks shared by CI and release.
@@ -32,6 +45,10 @@ inputs:
     description: "true (default) or false. Release publishing jobs must pass false so no executable artifact comes from a cache writable by another run."
     required: false
     default: "true"
+  phase:
+    description: "all (default) or a step group: lint-test, native-amd64, native-arm64, worker, web-inputs, warm"
+    required: false
+    default: all
 runs:
   using: composite
   steps:
@@ -49,39 +66,60 @@ runs:
             ;;
         esac
 
+    - name: Validate phase
+      shell: bash
+      env:
+        PHASE: ${{ inputs.phase }}
+      run: |
+        set -euo pipefail
+        case "$PHASE" in
+          all | lint-test | native-amd64 | native-arm64 | worker | web-inputs | warm) ;;
+          *)
+            echo "::error title=Unknown ci-build phase::Expected all, lint-test, native-amd64, native-arm64, worker, web-inputs or warm; got ${PHASE:-<empty>}."
+            exit 1
+            ;;
+        esac
+
     - name: Restore cargo registry cache
-      if: inputs.cache == 'true' && github.event.repository.visibility != 'public'
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      if: inputs.cache == 'true' && inputs.phase != 'web-inputs'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |
           ~/.cargo/registry/index
           ~/.cargo/registry/cache
           ~/.cargo/git/db
-        key: mergespan-cargo-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        key: mergespan-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        # Registry metadata is safe to reuse across lockfile revisions; the
+        # prefix is still bounded to this OS/architecture.
         restore-keys: |
-          mergespan-cargo-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-
+          mergespan-cargo-${{ runner.os }}-${{ runner.arch }}-
 
-    - name: Restore build artifact cache
-      if: inputs.cache == 'true' && github.event.repository.visibility != 'public'
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+    - name: Restore lint/test target cache
+      if: >-
+        inputs.cache == 'true' &&
+        (inputs.phase == 'all' || inputs.phase == 'lint-test' || inputs.phase == 'warm')
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: target
-        key: mergespan-target-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        key: mergespan-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+        # A lockfile change can reuse dependency artifacts from the same
+        # toolchain. The prefix contains the entire toolchain hash, so a
+        # toolchain change never falls back to incompatible artifacts.
         restore-keys: |
-          mergespan-target-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-
+          mergespan-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
 
-    - name: Restore worker-build and its downloaded tools
-      if: inputs.cache == 'true' && github.event.repository.visibility != 'public'
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+    - name: Restore worker-build binary
+      if: >-
+        inputs.cache == 'true' &&
+        (inputs.phase == 'all' || inputs.phase == 'worker' || inputs.phase == 'warm')
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
-        # Keep this in sync with XDG_CACHE_HOME in the Worker build step:
-        # worker-build appends /worker-build to that directory.
-        path: |
-          ~/.cargo/bin/worker-build
-          ${{ runner.temp }}/worker-build-cache/worker-build
-        key: mergespan-worker-build-0.9.0-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}
-        restore-keys: |
-          mergespan-worker-build-0.9.0-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}
+        # Only the pinned binary is cached, under an exact key. worker-build's
+        # downloaded tools are left job-local until their cold size and restore
+        # benefit are measured on the fixed runner image. There is no fallback
+        # across toolchains; the key already contains the toolchain hash.
+        path: ~/.cargo/bin/worker-build
+        key: mergespan-worker-build-0.9.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
 
     - name: Select job-local release tool directories
       if: inputs.cache == 'false'
@@ -112,6 +150,7 @@ runs:
         printf 'isolated release tools under %s\n' "$job_root"
 
     - name: Verify pinned Rust toolchain
+      if: inputs.phase != 'web-inputs'
       shell: bash
       run: |
         set -euo pipefail
@@ -135,24 +174,31 @@ runs:
         }
 
     - name: cargo fmt --check
-      if: inputs.mode == 'full'
+      if: >-
+        inputs.mode == 'full' &&
+        (inputs.phase == 'all' || inputs.phase == 'lint-test' || inputs.phase == 'warm')
       shell: bash
       run: cargo fmt --all --check
 
     - name: cargo clippy --locked
-      if: inputs.mode == 'full'
+      if: >-
+        inputs.mode == 'full' &&
+        (inputs.phase == 'all' || inputs.phase == 'lint-test' || inputs.phase == 'warm')
       shell: bash
       run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
     - name: cargo test --locked
-      if: inputs.mode == 'full'
+      if: >-
+        inputs.mode == 'full' &&
+        (inputs.phase == 'all' || inputs.phase == 'lint-test' || inputs.phase == 'warm')
       shell: bash
       run: cargo test --locked --workspace
 
-    - name: Node frontend and ingress tests
+    - name: Node frontend tests
+      if: >-
+        inputs.phase == 'all' || inputs.phase == 'lint-test' ||
+        inputs.phase == 'warm' || inputs.phase == 'web-inputs'
       shell: bash
-      env:
-        MODE: ${{ inputs.mode }}
       run: |
         set -euo pipefail
         # GitHub-hosted images ship a modern Node. The dashboard tests require
@@ -172,12 +218,18 @@ runs:
         # The dashboard tests have no npm dependencies and are cheap enough to
         # run for every non-docs change, including the frontend-only path.
         node --test tests/web/*.test.mjs
-        if [ "$MODE" = "full" ]; then
-          node --test runtimes/cloudflare-ingress/test/webhook.test.mjs
-        fi
+
+    - name: Node ingress tests
+      if: >-
+        inputs.mode == 'full' &&
+        (inputs.phase == 'all' || inputs.phase == 'lint-test' || inputs.phase == 'warm')
+      shell: bash
+      run: node --test runtimes/cloudflare-ingress/test/webhook.test.mjs
 
     - name: Check portable workspace packages for wasm32-unknown-unknown
-      if: inputs.mode == 'full'
+      if: >-
+        inputs.mode == 'full' &&
+        (inputs.phase == 'all' || inputs.phase == 'lint-test' || inputs.phase == 'warm')
       shell: bash
       run: |
         set -euo pipefail
@@ -196,6 +248,9 @@ runs:
         bash .github/scripts/reap-job-target.sh target/wasm32-unknown-unknown
 
     - name: Install zigbuild for static linux-musl targets
+      if: >-
+        inputs.phase == 'all' || inputs.phase == 'native-amd64' ||
+        inputs.phase == 'native-arm64'
       shell: bash
       run: |
         set -euo pipefail
@@ -235,9 +290,13 @@ runs:
         cargo-zigbuild --version
 
     - name: Build static linux-musl binaries
+      if: >-
+        inputs.phase == 'all' || inputs.phase == 'native-amd64' ||
+        inputs.phase == 'native-arm64'
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
+        PHASE: ${{ inputs.phase }}
         # The runner image does not keep caches under $HOME/.cache across jobs
         # here, so keep this step's caches inside RUNNER_TEMP.
         CARGO_ZIGBUILD_CACHE_DIR: ${{ runner.temp }}/cargo-zigbuild-cache
@@ -246,13 +305,30 @@ runs:
         set -euo pipefail
         # The frontend is embedded in the native binary, so a web-only PR must
         # still build one native artifact. The release/full path keeps both
-        # Linux architectures.
-        targets=(x86_64-unknown-linux-musl)
-        binaries=(dist/mergespan-linux-amd64)
-        if [ "$MODE" = "full" ]; then
-          targets+=(aarch64-unknown-linux-musl)
-          binaries+=(dist/mergespan-linux-arm64)
-        fi
+        # Linux architectures. `native-amd64` and `native-arm64` are the
+        # parallel CI jobs; `all` keeps the original release order/behavior.
+        case "$PHASE" in
+          native-amd64)
+            targets=(x86_64-unknown-linux-musl)
+            binaries=(dist/mergespan-linux-amd64)
+            ;;
+          native-arm64)
+            targets=(aarch64-unknown-linux-musl)
+            binaries=(dist/mergespan-linux-arm64)
+            ;;
+          all)
+            targets=(x86_64-unknown-linux-musl)
+            binaries=(dist/mergespan-linux-amd64)
+            if [ "$MODE" = "full" ]; then
+              targets+=(aarch64-unknown-linux-musl)
+              binaries+=(dist/mergespan-linux-arm64)
+            fi
+            ;;
+          *)
+            echo "::error title=Unexpected native phase::${PHASE:-<empty>}"
+            exit 1
+            ;;
+        esac
         mkdir -p dist
         target_dir="${CARGO_TARGET_DIR:-target}"
         for index in "${!targets[@]}"; do
@@ -260,6 +336,11 @@ runs:
           binary="${binaries[$index]}"
           cargo zigbuild --locked --release -p mergespan-runtime-native \
             --target "$target"
+          # Instrument the cold musl target size. These trees are not cached
+          # until a measured restore win exists; keeping the number in the log
+          # makes that decision auditable.
+          printf 'musl target size (%s): ' "$target"
+          du -sh "$target_dir/$target" || true
           cp "$target_dir/$target/release/mergespan" "$binary"
           # The staged binary is now in dist/, so this target's tree is
           # disposable before the next architecture starts. Only the
@@ -267,6 +348,8 @@ runs:
           # keeps its artifacts.
           bash .github/scripts/reap-job-target.sh "target/$target"
         done
+        printf 'workspace target size after musl build: '
+        du -sh "$target_dir" || true
         for binary in "${binaries[@]}"; do
           # `file` is optional in minimal runner images. Capture readelf output
           # in assignments so a readelf failure aborts under `set -e` instead
@@ -301,6 +384,7 @@ runs:
         bash .github/scripts/reap-job-target.sh target/release
 
     - name: Verify native binary and distroless image definition
+      if: inputs.phase == 'all' || inputs.phase == 'native-amd64'
       shell: bash
       run: |
         set -euo pipefail
@@ -332,7 +416,7 @@ runs:
         grep -Eq '^FROM[[:space:]]+gcr\.io/distroless/static(-debian[0-9]+)?(:[^[:space:]@]+)?(@[^[:space:]]+)?([[:space:]]+AS[[:space:]]+[^[:space:]]+)?[[:space:]]*$' deploy/Dockerfile
 
     - name: Verify frontend packaging inputs
-      if: inputs.mode == 'web'
+      if: inputs.mode == 'web' && (inputs.phase == 'all' || inputs.phase == 'web-inputs')
       shell: bash
       run: |
         set -euo pipefail
@@ -351,7 +435,11 @@ runs:
         grep -Fq "web_dir=\"\$root/web\"" .github/scripts/package-worker.sh
 
     - name: Install worker-build 0.9.0 (--locked)
+      if: >-
+        inputs.phase == 'all' || inputs.phase == 'worker' || inputs.phase == 'warm'
       shell: bash
+      env:
+        PHASE: ${{ inputs.phase }}
       run: |
         set -euo pipefail
         # --locked enforces the upstream Cargo.lock shipped with the crate,
@@ -361,13 +449,20 @@ runs:
         # different CARGO_HOME. Invoke the cached binary by absolute path and
         # leave ~/.cargo/bin off PATH so it cannot shadow the selected Rust.
         #
-        # In the isolated release target, build worker-build into its own
+        # Release and warm-up runs compile worker-build into a job-local
         # target directory instead of the workspace build target. Its
-        # installation objects are not inputs to the Worker build, so they
-        # are reaped immediately afterward. Normal CI keeps the shared
-        # workspace target.
+        # installation objects are not inputs to the Worker build, so the
+        # measured/cached target stays clean.
         root="${WORKER_BUILD_ROOT:-$HOME/.cargo}"
         WORKER_BUILD="${WORKER_BUILD_BIN:-$HOME/.cargo/bin/worker-build}"
+        if [ -z "${WORKER_BUILD_INSTALL_TARGET:-}" ]; then
+          case "$PHASE" in
+            warm | worker)
+              export WORKER_BUILD_INSTALL_TARGET="$RUNNER_TEMP/worker-build-install-target"
+              mkdir -p "$WORKER_BUILD_INSTALL_TARGET"
+              ;;
+          esac
+        fi
         if [ "$("$WORKER_BUILD" --version 2>/dev/null || true)" != "0.9.0" ]; then
           install_args=(
             install worker-build --version 0.9.0 --locked --force
@@ -382,7 +477,7 @@ runs:
         bash .github/scripts/reap-job-target.sh worker-build-install-target
 
     - name: Record job-local disk headroom
-      if: inputs.cache == 'false'
+      if: inputs.cache == 'false' || inputs.phase == 'worker'
       shell: bash
       run: |
         set -euo pipefail
@@ -390,13 +485,20 @@ runs:
         # numbers separate job-tree growth from runner-wide capacity when a
         # future attempt fails with ENOSPC.
         df -h "$RUNNER_TEMP" /tmp
-        job_root="$RUNNER_TEMP/release-tools-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-        for path in "$job_root"/*; do
-          [[ -e $path ]] || continue
-          du -sh "$path"
-        done
+        if [ -n "${WORKER_BUILD_TARGET:-}" ]; then
+          job_root="${WORKER_BUILD_TARGET%/worker-target}"
+        else
+          job_root="$RUNNER_TEMP/release-tools-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        fi
+        if [ -d "$job_root" ]; then
+          for path in "$job_root"/*; do
+            [[ -e $path ]] || continue
+            du -sh "$path"
+          done
+        fi
 
     - name: Build Worker release package and measure size
+      if: inputs.phase == 'all' || inputs.phase == 'worker'
       shell: bash
       env:
         # Cloudflare removed the compressed Worker size limit in September
@@ -423,6 +525,9 @@ runs:
         # of the shared CARGO_TARGET_DIR, so they can be reclaimed once the
         # deployable files are written to build/. Normal CI keeps the shared
         # workspace target and its cache.
+        worker_target_dir="${WORKER_BUILD_TARGET:-${CARGO_TARGET_DIR:-$PWD/target}}"
+        printf 'Worker target size before build: '
+        du -sh "$worker_target_dir" || true
         cd runtimes/cloudflare
         worker_build_args=(--release)
         if [ -n "${WORKER_BUILD_TARGET:-}" ]; then
@@ -451,6 +556,13 @@ runs:
         measure build/index_bg.wasm
         measure build/index.js
         measure build/worker/shim.mjs
+
+        # Record cold Worker target/build sizes before reclaim. These targets
+        # are deliberately not cached until a measured restore benefit exists.
+        printf 'Worker target size after build: '
+        du -sh "$worker_target_dir" || true
+        printf 'Worker deployable build size: '
+        du -sh build || true
 
         printf 'Packaged Worker size (gzip): %s bytes\n' "$total"
         printf 'Budget:                     %s bytes\n' "$BUDGET_BYTES"

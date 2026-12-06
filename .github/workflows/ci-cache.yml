@@ -1,0 +1,99 @@
+# MergeSpan main-only CI cache warmer
+#
+# This is the only workflow allowed to write caches (actions/cache/save).
+# It runs exclusively on a push to main, so every cache entry is produced from
+# trusted main history. Pull-request and queue-candidate runs use read-only
+# actions/cache/restore through `.github/actions/ci-build`; they never save.
+# Release builds pass cache: false and restore nothing.
+#
+# The keys and paths here must stay identical to the restores in
+# `.github/actions/ci-build/action.yml`. The policy check in the required lint
+# job rejects cache writers outside this file and any trigger variant other
+# than exactly one push to main. Safe restore-only usage is not restricted.
+#
+# Cached entries are deliberately bounded to three content-addressed keys:
+#   - Cargo registry/git metadata keyed by OS, architecture and the pinned
+#     rust-toolchain.toml + Cargo.lock hashes. Its prefix may cross lockfile
+#     revisions but stays within the same OS/architecture.
+#   - The lint/test target keyed with a separate toolchain hash and lockfile
+#     hash. Its prefix contains the entire toolchain hash, so a lockfile change
+#     can reuse dependencies but a toolchain change cannot.
+#   - The pinned worker-build 0.9.0 binary under an exact key containing its
+#     version, OS, architecture and rust-toolchain.toml hash.
+# Downloaded worker-build tools are job-local (not cached) until measured.
+# Key churn is mitigated by keeping only these three keys and measuring actual
+# repository usage after merge; there is no automatic deletion.
+
+name: ci-cache
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  warm:
+    name: warm main-only CI caches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out trusted main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # `warm` is the same lint/test implementation required CI runs, plus the
+      # pinned worker-build install. It restores through the shared action and
+      # leaves its measured workspace target for the save steps below.
+      - name: Warm lint/test target and worker-build binary
+        uses: ./.github/actions/ci-build
+        with:
+          mode: full
+          phase: warm
+
+      - name: Record cache entry sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          # These are the three approved entries. The target is the only large
+          # one; logging it here makes the ~5 GB key-churn budget auditable
+          # without caching any musl or Worker target. Ensure every declared
+          # cargo path exists so the save action sees a complete path set.
+          mkdir -p "$HOME/.cargo/registry/index" \
+            "$HOME/.cargo/registry/cache" "$HOME/.cargo/git/db"
+          du -sh "$HOME/.cargo/registry" "$HOME/.cargo/git" \
+            "$HOME/.cargo/bin/worker-build" target || true
+
+      - name: Save cargo registry and git cache
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: mergespan-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: Save lint/test target cache
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target
+          key: mergespan-target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Save worker-build 0.9.0 binary
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: mergespan-worker-build-0.9.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}

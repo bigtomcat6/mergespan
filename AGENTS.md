@@ -33,12 +33,45 @@ agent instructions and are not repeated here.
 
 ## CI contract
 
-- `.github/workflows/ci.yml` owns the `ci` check. It runs on pull requests to
-  `main` and on the non-creation push to `mergespan/queue/**`
-  (`github.event.created == false`). Keep the `ci` job name, both triggers, the
-  `github.event.created` concurrency key, and the exact candidate verification:
-  the head run is the reusable fast path, and the queue push run remains the
-  fallback on the exact candidate SHA.
+- `.github/workflows/ci.yml` owns the single required `ci` check. It runs on
+  pull requests to `main` and on the non-creation push to
+  `mergespan/queue/**` (`github.event.created == false`). Keep the `ci` job
+  name, both triggers, the `github.event.created` concurrency key, and the
+  exact candidate verification: the head run is the reusable fast path, and
+  the queue push run remains the fallback on the exact candidate SHA.
+- The `scope` job classifies the change once (docs, web or full), then the
+  independent `lint_test`, `musl_amd64`, `musl_arm64`, `worker` and `web` jobs
+  run in parallel. The final `ci` job uses `always()`, the same event/fork
+  guard as the source jobs, and explicitly checks every dependency result
+  against the expected set: docs skips all builds, web runs dashboard and
+  packaging-input checks plus amd64/Worker, full runs everything. Missing,
+  unknown, failed, cancelled or unexpectedly skipped results fail `ci`.
+- `.github/workflows/ci-cache.yml` is the only cache writer. It runs only on a
+  push to `main` and saves the Cargo registry/git cache, the lint/test target
+  and the pinned worker-build 0.9.0 binary. Pull-request and queue runs use
+  only `actions/cache/restore` through `.github/actions/ci-build`; they must
+  never use full `actions/cache` or `actions/cache/save`, even in a public
+  repository. Release passes `cache: false` and restores nothing.
+- Key/path changes must stay identical between `ci-cache.yml` and the
+  `ci-build` restores. The Cargo registry prefix may cross lockfile revisions
+  but stays within the same OS/architecture. The target key separates the
+  toolchain and lockfile hashes, and its prefix contains the entire toolchain
+  hash. The worker-build binary uses an exact key with version, OS/architecture
+  and toolchain hash; it has no cross-toolchain fallback. Keep only the three
+  approved entries, measure actual usage after merge, and do not add automatic
+  deletion. Musl and Worker targets are measured in logs but not cached until
+  their restore benefit is established.
+- `.github/scripts/check-ci-cache-policy.rb` enforces the three cache/trigger
+  rules across every workflow and every `action.yml`/`action.yaml` in the
+  repository: no `pull_request_target`, `workflow_run` or `issue_comment`
+  triggers; full `actions/cache` and `actions/cache/save` writers only in the
+  warmer; and the warmer's exact push-to-main trigger. It inspects structural
+  step `uses` fields (not arbitrary nested env/with data), matches cache action
+  repository refs case-insensitively, accepts YAML aliases while matching an
+  exact `on` key, and fails closed on a malformed, empty or missing warmer.
+  Safe restore-only usage is not restricted. The checker and its `.test.sh`
+  run only in the required lint job, not in the release/shared `all` path.
 - `release.yml` publishes from `v*` tags (and its read-only PR/dispatch
   checks); `site.yml` only verifies docs and site changes. Do not widen their
-  triggers as part of merge-queue work.
+  triggers as part of merge-queue work, and do not change release semantics,
+  events or paths for CI speed work.

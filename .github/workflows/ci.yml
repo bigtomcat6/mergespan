@@ -2,34 +2,48 @@
 #
 # Triggered by pull requests targeting main and by the candidate update push to
 # a `mergespan/queue/<number>` branch (or its `-r<nonce>` recovery sibling).
-# The single `ci` job is the required status check on main and the candidate
-# check the queue verifies.
+# The final `ci` job is the single required status check on main and the exact
+# candidate check the queue verifies; it depends on the parallel scope,
+# lint/test, native and Worker jobs and only succeeds when their results match
+# the classified change set.
 #
 # Runner:
-#   - A single `ci` job runs on the fixed GitHub-hosted `ubuntu-24.04`
-#     runner. Same-repository pull requests always run; a fork pull request
-#     runs only when the repository is public, exactly as the job-level guard
-#     below states. Queue candidate pushes use the same runner. The job
-#     references no secrets and grants only `contents: read`.
-#   - Public `ci-build` caches are disabled because fork pull requests
-#     execute untrusted workspace code on the same hosted runner class. A
-#     cache key is not a secrecy boundary. Release/publishing jobs must not
-#     restore caches written by untrusted workspace/tool input.
+#   - Every job runs on the fixed GitHub-hosted `ubuntu-24.04` runner. The
+#     musl arm64 binary is cross-built with cargo-zigbuild, not an ARM runner.
+#     Same-repository pull requests always run; a fork pull request runs only
+#     when the repository is public, exactly as the job-level guard below
+#     states. Queue candidate pushes use the same runners. No job references a
+#     secret and every job grants only `contents: read`.
+#   - Ordinary pull-request and queue runs only restore caches
+#     (actions/cache/restore from the shared action). They never use a full
+#     actions/cache or actions/cache/save, even in a public repository, so an
+#     untrusted workspace or tool cannot write the cache another run reads.
+#     `.github/workflows/ci-cache.yml` is the only writer and only runs on a
+#     push to main from trusted history. Release/publishing jobs pass
+#     `cache: false` and never restore caches.
 #
 # Its build/check steps live in .github/actions/ci-build and are shared with
 # the release workflow; the job name, trigger, runner, permissions and check
-# order stay owned here.
+# order stay owned here. The scope job classifies the diff once, then the
+# independent jobs run in parallel:
+#
+#   lint-test     fmt, clippy, Cargo tests, Node tests, wasm32 check, policy
+#   musl-amd64    static linux-musl amd64 build, static checks and smoke
+#   musl-arm64    static linux-musl arm64 build and static checks
+#   worker        worker-build 0.9.0 install, Worker build and size budget
+#   web           dashboard tests plus frontend packaging-input checks
 #
 # The workflow intentionally has no workflow-level `paths` filter: a required
-# check that never starts would leave pull requests pending. Instead the job
-# always runs and classifies the diff against the pull request base first.
-# Documentation-only changes pass without building; frontend changes run the
-# dashboard tests plus the artifact builds that embed `web/`; every other
-# change, and any classification uncertainty, runs the full build.
+# check that never starts would leave pull requests pending. Instead the scope
+# job always runs and classifies the diff against the pull request base first.
+# Documentation-only changes skip every build job and succeed with a notice;
+# frontend changes run the dashboard tests, the packaging-input checks, the
+# amd64 native artifact and the Worker artifact; every other change, and any
+# classification uncertainty, runs all jobs.
 #
 # Queue candidates use a separate event: MergeSpan creates the branch
 # (`created == true`) and then pushes candidate C (`created == false`). The
-# creation push is skipped; every candidate push runs the full shared build,
+# creation push is skipped; every candidate push runs the full job set,
 # including the short `full_ci` sample inside `cargo test --workspace`, because
 # the queue verifies the exact candidate SHA. Source pull request behavior is
 # unchanged.
@@ -50,13 +64,20 @@
 #     The runner image ships a suitable Node version.
 #
 # Cache:
-#   - Cargo registry + git fetches live under ~/.cargo/{registry,git}.
-#   - Compiled artifacts live under ./target; worker-build stores downloaded
-#     tools under $XDG_CACHE_HOME/worker-build. The Worker build sets
-#     XDG_CACHE_HOME inside the runner temp dir so the downloaded tools stay
-#     job-local.
-#   - Keys include hashes of rust-toolchain.toml and Cargo.lock so a toolchain
-#     or dependency change invalidates the matching cache.
+#   - Cargo registry + git fetches live under ~/.cargo/{registry,git}. Its
+#     prefix may cross lockfile revisions but stays within this OS/arch.
+#   - The lint/test target lives under ./target. Its key keeps the toolchain
+#     hash separate from the lockfile hash, and its prefix contains the whole
+#     toolchain hash: dependency artifacts can be reused across lockfile
+#     revisions but never across toolchains.
+#   - The worker-build binary lives at ~/.cargo/bin/worker-build under an exact
+#     key with its pinned 0.9.0 version, OS/arch and toolchain hash; there is
+#     no cross-toolchain fallback.
+#   - Only these three entries are written. Key churn is measured after merge;
+#     there is no automatic deletion.
+#   - Cold musl and Worker target sizes are logged, but those targets are not
+#     cached until their measured restore benefit is established. Downloaded
+#     worker-build tools stay job-local for the same reason.
 #
 # Security:
 #   - actions/checkout runs with persist-credentials: false so the default
@@ -87,9 +108,18 @@ concurrency:
   group: ci-${{ github.ref }}-${{ github.event.created }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  # Ordinary CI never reuses incremental state: each checkout is a single
+  # commit, and the cached target is shared across fresh runners. Debug info is
+  # not an input to any gate. The release build sets these itself when it
+  # isolates its completely uncached tool directories.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 jobs:
-  ci:
-    name: ci
+  scope:
+    name: classify
     # Candidate pushes run only for the non-creation push on a queue ref.
     # Source pull requests keep their existing same-repository/public-fork
     # behavior. The runner is fixed GitHub-hosted Linux.
@@ -101,16 +131,16 @@ jobs:
        (github.event.pull_request.head.repo.full_name == github.repository ||
         github.event.repository.visibility == 'public'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CARGO_TERM_COLOR: always
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.scope.outputs.scope }}
     steps:
       - name: Check out the commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Full history makes the pull request merge base available for the
           # changed-file classification below. The fetch is much cheaper than
-          # a full Rust, musl and Wasm build.
+          # any Rust, musl or Wasm build.
           fetch-depth: 0
           persist-credentials: false
 
@@ -157,19 +187,166 @@ jobs:
           printf 'scope=%s\n' "$scope"
           printf 'scope=%s\n' "$scope" >>"$GITHUB_OUTPUT"
 
-      - name: Documentation-only change
-        if: steps.scope.outputs.scope == 'docs'
-        shell: bash
-        run: |
-          echo "::notice title=CI skipped::Documentation-only change; no Rust, Linux or Wasm build is needed."
-
-      # The cache/toolchain/check/build sequence is the same source used by
-      # the release workflow. Keep required-check semantics here: job name,
-      # runner, trigger, permissions and failures are owned by this workflow.
-      - name: Run shared build and checks
-        if: steps.scope.outputs.scope != 'docs'
+  lint_test:
+    name: lint and test
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Run lint, tests and wasm checks
         uses: ./.github/actions/ci-build
         with:
-          # Frontend changes still build the native and Worker artifacts because
-          # both embed or deploy `web/`; they only skip unrelated checks.
-          mode: ${{ steps.scope.outputs.scope == 'web' && 'web' || 'full' }}
+          mode: full
+          phase: lint-test
+      - name: Check CI cache and workflow policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This repository-wide guard runs only in the required lint job. It
+          # is intentionally not part of the release/shared action path.
+          bash .github/scripts/check-ci-cache-policy.test.sh
+          ruby .github/scripts/check-ci-cache-policy.rb .
+
+  musl_amd64:
+    name: static musl amd64
+    needs: scope
+    if: needs.scope.outputs.mode == 'web' || needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build and verify static amd64 binary
+        uses: ./.github/actions/ci-build
+        with:
+          mode: full
+          phase: native-amd64
+
+  musl_arm64:
+    name: static musl arm64
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Cross-build and verify static arm64 binary
+        uses: ./.github/actions/ci-build
+        with:
+          mode: full
+          phase: native-arm64
+
+  worker:
+    name: Worker package
+    needs: scope
+    if: needs.scope.outputs.mode == 'web' || needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build and measure Worker package
+        uses: ./.github/actions/ci-build
+        with:
+          mode: ${{ needs.scope.outputs.mode }}
+          phase: worker
+
+  web:
+    name: web packaging inputs
+    needs: scope
+    if: needs.scope.outputs.mode == 'web'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Run dashboard tests and check packaging inputs
+        uses: ./.github/actions/ci-build
+        with:
+          mode: web
+          phase: web-inputs
+
+  ci:
+    name: ci
+    needs: [scope, lint_test, musl_amd64, musl_arm64, worker, web]
+    # always() keeps the required check reporting a result even when a
+    # dependency fails or is cancelled. The event guard is identical to the
+    # source jobs, so a skipped queue-creation push or private fork PR still
+    # leaves this check skipped rather than failing.
+    if: >-
+      always() &&
+      ((github.event_name == 'push' &&
+        github.event.created == false &&
+        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+       (github.event_name == 'pull_request' &&
+        (github.event.pull_request.head.repo.full_name == github.repository ||
+         github.event.repository.visibility == 'public')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the exact expected job results
+        shell: bash
+        env:
+          MODE: ${{ needs.scope.outputs.mode }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          LINT_TEST_RESULT: ${{ needs.lint_test.result }}
+          MUSL_AMD64_RESULT: ${{ needs.musl_amd64.result }}
+          MUSL_ARM64_RESULT: ${{ needs.musl_arm64.result }}
+          WORKER_RESULT: ${{ needs.worker.result }}
+          WEB_RESULT: ${{ needs.web.result }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error title=Required CI result mismatch::$*"
+            exit 1
+          }
+          require() {
+            local job=$1 actual=$2 expected=$3
+            if [ "$actual" != "$expected" ]; then
+              fail "$job result is ${actual:-missing}, expected $expected"
+            fi
+          }
+
+          require scope "$SCOPE_RESULT" success
+          case "$MODE" in
+            docs)
+              require lint_test "$LINT_TEST_RESULT" skipped
+              require musl_amd64 "$MUSL_AMD64_RESULT" skipped
+              require musl_arm64 "$MUSL_ARM64_RESULT" skipped
+              require worker "$WORKER_RESULT" skipped
+              require web "$WEB_RESULT" skipped
+              echo "::notice title=CI skipped::Documentation-only change; no Rust, Linux or Wasm build is needed."
+              ;;
+            web)
+              require lint_test "$LINT_TEST_RESULT" skipped
+              require musl_amd64 "$MUSL_AMD64_RESULT" success
+              require musl_arm64 "$MUSL_ARM64_RESULT" skipped
+              require worker "$WORKER_RESULT" success
+              require web "$WEB_RESULT" success
+              ;;
+            full)
+              require lint_test "$LINT_TEST_RESULT" success
+              require musl_amd64 "$MUSL_AMD64_RESULT" success
+              require musl_arm64 "$MUSL_ARM64_RESULT" success
+              require worker "$WORKER_RESULT" success
+              require web "$WEB_RESULT" skipped
+              ;;
+            *)
+              fail "unknown or missing change mode '${MODE:-<empty>}'"
+              ;;
+          esac
+          printf 'Required CI results match mode %s.\n' "$MODE"
