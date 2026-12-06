@@ -5,7 +5,7 @@ use mergespan_core::{
     ChecksObservation, CiMode, Command, CommandId, CommandOutcome, CommandSettlement, Config,
     DequeueReason, Event, EventDetail, EventKind, EventSource, FailureKind, Generation, HeadActor,
     MergeReadinessObservation, ObservationActor, PrNumber, PrState, PullRequestObservation,
-    QueueEvent, Sha, State, reduce,
+    QueueEvent, Sha, State, WorkflowOverlap, WorkflowPermissionEvidence, reduce,
 };
 
 const BASE: &str = "a1";
@@ -1213,6 +1213,161 @@ fn merge_conflict_dequeues_without_auto_retry() {
             .any(|summary| summary.contains("Merge conflict while building candidate: conflict"))
     );
     assert_no_merge(&commands);
+}
+
+#[test]
+fn workflow_permission_refusal_dequeues_with_shared_actionable_detail_and_cleanup() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(73, "b73", 1));
+    let create = create_command(&commands).clone();
+    let evidence = WorkflowPermissionEvidence {
+        refused_path: ".github/workflows/verify.yml".into(),
+        behind_by: Some(2),
+        overlap: WorkflowOverlap::Confirmed,
+        overlapping_workflows: vec![".github/workflows/verify.yml".into()],
+    };
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::WorkflowPermissionRefused {
+            branch: Some("mergespan/queue/73".into()),
+            evidence,
+        },
+    );
+
+    assert!(harness.state.active.is_none());
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body, .. } => body,
+        _ => unreachable!(),
+    };
+    for expected in [
+        "workflow-permission grounds",
+        ".github/workflows/verify.yml",
+        "2 commits behind the `main` base",
+        "confirmed overlaps",
+        "```sh\ngit fetch origin && git merge 'origin/main'\n```",
+        "add the `queue` label again",
+        "Synchronizing the branch is a workaround",
+        "approved Workflows write access and has accepted it",
+    ] {
+        assert!(body.contains(expected), "missing {expected:?} in {body}");
+    }
+    assert!(!body.contains("No need to grant"));
+    assert!(!body.contains("GitHub response:"));
+    assert!(!body.contains("conflicts with the base branch"));
+
+    let summaries = check_summaries(&commands);
+    assert!(
+        summaries.iter().any(|summary| {
+            summary.contains("Workflow permission refusal:")
+                && summary.contains(".github/workflows/verify.yml")
+                && summary.contains("2 commits behind the `main` base")
+                && summary.contains("```sh\ngit fetch origin && git merge 'origin/main'\n```")
+                && summary.contains("Synchronizing the branch is a workaround")
+                && !summary.contains("GitHub response:")
+        }),
+        "{summaries:?}"
+    );
+
+    let dequeued = harness
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::Dequeued)
+        .expect("dequeue event");
+    match &dequeued.detail {
+        EventDetail::Dequeued {
+            reason, message, ..
+        } => {
+            assert_eq!(*reason, DequeueReason::WorkflowPermission);
+            let message = message.as_deref().expect("dequeue message");
+            assert!(message.contains(".github/workflows/verify.yml"));
+            assert!(message.contains("2 commits behind"));
+            assert!(message.contains("Synchronizing the branch is a workaround"));
+            assert!(!message.contains("GitHub response:"));
+        }
+        other => panic!("unexpected detail: {other:?}"),
+    }
+    assert_no_merge(&commands);
+}
+
+#[test]
+fn workflow_permission_refusal_without_owned_ref_skips_cleanup_but_keeps_detail() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(74, "b74", 1));
+    let create = create_command(&commands).clone();
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::WorkflowPermissionRefused {
+            branch: None,
+            evidence: WorkflowPermissionEvidence {
+                refused_path: ".github/workflows/verify.yml".into(),
+                behind_by: None,
+                overlap: WorkflowOverlap::Unknown,
+                overlapping_workflows: Vec::new(),
+            },
+        },
+    );
+
+    assert!(harness.state.active.is_none());
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(harness.state.pending_cleanup.is_empty());
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body, .. } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("could not determine whether the pull request head"));
+    assert!(body.contains("If the head is behind"));
+    assert!(body.contains("If the head already includes the base"));
+    assert!(body.contains("approved Workflows write access and has accepted it"));
+    assert!(!body.contains("No need to grant"));
+    assert!(!body.contains("conflicts with the base branch"));
+}
+
+#[test]
+fn workflow_permission_refusal_for_current_head_asks_an_administrator() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(75, "b75", 1));
+    let create = create_command(&commands).clone();
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::WorkflowPermissionRefused {
+            branch: Some("mergespan/queue/75".into()),
+            evidence: WorkflowPermissionEvidence {
+                refused_path: ".github/workflows/verify.yml".into(),
+                behind_by: Some(0),
+                overlap: WorkflowOverlap::Unknown,
+                overlapping_workflows: Vec::new(),
+            },
+        },
+    );
+
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body, .. } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("already includes the current `main` base"));
+    assert!(body.contains("Ask a repository administrator"));
+    assert!(body.contains("workflow rules"));
+    assert!(body.contains("approved Workflows write access and has accepted it"));
+    assert!(!body.contains("git fetch origin"));
+    assert!(!body.contains("No need to grant"));
+    assert!(!body.contains("conflicts with the base branch"));
+    assert_eq!(cleanup_commands(&commands).len(), 1);
 }
 
 #[test]

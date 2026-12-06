@@ -165,6 +165,32 @@ gh pr view <number> --json state,mergedAt,mergeCommit,labels
     before queueing again more than once.
   - The pull request conflicts with the base: merge the base, resolve, push,
     repeat step 4 and queue again.
+  - The comment says GitHub refused the candidate merge on workflow-permission
+    grounds. MergeSpan expects the App to already have Workflows read and write,
+    approved by the App owner and accepted by this installation; do not change
+    App settings yourself. On the checked-out pull request branch, check
+    whether the head already includes the current base:
+
+    ```sh
+    git fetch origin && git merge-base --is-ancestor origin/<base> origin/<branch>
+    ```
+
+    When the head is behind, the usual cause is that both sides edited a
+    workflow file, so the candidate merge would synthesize content that exists
+    in neither parent. As a workaround, update from the base, resolve if
+    needed, push, wait for CI when your setup needs it, then add the configured
+    queue label again:
+
+    ```sh
+    git fetch origin && git merge origin/<base>
+    ```
+
+    Synchronizing the branch only reuses workflow content that is already in
+    the pull request head; it does not fix missing App access. If the head
+    already includes the base, or the refusal returns after synchronizing, stop
+    and ask the user to have a repository administrator check the workflow rules
+    and confirm this installation has the approved Workflows write access and
+    has accepted it. Do not queue again blindly.
   - Validation timed out: report to the user. Do not queue again blindly.
   - Someone pushed while it was queued: make sure all pushes are done, then
     queue again.

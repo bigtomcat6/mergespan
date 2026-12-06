@@ -72,6 +72,7 @@ pub enum DequeueReason {
     CheckFailed,
     TimedOut,
     MergeConflict,
+    WorkflowPermission,
     Panel,
 }
 

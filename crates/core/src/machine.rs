@@ -2,7 +2,10 @@
 //! MergeSpan v0.1: no clock, no network, no async runtime.
 
 use crate::command::CheckFailureNotice;
-use crate::command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
+use crate::command::{
+    Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind,
+    WorkflowPermissionEvidence,
+};
 use crate::config::CiMode;
 use crate::event::Event;
 use crate::events::{
@@ -1267,6 +1270,30 @@ impl Reducer {
         true
     }
 
+    fn settle_workflow_permission_refusal(
+        &mut self,
+        evidence: WorkflowPermissionEvidence,
+        cleanup: bool,
+    ) {
+        let detail = evidence.detail(&self.state.config.base, &self.state.config.queue_label);
+        let summary = format!("Workflow permission refusal: {detail}");
+        let body = format!(
+            "MergeSpan removed this pull request from the queue because GitHub refused the \
+             candidate merge on workflow-permission grounds.\n\n{summary}"
+        );
+        if cleanup {
+            self.fail_active(summary, None, body, DequeueReason::WorkflowPermission, None);
+        } else {
+            self.fail_active_without_cleanup(
+                summary,
+                None,
+                body,
+                DequeueReason::WorkflowPermission,
+                None,
+            );
+        }
+    }
+
     fn settle_create_failure(&mut self, kind: FailureKind, message: String, cleanup: bool) {
         match kind {
             FailureKind::Stale => self.requeue_active_with_cleanup(RequeueCause::Stale, cleanup),
@@ -1524,6 +1551,15 @@ impl Reducer {
                     active.generation,
                     Action::VerifyCandidateChecks { candidate_sha },
                 );
+            }
+            CommandOutcome::WorkflowPermissionRefused { branch, evidence } => {
+                // The refusal is definitive. Clean up only a ref this attempt
+                // actually created or verified; an absent branch means the
+                // deterministic ref was left untouched and must not be deleted.
+                let cleanup = branch
+                    .as_deref()
+                    .is_some_and(|branch| self.adopt_active_branch(active.pr, branch));
+                self.settle_workflow_permission_refusal(evidence, cleanup);
             }
             CommandOutcome::Failed { kind, message } => {
                 self.settle_create_failure(kind, message, true);

@@ -85,6 +85,7 @@ pub struct ApiRequest {
     headers: Vec<(String, String)>,
     observe_only: bool,
     redirect_limit: u8,
+    timeout_ms: Option<u64>,
 }
 
 impl ApiRequest {
@@ -100,6 +101,7 @@ impl ApiRequest {
             headers: Vec::new(),
             observe_only: false,
             redirect_limit: 0,
+            timeout_ms: None,
         })
     }
 
@@ -111,6 +113,18 @@ impl ApiRequest {
     /// Mark an advisory GET whose failures must not set a shared retry deadline.
     pub fn observe_only(mut self) -> Self {
         self.observe_only = self.method == Method::Get;
+        self
+    }
+
+    /// Bound this one request with a runtime-enforced wall-clock timeout.
+    ///
+    /// This complements [`Self::observe_only`] for best-effort reads: the
+    /// transport must not leave a stalled Worker `fetch` unbounded, and the
+    /// caller can spend one short deadline across several advisory requests.
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        if timeout_ms > 0 {
+            self.timeout_ms = Some(timeout_ms);
+        }
         self
     }
 
@@ -295,6 +309,8 @@ pub struct TransportRequest {
     pub follow_redirects: bool,
     /// A best-effort read. It still counts toward the request budget.
     pub observe_only: bool,
+    /// Optional runtime-enforced wall-clock bound for this one request.
+    pub timeout_ms: Option<u64>,
 }
 
 impl fmt::Debug for TransportRequest {
@@ -854,9 +870,11 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
 
     /// Compare two exact commits and read their merge base.
     ///
-    /// The endpoint is not paginated for this use: only the comparison metadata
-    /// is needed, and the commits list is ignored by the typed model. Both
-    /// identities are immutable SHAs, never branch names.
+    /// The endpoint is not paginated for ancestry reads: only the comparison
+    /// metadata is needed, and the commits list is ignored by the typed model.
+    /// Callers that inspect `files` receive GitHub's first page only; the model
+    /// marks that list as optional and the caller must treat 300 entries as
+    /// capped. Both identities are immutable SHAs, never branch names.
     pub async fn compare_commits(
         &self,
         repo: &Repo,
@@ -869,10 +887,37 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
                 "compare shas are not git object ids".into(),
             ));
         }
-        Ok(self
-            .send::<CommitComparison>(endpoints::compare_commits(repo, base_sha, head_sha)?, auth)
-            .await?
-            .body)
+        self.send::<CommitComparison>(endpoints::compare_commits(repo, base_sha, head_sha)?, auth)
+            .await
+            .map(|response| response.body)
+    }
+
+    /// Best-effort comparison read for diagnostics.
+    ///
+    /// The request is marked [`ApiRequest::observe_only`] so a rate-limit
+    /// response does not defer the rest of the slice, and `timeout_ms` bounds
+    /// the runtime `fetch` on the Worker as well as the native client.
+    pub async fn compare_commits_advisory(
+        &self,
+        repo: &Repo,
+        base_sha: &str,
+        head_sha: &str,
+        timeout_ms: u64,
+        auth: &Auth,
+    ) -> Result<CommitComparison, Error> {
+        if !is_git_sha(base_sha) || !is_git_sha(head_sha) {
+            return Err(Error::InvalidRequest(
+                "compare shas are not git object ids".into(),
+            ));
+        }
+        self.send::<CommitComparison>(
+            endpoints::compare_commits(repo, base_sha, head_sha)?
+                .observe_only()
+                .with_timeout_ms(timeout_ms),
+            auth,
+        )
+        .await
+        .map(|response| response.body)
     }
 
     /// List every GitHub Actions check run for an exact commit.
@@ -1495,6 +1540,7 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
                 body: request.body.clone(),
                 follow_redirects: false,
                 observe_only: request.observe_only,
+                timeout_ms: request.timeout_ms,
             };
 
             let response = self

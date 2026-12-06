@@ -268,6 +268,20 @@ pub enum CommandOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
     },
+    /// GitHub definitively refused the candidate merge because the App could
+    /// not create or update workflow content with its approved workflows
+    /// permission.
+    ///
+    /// `branch` has the same cleanup meaning as [`Self::CandidateCreationFailed`].
+    /// The evidence carries the comparison facts used in the shared comment,
+    /// check summary and console detail; it is absent only when no comparison
+    /// could run, never as positive proof that the branch is current.
+    WorkflowPermissionRefused {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default)]
+        evidence: WorkflowPermissionEvidence,
+    },
     CandidateCleaned,
     /// The squash merge succeeded and the runtime read the resulting commit.
     /// Only settle with this outcome after the parent and tree are known; if the
@@ -316,6 +330,205 @@ impl FailureKind {
     fn other() -> Self {
         Self::Other
     }
+}
+
+/// Whether the workflow-path comparison could prove an overlap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowOverlap {
+    /// At least one comparable file list was capped, missing, or unreadable.
+    #[default]
+    Unknown,
+    /// Both complete changed-file lists named no common workflow path.
+    Disjoint,
+    /// At least one workflow path was returned by both complete file lists.
+    Confirmed,
+}
+
+/// Evidence attached to a recognized GitHub candidate-merge refusal for the
+/// App's workflows permission.
+///
+/// `behind_by` is `Some` only when the exact `base...head` comparison succeeded
+/// and returned a recognized comparison status. `overlap` and the listed paths
+/// are set only from actual changed-file entries returned on both sides of the
+/// merge base; neither a capped list nor the path named by the refusal alone can
+/// prove an overlap.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowPermissionEvidence {
+    /// Workflow path named by GitHub's refusal message.
+    #[serde(default)]
+    pub refused_path: String,
+    /// `behind_by` from the exact `base...head` comparison, when known.
+    #[serde(default)]
+    pub behind_by: Option<u64>,
+    #[serde(default)]
+    pub overlap: WorkflowOverlap,
+    /// Workflow paths returned by both complete changed-file lists.
+    #[serde(default)]
+    pub overlapping_workflows: Vec<String>,
+}
+
+/// At most this many overlapping paths are rendered. The rest become a count,
+/// keeping the check summary and pull request comment far below GitHub's size
+/// limits even for a hostile repository with very long workflow paths.
+const MAX_RENDERED_OVERLAP_PATHS: usize = 10;
+/// Maximum characters rendered for one overlapping workflow path.
+const MAX_RENDERED_WORKFLOW_PATH_CHARS: usize = 512;
+
+impl WorkflowPermissionEvidence {
+    /// Full actionable detail shared by the pull request comment, the failure
+    /// check summary and the console event.
+    ///
+    /// The refusal is rendered structurally. GitHub's raw error text is never
+    /// copied here because both publications render Markdown.
+    pub fn detail(&self, base_ref: &str, queue_label: &str) -> String {
+        let safe_base: String = base_ref
+            .chars()
+            .filter(|character| !character.is_control() && !character.is_whitespace())
+            .collect();
+        let path = code_span(&self.refused_path);
+        let base = code_span(&safe_base);
+        let label = code_span(queue_label);
+        let merge = fenced_shell(&merge_command(&safe_base));
+        let mut text = format!(
+            "GitHub refused to create a merge candidate for {path}: the MergeSpan App was not \
+             allowed to create or update workflow content. MergeSpan expects the App to have \
+             Workflows read and write access, approved by the App owner and accepted by this \
+             installation."
+        );
+
+        match self.behind_by {
+            Some(0) => {
+                text.push_str(&format!(
+                    "\n\nThe pull request head already includes the current {base} base at the \
+                     candidate commit. Do not update the branch or add the {label} label again \
+                     yet. Ask a repository administrator to check the workflow rules and whether \
+                     this installation has the approved Workflows write access and has accepted \
+                     it. Do not change App settings or queue again blindly."
+                ));
+            }
+            Some(behind_by) => {
+                let commits = if behind_by == 1 { "commit" } else { "commits" };
+                text.push_str(&format!(
+                    "\n\nThe pull request head is {behind_by} {commits} behind the {base} base \
+                     used for this candidate. In this candidate merge, GitHub would not let the \
+                     App generate workflow content that is not already in the pull request head."
+                ));
+                match self.overlap {
+                    WorkflowOverlap::Confirmed => {
+                        text.push_str(
+                            "\n\nAt least these workflow paths changed on both the branch and the \
+                             base since their merge base:",
+                        );
+                        let shown = self
+                            .overlapping_workflows
+                            .len()
+                            .min(MAX_RENDERED_OVERLAP_PATHS);
+                        for path in &self.overlapping_workflows[..shown] {
+                            text.push_str(&format!("\n- {}", code_span(&rendered_path(path))));
+                        }
+                        let remaining = self.overlapping_workflows.len().saturating_sub(shown);
+                        if remaining > 0 {
+                            text.push_str(&format!(
+                                "\n- {remaining} more workflow paths, not listed."
+                            ));
+                        }
+                        text.push_str(
+                            "\n\nThose paths are confirmed overlaps. This comparison does not \
+                             prove they caused the refusal, and synchronizing the branch does not \
+                             guarantee the refusal will not return.",
+                        );
+                    }
+                    WorkflowOverlap::Disjoint => {
+                        text.push_str(
+                            "\n\nThe branch and the base changed no common workflow path in the \
+                             complete changed-file lists MergeSpan could read. This refusal is \
+                             not explained by a confirmed workflow overlap.",
+                        );
+                    }
+                    WorkflowOverlap::Unknown => {
+                        text.push_str(
+                            "\n\nThe changed workflow paths could not be fully compared, so \
+                             overlap could not be determined.",
+                        );
+                    }
+                }
+                text.push_str(&format!(
+                    "\n\nOn the pull request branch, update from the base, resolve any conflicts, \
+                     push, wait for CI when your setup needs it, then add the {label} label \
+                     again:\n{merge}\n\nSynchronizing the branch is a workaround: it lets the \
+                     candidate merge reuse workflow content that is already in the pull request \
+                     head. If the refusal returns after the head includes the base, stop and ask \
+                     a repository administrator to check the workflow rules and whether this \
+                     installation has the approved Workflows write access and has accepted it. \
+                     Do not change App settings or queue again blindly."
+                ));
+            }
+            None => {
+                text.push_str(&format!(
+                    "\n\nMergeSpan could not determine whether the pull request head already \
+                     includes the current {base} base. On the pull request branch, check that \
+                     first. If the head is behind, update from the base, resolve any conflicts, \
+                     push, wait for CI when your setup needs it, then add the {label} label \
+                     again:\n{merge}\n\nThat synchronization is a workaround. If the head already \
+                     includes the base, or the refusal returns after synchronizing, stop and ask \
+                     a repository administrator to check the workflow rules and whether this \
+                     installation has the approved Workflows write access and has accepted it. \
+                     Do not change App settings or queue again blindly."
+                ));
+            }
+        }
+
+        text
+    }
+}
+
+/// A Markdown code span whose delimiter cannot be closed by the value itself.
+fn code_span(value: &str) -> String {
+    let longest = value
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    if value.starts_with([' ', '`']) || value.ends_with([' ', '`']) {
+        format!("{fence} {value} {fence}")
+    } else {
+        format!("{fence}{value}{fence}")
+    }
+}
+
+/// Bound one rendered path without changing the fact that it is a path.
+fn rendered_path(path: &str) -> String {
+    let mut characters = path.chars();
+    let sample: String = characters
+        .by_ref()
+        .take(MAX_RENDERED_WORKFLOW_PATH_CHARS)
+        .collect();
+    if characters.next().is_some() {
+        format!("{sample}…")
+    } else {
+        sample
+    }
+}
+
+/// A copyable `git merge` command for the exact configured base ref.
+fn merge_command(base_ref: &str) -> String {
+    let remote_ref = format!("origin/{base_ref}");
+    let quoted = format!("'{}'", remote_ref.replace('\'', "'\\''"));
+    format!("git fetch origin && git merge {quoted}")
+}
+
+/// A fenced `sh` block whose fence is longer than any run of backticks in the
+/// command, so a legal ref containing backticks cannot close the fence.
+fn fenced_shell(command: &str) -> String {
+    let longest = command
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{fence}sh\n{command}\n{fence}")
 }
 
 /// Acknowledgement of a command, delivered as an event.
@@ -409,5 +622,155 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    fn workflow_evidence(
+        behind_by: Option<u64>,
+        overlap: WorkflowOverlap,
+        overlapping_workflows: &[&str],
+    ) -> WorkflowPermissionEvidence {
+        WorkflowPermissionEvidence {
+            refused_path: ".github/workflows/verify.yml".into(),
+            behind_by,
+            overlap,
+            overlapping_workflows: overlapping_workflows
+                .iter()
+                .map(|path| (*path).to_owned())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn workflow_permission_detail_behind_with_overlap_lists_paths_and_sync_advice() {
+        let detail = workflow_evidence(
+            Some(3),
+            WorkflowOverlap::Confirmed,
+            &[
+                ".github/workflows/verify.yml",
+                ".github/workflows/release.yml",
+            ],
+        )
+        .detail("release/v1", "queue");
+
+        assert!(detail.contains("`.github/workflows/verify.yml`"));
+        assert!(detail.contains("3 commits behind the `release/v1` base"));
+        assert!(detail.contains("`.github/workflows/release.yml`"));
+        assert!(detail.contains("confirmed overlaps"));
+        assert!(detail.contains("does not prove they caused the refusal"));
+        assert!(detail.contains("does not guarantee"));
+        assert!(detail.contains("On the pull request branch"));
+        assert!(detail.contains("```sh\ngit fetch origin && git merge 'origin/release/v1'\n```"));
+        assert!(detail.contains("add the `queue` label again"));
+        assert!(detail.contains("Synchronizing the branch is a workaround"));
+        assert!(detail.contains("approved Workflows write access and has accepted it"));
+        assert!(!detail.contains("No need to grant"));
+        assert!(!detail.contains("GitHub response:"));
+        assert!(!detail.contains("conflicts with the base"));
+    }
+
+    #[test]
+    fn workflow_permission_detail_behind_disjoint_does_not_imply_overlap() {
+        let detail =
+            workflow_evidence(Some(1), WorkflowOverlap::Disjoint, &[]).detail("main", "queue");
+        assert!(detail.contains("1 commit behind"));
+        assert!(detail.contains("changed no common workflow path"));
+        assert!(!detail.contains("At least these workflow paths changed"));
+        assert!(!detail.contains("confirmed overlaps"));
+        assert!(detail.contains("```sh\ngit fetch origin && git merge 'origin/main'\n```"));
+        assert!(detail.contains("Synchronizing the branch is a workaround"));
+        assert!(!detail.contains("No need to grant"));
+    }
+
+    #[test]
+    fn workflow_permission_detail_behind_unknown_says_overlap_could_not_be_determined() {
+        let detail =
+            workflow_evidence(Some(2), WorkflowOverlap::Unknown, &[]).detail("main", "queue");
+        assert!(detail.contains("overlap could not be determined"));
+        assert!(!detail.contains("changed no common workflow path"));
+        assert!(!detail.contains("confirmed overlaps"));
+        assert!(detail.contains("```sh\ngit fetch origin && git merge 'origin/main'\n```"));
+        assert!(!detail.contains("No need to grant"));
+    }
+
+    #[test]
+    fn workflow_permission_detail_current_head_asks_an_administrator_without_requeue_advice() {
+        let detail =
+            workflow_evidence(Some(0), WorkflowOverlap::Unknown, &[]).detail("main", "queue");
+        assert!(detail.contains("already includes the current `main` base"));
+        assert!(detail.contains("Do not update the branch"));
+        assert!(detail.contains("administrator"));
+        assert!(detail.contains("workflow rules"));
+        assert!(detail.contains("approved Workflows write access and has accepted it"));
+        assert!(detail.contains("Do not change App settings"));
+        assert!(!detail.contains("git fetch origin"));
+        assert!(!detail.contains("No need to grant"));
+        assert!(!detail.contains("conflicts with the base"));
+    }
+
+    #[test]
+    fn workflow_permission_detail_unknown_ancestry_offers_both_steps_without_claiming_either() {
+        let detail = workflow_evidence(None, WorkflowOverlap::Unknown, &[]).detail("main", "queue");
+        assert!(detail.contains("could not determine whether the pull request head"));
+        assert!(detail.contains("If the head is behind"));
+        assert!(detail.contains("If the head already includes the base"));
+        assert!(detail.contains("```sh\ngit fetch origin && git merge 'origin/main'\n```"));
+        assert!(!detail.contains("No need to grant"));
+        assert!(!detail.contains("The pull request head is"));
+        assert!(!detail.contains("already includes the current `main` base at the candidate"));
+        assert!(!detail.contains("At least these workflow paths changed"));
+    }
+
+    #[test]
+    fn workflow_permission_detail_quotes_unusual_base_refs_and_backtick_paths() {
+        let mut evidence = workflow_evidence(
+            Some(1),
+            WorkflowOverlap::Confirmed,
+            &[".github/workflows/odd`name.yml"],
+        );
+        evidence.refused_path = ".github/workflows/odd`name.yml".into();
+        let detail = evidence.detail("release/o'brien", "queue`label");
+
+        assert!(
+            detail
+                .contains("```sh\ngit fetch origin && git merge 'origin/release/o'\\''brien'\n```")
+        );
+        assert!(detail.contains("``.github/workflows/odd`name.yml``"));
+        assert!(detail.contains("``queue`label``"));
+
+        let detail = evidence.detail("`release", "queue`");
+        assert!(detail.contains("`` `release ``"));
+        assert!(detail.contains("`` queue` ``"));
+    }
+
+    #[test]
+    fn workflow_permission_detail_fence_cannot_be_closed_by_a_legal_ref() {
+        let detail = workflow_evidence(Some(1), WorkflowOverlap::Unknown, &[])
+            .detail("release/```x", "queue");
+        assert!(
+            detail.contains("````sh\ngit fetch origin && git merge 'origin/release/```x'\n````")
+        );
+        assert!(!detail.contains("\n```\ngit "));
+    }
+
+    #[test]
+    fn workflow_permission_detail_bounds_the_confirmed_overlap_sample() {
+        let mut paths: Vec<String> = (0..25)
+            .map(|index| format!(".github/workflows/generated-{index:02}.yml"))
+            .collect();
+        paths[0] = format!(
+            ".github/workflows/{}.yml",
+            "a".repeat(MAX_RENDERED_WORKFLOW_PATH_CHARS * 4)
+        );
+        let mut evidence = workflow_evidence(Some(2), WorkflowOverlap::Confirmed, &[]);
+        evidence.overlapping_workflows = paths;
+        let detail = evidence.detail("main", "queue");
+
+        assert_eq!(detail.matches("\n- `").count(), MAX_RENDERED_OVERLAP_PATHS);
+        assert!(detail.contains("15 more workflow paths"));
+        assert!(detail.len() < 65_535);
+        assert!(detail.contains('…'), "a long path is shortened");
+        assert!(!detail.contains(&"a".repeat(MAX_RENDERED_WORKFLOW_PATH_CHARS + 1)));
+        assert!(!detail.contains("generated-10.yml"));
+        assert!(!detail.contains("GitHub response:"));
     }
 }

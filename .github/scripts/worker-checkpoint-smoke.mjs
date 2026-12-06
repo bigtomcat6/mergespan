@@ -274,6 +274,7 @@ async function dequeue(run, next, name, reason, writer, crossVersion) {
   const g = run.github;
   if (name === "check-failed") g.check = "failure";
   if (name === "create-conflict") g.createConflict = true;
+  if (name === "workflow-evidence-timeout") g.workflowRefused = true;
   if (name === "squash-conflict") {
     g.check = "success";
     g.squash = "conflict";
@@ -326,8 +327,16 @@ async function dequeue(run, next, name, reason, writer, crossVersion) {
       assert(deadline > Date.now(), "validation deadline was not live");
     }
   }
-  const state = await run.wait((s) => terminal(s).length && idle(s), `durable ${reason} and cleanup`, deadline ? ALARM_WAIT : SLICE_WAIT);
+  if (g.workflowRefused) await run.wait(() => g.stalledCompareAt, "advisory compare headers");
+  const state = await run.wait((s) => terminal(s).length && idle(s), `durable ${reason} and cleanup`,
+    g.workflowRefused ? 15_000 : deadline ? ALARM_WAIT : SLICE_WAIT);
   const event = onlyTerminal(state, "dequeued", { reason });
+  if (g.workflowRefused) {
+    assert.match(event.detail.message, /Workflow permission refusal:/);
+    assert.match(event.detail.message, /could not determine whether/);
+    assert.equal(g.label, false);
+    assert(g.requests.includes("POST /issues/7/comments"));
+  }
   // I3/I4 cleanup: a candidate ref must really have existed and, when the
   // candidate owns it (it created it), be really deleted by the adapter. An
   // old-binary-created ref (cross-version seed predating recovery_branches)
@@ -450,7 +459,8 @@ async function main() {
       ...["wrong-parent", "wrong-tree"].map((outcome) => [`handoff-${outcome}`, (run) => recovery(run, writer, next, outcome)]),
       ["external-push", (run) => dequeue(run, next, "external-push", "external_push", writer, !!previous)],
       ...[["check-failed", "check_failed"], ["create-conflict", "merge_conflict"], ["squash-conflict", "merge_conflict"],
-        ["closed", "closed"], ["timed-out", "timed_out"]].map(([name, reason]) => [name, (run) => dequeue(run, next, name, reason)]),
+        ["closed", "closed"], ["timed-out", "timed_out"], ["workflow-evidence-timeout", "workflow_permission"]]
+        .map(([name, reason]) => [name, (run) => dequeue(run, next, name, reason)]),
       ["legacy-v1", async (run) => {
         await run.start(next);
         await run.send("initialize");

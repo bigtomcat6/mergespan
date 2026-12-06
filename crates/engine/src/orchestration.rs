@@ -2374,6 +2374,7 @@ mod tests {
             body: None,
             follow_redirects,
             observe_only: false,
+            timeout_ms: None,
         }
     }
 
