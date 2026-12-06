@@ -23,7 +23,7 @@ v0.1 is deliberately narrow:
 - **No batching.** One pull request is verified at a time; there is no merge batch or speculative batch validation.
 - **No speculative parallel candidates.** MergeSpan does not build speculative candidates for multiple queued pull requests in parallel; it serializes.
 - **No fork pull requests.** With `same_repo_only = true` (required by the v0.1 runtime), only same-repository heads are admitted. Fork heads are not queued.
-- **No workflow writes.** The App does not request the Workflows permission; it does not modify repository workflow files.
+- **Workflows permission for candidate merges.** The App requires Workflows read and write so a candidate merge can create workflow content that already exists in the pull request head. MergeSpan never changes App settings and does not otherwise modify workflow files.
 - **No Administration permission.** MergeSpan does not request or use Administration.
 
 ## Status and release

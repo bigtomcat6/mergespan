@@ -60,7 +60,8 @@ impl Transport for FetchTransport {
         request: TransportRequest,
     ) -> std::result::Result<TransportResponse, TransportError> {
         let token_exchange = token_marker::is_token_exchange(request.method, &request.url);
-        let response = github_once(&HttpRequest {
+        let timeout = request.timeout_ms.map(std::time::Duration::from_millis);
+        let http = HttpRequest {
             method: match request.method {
                 Method::Get => HttpMethod::Get,
                 Method::Post => HttpMethod::Post,
@@ -71,9 +72,10 @@ impl Transport for FetchTransport {
             url: request.url,
             headers: request.headers,
             body: request.body,
-        })
-        .await
-        .map_err(|_| TransportError::new("GitHub transport failed"))?;
+        };
+        let response = github_once(&http, timeout)
+            .await
+            .map_err(|_| TransportError::new("GitHub transport failed"))?;
         let response = TransportResponse {
             status: response.status,
             headers: response.headers,

@@ -68,7 +68,7 @@ pub use error::{ApiError, ApiErrorKind, Error, SignerError, TransportError, Webh
 pub use model::{
     Branch, BranchCommit, BranchRule, CheckApp, CheckConclusion, CheckRun, CheckRunIdentity,
     CheckRunOutput, CheckRunOutputSummary, CheckRunQuery, CheckRunUpsert, CheckRunsAll,
-    CheckRunsPage, CheckStatus, CheckSuiteRef, CommitComparison, CreateCheckRun,
+    CheckRunsPage, CheckStatus, CheckSuiteRef, CommitComparison, CommitFile, CreateCheckRun,
     CreateInstallationTokenRequest, CreateRefRequest, FileContent, GitCommit, GitObjectRef,
     GitPerson, GitRef, GitShaRef, GitTree, GitTreeEntry, InstallationTokenPresence, IssueComment,
     IssueCommentRequest, Label, MERGESPAN_CONFIG_PATH, MergeBranchRequest, MergeCommitDetails,
