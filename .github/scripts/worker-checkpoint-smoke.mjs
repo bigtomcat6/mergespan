@@ -194,6 +194,24 @@ async function recovery(run, writer, next, outcome) {
     "alarm-driven terminal, cleanup and successful post-input reconciliation", ALARM_WAIT);
     matched(settled);
     assert.equal(g.puts, 1);
+    // I3: the candidate ref must have really existed (not just an empty SQLite
+    // cleanup field). Deletion is only safe when the reader owns a durably
+    // recorded create (recovery_branches). A cross-version seed from a binary
+    // that predates that evidence must fail closed and leave the ref, so the
+    // adapter delete count and the ref state must always agree.
+    assert(g.refCreates > 0, "I3: candidate ref was never created");
+    assert.equal(g.refDeletes > 0, g.branch === null, "I3: delete count disagrees with ref state");
+    if (writer === next) {
+      assert(g.refDeletes > 0, "I3: candidate-owned ref must be really deleted");
+      assert.equal(g.branch, null, "I3: candidate-owned ref still exists after convergence");
+    } else {
+      // Cross-version seed: the old binary created the ref without ownership
+      // evidence, so fail-closed cleanup must not delete it. This is a known
+      // cross-version limitation, reported, not silently claimed as I3.
+      assert.equal(g.branch, CANDIDATE, "cross-version ref should remain under fail-closed ownership");
+      assert.equal(g.refDeletes, 0, "cross-version reader must not delete an unowned ref");
+    }
+    assert.equal(Object.keys(coordinator(settled).core.pending_cleanup).length, 0, "I3: orphan cleanup left behind");
   } else {
     const pause = coordinator(state).core.paused;
     assert.equal(pause.reason, "post_merge_mismatch");
@@ -261,6 +279,20 @@ async function dequeue(run, next, name, reason, writer, crossVersion) {
   }
   const state = await run.wait((s) => terminal(s).length && idle(s), `durable ${reason} and cleanup`, deadline ? ALARM_WAIT : SLICE_WAIT);
   const event = onlyTerminal(state, "dequeued", { reason });
+  // I3/I4 cleanup: a candidate ref must really have existed and, when the
+  // candidate owns it (it created it), be really deleted by the adapter. An
+  // old-binary-created ref (cross-version seed predating recovery_branches)
+  // must instead fail closed: the reader must not delete a ref it cannot prove
+  // it owns.
+  const ownsRef = (writer ?? next) === next;
+  assert(g.refCreates > 0, `candidate ref was never created in ${name}`);
+  if (ownsRef) {
+    assert(g.refDeletes > 0, `candidate-owned ref was not actually deleted in ${name}`);
+    assert.equal(g.branch, null, `candidate-owned ref still exists after ${name}`);
+  } else {
+    assert.equal(g.refDeletes, 0, `cross-version reader deleted an unowned ref in ${name}`);
+    assert.equal(g.branch, CANDIDATE, `cross-version ref should remain under fail-closed ownership in ${name}`);
+  }
   if (deadline) assert(event.at >= deadline, "timeout was recorded before the real validation deadline");
   assert.equal(g.applied, false);
   assert.equal(g.puts, name === "squash-conflict" ? 1 : 0, "unexpected squash mutation attempt");

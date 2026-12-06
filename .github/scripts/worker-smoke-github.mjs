@@ -18,6 +18,9 @@ export function github(publicKey) {
   const repository = { id: 123, name: "demo", full_name: "acme/demo", owner: { login: "acme" }, private: true, default_branch: "main" };
   const world = {
     repository, requests: [], puts: 0, creates: 0, applied: false, closed: false,
+    // A candidate ref is only cleaned up if it really existed and was really
+    // deleted; an empty SQLite cleanup field alone does not prove I3.
+    refCreates: 0, refDeletes: 0,
     head: HEAD, branch: null, label: true, check: "pending", squash: "correct", createConflict: false,
     pull() {
       return {
@@ -89,6 +92,7 @@ export function github(publicKey) {
         assert.deepEqual(await request.json(), { ref: `refs/heads/${BRANCH}`, sha: BASE });
         assert.equal(world.branch, null);
         world.branch = BASE;
+        world.refCreates++;
         return json(201, { ref: `refs/heads/${BRANCH}`, object: { sha: BASE, type: "commit" } });
       }
       case "POST /merges": {
@@ -154,8 +158,9 @@ export function github(publicKey) {
         return holdReply;
       }
       case `DELETE /git/refs/heads/${BRANCH}`:
-        if (!world.branch) return json(404);
+        assert(world.branch, "candidate ref delete requires a real created ref");
         world.branch = null;
+        world.refDeletes++;
         return empty();
       case "DELETE /issues/7/labels/queue": world.label = false; return empty();
       case "GET /issues/7/comments": return json(200, comments);
