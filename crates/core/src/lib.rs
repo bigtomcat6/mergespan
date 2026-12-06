@@ -39,3 +39,5 @@ pub use state::{
     ActiveCandidate, CandidatePhase, CleanupRef, MAX_MANUAL_REASON_CHARS, ManualHold, PauseReason,
     PublishedCheck, QueuePause, QueuedPullRequest, State, TrackedPullRequest,
 };
+
+// Temporary warm-cache probe comment; reverted after measurement.
