@@ -421,4 +421,4 @@ write_valid_repo
 printf 'on: [\n' >"$case_dir/.github/workflows/broken.yaml"
 expect_fail "invalid YAML" "invalid YAML"
 
-printf 'all check-ci-cache-policy tests passed\n'
+fail "temporary policy-test failure probe"
