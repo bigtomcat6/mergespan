@@ -138,6 +138,17 @@ function idle(state) {
     !Object.keys(c.outbox).length && !state.snapshot.pending.length;
 }
 
+// Read the writer's actual durable ownership instead of assuming what a
+// previous package persisted. The cleanup path deletes only a ref whose
+// deterministic branch still maps to the selected alias; a checkpoint without
+// that entry must fail closed and leave the ref alone.
+function ownsCandidateRef(state) {
+  const c = coordinator(state);
+  const active = c?.core.active;
+  const owned = c?.session?.recovery_branches?.[`mergespan/queue/${active?.pr}`];
+  return Boolean(active) && owned === active.branch;
+}
+
 function matched(state) {
   onlyTerminal(state, "merged", { matched: true, merge_sha: SQUASH, parent_sha: BASE, tree_sha: TREE });
   assert.equal(coordinator(state).core.paused, null);
@@ -206,7 +217,7 @@ async function upgradeCleanup(run, recovered) {
   assert.deepEqual([g.branch, g.refCreates, g.creates, g.refDeletes], oldRef, "old ref must remain untouched");
   assert.deepEqual(terminal(settled), [oldTerminal]);
   assert.equal(g.puts, 1, "the original handoff must still be the only squash PUT");
-  console.log(`ok: upgrade I3 PR #${FRESH.pr} generation=${generation} alarm observed close, ${deletion}, reconciled; unowned PR #7 ref untouched`);
+  console.log(`ok: upgrade I3 PR #${FRESH.pr} generation=${generation} alarm observed close, ${deletion}, reconciled; original PR #7 ref stayed settled`);
   return event;
 }
 
@@ -255,10 +266,17 @@ async function recovery(run, writer, next, outcome) {
       assert(g.refDeletes > 0, "I3: candidate-owned ref must be really deleted");
       assert.equal(g.branch, null, "I3: candidate-owned ref still exists after convergence");
     } else {
-      // Old refs without durable ownership must be left alone. Exercise I3
-      // with a fresh candidate-owned ref on this same reopened DO instead.
-      assert.equal(g.branch, CANDIDATE, "cross-version ref should remain under fail-closed ownership");
-      assert.equal(g.refDeletes, 0, "cross-version reader must not delete an unowned ref");
+      // The previous release may already persist recovery_branches ownership.
+      // Mirror the reader's exact decision from the writer's checkpoint: an
+      // owned alias is deleted, an unowned ref fails closed. Then exercise I3
+      // with a fresh candidate-owned ref on this same reopened DO.
+      if (ownsCandidateRef(checkpoint)) {
+        assert(g.refDeletes > 0, "I3: cross-version owned ref was not deleted");
+        assert.equal(g.branch, null, "I3: cross-version owned ref still exists after convergence");
+      } else {
+        assert.equal(g.branch, CANDIDATE, "cross-version ref should remain under fail-closed ownership");
+        assert.equal(g.refDeletes, 0, "cross-version reader must not delete an unowned ref");
+      }
       return upgradeCleanup(run, settled);
     }
   } else {
@@ -270,8 +288,11 @@ async function recovery(run, writer, next, outcome) {
   }
 }
 
-async function dequeue(run, next, name, reason, writer, crossVersion) {
+async function dequeue(run, next, name, reason, writer) {
   const g = run.github;
+  // Only cleanup evidence captured from the writer can decide whether the
+  // candidate ref is owned. A same-version run always owns what it created.
+  let writerOwned = true;
   if (name === "check-failed") g.check = "failure";
   if (name === "create-conflict") g.createConflict = true;
   if (name === "workflow-evidence-timeout") g.workflowRefused = true;
@@ -294,18 +315,33 @@ async function dequeue(run, next, name, reason, writer, crossVersion) {
     if (name === "external-push") {
       await run.stop();
       const before = await run.inspect();
+      writerOwned = writer === next || ownsCandidateRef(before);
       assert(before.snapshot.pending.length || coordinator(before).core.active, "writer persisted live queue work");
-      assert.deepEqual(before.receipts, crossVersion ? ["external-push-queue"] : [], "writer's legacy receipt set");
-      assert.deepEqual(before.attempts, crossVersion ? [["external-push-queue", "processed"]] : []);
-      if (!crossVersion) assert.equal(before.snapshot.delivery_log.filter((entry) => entry.delivery_id === "external-push-queue").length, 1);
+      // The previous release may use legacy receipt rows or the bounded
+      // in-snapshot spent_evidence/delivery_log. Assert the representation it
+      // actually wrote; neither must be treated as the only possible format.
+      const legacyReceipts = before.receipts.length > 0;
+      if (legacyReceipts) {
+        assert.deepEqual(before.receipts, ["external-push-queue"], "writer's legacy receipt set");
+        assert.deepEqual(before.attempts, [["external-push-queue", "processed"]], "writer's legacy attempt set");
+      } else {
+        assert.deepEqual(before.receipts, [], "snapshot-format writer must not keep legacy receipts");
+        assert.deepEqual(before.attempts, [], "snapshot-format writer must not keep legacy attempts");
+        assert.equal(before.snapshot.delivery_log?.filter((entry) => entry.delivery_id === "external-push-queue").length, 1,
+          "writer must persist exactly one snapshot delivery record");
+        assert(before.snapshot.spent_evidence?.includes("label:external-push-queue"),
+          "writer must persist spent label evidence for the exact delivery");
+      }
       await run.start(next);
       const offset = g.requests.length;
       await run.send("queue");
-      // The legacy receipt path still logs diagnostic attempts. It must not
-      // change the checkpoint, receipt set, or queue effects.
+      // The legacy receipt path still logs diagnostic attempts. The snapshot
+      // path must stay byte-identical. Neither may change queue effects.
+      const expectedReplay = legacyReceipts
+        ? { ...before, attempts: [...before.attempts, ["external-push-queue", "duplicate"]] }
+        : before;
       const replay = await run.inspect();
-      assert.deepEqual(replay, crossVersion ? { ...before, attempts: [...before.attempts, ["external-push-queue", "duplicate"]] } : before,
-        "exact replay changed durable work or added a receipt");
+      assert.deepEqual(replay, expectedReplay, "exact replay changed durable work or added a receipt");
       await delay(1500); // Allow a prompt alarm; normal alarm/legacy repair reads are not effects.
       const mutations = g.requests.slice(offset).filter((request) => !request.startsWith("GET ") &&
         request !== "POST /app/installations/456/access_tokens");
@@ -315,8 +351,21 @@ async function dequeue(run, next, name, reason, writer, crossVersion) {
       const after = await run.wait((s) => s?.snapshot.delivery_log?.some((entry) => entry.delivery_id === "external-push-external-input"), "new actionable input recorded by candidate");
       assert.equal(after.database, before.database);
       assert(after.revision > before.revision);
-      assert.deepEqual(after.receipts, before.receipts, "candidate used legacy receipt storage for new input");
+      assert.deepEqual(after.receipts, before.receipts, "candidate wrote a legacy receipt for new input");
       assert.deepEqual(after.attempts, replay.attempts, "candidate wrote legacy attempt rows for new input");
+      const log = after.snapshot.delivery_log ?? [];
+      if (legacyReceipts) {
+        assert.equal(log.filter((entry) => entry.delivery_id === "external-push-queue").length, 0,
+          "legacy writer's original delivery must stay in receipt rows");
+        assert.deepEqual(after.snapshot.spent_evidence, before.snapshot.spent_evidence,
+          "legacy replay must not touch snapshot-format evidence");
+      } else {
+        assert.equal(log.filter((entry) => entry.delivery_id === "external-push-queue").length, 1,
+          "exact replay added a snapshot delivery record");
+        assert(after.snapshot.spent_evidence?.includes("label:external-push-queue"), "distinct input lost spent evidence");
+      }
+      assert.equal(log.filter((entry) => entry.delivery_id === "external-push-external-input").length, 1,
+        "distinct input did not add exactly one snapshot delivery record");
     } else if (name === "closed") {
       g.closed = true;
       await run.send("closed", "closed");
@@ -338,11 +387,9 @@ async function dequeue(run, next, name, reason, writer, crossVersion) {
     assert(g.requests.includes("POST /issues/7/comments"));
   }
   // I3/I4 cleanup: a candidate ref must really have existed and, when the
-  // candidate owns it (it created it), be really deleted by the adapter. An
-  // old-binary-created ref (cross-version seed predating recovery_branches)
-  // must instead fail closed: the reader must not delete a ref it cannot prove
-  // it owns.
-  const ownsRef = (writer ?? next) === next;
+  // writer durably owned it, be really deleted by the adapter. A ref without
+  // that ownership evidence must instead fail closed.
+  const ownsRef = writerOwned;
   assert(g.refCreates > 0, `candidate ref was never created in ${name}`);
   if (ownsRef) {
     assert(g.refDeletes > 0, `candidate-owned ref was not actually deleted in ${name}`);
@@ -457,7 +504,7 @@ async function main() {
     const cases = [
       ["handoff-correct", async (run) => { upgradeI3 = await recovery(run, writer, next, "correct"); }],
       ...["wrong-parent", "wrong-tree"].map((outcome) => [`handoff-${outcome}`, (run) => recovery(run, writer, next, outcome)]),
-      ["external-push", (run) => dequeue(run, next, "external-push", "external_push", writer, !!previous)],
+      ["external-push", (run) => dequeue(run, next, "external-push", "external_push", writer)],
       ...[["check-failed", "check_failed"], ["create-conflict", "merge_conflict"], ["squash-conflict", "merge_conflict"],
         ["closed", "closed"], ["timed-out", "timed_out"], ["workflow-evidence-timeout", "workflow_permission"]]
         .map(([name, reason]) => [name, (run) => dequeue(run, next, name, reason)]),
@@ -472,10 +519,16 @@ async function main() {
         run.github.branch = CANDIDATE;
         await run.start(next);
         await run.send("resume");
-        const state = await run.wait((s) => terminal(s).length, "frozen v1 read-back");
+        const state = await run.wait((s) => terminal(s).length && idle(s), "frozen v1 read-back and cleanup");
         assert.equal(state.database, before.database);
         matched(state);
         assert.equal(run.github.puts, 0);
+        // The frozen v1 checkpoint has no recovery_branches entry. The reader
+        // must observe the existing ref and then refuse to delete it.
+        assert(run.github.requests.includes("GET /branches/mergespan/queue/7"),
+          "frozen v1 cleanup must observe the candidate ref");
+        assert.equal(run.github.branch, CANDIDATE, "frozen v1 ref has no durable ownership and must not be deleted");
+        assert.equal(run.github.refDeletes, 0, "frozen v1 reader deleted an unowned ref");
       }],
     ];
     // Separate stores and outbound adapters; exercise the real 60s alarms in parallel.
