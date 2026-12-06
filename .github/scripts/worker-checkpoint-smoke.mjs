@@ -317,10 +317,10 @@ async function dequeue(run, next, name, reason, writer) {
       const before = await run.inspect();
       writerOwned = writer === next || ownsCandidateRef(before);
       assert(before.snapshot.pending.length || coordinator(before).core.active, "writer persisted live queue work");
-      // The previous release may use legacy receipt rows or the bounded
-      // in-snapshot spent_evidence/delivery_log. Assert the representation it
-      // actually wrote; neither must be treated as the only possible format.
-      const legacyReceipts = before.receipts.length > 0;
+      // Only a previous-release writer may still use legacy receipt rows. The
+      // candidate same-version writer must keep legacy tables empty and persist
+      // the bounded in-snapshot spent_evidence/delivery_log evidence for dedup.
+      const legacyReceipts = (writer ?? next) !== next && before.receipts.length > 0;
       if (legacyReceipts) {
         assert.deepEqual(before.receipts, ["external-push-queue"], "writer's legacy receipt set");
         assert.deepEqual(before.attempts, [["external-push-queue", "processed"]], "writer's legacy attempt set");
