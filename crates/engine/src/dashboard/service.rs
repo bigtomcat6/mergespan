@@ -931,7 +931,7 @@ where
             Ok(grant) => grant,
             Err(response) => return response,
         };
-        let key = repo.cache_key();
+        let key = setup_cache_key(&grant);
         let mut view = match self.backend.diagnostics(&grant, now_ms).await {
             Ok(view) => view,
             Err(BackendError::NotFound) => DiagnosticsView {
@@ -1045,7 +1045,13 @@ where
             Err(response) => return response,
         };
         let force = matches!(request.query_param("refresh"), Ok(Some(value)) if value == "1");
-        let key = repo.cache_key();
+        let key = setup_cache_key(&grant);
+        // The cached GitHub checks do not authorize access to this queue.
+        // Validate the binding at the durable reader even on a cache hit.
+        let context = match self.backend.setup_context(&grant, now_ms).await {
+            Ok(context) => context,
+            Err(backend_error) => return backend_error_response(backend_error),
+        };
         if !force {
             let cached = self
                 .setup_cache
@@ -1058,10 +1064,6 @@ where
                 return json_no_store(200, entry.view);
             }
         }
-        let context = match self.backend.setup_context(&grant, now_ms).await {
-            Ok(context) => context,
-            Err(backend_error) => return backend_error_response(backend_error),
-        };
         let remote = match self.gateway.setup_checks(&grant, &context, now_ms).await {
             Ok(checks) => checks,
             Err(GatewayError::Unauthorized) => {
@@ -1338,6 +1340,15 @@ fn session_identity(session: &Session) -> UserIdentity {
     }
 }
 
+fn setup_cache_key(grant: &RepoGrant) -> String {
+    format!(
+        "{}:{}:{}",
+        grant.repository_id,
+        grant.installation_id,
+        grant.repo.cache_key()
+    )
+}
+
 fn valid_login(login: &str) -> bool {
     !login.is_empty()
         && login.len() <= 39
@@ -1357,6 +1368,11 @@ fn backend_error_response(error: BackendError) -> Response {
         BackendError::NotFound => {
             json_error(404, "not_found", "the requested resource does not exist")
         }
+        BackendError::RepositoryMismatch => json_error(
+            404,
+            "not_found",
+            "the repository is not available to this account",
+        ),
         BackendError::Forbidden => json_error(
             403,
             "forbidden",

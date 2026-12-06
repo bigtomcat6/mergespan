@@ -672,7 +672,9 @@ where
                         if snapshot.identity.id() != identity.id() {
                             return Ok(AcceptOutcome::IdentityMismatch);
                         }
-                        if snapshot.identity.repo() != identity.repo() {
+                        if snapshot.identity.repo() != identity.repo()
+                            && !snapshot.provisional_binding()
+                        {
                             return Ok(if snapshot.identity.same_binding(&identity) {
                                 AcceptOutcome::SlugUnverified
                             } else {
@@ -708,7 +710,24 @@ where
                     }
                     return Ok(AcceptOutcome::Accepted);
                 }
+                if stored.as_ref().is_some_and(|(_, snapshot)| {
+                    !is_removal
+                        && snapshot.provisional_binding()
+                        && snapshot.identity != identity
+                        && snapshot
+                            .delivery_log
+                            .iter()
+                            .any(|entry| entry.delivery_id == delivery_id)
+                }) {
+                    // The compact log is the receipt for an accepted provisional
+                    // hint. Its exact replay cannot reclaim the binding.
+                    return Ok(AcceptOutcome::Accepted);
+                }
                 let mut pending_installation = None;
+                // An unverified provisional binding may be replaced before the
+                // pre-mutation snapshot is serialized, so remember that the
+                // commit must happen even when the folded signal is a replay.
+                let mut rebound_provisional = false;
                 let (revision, mut snapshot) = match stored {
                     Some((revision, snapshot)) if rename.is_some() => (revision, snapshot),
                     Some((revision, snapshot))
@@ -731,6 +750,7 @@ where
                         snapshot.uninstalled_failures = 0;
                         snapshot.lifecycle_generation =
                             snapshot.lifecycle_generation.saturating_add(1);
+                        rebound_provisional = true;
                         (revision, snapshot)
                     }
                     Some((revision, snapshot))
@@ -953,7 +973,8 @@ where
                 // Advisory duplicates need no receipt. For label actor/echo
                 // evidence, a distinct UUID must be spent even if its payload
                 // is already pending: after a drain it could affect attribution.
-                if spent_key.is_none() && snapshot.pending.contains(&signal) {
+                if spent_key.is_none() && !rebound_provisional && snapshot.pending.contains(&signal)
+                {
                     return accept_noop(&mut snapshot, true).await;
                 }
 
@@ -983,7 +1004,7 @@ where
                 }
                 let state_json = serde_json::to_string(&snapshot)
                     .map_err(|_| G::Error::from_static("invalid stored queue"))?;
-                if spent_key.is_none() && state_json == before {
+                if spent_key.is_none() && state_json == before && !rebound_provisional {
                     self.arm_without_write(&snapshot, time_ms).await?;
                     return Ok(AcceptOutcome::Accepted);
                 }
@@ -4738,6 +4759,130 @@ mod tests {
         assert_eq!(events[0].kind, "repository_renamed");
         assert_eq!(events[0].detail["from"], "acme/demo");
         assert_eq!(events[0].detail["to"], "acme/renamed");
+    }
+
+    #[test]
+    fn a_stale_initial_old_name_hint_is_replaced_by_the_current_installation() {
+        let store = SqlStore::open(Connection::open_in_memory().unwrap()).unwrap();
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = ConfigTransport::default();
+
+        // A first delivery for the numeric repository arrives with the old
+        // name and the installation that no longer owns it. It can only
+        // create an unverified provisional binding.
+        let mut stale = signed_event(
+            "push",
+            36,
+            serde_json::json!({
+                "ref": "refs/heads/main", "before": "a".repeat(40), "after": "d".repeat(40),
+                "created": false, "deleted": false, "forced": false
+            }),
+        );
+        stale.repository_name = "old".into();
+        stale.installation_id = 456;
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(
+                Identity::from_hint(&stale).unwrap(),
+                &stale,
+                500,
+                &connector
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, provisional) = durable.load().unwrap().unwrap();
+        assert!(provisional.provisional_binding());
+        assert_eq!(provisional.identity.repo(), "acme/old");
+        assert_eq!(provisional.identity.installation(), 456);
+
+        // The current, authoritative delivery names the new slug and the
+        // replacement installation. Because nothing was verified yet, the
+        // provisional identity must be replaced instead of rejecting the
+        // numeric repository outright.
+        let mut current = signed_event(
+            "push",
+            37,
+            serde_json::json!({
+                "ref": "refs/heads/main", "before": "a".repeat(40), "after": "d".repeat(40),
+                "created": false, "deleted": false, "forced": false
+            }),
+        );
+        current.repository_name = "demo".into();
+        current.installation_id = 999;
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(
+                Identity::from_hint(&current).unwrap(),
+                &current,
+                501,
+                &connector
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, bootstrapped) = durable.load().unwrap().unwrap();
+        assert!(bootstrapped.provisional_binding());
+        assert_eq!(bootstrapped.identity.repo(), "acme/demo");
+        assert_eq!(bootstrapped.identity.installation(), 999);
+        let after_rebind = store.load_state().unwrap();
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(
+                Identity::from_hint(&stale).unwrap(),
+                &stale,
+                502,
+                &connector
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        assert_eq!(
+            store.load_state().unwrap(),
+            after_rebind,
+            "the original delivery must not restore the old provisional binding"
+        );
+        assert!(
+            connector.requests.borrow().is_empty(),
+            "an unverified provisional binding must not need a GitHub round trip"
+        );
+
+        // An established binding still refuses a different numeric id and a
+        // different name, so the bootstrap cannot overwrite real state.
+        let established = seeded_store();
+        let durable = Durable {
+            store: &established,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let mut different_name = renamed_hint();
+        different_name.installation_id = 999;
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(
+                Identity::from_hint(&different_name).unwrap(),
+                &different_name,
+                502,
+                &connector
+            )),
+            Ok(AcceptOutcome::IdentityMismatch)
+        );
+        let (_, unchanged) = durable.load().unwrap().unwrap();
+        assert_eq!(unchanged.identity.repo(), "acme/demo");
+        assert_eq!(unchanged.identity.installation(), 456);
+
+        let mut different_id = renamed_hint();
+        different_id.repository_id = 999;
+        different_id.installation_id = 999;
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(
+                Identity::from_hint(&different_id).unwrap(),
+                &different_id,
+                503,
+                &connector
+            )),
+            Ok(AcceptOutcome::IdentityMismatch)
+        );
+        let (_, unchanged) = durable.load().unwrap().unwrap();
+        assert_eq!(unchanged.identity.id(), 123);
     }
 
     #[test]

@@ -280,7 +280,6 @@ impl RepositoryObject {
                 acknowledged,
             } => BridgeOperation::action(
                 action.into_action(),
-                identity,
                 actor,
                 request_id,
                 permission.into(),
@@ -288,7 +287,7 @@ impl RepositoryObject {
                 time,
             ),
         };
-        match bridge::dispatch(&durable, operation).await {
+        match bridge::dispatch(&durable, identity, operation).await {
             Ok(value) => dashboard_response(value),
             Err(error) => backend_response(error),
         }

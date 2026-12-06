@@ -31,6 +31,7 @@ test("shared enum labels stay stable in English and translate in Chinese", () =>
   setLocale("en");
   assert.equal(eventLabel("enqueued"), "Enqueued");
   assert.equal(eventLabel("merged"), "Merged");
+  assert.equal(eventLabel("repository_renamed"), "Repository renamed");
   assert.equal(sourceLabel("panel"), "Dashboard");
   assert.equal(reasonLabel("check_failed"), "A required check failed");
   assert.equal(pauseLabel("post_merge_mismatch"), "Post-merge verification found a mismatch");
@@ -46,6 +47,7 @@ test("shared enum labels stay stable in English and translate in Chinese", () =>
   setLocale("zh-CN");
   assert.equal(eventLabel("enqueued"), "已入队");
   assert.equal(eventLabel("merged"), "已合并");
+  assert.equal(eventLabel("repository_renamed"), "仓库已重命名");
   assert.equal(sourceLabel("panel"), "仪表板");
   assert.equal(reasonLabel("check_failed"), "必需检查失败");
   assert.equal(pauseLabel("post_merge_mismatch"), "合并后验证发现不一致");
