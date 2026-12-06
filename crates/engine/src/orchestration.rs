@@ -94,6 +94,11 @@ impl Identity {
         &self.repo
     }
 
+    /// The numeric repository and installation both match, regardless of slug.
+    pub(crate) fn same_binding(&self, other: &Self) -> bool {
+        self.id == other.id && self.installation == other.installation
+    }
+
     /// True when both identities name the same numeric repository and
     /// canonical `owner/name`, regardless of installation. Binding a new
     /// installation is allowed only on this match.

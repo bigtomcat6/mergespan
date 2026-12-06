@@ -217,6 +217,9 @@ pub enum EventKind {
     /// P1 optional freeze controls.
     Frozen,
     Unfrozen,
+    /// The queue followed a verified repository rename. Read-only here; the
+    /// durable event owner records it.
+    RepositoryRenamed,
 }
 
 impl EventKind {
@@ -240,6 +243,7 @@ impl EventKind {
             Self::ManualResumed => "manual_resumed",
             Self::Frozen => "frozen",
             Self::Unfrozen => "unfrozen",
+            Self::RepositoryRenamed => "repository_renamed",
         }
     }
 
@@ -263,6 +267,7 @@ impl EventKind {
             "manual_resumed" => Self::ManualResumed,
             "frozen" => Self::Frozen,
             "unfrozen" => Self::Unfrozen,
+            "repository_renamed" => Self::RepositoryRenamed,
             _ => return None,
         })
     }
@@ -463,6 +468,33 @@ mod tests {
             EventKind::parse("candidate_created"),
             Some(EventKind::CandidateCreated)
         );
+        assert_eq!(
+            EventKind::parse("repository_renamed"),
+            Some(EventKind::RepositoryRenamed)
+        );
         assert_eq!(EventKind::parse("nope"), None);
+    }
+
+    #[test]
+    fn event_view_decodes_a_repository_renamed_row() {
+        let value = serde_json::json!({
+            "id": "1",
+            "at_ms": 1_700_000_000_000u64,
+            "kind": "repository_renamed",
+            "pr": null,
+            "generation": null,
+            "source": "system",
+            "actor": null,
+            "request_id": null,
+            "shas": {},
+            "detail": {"type": "repository_renamed", "from": "acme/old", "to": "acme/new"}
+        });
+        let event: EventView = serde_json::from_value(value).unwrap();
+        assert_eq!(event.kind, EventKind::RepositoryRenamed);
+        assert_eq!(event.detail["from"], "acme/old");
+        assert_eq!(
+            serde_json::to_value(&event).unwrap()["kind"],
+            "repository_renamed"
+        );
     }
 }

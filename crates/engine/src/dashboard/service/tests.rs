@@ -18,6 +18,7 @@ use crate::dashboard::gateway::{
     GatewayError, GitHubGateway, RepoGrant, RepoListLimits, RepoPage, RepoRef, UserIdentity,
 };
 use crate::dashboard::http::Request;
+use crate::dashboard::model::{EventKind, EventShas, EventSource, EventView};
 use crate::dashboard::oauth::CounterEntropy;
 use crate::dashboard::policy::Permission;
 use crate::dashboard::service::Dashboard;
@@ -64,6 +65,28 @@ fn repo_grant(repo: RepoRef, permission: Permission) -> RepoGrant {
         repository_id: 1,
         repo,
         permission,
+    }
+}
+
+fn rename_event(from: &str, to: &str) -> EventView {
+    EventView {
+        id: "1".into(),
+        at_ms: NOW,
+        kind: EventKind::RepositoryRenamed,
+        pr: None,
+        generation: None,
+        source: EventSource::System,
+        actor: None,
+        request_id: None,
+        shas: EventShas::default(),
+        detail: serde_json::json!({
+            "type": "repository_renamed",
+            "from": from,
+            "to": to,
+        }),
+        title: None,
+        author: None,
+        result: None,
     }
 }
 
@@ -1758,4 +1781,37 @@ fn unknown_or_expired_event_id_is_404_after_read_permission() {
     ));
     assert_eq!(response.status, 404);
     assert_eq!(json(&response)["error"]["code"], "not_found");
+}
+
+#[test]
+fn activity_accepts_and_filters_a_repository_renamed_row() {
+    let repo = RepoRef::new(REPO.0, REPO.1);
+    let gateway = StubGateway::new().allow(7, "alice", repo, Permission::Read);
+    let backend = StubBackend::idle(Permission::Read)
+        .with_events(vec![rename_event("acme/demo", "acme/demo")]);
+    let dashboard = Dashboard::new(config(), backend, gateway, NoAssets).unwrap();
+    let entropy = CounterEntropy::new();
+    let cookie = session_cookie(&SessionSigner::new(SESSION_SECRET).unwrap(), "csrf");
+    let get = |path: &str| {
+        Request::new("GET", path).with_header("cookie", format!("mergespan_session={cookie}"))
+    };
+
+    let response = block_on(dashboard.handle(
+        get("/api/v1/repos/acme/demo/events?kinds=repository_renamed"),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(response.status, 200);
+    let body = json(&response);
+    assert_eq!(body["events"][0]["kind"], "repository_renamed");
+    assert_eq!(body["events"][0]["detail"]["from"], "acme/demo");
+    assert_eq!(body["events"][0]["detail"]["to"], "acme/demo");
+
+    let response = block_on(dashboard.handle(
+        get("/api/v1/repos/acme/demo/events?kinds=repository_renamed,not_a_kind"),
+        NOW,
+        &entropy,
+    ));
+    assert_eq!(response.status, 400);
+    assert_eq!(json(&response)["error"]["code"], "invalid_request");
 }

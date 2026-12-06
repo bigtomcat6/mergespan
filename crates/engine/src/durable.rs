@@ -170,6 +170,14 @@ pub enum AcceptOutcome {
     /// The bounded pending-comment capacity is full. Nothing was persisted as
     /// accepted, so the ingress may ask GitHub to redeliver later.
     Busy,
+    /// The canonical slug could not be verified against the current checkpoint.
+    SlugUnverified,
+}
+
+struct SlugEvidence {
+    revision: u64,
+    stored: Identity,
+    canonical: String,
 }
 
 /// Non-secret delivery metadata for the diagnostics page. Runtimes that only
@@ -527,6 +535,7 @@ where
         identity: Identity,
         hint: &HintEnvelope,
         time_ms: u64,
+        connector: &impl Connector,
     ) -> Result<AcceptOutcome, G::Error> {
         let signal = match (Signal::from_hint(hint), &hint.data, hint.action.as_deref()) {
             (
@@ -560,7 +569,45 @@ where
             HintData::IssueComment { comment_id, .. } => format!("comment:{comment_id}"),
             _ => hint.delivery_id.clone(),
         };
-        self.accept_signal(identity, &dedupe_id, &meta, signal, time_ms)
+        // Only a changed slug on the same binding needs GitHub. Get the
+        // complete answer outside the checkpoint gate, then fence it below.
+        let candidate = if signal.is_some() && !matches!(signal, Some(Signal::Removal { .. })) {
+            self.load()?.filter(|(_, snapshot)| {
+                snapshot.identity.same_binding(&identity) && snapshot.identity != identity
+            })
+        } else {
+            None
+        };
+        let evidence = if let Some((revision, snapshot)) = candidate {
+            let canonical = async {
+                let (api, auth, _) = authenticate(connector, &snapshot.identity, time_ms, || {
+                    self.lifecycle_matches(snapshot.lifecycle_generation)
+                })
+                .await
+                .ok()?;
+                let repositories = api.list_installation_repositories(&auth).await.ok()?;
+                let [repository] = repositories.as_slice() else {
+                    return None;
+                };
+                if repository.id != identity.id() {
+                    return None;
+                }
+                let repo = Repo::from_full_name(&repository.full_name).ok()?;
+                Some(repo.full_name().to_ascii_lowercase())
+            }
+            .await;
+            let Some(canonical) = canonical else {
+                return Ok(AcceptOutcome::SlugUnverified);
+            };
+            Some(SlugEvidence {
+                revision,
+                stored: snapshot.identity,
+                canonical,
+            })
+        } else {
+            None
+        };
+        self.accept_signal(identity, &dedupe_id, &meta, signal, time_ms, evidence)
             .await
     }
 
@@ -576,7 +623,7 @@ where
         signal: Option<Signal>,
         time_ms: u64,
     ) -> Result<AcceptOutcome, G::Error> {
-        self.accept_signal(identity, delivery_id, meta, signal, time_ms)
+        self.accept_signal(identity, delivery_id, meta, signal, time_ms, None)
             .await
     }
 
@@ -587,6 +634,7 @@ where
         meta: &DeliveryMeta,
         signal: Option<Signal>,
         time_ms: u64,
+        evidence: Option<SlugEvidence>,
     ) -> Result<AcceptOutcome, G::Error> {
         let is_removal = matches!(&signal, Some(Signal::Removal { .. }));
         self.gate
@@ -604,6 +652,38 @@ where
                     result: result.to_owned(),
                 };
                 let stored = self.load()?;
+                let rename = if let Some(evidence) = evidence {
+                    if !stored.as_ref().is_some_and(|(revision, snapshot)| {
+                        *revision == evidence.revision && snapshot.identity == evidence.stored
+                    }) {
+                        return Ok(AcceptOutcome::SlugUnverified);
+                    }
+                    if evidence.canonical == evidence.stored.repo() {
+                        // A delayed delivery says nothing about the current
+                        // labels, branch, checks, or comment command.
+                        return Ok(AcceptOutcome::Accepted);
+                    }
+                    if evidence.canonical != identity.repo() {
+                        return Ok(AcceptOutcome::SlugUnverified);
+                    }
+                    Some(evidence.stored)
+                } else {
+                    if let Some((_, snapshot)) = stored.as_ref().filter(|_| !is_removal) {
+                        if snapshot.identity.id() != identity.id() {
+                            return Ok(AcceptOutcome::IdentityMismatch);
+                        }
+                        if snapshot.identity.repo() != identity.repo()
+                            && !snapshot.provisional_binding()
+                        {
+                            return Ok(if snapshot.identity.same_binding(&identity) {
+                                AcceptOutcome::SlugUnverified
+                            } else {
+                                AcceptOutcome::IdentityMismatch
+                            });
+                        }
+                    }
+                    None
+                };
                 if let Some((_, snapshot)) = &stored {
                     if self.retention_expired(snapshot, time_ms)? {
                         self.alarm
@@ -620,6 +700,7 @@ where
                     .store
                     .delivery_receipt_exists(delivery_id)
                     .map_err(|_| G::Error::from_static("SQLite receipt read failed"))?
+                    && rename.is_none()
                 {
                     self.store
                         .record_delivery_attempt(attempt("duplicate"))
@@ -629,8 +710,26 @@ where
                     }
                     return Ok(AcceptOutcome::Accepted);
                 }
+                if stored.as_ref().is_some_and(|(_, snapshot)| {
+                    !is_removal
+                        && snapshot.provisional_binding()
+                        && snapshot.identity != identity
+                        && snapshot
+                            .delivery_log
+                            .iter()
+                            .any(|entry| entry.delivery_id == delivery_id)
+                }) {
+                    // The compact log is the receipt for an accepted provisional
+                    // hint. Its exact replay cannot reclaim the binding.
+                    return Ok(AcceptOutcome::Accepted);
+                }
                 let mut pending_installation = None;
+                // An unverified provisional binding may be replaced before the
+                // pre-mutation snapshot is serialized, so remember that the
+                // commit must happen even when the folded signal is a replay.
+                let mut rebound_provisional = false;
                 let (revision, mut snapshot) = match stored {
+                    Some((revision, snapshot)) if rename.is_some() => (revision, snapshot),
                     Some((revision, snapshot))
                         if snapshot.identity == identity
                             || (is_removal
@@ -646,11 +745,12 @@ where
                     {
                         // An unverified hint cannot reserve an old name or
                         // installation ID for this numeric repository.
-                        snapshot.identity = identity;
+                        snapshot.identity = identity.clone();
                         snapshot.pending_installation = None;
                         snapshot.uninstalled_failures = 0;
                         snapshot.lifecycle_generation =
                             snapshot.lifecycle_generation.saturating_add(1);
+                        rebound_provisional = true;
                         (revision, snapshot)
                     }
                     Some((revision, snapshot))
@@ -689,7 +789,7 @@ where
                             .map_err(|_| G::Error::from_static("SQLite delivery attempt failed"))?;
                         return Ok(AcceptOutcome::Ignored);
                     }
-                    None => (0, Snapshot::new(identity)),
+                    None => (0, Snapshot::new(identity.clone())),
                 };
                 if let Some(installation) = pending_installation {
                     snapshot.pending_installation = Some(installation);
@@ -703,6 +803,43 @@ where
                 let before = serde_json::to_string(&snapshot)
                     .map_err(|_| G::Error::from_static("invalid stored queue"))?;
 
+                let rename_event = rename.map(|from| {
+                    let event = QueueEvent::system(
+                        EventKind::RepositoryRenamed,
+                        None,
+                        None,
+                        Default::default(),
+                        EventDetail::RepositoryRenamed {
+                            from: from.repo().to_owned(),
+                            to: identity.repo().to_owned(),
+                        },
+                    );
+                    if let Some(state) = &mut snapshot.coordinator {
+                        state.rename_repository(from.repo(), identity.repo(), time_ms);
+                    }
+                    snapshot.identity = identity;
+                    snapshot.binding_verified = true;
+                    // Old reads and unsent requests must stop. Keep the outbox
+                    // and its send intents so the new session can recover them.
+                    snapshot.lifecycle_generation = snapshot.lifecycle_generation.saturating_add(1);
+                    event
+                });
+                let accept_noop = async |snapshot: &mut Snapshot, repair: bool| {
+                    if let Some(event) = &rename_event {
+                        record_delivery(snapshot, delivery_id, meta, time_ms);
+                        self.arm_without_write(snapshot, time_ms).await?;
+                        self.checkpoint_events(
+                            revision,
+                            snapshot,
+                            std::slice::from_ref(event),
+                            time_ms,
+                        )?;
+                    } else if repair {
+                        self.arm_without_write(snapshot, time_ms).await?;
+                    }
+                    Ok(AcceptOutcome::Accepted)
+                };
+
                 // Matched removal and label/actor evidence are keyed by the
                 // exact webhook delivery UUID. A spent or legacy marker means
                 // this evidence already contributed; suppress it without a
@@ -715,7 +852,7 @@ where
                 };
                 if let Some(key) = &spent_key {
                     if snapshot.spent_evidence.contains(key) {
-                        return Ok(AcceptOutcome::Accepted);
+                        return accept_noop(&mut snapshot, false).await;
                     }
                     // Read-only upgrade compatibility: a pre-write-budget
                     // binary may have kept a legacy receipt for this delivery.
@@ -724,7 +861,7 @@ where
                         .delivery_receipt_exists(delivery_id)
                         .map_err(|_| G::Error::from_static("SQLite receipt read failed"))?
                     {
-                        return Ok(AcceptOutcome::Accepted);
+                        return accept_noop(&mut snapshot, false).await;
                     }
                 }
 
@@ -781,8 +918,7 @@ where
                                 .contains_key(&command.comment_id)
                         });
                     if duplicate {
-                        self.arm_without_write(&snapshot, time_ms).await?;
-                        return Ok(AcceptOutcome::Accepted);
+                        return accept_noop(&mut snapshot, true).await;
                     }
                     // Upgrade compatibility: an older binary may already have
                     // executed this command and kept only its legacy
@@ -794,7 +930,7 @@ where
                         .delivery_receipt_exists(&legacy)
                         .map_err(|_| G::Error::from_static("SQLite receipt read failed"))?
                     {
-                        return Ok(AcceptOutcome::Accepted);
+                        return accept_noop(&mut snapshot, false).await;
                     }
                     // Count both stages: signals still folded in this snapshot
                     // and commands already handed to the coordinator. Reject
@@ -830,16 +966,16 @@ where
                         .and_then(|active| active.candidate_sha.as_deref())
                         == Some(head_sha.as_str());
                     if !matching_candidate && snapshot.retention_deadline_ms.is_none() {
-                        return Ok(AcceptOutcome::Accepted);
+                        return accept_noop(&mut snapshot, false).await;
                     }
                 }
 
                 // Advisory duplicates need no receipt. For label actor/echo
                 // evidence, a distinct UUID must be spent even if its payload
                 // is already pending: after a drain it could affect attribution.
-                if spent_key.is_none() && snapshot.pending.contains(&signal) {
-                    self.arm_without_write(&snapshot, time_ms).await?;
-                    return Ok(AcceptOutcome::Accepted);
+                if spent_key.is_none() && !rebound_provisional && snapshot.pending.contains(&signal)
+                {
+                    return accept_noop(&mut snapshot, true).await;
                 }
 
                 // Only work that can actually make a dormant repository
@@ -868,7 +1004,7 @@ where
                 }
                 let state_json = serde_json::to_string(&snapshot)
                     .map_err(|_| G::Error::from_static("invalid stored queue"))?;
-                if spent_key.is_none() && state_json == before {
+                if spent_key.is_none() && state_json == before && !rebound_provisional {
                     self.arm_without_write(&snapshot, time_ms).await?;
                     return Ok(AcceptOutcome::Accepted);
                 }
@@ -883,7 +1019,11 @@ where
                 // Acknowledged work always has a durable wakeup, even if this
                 // isolate dies before returning the HTTP response.
                 self.arm_without_write(&snapshot, time_ms).await?;
-                self.commit_accept(revision, snapshot, time_ms)?;
+                if let Some(event) = rename_event {
+                    self.checkpoint_events(revision, &snapshot, &[event], time_ms)?;
+                } else {
+                    self.commit_accept(revision, snapshot, time_ms)?;
+                }
                 Ok(AcceptOutcome::Accepted)
             })
             .await
@@ -1902,7 +2042,7 @@ where
             .exclusive(async || {
                 let (revision, mut latest) = match self.load()? {
                     Some((revision, snapshot)) => {
-                        if snapshot.identity != identity {
+                        if !snapshot.identity.same_binding(&identity) {
                             // Refuse before taking or changing any coordinator
                             // state: a mismatched console grant can never
                             // overwrite the stored repository identity.
@@ -2638,6 +2778,9 @@ mod tests {
         /// recovery must read the PR instead of repeating the PUT.
         reuse_lost_put: Cell<bool>,
         reuse_merge_writes: Cell<usize>,
+        canonical_repo: Cell<Option<&'static str>>,
+        on_merge_put: RefCell<Option<Box<dyn FnOnce()>>>,
+        on_list_repositories: RefCell<Option<Box<dyn FnOnce()>>>,
         /// Actual repository default served by `GET /repos/acme/demo`.
         default_branch: Option<&'static str>,
         /// Branch the queue is bound to; defaults to `main`.
@@ -2648,7 +2791,7 @@ mod tests {
         merge_puts: RefCell<Vec<serde_json::Value>>,
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct ConfigTransport(Rc<ConfigFixture>);
 
     impl Connector for ConfigTransport {
@@ -2694,22 +2837,40 @@ mod tests {
             let url = request.url.split('?').next().unwrap();
             self.requests.borrow_mut().push(url.to_owned());
             let bound = self.base_branch.unwrap_or("main");
+            let repo = self.canonical_repo.get().unwrap_or("acme/demo");
             let pull = |number, label| {
                 json!({
                     "number": number, "state": "open", "labels": [{"name": label}],
-                    "head": {"sha": b, "ref": "topic", "repo": {"id": 123, "full_name": "acme/demo"}},
-                    "base": {"sha": a, "ref": bound, "repo": {"id": 123, "full_name": "acme/demo"}}
+                    "head": {"sha": b, "ref": "topic", "repo": {"id": 123, "full_name": repo}},
+                    "base": {"sha": a, "ref": bound, "repo": {"id": 123, "full_name": repo}}
                 })
             };
             let (status, body) = if url.ends_with("/access_tokens") {
+                if self.canonical_repo.get().is_some() {
+                    assert_eq!(
+                        url,
+                        "https://api.github.com/app/installations/456/access_tokens"
+                    );
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                    assert_eq!(body["repository_ids"], json!([123]));
+                }
                 (
                     201,
                     json!({"token": "synthetic-token", "expires_at": "2099-01-01T00:00:00Z"}),
                 )
-            } else if url.ends_with("/repos/acme/demo") {
+            } else if url.ends_with("/installation/repositories") {
+                if let Some(run) = self.on_list_repositories.take() {
+                    run();
+                }
                 (
                     200,
-                    json!({"id": 1, "full_name": "acme/demo",
+                    json!({"total_count": 1, "repositories": [{"id": 123, "full_name": repo}]}),
+                )
+            } else if url.ends_with(&format!("/repos/{repo}")) {
+                (
+                    200,
+                    json!({"id": 1, "full_name": repo,
                     "default_branch": self.default_branch.unwrap_or("main")}),
                 )
             } else if url.ends_with(&format!("/branches/{bound}")) && !url.contains("/rules/") {
@@ -2919,6 +3080,9 @@ mod tests {
                     self.merge_puts
                         .borrow_mut()
                         .push(serde_json::from_slice(body).unwrap_or_default());
+                }
+                if let Some(run) = self.on_merge_put.take() {
+                    run();
                 }
                 if self.reuse_lost_put.replace(false) {
                     return Err(TransportError::new("merge response lost"));
@@ -3226,7 +3390,8 @@ mod tests {
                 futures_lite_block_on(durable.accept_hint(
                     Identity::from_hint(hint).unwrap(),
                     hint,
-                    at
+                    at,
+                    &ConfigTransport::default(),
                 )),
                 Ok(AcceptOutcome::Accepted)
             );
@@ -3360,7 +3525,12 @@ mod tests {
         assert_eq!(Signal::from_hint(&tag), Some(Signal::Pull(7)));
         platform::set_test_now(Some(1_000));
         assert_eq!(
-            futures_lite_block_on(durable.accept_hint(identity(), &tag, 1_000)),
+            futures_lite_block_on(durable.accept_hint(
+                identity(),
+                &tag,
+                1_000,
+                &ConfigTransport::default()
+            )),
             Ok(AcceptOutcome::Accepted)
         );
 
@@ -3504,7 +3674,12 @@ mod tests {
         );
         let accept = |hint: &HintEnvelope, at| {
             assert_eq!(
-                futures_lite_block_on(durable.accept_hint(identity(), hint, at)),
+                futures_lite_block_on(durable.accept_hint(
+                    identity(),
+                    hint,
+                    at,
+                    &ConfigTransport::default()
+                )),
                 Ok(AcceptOutcome::Accepted)
             );
         };
@@ -3738,7 +3913,10 @@ mod tests {
                     if request.url.ends_with("/pulls/8") && !raced.replace(true) {
                         assert_eq!(alarm.at.get(), None, "reads do not pre-arm");
                         let checks = signed_candidate_event(1, &candidate, false);
-                        durable.accept_hint(identity(), &checks, at).await.unwrap();
+                        durable
+                            .accept_hint(identity(), &checks, at, &ConfigTransport::default())
+                            .await
+                            .unwrap();
                         alarm.fire(at + 1_000);
                         durable.backstop_overlap(at + 1_000).await.unwrap();
                         assert_eq!(alarm.at.get(), Some(at + 121_000));
@@ -4437,7 +4615,6 @@ mod tests {
             for other in [
                 Identity::from_parts(123, 999, "acme", "demo").unwrap(),
                 Identity::from_parts(999, 456, "acme", "demo").unwrap(),
-                Identity::from_parts(123, 456, "other", "demo").unwrap(),
             ] {
                 let store = if partial {
                     partial_store(identity.clone())
@@ -4468,6 +4645,449 @@ mod tests {
                     .is_empty());
             }
         }
+    }
+
+    #[test]
+    fn panel_accepts_new_canonical_slug_without_renaming_the_checkpoint() {
+        let store = seeded_store();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        };
+        let grant = Identity::from_parts(123, 456, "acme", "renamed").unwrap();
+        let mut read_only = panel("req-read-only");
+        read_only.permission = Permission::Read;
+        assert_eq!(
+            futures_lite_block_on(durable.panel(500, grant.clone(), read_only)),
+            Ok(PanelOutcome::Rejected(PanelRejection::PermissionDenied))
+        );
+        assert!(matches!(
+            futures_lite_block_on(durable.panel(500, grant, panel("req-renamed"))),
+            Ok(PanelOutcome::Accepted(_))
+        ));
+        let (_, snapshot) = durable.load().unwrap().unwrap();
+        assert_eq!(snapshot.identity.repo(), "acme/demo");
+        assert_eq!(snapshot.coordinator.unwrap().repo, "acme/demo");
+    }
+
+    fn renamed_hint() -> HintEnvelope {
+        let mut hint = signed_event(
+            "push",
+            35,
+            serde_json::json!({
+                "ref": "refs/heads/main", "before": "a".repeat(40), "after": "d".repeat(40),
+                "created": false, "deleted": false, "forced": false
+            }),
+        );
+        hint.repository_name = "renamed".into();
+        hint
+    }
+
+    #[test]
+    fn verified_repository_rename_keeps_the_queue_and_does_not_revert_on_delayed_hints() {
+        let store = seeded_store();
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let renamed = renamed_hint();
+        let proposed = Identity::from_hint(&renamed).unwrap();
+        let connector = ConfigTransport::default();
+        for (repository_id, installation_id) in [(999, 456), (123, 999)] {
+            let mut wrong = renamed.clone();
+            wrong.repository_id = repository_id;
+            wrong.installation_id = installation_id;
+            assert_eq!(
+                futures_lite_block_on(durable.accept_hint(
+                    Identity::from_hint(&wrong).unwrap(),
+                    &wrong,
+                    500,
+                    &connector
+                )),
+                Ok(AcceptOutcome::IdentityMismatch)
+            );
+        }
+        assert!(connector.requests.borrow().is_empty());
+        assert_eq!(alarm.at_ms(), None);
+        let before = store.load_state().unwrap();
+        connector.canonical_repo.set(Some("acme/other"));
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(proposed.clone(), &renamed, 500, &connector)),
+            Ok(AcceptOutcome::SlugUnverified)
+        );
+        assert_eq!(store.load_state().unwrap(), before);
+        assert_eq!(alarm.at_ms(), None);
+        connector.canonical_repo.set(Some("acme/renamed"));
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(proposed.clone(), &renamed, 500, &connector)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, snapshot) = durable.load().unwrap().unwrap();
+        assert_eq!(snapshot.identity.repo(), "acme/renamed");
+        assert_eq!(snapshot.coordinator.unwrap().repo, "acme/renamed");
+        assert_eq!(alarm.at_ms(), Some(1500));
+        assert_eq!(snapshot.delivery_log[0].delivery_id, renamed.delivery_id);
+        let calls = connector.requests.borrow().len();
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(proposed, &renamed, 500, &connector)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        assert_eq!(
+            connector.requests.borrow().len(),
+            calls,
+            "exact slug is a fast path"
+        );
+        let delayed = comment_hint("old-slug");
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(identity(), &delayed, 501, &connector)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, snapshot) = durable.load().unwrap().unwrap();
+        assert_eq!(snapshot.identity.repo(), "acme/renamed");
+        assert!(!snapshot
+            .pending
+            .iter()
+            .any(|signal| matches!(signal, Signal::Comment(_))));
+        let events = durable
+            .events(&crate::events::EventQuery::default())
+            .unwrap()
+            .events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "repository_renamed");
+        assert_eq!(events[0].detail["from"], "acme/demo");
+        assert_eq!(events[0].detail["to"], "acme/renamed");
+    }
+
+    #[test]
+    fn a_stale_initial_old_name_hint_is_replaced_by_the_current_installation() {
+        let store = SqlStore::open(Connection::open_in_memory().unwrap()).unwrap();
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = ConfigTransport::default();
+
+        // A first delivery for the numeric repository arrives with the old
+        // name and the installation that no longer owns it. It can only
+        // create an unverified provisional binding.
+        let mut stale = signed_event(
+            "push",
+            36,
+            serde_json::json!({
+                "ref": "refs/heads/main", "before": "a".repeat(40), "after": "d".repeat(40),
+                "created": false, "deleted": false, "forced": false
+            }),
+        );
+        stale.repository_name = "old".into();
+        stale.installation_id = 456;
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(
+                Identity::from_hint(&stale).unwrap(),
+                &stale,
+                500,
+                &connector
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, provisional) = durable.load().unwrap().unwrap();
+        assert!(provisional.provisional_binding());
+        assert_eq!(provisional.identity.repo(), "acme/old");
+        assert_eq!(provisional.identity.installation(), 456);
+
+        // The current, authoritative delivery names the new slug and the
+        // replacement installation. Because nothing was verified yet, the
+        // provisional identity must be replaced instead of rejecting the
+        // numeric repository outright.
+        let mut current = signed_event(
+            "push",
+            37,
+            serde_json::json!({
+                "ref": "refs/heads/main", "before": "a".repeat(40), "after": "d".repeat(40),
+                "created": false, "deleted": false, "forced": false
+            }),
+        );
+        current.repository_name = "demo".into();
+        current.installation_id = 999;
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(
+                Identity::from_hint(&current).unwrap(),
+                &current,
+                501,
+                &connector
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, bootstrapped) = durable.load().unwrap().unwrap();
+        assert!(bootstrapped.provisional_binding());
+        assert_eq!(bootstrapped.identity.repo(), "acme/demo");
+        assert_eq!(bootstrapped.identity.installation(), 999);
+        let after_rebind = store.load_state().unwrap();
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(
+                Identity::from_hint(&stale).unwrap(),
+                &stale,
+                502,
+                &connector
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        assert_eq!(
+            store.load_state().unwrap(),
+            after_rebind,
+            "the original delivery must not restore the old provisional binding"
+        );
+        assert!(
+            connector.requests.borrow().is_empty(),
+            "an unverified provisional binding must not need a GitHub round trip"
+        );
+
+        // An established binding still refuses a different numeric id and a
+        // different name, so the bootstrap cannot overwrite real state.
+        let established = seeded_store();
+        let durable = Durable {
+            store: &established,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let mut different_name = renamed_hint();
+        different_name.installation_id = 999;
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(
+                Identity::from_hint(&different_name).unwrap(),
+                &different_name,
+                502,
+                &connector
+            )),
+            Ok(AcceptOutcome::IdentityMismatch)
+        );
+        let (_, unchanged) = durable.load().unwrap().unwrap();
+        assert_eq!(unchanged.identity.repo(), "acme/demo");
+        assert_eq!(unchanged.identity.installation(), 456);
+
+        let mut different_id = renamed_hint();
+        different_id.repository_id = 999;
+        different_id.installation_id = 999;
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(
+                Identity::from_hint(&different_id).unwrap(),
+                &different_id,
+                503,
+                &connector
+            )),
+            Ok(AcceptOutcome::IdentityMismatch)
+        );
+        let (_, unchanged) = durable.load().unwrap().unwrap();
+        assert_eq!(unchanged.identity.id(), 123);
+    }
+
+    #[test]
+    fn verified_repository_rename_fences_a_sent_squash_and_recovers_it_at_the_new_slug() {
+        let store = Rc::new(config_store(ConfigSource::File));
+        let alarm = Rc::new(TimedAlarm::default());
+        let durable = Durable {
+            store: &*store,
+            gate: &Gate,
+            alarm: &*alarm,
+        };
+        let connector = ConfigTransport(Rc::new(ConfigFixture {
+            reuse_green: true,
+            complete_merge: true,
+            ..Default::default()
+        }));
+        let first_after_rename = Rc::new(Cell::new(None));
+        connector.on_merge_put.replace(Some(Box::new({
+            let (store, alarm, connector, first_after_rename) = (
+                store.clone(),
+                alarm.clone(),
+                connector.clone(),
+                first_after_rename.clone(),
+            );
+            move || {
+                let durable = Durable {
+                    store: &*store,
+                    gate: &Gate,
+                    alarm: &*alarm,
+                };
+                let (_, before) = durable.load().unwrap().unwrap();
+                let hint = renamed_hint();
+                connector.canonical_repo.set(Some("acme/renamed"));
+                assert_eq!(
+                    futures_lite_block_on(durable.accept_hint(
+                        Identity::from_hint(&hint).unwrap(),
+                        &hint,
+                        platform::now_ms().unwrap(),
+                        &connector,
+                    )),
+                    Ok(AcceptOutcome::Accepted)
+                );
+                let (_, after) = durable.load().unwrap().unwrap();
+                let (before, after) = (before.coordinator.unwrap(), after.coordinator.unwrap());
+                assert_eq!(
+                    after.outbox, before.outbox,
+                    "the in-flight send must not be reset"
+                );
+                assert_eq!(
+                    after.session, before.session,
+                    "keep the squash recovery intent"
+                );
+                assert_eq!(after.core.active, before.core.active);
+                first_after_rename.set(Some(connector.requests.borrow().len()));
+            }
+        })));
+        alarm.at.set(Some(2_000));
+        for _ in 0..40 {
+            alarm.fire(alarm.at.get().expect("queue has an armed wake"));
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+            let state = durable.load().unwrap().unwrap().1.coordinator.unwrap();
+            if connector.merge_readbacks.get() != 0
+                && state.core.active.is_none()
+                && state.outbox.is_empty()
+            {
+                break;
+            }
+        }
+        platform::set_test_now(None);
+        assert_eq!(connector.puts.get(), 1);
+        assert_eq!(connector.merge_readbacks.get(), 1);
+        let requests = connector.requests.borrow();
+        let after = &requests[first_after_rename.get().unwrap()..];
+        assert!(after
+            .iter()
+            .any(|url| url.ends_with("/repos/acme/renamed/pulls/7")));
+        assert!(
+            after
+                .iter()
+                .filter(|url| url.contains("/repos/"))
+                .all(|url| url.contains("/repos/acme/renamed/")
+                    || url.ends_with("/repos/acme/renamed")),
+            "{after:?}"
+        );
+        let (_, snapshot) = durable.load().unwrap().unwrap();
+        let state = snapshot.coordinator.unwrap();
+        assert_eq!(snapshot.identity.repo(), "acme/renamed");
+        assert!(state.core.active.is_none() && state.outbox.is_empty());
+    }
+
+    #[test]
+    fn verified_repository_rename_retries_if_checkpoint_changes_during_verification() {
+        let store = Rc::new(seeded_store());
+        let alarm = Rc::new(RecordingAlarm::default());
+        let durable = Durable {
+            store: &*store,
+            gate: &Gate,
+            alarm: &*alarm,
+        };
+        let connector = ConfigTransport::default();
+        connector.canonical_repo.set(Some("acme/renamed"));
+        connector.on_list_repositories.replace(Some(Box::new({
+            let (store, alarm) = (store.clone(), alarm.clone());
+            move || {
+                let durable = Durable {
+                    store: &*store,
+                    gate: &Gate,
+                    alarm: &*alarm,
+                };
+                assert_eq!(
+                    futures_lite_block_on(durable.accept(
+                        identity(),
+                        "during-verification",
+                        Some(Signal::Pull(9)),
+                        501
+                    )),
+                    Ok(AcceptOutcome::Accepted)
+                );
+            }
+        })));
+        let hint = renamed_hint();
+        let proposed = Identity::from_hint(&hint).unwrap();
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(proposed.clone(), &hint, 500, &connector)),
+            Ok(AcceptOutcome::SlugUnverified)
+        );
+        let (_, snapshot) = durable.load().unwrap().unwrap();
+        assert_eq!(snapshot.identity.repo(), "acme/demo");
+        assert!(snapshot.pending.contains(&Signal::Pull(9)));
+        assert_eq!(snapshot.delivery_log.len(), 1);
+        assert!(durable
+            .events(&crate::events::EventQuery::default())
+            .unwrap()
+            .events
+            .is_empty());
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(proposed, &hint, 502, &connector)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        assert_eq!(
+            durable.load().unwrap().unwrap().1.identity.repo(),
+            "acme/renamed"
+        );
+    }
+
+    #[test]
+    fn verified_repository_rename_preserves_fork_rejection_and_observation_expiry() {
+        use crate::coordinator::{ObservedPullRequest, OBSERVED_PULL_REQUEST_TTL_MS};
+        let store = seeded_store();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        };
+        let (revision, mut snapshot) = durable.load().unwrap().unwrap();
+        let state = snapshot.coordinator.as_mut().unwrap();
+        let now = OBSERVED_PULL_REQUEST_TTL_MS + 500;
+        for (pr, head_repo, observed_at_ms) in [
+            (7, "acme/demo", now),
+            (8, "acme/renamed", now),
+            (9, "acme/renamed", 1),
+        ] {
+            state.observed_pull_requests.insert(
+                pr,
+                ObservedPullRequest {
+                    state: mergespan_core::PrState::Open,
+                    draft: false,
+                    base_ref: "main".into(),
+                    base_repo_full_name: "acme/demo".into(),
+                    head_repo_full_name: head_repo.into(),
+                    observed_at_ms,
+                    seq: 1,
+                },
+            );
+        }
+        durable.checkpoint(revision, &snapshot, now).unwrap();
+        let connector = ConfigTransport::default();
+        connector.canonical_repo.set(Some("acme/renamed"));
+        let hint = renamed_hint();
+        let proposed = Identity::from_hint(&hint).unwrap();
+        assert_eq!(
+            futures_lite_block_on(durable.accept_hint(proposed.clone(), &hint, now, &connector)),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let enqueue = |pr| {
+            futures_lite_block_on(durable.panel(
+                now,
+                proposed.clone(),
+                PanelRequest {
+                    pr: Some(pr),
+                    action: PanelAction::Enqueue { urgent: false },
+                    ..panel(&format!("enqueue-{pr}"))
+                },
+            ))
+            .unwrap()
+        };
+        assert!(matches!(enqueue(7), PanelOutcome::Accepted(_)));
+        assert_eq!(
+            enqueue(8),
+            PanelOutcome::Rejected(PanelRejection::ForkNotSupported)
+        );
+        assert!(
+            matches!(enqueue(9), PanelOutcome::Accepted(_)),
+            "an expired fork observation must defer to the fresh prewrite check"
+        );
     }
 
     #[test]
@@ -4995,14 +5615,19 @@ mod tests {
             identity.clone(),
             &comment_hint("delivery-a"),
             10,
+            &ConfigTransport::default(),
         ))
         .unwrap();
         assert_eq!(first, AcceptOutcome::Accepted);
         // A different webhook delivery ID for the same comment must not
         // enqueue a second execution.
-        let replay =
-            futures_lite_block_on(durable.accept_hint(identity, &comment_hint("delivery-b"), 11))
-                .unwrap();
+        let replay = futures_lite_block_on(durable.accept_hint(
+            identity,
+            &comment_hint("delivery-b"),
+            11,
+            &ConfigTransport::default(),
+        ))
+        .unwrap();
         assert_eq!(replay, AcceptOutcome::Accepted);
         let (_, snapshot) = durable.load().unwrap().unwrap();
         let comments: Vec<_> = snapshot
@@ -5235,7 +5860,12 @@ mod tests {
             alarm: &AlarmTarget,
         };
         assert_eq!(
-            futures_lite_block_on(durable.accept_hint(identity.clone(), &comment_hint("c1"), 10)),
+            futures_lite_block_on(durable.accept_hint(
+                identity.clone(),
+                &comment_hint("c1"),
+                10,
+                &ConfigTransport::default()
+            )),
             Ok(AcceptOutcome::Accepted)
         );
         let connector = SliceConnector {
@@ -5287,6 +5917,7 @@ mod tests {
                 identity,
                 &comment_hint_id("c2", 99123),
                 30,
+                &ConfigTransport::default(),
             )),
             Ok(AcceptOutcome::Accepted)
         );
@@ -5349,6 +5980,7 @@ mod tests {
                         snapshot.identity.clone(),
                         &hint,
                         10,
+                        &ConfigTransport::default(),
                     )),
                     Ok(AcceptOutcome::Accepted)
                 );
@@ -5496,6 +6128,7 @@ mod tests {
             identity.clone(),
             &comment_hint_id("delivery-overflow", 999),
             10,
+            &ConfigTransport::default(),
         ))
         .unwrap();
         assert_eq!(outcome, AcceptOutcome::Busy);
@@ -5539,6 +6172,7 @@ mod tests {
             identity,
             &comment_hint_id("delivery-overflow-replay", 500),
             12,
+            &ConfigTransport::default(),
         ))
         .unwrap();
         assert_eq!(outcome, AcceptOutcome::Accepted);
@@ -5692,7 +6326,12 @@ mod tests {
         ignored.action = Some("completed".into());
         let identity = Identity::from_hint(&ignored).unwrap();
         assert_eq!(
-            futures_lite_block_on(durable.accept_hint(identity, &ignored, 2)),
+            futures_lite_block_on(durable.accept_hint(
+                identity,
+                &ignored,
+                2,
+                &ConfigTransport::default()
+            )),
             Ok(AcceptOutcome::Ignored)
         );
         // An unroutable delivery is a zero-write 202: no receipt, no

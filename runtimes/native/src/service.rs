@@ -951,12 +951,16 @@ async fn actor_loop(
                 let Some(command) = command else { break };
                 let accept = match command {
                     RepositoryCommand::Accept(accept) => accept,
-                    RepositoryCommand::Dashboard { operation, reply, .. } => {
+                    RepositoryCommand::Dashboard { grant, operation, reply } => {
+                        let Ok(identity) = Identity::from_parts(grant.repository_id, grant.installation_id, &grant.repo.owner, &grant.repo.repo) else {
+                            let _ = reply.send(Err(BackendError::RepositoryMismatch));
+                            continue;
+                        };
                         let durable = core.durable();
                         let result = tokio::select! {
                             biased;
                             () = wait_for_stop(&mut stop) => Err(BackendError::Unavailable),
-                            result = bridge::dispatch(&durable, *operation) => result,
+                            result = bridge::dispatch(&durable, identity, *operation) => result,
                         };
                         let _ = reply.send(result);
                         continue;
@@ -968,13 +972,13 @@ async fn actor_loop(
                     reply,
                 } = *accept;
                 let durable = core.durable();
+                let connector = NativeConnector::new(core.app_id, core.key.clone(), core.transport.clone());
                 let commit = durable.accept_hint(
                     identity,
                     &hint,
                     platform::now_ms().unwrap_or(0),
+                    &connector,
                 );
-                // A commit can wait for the gate, but once acquired it and the
-                // stop flag run on the same thread and cannot interleave.
                 let outcome = tokio::select! {
                     biased;
                     () = wait_for_stop(&mut stop) => Err(ServiceError::new(SHUTTING_DOWN)),
@@ -1037,6 +1041,108 @@ mod tests {
     use mergespan_engine::hint::HintData;
     use mergespan_engine::orchestration::Snapshot;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn dashboard_reads_fence_the_checkpoint_after_grant_lookup() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use mergespan_core::{DequeueReason, EventDetail, EventKind, QueueEvent};
+        use mergespan_engine::dashboard::{
+            Dashboard, DashboardConfig, Permission, RepoRef, Session, SessionSigner, UserIdentity,
+            gateway::stub::StubGateway,
+        };
+        use tower::ServiceExt;
+
+        tokio::task::LocalSet::new().run_until(async {
+            install_adapters();
+            let dir = TempDir::new().unwrap();
+            std::fs::create_dir(dir.path().join("repos")).unwrap();
+            let core = open_repository_core(dir.path(), 42, 123,
+                SigningKey::from_pem(&test_key_pem()).unwrap(),
+                RuntimeTransport::Test(Rc::new(TestTransport::default())), SliceProbe::default()).unwrap();
+            let mut snapshot = Snapshot::new(Identity::from_parts(42, 2, "acme", "demo").unwrap());
+            let coordinator = Coordinator::new("acme/demo", test_config(), None);
+            snapshot.coordinator = Some(coordinator.state().clone());
+            core.durable().checkpoint(0, &snapshot, 100).unwrap();
+            let old = RepoGrant { user_id: 7, installation_id: 2, repository_id: 42,
+                repo: RepoRef::new("acme", "demo"), permission: Permission::Read };
+            let new = RepoGrant { repo: RepoRef::new("acme", "renamed"), ..old.clone() };
+            let recycled = [
+                RepoGrant { installation_id: 99, ..new.clone() },
+                RepoGrant { repository_id: 99, ..new.clone() },
+            ];
+            let user = UserIdentity { id: 7, login: "alice".into() };
+            let gateway = StubGateway::new().allow_grant(user.clone(), old.clone()).allow_grant(user, new.clone());
+            let (stop_tx, stop) = watch::channel(false);
+            let (commands, mut relay) = mpsc::channel(8);
+            let (actor_tx, actor_rx) = mpsc::channel(8);
+            let actor = tokio::task::spawn_local(actor_loop(core.clone(), actor_rx, stop.clone()));
+            const CHECK_URL: &str = "https://github.com/acme/renamed/actions/runs/42";
+            let proxy = tokio::task::spawn_local(async move {
+                let mut reads = 0;
+                while let Some(command) = relay.recv().await {
+                    reads += 1;
+                    if reads == 2 {
+                        assert!(matches!(&command, RepositoryCommand::Dashboard { grant, .. } if *grant == old));
+                        // This commits after permission lookup, before the repository
+                        // actor reads. Neither returned event needs to be a rename row.
+                        snapshot.identity = Identity::from_parts(42, 2, "acme", "renamed").unwrap();
+                        snapshot.coordinator.as_mut().unwrap().repo = "acme/renamed".into();
+                        let event = QueueEvent::system(EventKind::Dequeued, Some(7), Some(1), Default::default(), EventDetail::Dequeued {
+                            reason: DequeueReason::CheckFailed, message: None, failing_check: Some("ci".into()),
+                            details_url: Some(CHECK_URL.into()), base_check_failure: None, old_head: None, new_head: None,
+                        });
+                        core.durable().checkpoint_events(1, &snapshot, &[event.clone(), event], 200).unwrap();
+                    }
+                    actor_tx.send(command).await.unwrap();
+                }
+            });
+            let runtime = RepositoryRuntime { commands, stop };
+            let secret = [0x5a; 32];
+            let config = DashboardConfig::new("https://dashboard.example.com", "synthetic-client-id", "synthetic-secret", secret).unwrap();
+            let dashboard = Dashboard::new(config, runtime.clone(), gateway.clone(), crate::assets::EmbeddedAssets).unwrap();
+            let app = router(AppState::new("fake-webhook-key".into(), Arc::new(runtime.clone())).with_dashboard(Some(Arc::new(dashboard))));
+            let token = SessionSigner::new(&secret).unwrap().issue(&Session { user_id: 7, login: "alice".into(), csrf_token: "csrf".into(), expires_at_ms: u64::MAX });
+            let get = |slug: &str, path: &str| {
+                let app = app.clone();
+                let request = Request::builder().uri(format!("/api/v1/repos/acme/{slug}/{path}"))
+                    .header("cookie", format!("mergespan_session={token}")).body(Body::empty()).unwrap();
+                async move {
+                    let response = app.oneshot(request).await.unwrap();
+                    let status = response.status().as_u16();
+                    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                    (status, String::from_utf8(body.to_vec()).unwrap())
+                }
+            };
+            assert_eq!(get("demo", "state").await.0, 200);
+            let filtered = "events?kinds=dequeued&limit=1";
+            let first = get("demo", filtered).await;
+            assert_eq!(first.0, 404, "{first:?}");
+            let (status, page) = get("renamed", filtered).await;
+            assert_eq!(status, 200, "{page}");
+            assert!(page.contains(CHECK_URL));
+            let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+            let next = format!("{filtered}&cursor={}", page["next_cursor"].as_str().unwrap());
+            for path in [next.as_str(), "events/2", "prs/7/events", "state", "diagnostics"] {
+                let (status, body) = get("demo", path).await;
+                assert_eq!(status, 404, "{path}: {body}");
+                assert!(!body.contains("renamed"), "{path}: {body}");
+                let (status, body) = get("renamed", path).await;
+                assert_eq!(status, 200, "{path}: {body}");
+                if path.contains("events") { assert!(body.contains(CHECK_URL), "{path}: {body}"); }
+            }
+            assert_eq!(gateway.permission_calls(), 2, "matching grants retain the normal cache");
+            for grant in recycled {
+                assert_eq!(runtime.dashboard::<serde_json::Value>(&grant, DashboardOperation::PrEvents { pr: 7 }).await,
+                    Err(BackendError::RepositoryMismatch));
+            }
+            stop_tx.send_replace(true);
+            actor.await.unwrap();
+            proxy.abort();
+        }).await;
+    }
 
     #[tokio::test]
     async fn lifecycle_regression_dashboard_api_exposes_queue_status_and_suppresses_legacy_scan() {
@@ -1554,7 +1660,16 @@ mod tests {
         rt.block_on(async {
             assert_eq!(
                 core.durable()
-                    .accept_hint(identity, &hint, platform::now_ms().unwrap())
+                    .accept_hint(
+                        identity,
+                        &hint,
+                        platform::now_ms().unwrap(),
+                        &NativeConnector::new(
+                            core.app_id,
+                            core.key.clone(),
+                            core.transport.clone()
+                        )
+                    )
                     .await
                     .unwrap(),
                 AcceptOutcome::Accepted

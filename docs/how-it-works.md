@@ -190,6 +190,14 @@ A dormant queue keeps its coordinator state, pending hints, outbox and history. 
 
 An installation removal whose numeric repository and installation IDs match the established binding puts the queue to sleep with reason `removed`; other removals cannot change the binding. Ingress fans out at most 100 explicitly named repositories per delivery and marks the rest `truncated`. A request already sent to GitHub cannot be recalled, but its result cannot resume the old queue. A webhook alone never verifies a replacement installation or a fresh binding in an empty store.
 
+## Repository renames
+
+MergeSpan keeps the queue under the numeric repository ID. On a routable webhook with a different `owner/name` but the same repository and installation IDs, it mints a token scoped to that one repository and checks GitHub's complete installation repository listing. A confirmed new name updates the checkpoint and records one `repository_renamed` activity event. Queued PRs, active validation, and in-flight operations keep their state; later GitHub requests use the new name. A request already sent is recovered through the normal read-before-retry path.
+
+If GitHub still reports the remembered name, the webhook is acknowledged without applying data from the stale payload. If GitHub can't confirm either name, MergeSpan returns HTTP 503 without consuming the delivery; redeliver it after GitHub is reachable. A changed name with different numeric IDs cannot rename an existing queue. Ordinary webhooks that match the remembered name make no extra GitHub calls for identity verification.
+
+Open the console at the new name. Console writes still require a fresh GitHub permission check on that canonical name and must match the stored repository and installation IDs. Console actions don't rename the queue, and MergeSpan doesn't keep old-name aliases. If a native deployment explicitly pins a repository name, update that setting too.
+
 ## Repository retention
 
 The fixed **30-day** marker starts on a matched signed removal or the seventh consecutive authenticated 404 from a token request for the stored installation and numeric repository. A repeated removal or refusal never extends the recorded deadline. The marker is evidence about the stored installation, not proof of current absence across installations.

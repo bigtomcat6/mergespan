@@ -315,6 +315,7 @@ impl DashboardError {
             BackendError::Conflict => (409, "conflict", None),
             BackendError::ConflictWith(reason) => (409, "conflict", Some(reason)),
             BackendError::NotFound => (404, "not_found", None),
+            BackendError::RepositoryMismatch => (404, "repository_mismatch", None),
             BackendError::Forbidden => (403, "forbidden", None),
             BackendError::Invalid => (400, "invalid_request", None),
             BackendError::Unavailable => (503, "unavailable", None),
@@ -341,7 +342,12 @@ impl DashboardError {
                 .unwrap_or(BackendError::Conflict),
             400 => BackendError::Invalid,
             403 => BackendError::Forbidden,
-            404 => BackendError::NotFound,
+            404 => match serde_json::from_slice::<Self>(body) {
+                Ok(error) if error.error == "repository_mismatch" => {
+                    BackendError::RepositoryMismatch
+                }
+                _ => BackendError::NotFound,
+            },
             _ => BackendError::Unavailable,
         }
     }
@@ -488,6 +494,21 @@ mod tests {
             until_ms: None,
         };
         assert!(invalid.into_query().is_none());
+    }
+
+    #[test]
+    fn repository_mismatch_stays_distinct_from_a_missing_snapshot_through_the_relay() {
+        let (status, error) = DashboardError::from_backend(BackendError::RepositoryMismatch);
+        assert_eq!(status, 404);
+        let body = serde_json::to_vec(&error).unwrap();
+        assert_eq!(
+            DashboardError::decode(status, &body),
+            BackendError::RepositoryMismatch
+        );
+        assert_eq!(
+            DashboardError::decode(404, br#"{"error":"not_found"}"#),
+            BackendError::NotFound
+        );
     }
 
     #[test]

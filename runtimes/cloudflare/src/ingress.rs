@@ -149,11 +149,15 @@ pub async fn handle_webhook(req: &mut Request, env: &Env) -> Result<Response> {
             continue;
         }
         match notify_queue(env, hint, &secret).await {
-            Ok(true) => {}
+            Ok(200..=299) => {}
+            Ok(403) => return Response::error("identity mismatch", 403),
+            Ok(503) => {
+                return Response::error("queue temporarily unavailable; redeliver the webhook", 503)
+            }
             // Only a 2xx from the Durable Object counts as persisted. Anything
             // else is surfaced so GitHub can redeliver; the DO deduplicates
             // replays and each repository object has its own receipt.
-            Ok(false) | Err(_) => return Response::error("queue notification failed", 502),
+            Ok(_) | Err(_) => return Response::error("queue notification failed", 502),
         }
     }
     Ok(Response::empty()?.with_status(202))
@@ -165,7 +169,7 @@ fn header(req: &Request, name: &str) -> Option<String> {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn notify_queue(env: &Env, hint: &HintEnvelope, secret: &str) -> Result<bool> {
+async fn notify_queue(env: &Env, hint: &HintEnvelope, secret: &str) -> Result<u16> {
     let namespace = env.durable_object(REPOSITORY_BINDING)?;
     // One Durable Object per repository: the numeric repository ID is the
     // stable, unique name. The ID text is the same on every delivery.
@@ -190,8 +194,7 @@ async fn notify_queue(env: &Env, hint: &HintEnvelope, secret: &str) -> Result<bo
     let request = Request::new_with_init(&format!("https://internal{DO_NOTIFY_PATH}"), &init)?;
 
     let response = stub.fetch_with_request(request).await?;
-    let status = response.status_code();
-    Ok((200..300).contains(&status))
+    Ok(response.status_code())
 }
 
 #[cfg(test)]
