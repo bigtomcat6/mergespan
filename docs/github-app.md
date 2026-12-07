@@ -7,15 +7,17 @@ MergeSpan requires a GitHub App installed on the target repository. This page do
 | Permission | Level | Required | Purpose |
 | --- | --- | --- | --- |
 | Metadata | Read | yes | Mandatory; every App has it. |
-| Contents | Read & Write | yes | Create candidate branch/commit; squash merge. |
+| Contents | Read & Write | yes | Create candidate branch/commit when verification needs one; squash merge. |
 | Pull requests | Read & Write | yes | Read PR state; merge. |
 | Issues | Read & Write | yes | `queue` / `urgent` labels and PR comments. |
-| Checks | Read & Write | yes | Create/read the `mergespan` check run on the PR head. |
+| Checks | Read & Write | yes | Create/read the `mergespan` check run on the PR head; read required checks on the tested commit. |
 | Actions | Read & Write | yes | Cancel candidate workflow runs. |
-| Workflows | Not required | no | Direct workflow writes were not tested in v0.1; the App does not request this. |
+| Workflows | Read & Write | conditional | GitHub rejects a candidate merge that would add or update workflow content unless the App has Workflows write. Candidate creation merges the PR head into the base, so this can happen when that merge produces new workflow content, for example when both the base and the PR changed the same workflow after the PR diverged. A base workflow change that the candidate merge does not alter does not trigger the refusal. |
 | Administration | No | — | Never requested. |
 | Members | No | — | Never requested. |
 | Organization | No | — | Never requested. |
+
+MergeSpan assumes the App has Workflows read and write, approved by the App owner and accepted by the installation. App permissions are changed in GitHub only by the App owner; MergeSpan never changes App settings or writes workflow files directly. After Workflows is added, an existing installation may need to accept the updated permissions before the App can use it. If a candidate merge is still refused for workflow permission after the pull request branch includes the current base, check the repository workflow rules and whether the installation has accepted the approved permission; do not change App settings or requeue blindly.
 
 These permissions map exactly to the GitHub API endpoints the runtime calls (see `crates/github/src/endpoints.rs` and `queue_api.rs`):
 
@@ -27,7 +29,7 @@ These permissions map exactly to the GitHub API endpoints the runtime calls (see
 - `POST /repos/{owner}/{repo}/git/commits` — create candidate commit (Contents: write).
 - `DELETE /repos/{owner}/{repo}/git/refs/heads/mergespan/queue/<n>` — cleanup (Contents: write).
 - `GET /repos/{owner}/{repo}/contents/.github/mergespan.toml?ref=<sha>` — read config (Contents: read).
-- `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` — read checks on candidate (Checks: read).
+- `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` — read checks on the tested commit (PR head or candidate) (Checks: read).
 - `POST /repos/{owner}/{repo}/check-runs` — publish `mergespan` check (Checks: write).
 - `POST /repos/{owner}/{repo}/issues/{number}/comments` — comment on PR (Issues: write).
 - `DELETE /repos/{owner}/{repo}/issues/{number}/labels/{name}` — remove labels (Issues: write).
@@ -52,9 +54,9 @@ Missing subscriptions are surfaced in the console setup check `app_events` as `F
 | --- | --- |
 | `push` | Candidate creation/update on `mergespan/queue/**`; also base branch advance. |
 | `pull_request` | Label changes, open/close/ready/draft/retarget; the source of truth for queue eligibility. |
-| `check_run` | Candidate check status transitions; the primary validation signal. |
-| `check_suite` | Completion of the candidate's check suite. |
-| `workflow_run` | Candidate workflow run lifecycle; used for cancellation. |
+| `check_run` | Check status transitions on the tested commit (PR head or candidate); the primary validation signal. |
+| `check_suite` | Completion of the tested commit's check suite. |
+| `workflow_run` | Candidate/PR workflow run lifecycle; used for cancellation. |
 | `issue_comment` | `@mergespan` command comments (`queue`, `urgent`, `dequeue`, `refresh`, `help`). |
 
 ## Webhook contract

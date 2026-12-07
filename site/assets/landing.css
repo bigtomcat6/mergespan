@@ -200,15 +200,6 @@ code {
   width: 32px;
   height: 32px;
   flex: none;
-  padding: 5px;
-  border-radius: 9px;
-  background: var(--primary);
-  color: var(--primary-ink);
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
 }
 
 .nav {

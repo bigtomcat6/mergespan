@@ -931,6 +931,7 @@ where
             Ok(grant) => grant,
             Err(response) => return response,
         };
+        let key = setup_cache_key(&grant);
         let mut view = match self.backend.diagnostics(&grant, now_ms).await {
             Ok(view) => view,
             Err(BackendError::NotFound) => DiagnosticsView {
@@ -939,6 +940,51 @@ where
             },
             Err(backend_error) => return backend_error_response(backend_error),
         };
+        // Reuse the short-lived setup evidence cache: it already holds the
+        // parsed `repository_config` warnings. Diagnostics must never fail or
+        // trigger extra GitHub reads just to report them.
+        // Best‑effort refresh on a cache miss: attempt to compute the config
+        // view once and store it for future cold diagnostics calls, but never
+        // let a failure affect the response.
+        if self
+            .setup_cache
+            .lock()
+            .expect("setup cache poisoned")
+            .get(&key)
+            .map(|e| e.expires_at_ms <= now_ms)
+            .unwrap_or(true)
+        {
+            if let Ok(context) = self.backend.setup_context(&grant, now_ms).await {
+                if let Ok(checks) = self.gateway.setup_checks(&grant, &context, now_ms).await {
+                    let view = super::setup::combine(now_ms, false, checks, context.checks);
+                    let mut cache = self.setup_cache.lock().expect("setup cache poisoned");
+                    let expires = now_ms.saturating_add(super::setup::SETUP_CACHE_MS);
+                    cache.insert(
+                        key.clone(),
+                        CachedSetup {
+                            view,
+                            expires_at_ms: expires,
+                        },
+                    );
+                }
+            }
+        }
+        // Pull warnings from cache (either pre-existing or just inserted)
+        view.ignored_fields = self
+            .setup_cache
+            .lock()
+            .expect("setup cache poisoned")
+            .get(&key)
+            .filter(|entry| entry.expires_at_ms > now_ms)
+            .and_then(|entry| {
+                entry
+                    .view
+                    .checks
+                    .iter()
+                    .find(|check| check.id == "repository_config")
+            })
+            .map(|check| check.warnings.clone())
+            .unwrap_or_default();
         // Build identity is a property of the running service, not of the
         // repository snapshot, so initialized and uninitialized repositories
         // report the same version and commit.
@@ -999,7 +1045,13 @@ where
             Err(response) => return response,
         };
         let force = matches!(request.query_param("refresh"), Ok(Some(value)) if value == "1");
-        let key = repo.cache_key();
+        let key = setup_cache_key(&grant);
+        // The cached GitHub checks do not authorize access to this queue.
+        // Validate the binding at the durable reader even on a cache hit.
+        let context = match self.backend.setup_context(&grant, now_ms).await {
+            Ok(context) => context,
+            Err(backend_error) => return backend_error_response(backend_error),
+        };
         if !force {
             let cached = self
                 .setup_cache
@@ -1012,10 +1064,6 @@ where
                 return json_no_store(200, entry.view);
             }
         }
-        let context = match self.backend.setup_context(&grant, now_ms).await {
-            Ok(context) => context,
-            Err(backend_error) => return backend_error_response(backend_error),
-        };
         let remote = match self.gateway.setup_checks(&grant, &context, now_ms).await {
             Ok(checks) => checks,
             Err(GatewayError::Unauthorized) => {
@@ -1292,6 +1340,15 @@ fn session_identity(session: &Session) -> UserIdentity {
     }
 }
 
+fn setup_cache_key(grant: &RepoGrant) -> String {
+    format!(
+        "{}:{}:{}",
+        grant.repository_id,
+        grant.installation_id,
+        grant.repo.cache_key()
+    )
+}
+
 fn valid_login(login: &str) -> bool {
     !login.is_empty()
         && login.len() <= 39
@@ -1311,6 +1368,11 @@ fn backend_error_response(error: BackendError) -> Response {
         BackendError::NotFound => {
             json_error(404, "not_found", "the requested resource does not exist")
         }
+        BackendError::RepositoryMismatch => json_error(
+            404,
+            "not_found",
+            "the repository is not available to this account",
+        ),
         BackendError::Forbidden => json_error(
             403,
             "forbidden",

@@ -122,6 +122,9 @@ pub enum BackendError {
     ConflictWith(ConflictReason),
     /// A repository, pull request or snapshot was not found. Maps to 404.
     NotFound,
+    /// The grant does not match the durable repository binding. Unlike an
+    /// absent snapshot, this must not be converted to an idle or empty view.
+    RepositoryMismatch,
     /// The current permission does not allow the action (a race after the
     /// service's fresh check). Maps to 403.
     Forbidden,
@@ -136,7 +139,7 @@ impl std::fmt::Display for BackendError {
         match self {
             Self::Conflict => formatter.write_str("backend conflict"),
             Self::ConflictWith(reason) => formatter.write_str(reason.message()),
-            Self::NotFound => formatter.write_str("backend not found"),
+            Self::NotFound | Self::RepositoryMismatch => formatter.write_str("backend not found"),
             Self::Forbidden => formatter.write_str("backend forbidden"),
             Self::Invalid => formatter.write_str("backend invalid request"),
             Self::Unavailable => formatter.write_str("backend unavailable"),

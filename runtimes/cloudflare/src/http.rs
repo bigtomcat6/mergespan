@@ -141,6 +141,8 @@ pub enum HttpError {
         status: u16,
         body: String,
     },
+    /// The runtime aborted a fetch that exceeded its wall-clock bound.
+    Timeout,
     Transport,
 }
 
@@ -159,6 +161,7 @@ impl fmt::Display for HttpError {
             Self::InvalidHeader => f.write_str("invalid HTTP header"),
             Self::RateLimited { .. } => f.write_str("upstream rate limit reached"),
             Self::Status { status, .. } => write!(f, "upstream returned status {status}"),
+            Self::Timeout => f.write_str("upstream request timed out"),
             Self::Transport => f.write_str("HTTP transport failed"),
         }
     }
@@ -183,7 +186,7 @@ impl FetchClient {
         let mut redirects = 0u8;
         loop {
             let url = parse_https_url(&request.url)?;
-            let mut response = send_once(&request).await?;
+            let mut response = send_once(&request, None).await?;
             let status = response.status_code();
 
             if is_redirect_status(status) {
@@ -312,7 +315,10 @@ fn bounded_snippet(body: &[u8]) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn send_once(request: &HttpRequest) -> Result<worker::Response, HttpError> {
+async fn send_once(
+    request: &HttpRequest,
+    signal: Option<&worker::AbortSignal>,
+) -> Result<worker::Response, HttpError> {
     use worker::{Headers, Method, Request, RequestInit, RequestRedirect};
 
     let mut init = RequestInit::new();
@@ -341,10 +347,12 @@ async fn send_once(request: &HttpRequest) -> Result<worker::Response, HttpError>
     }
 
     let req = Request::new_with_init(&request.url, &init).map_err(|_| HttpError::InvalidUrl)?;
-    worker::Fetch::Request(req)
-        .send()
-        .await
-        .map_err(|_| HttpError::Transport)
+    let fetch = worker::Fetch::Request(req);
+    match signal {
+        Some(signal) => fetch.send_with_signal(signal).await,
+        None => fetch.send().await,
+    }
+    .map_err(|_| HttpError::Transport)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -378,16 +386,39 @@ async fn read_bounded_body(
 // Preserve status and rate-limit headers for the GitHub adapter; never follow
 // redirects or expose a JS exception containing request data.
 #[cfg(target_arch = "wasm32")]
-pub async fn github_once(request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+pub async fn github_once(
+    request: &HttpRequest,
+    timeout: Option<std::time::Duration>,
+) -> Result<HttpResponse, HttpError> {
     if !request.url.starts_with("https://api.github.com/") {
         return Err(HttpError::InvalidUrl);
     }
-    let mut response = send_once(request).await?;
-    Ok(HttpResponse {
-        status: response.status_code(),
-        headers: collect_headers(&response),
-        body: read_bounded_body(&mut response, DEFAULT_MAX_RESPONSE_BYTES).await?,
-    })
+
+    let send = async |signal| {
+        let mut response = send_once(request, signal).await?;
+        Ok(HttpResponse {
+            status: response.status_code(),
+            headers: collect_headers(&response),
+            body: read_bounded_body(&mut response, DEFAULT_MAX_RESPONSE_BYTES).await?,
+        })
+    };
+    let Some(timeout) = timeout else {
+        return send(None).await;
+    };
+
+    // Keep the same deadline after fetch returns headers, through the body read.
+    let controller = worker::AbortController::default();
+    let signal = controller.signal();
+    let response = send(Some(&signal));
+    let timer = worker::Delay::from(timeout);
+    futures_util::pin_mut!(response, timer);
+    match futures_util::future::select(timer, response).await {
+        futures_util::future::Either::Left(((), _)) => {
+            controller.abort();
+            Err(HttpError::Timeout)
+        }
+        futures_util::future::Either::Right((result, _)) => result,
+    }
 }
 
 #[cfg(test)]

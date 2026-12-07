@@ -46,14 +46,20 @@ use mergespan_engine::dashboard::BackendError;
 use mergespan_engine::dashboard::backend::ConflictReason;
 use mergespan_engine::dashboard::bridge::{self, DashboardOperation};
 use mergespan_engine::dashboard::gateway::RepoGrant;
-use mergespan_engine::durable::{AcceptOutcome, Alarm, Durable, Exclusive, RuntimeError};
+use mergespan_engine::durable::{
+    AcceptOutcome, Alarm, AlarmSchedule, Durable, Exclusive, RuntimeError,
+};
 use mergespan_engine::hint::HintEnvelope;
-use mergespan_engine::orchestration::{Budget, Budgeted, Connector, Identity};
+use mergespan_engine::orchestration::{
+    Budget, Budgeted, Connector, Identity, InstallationLookup, TokenPresence,
+    probe_repository_token, route_repository_installation,
+};
 use mergespan_engine::panel::PanelAction;
 use mergespan_engine::platform;
 use mergespan_engine::store::SqlStore;
 use mergespan_github::api::{GitHubApi, Transport, TransportRequest, TransportResponse};
 use mergespan_github::error::TransportError;
+use mergespan_github::model::Repo;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -139,6 +145,7 @@ impl Exclusive for NativeExclusive {
 #[derive(Clone, Default)]
 pub struct NativeAlarm {
     armed: Rc<Cell<Option<u64>>>,
+    provisional: Rc<Cell<Option<u64>>>,
     wake: Rc<tokio::sync::Notify>,
 }
 
@@ -152,31 +159,53 @@ impl NativeAlarm {
     /// commit is observed without waiting for the old timer.
     fn clear(&self) {
         self.armed.set(None);
+        self.provisional.set(None);
     }
 
     fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.wake.notified()
+    }
+
+    fn schedule(&self, at_ms: u64, mode: AlarmSchedule) -> Result<(), ServiceError> {
+        if at_ms == 0 {
+            return Err(ServiceError::new("alarm instant is zero"));
+        }
+        let existing = self.armed.get();
+        let (next, owned) = mode.choose(existing, self.provisional.get(), at_ms);
+        self.provisional.set(owned);
+        if existing == Some(next) {
+            return Ok(());
+        }
+        self.armed.set(Some(next));
+        self.wake.notify_one();
+        Ok(())
     }
 }
 
 impl Alarm for NativeAlarm {
     type Error = ServiceError;
 
-    async fn arm(&self, at_ms: u64, only_earlier: bool) -> Result<(), ServiceError> {
-        if at_ms == 0 {
-            return Err(ServiceError::new("alarm instant is zero"));
-        }
-        let next = if only_earlier {
-            self.armed.get().map_or(at_ms, |current| current.min(at_ms))
-        } else {
-            at_ms
-        };
-        self.armed.set(Some(next));
+    async fn arm(&self, at_ms: u64, _: bool) -> Result<(), ServiceError> {
+        self.schedule(at_ms, AlarmSchedule::Earlier)
+    }
+
+    async fn backstop(&self, at_ms: u64) -> Result<(), ServiceError> {
+        self.schedule(at_ms, AlarmSchedule::Backstop)
+    }
+
+    async fn settle(&self, at_ms: u64, retry_floor: u64) -> Result<(), ServiceError> {
+        self.schedule(at_ms, AlarmSchedule::Settle { retry_floor })
+    }
+
+    async fn disarm(&self) -> Result<(), ServiceError> {
+        self.clear();
         self.wake.notify_one();
         Ok(())
     }
 
-    async fn disarm(&self) -> Result<(), ServiceError> {
+    async fn purge_store(&self) -> Result<(), ServiceError> {
+        // The engine already deleted every repository row in one transaction.
+        // The native runtime owns no extra storage, so only the timer remains.
         self.clear();
         self.wake.notify_one();
         Ok(())
@@ -276,6 +305,35 @@ impl Connector for NativeConnector {
     fn retry_at(&self) -> u64 {
         self.budget.retry_at()
     }
+
+    fn budget_exhausted(&self) -> bool {
+        self.budget.exhausted()
+    }
+
+    async fn repository_token_presence(
+        &self,
+        app_id: u64,
+        installation_id: u64,
+        repository_id: u64,
+        now_unix: u64,
+    ) -> TokenPresence {
+        let Ok(api) = self.api().await else {
+            return TokenPresence::Unknown;
+        };
+        probe_repository_token(&api, app_id, installation_id, repository_id, now_unix).await
+    }
+
+    async fn repository_installation_lookup(
+        &self,
+        app_id: u64,
+        repo: &Repo,
+        now_unix: u64,
+    ) -> InstallationLookup {
+        let Ok(api) = self.api().await else {
+            return InstallationLookup::Unknown;
+        };
+        route_repository_installation(&api, app_id, repo, now_unix).await
+    }
 }
 
 /// Shared, LocalSet-owned repository state.
@@ -343,11 +401,9 @@ fn open_repository_core(
                 "repository database identity does not match its file",
             ));
         }
-        // Rediscover awake queues and any accepted dormant probes, not
-        // dormant repositories with no runnable work.
-        if snapshot.needs_alarm() {
-            core.alarm.armed.set(Some(platform::now_ms().unwrap_or(1)));
-        }
+        // Native already discovers these stores on startup, including ones
+        // that can only run an access probe.
+        core.alarm.armed.set(Some(platform::now_ms().unwrap_or(1)));
     }
     Ok(core)
 }
@@ -895,12 +951,16 @@ async fn actor_loop(
                 let Some(command) = command else { break };
                 let accept = match command {
                     RepositoryCommand::Accept(accept) => accept,
-                    RepositoryCommand::Dashboard { operation, reply, .. } => {
+                    RepositoryCommand::Dashboard { grant, operation, reply } => {
+                        let Ok(identity) = Identity::from_parts(grant.repository_id, grant.installation_id, &grant.repo.owner, &grant.repo.repo) else {
+                            let _ = reply.send(Err(BackendError::RepositoryMismatch));
+                            continue;
+                        };
                         let durable = core.durable();
                         let result = tokio::select! {
                             biased;
                             () = wait_for_stop(&mut stop) => Err(BackendError::Unavailable),
-                            result = bridge::dispatch(&durable, *operation) => result,
+                            result = bridge::dispatch(&durable, identity, *operation) => result,
                         };
                         let _ = reply.send(result);
                         continue;
@@ -912,13 +972,13 @@ async fn actor_loop(
                     reply,
                 } = *accept;
                 let durable = core.durable();
+                let connector = NativeConnector::new(core.app_id, core.key.clone(), core.transport.clone());
                 let commit = durable.accept_hint(
                     identity,
                     &hint,
                     platform::now_ms().unwrap_or(0),
+                    &connector,
                 );
-                // A commit can wait for the gate, but once acquired it and the
-                // stop flag run on the same thread and cannot interleave.
                 let outcome = tokio::select! {
                     biased;
                     () = wait_for_stop(&mut stop) => Err(ServiceError::new(SHUTTING_DOWN)),
@@ -953,21 +1013,9 @@ async fn run_slice(core: Rc<Core>) {
                 "repository_id": core.repo_id,
                 "message": error.message(),
             }));
-            if core.alarm.armed_at().is_none() {
-                // Never resurrect a wakeup for a repository that entered
-                // dormancy during the failed slice.
-                let needs_alarm = core
-                    .durable()
-                    .load()
-                    .ok()
-                    .flatten()
-                    .map(|(_, snapshot)| snapshot.needs_alarm())
-                    .unwrap_or(true);
-                if needs_alarm {
-                    let now = platform::now_ms().unwrap_or(0);
-                    let _ =
-                        Alarm::arm(&core.alarm, now.saturating_add(DRIVER_RETRY_MS), false).await;
-                }
+            if core.alarm.armed_at().is_none() && !matches!(core.durable().load(), Ok(None)) {
+                let now = platform::now_ms().unwrap_or(0);
+                let _ = Alarm::arm(&core.alarm, now.saturating_add(DRIVER_RETRY_MS), false).await;
             }
         }
     }
@@ -990,8 +1038,111 @@ pub fn install_adapters() {
 mod tests {
     use super::*;
     use mergespan_engine::coordinator::Coordinator;
+    use mergespan_engine::hint::HintData;
     use mergespan_engine::orchestration::Snapshot;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn dashboard_reads_fence_the_checkpoint_after_grant_lookup() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use mergespan_core::{DequeueReason, EventDetail, EventKind, QueueEvent};
+        use mergespan_engine::dashboard::{
+            Dashboard, DashboardConfig, Permission, RepoRef, Session, SessionSigner, UserIdentity,
+            gateway::stub::StubGateway,
+        };
+        use tower::ServiceExt;
+
+        tokio::task::LocalSet::new().run_until(async {
+            install_adapters();
+            let dir = TempDir::new().unwrap();
+            std::fs::create_dir(dir.path().join("repos")).unwrap();
+            let core = open_repository_core(dir.path(), 42, 123,
+                SigningKey::from_pem(&test_key_pem()).unwrap(),
+                RuntimeTransport::Test(Rc::new(TestTransport::default())), SliceProbe::default()).unwrap();
+            let mut snapshot = Snapshot::new(Identity::from_parts(42, 2, "acme", "demo").unwrap());
+            let coordinator = Coordinator::new("acme/demo", test_config(), None);
+            snapshot.coordinator = Some(coordinator.state().clone());
+            core.durable().checkpoint(0, &snapshot, 100).unwrap();
+            let old = RepoGrant { user_id: 7, installation_id: 2, repository_id: 42,
+                repo: RepoRef::new("acme", "demo"), permission: Permission::Read };
+            let new = RepoGrant { repo: RepoRef::new("acme", "renamed"), ..old.clone() };
+            let recycled = [
+                RepoGrant { installation_id: 99, ..new.clone() },
+                RepoGrant { repository_id: 99, ..new.clone() },
+            ];
+            let user = UserIdentity { id: 7, login: "alice".into() };
+            let gateway = StubGateway::new().allow_grant(user.clone(), old.clone()).allow_grant(user, new.clone());
+            let (stop_tx, stop) = watch::channel(false);
+            let (commands, mut relay) = mpsc::channel(8);
+            let (actor_tx, actor_rx) = mpsc::channel(8);
+            let actor = tokio::task::spawn_local(actor_loop(core.clone(), actor_rx, stop.clone()));
+            const CHECK_URL: &str = "https://github.com/acme/renamed/actions/runs/42";
+            let proxy = tokio::task::spawn_local(async move {
+                let mut reads = 0;
+                while let Some(command) = relay.recv().await {
+                    reads += 1;
+                    if reads == 2 {
+                        assert!(matches!(&command, RepositoryCommand::Dashboard { grant, .. } if *grant == old));
+                        // This commits after permission lookup, before the repository
+                        // actor reads. Neither returned event needs to be a rename row.
+                        snapshot.identity = Identity::from_parts(42, 2, "acme", "renamed").unwrap();
+                        snapshot.coordinator.as_mut().unwrap().repo = "acme/renamed".into();
+                        let event = QueueEvent::system(EventKind::Dequeued, Some(7), Some(1), Default::default(), EventDetail::Dequeued {
+                            reason: DequeueReason::CheckFailed, message: None, failing_check: Some("ci".into()),
+                            details_url: Some(CHECK_URL.into()), base_check_failure: None, old_head: None, new_head: None,
+                        });
+                        core.durable().checkpoint_events(1, &snapshot, &[event.clone(), event], 200).unwrap();
+                    }
+                    actor_tx.send(command).await.unwrap();
+                }
+            });
+            let runtime = RepositoryRuntime { commands, stop };
+            let secret = [0x5a; 32];
+            let config = DashboardConfig::new("https://dashboard.example.com", "synthetic-client-id", "synthetic-secret", secret).unwrap();
+            let dashboard = Dashboard::new(config, runtime.clone(), gateway.clone(), crate::assets::EmbeddedAssets).unwrap();
+            let app = router(AppState::new("fake-webhook-key".into(), Arc::new(runtime.clone())).with_dashboard(Some(Arc::new(dashboard))));
+            let token = SessionSigner::new(&secret).unwrap().issue(&Session { user_id: 7, login: "alice".into(), csrf_token: "csrf".into(), expires_at_ms: u64::MAX });
+            let get = |slug: &str, path: &str| {
+                let app = app.clone();
+                let request = Request::builder().uri(format!("/api/v1/repos/acme/{slug}/{path}"))
+                    .header("cookie", format!("mergespan_session={token}")).body(Body::empty()).unwrap();
+                async move {
+                    let response = app.oneshot(request).await.unwrap();
+                    let status = response.status().as_u16();
+                    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                    (status, String::from_utf8(body.to_vec()).unwrap())
+                }
+            };
+            assert_eq!(get("demo", "state").await.0, 200);
+            let filtered = "events?kinds=dequeued&limit=1";
+            let first = get("demo", filtered).await;
+            assert_eq!(first.0, 404, "{first:?}");
+            let (status, page) = get("renamed", filtered).await;
+            assert_eq!(status, 200, "{page}");
+            assert!(page.contains(CHECK_URL));
+            let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+            let next = format!("{filtered}&cursor={}", page["next_cursor"].as_str().unwrap());
+            for path in [next.as_str(), "events/2", "prs/7/events", "state", "diagnostics"] {
+                let (status, body) = get("demo", path).await;
+                assert_eq!(status, 404, "{path}: {body}");
+                assert!(!body.contains("renamed"), "{path}: {body}");
+                let (status, body) = get("renamed", path).await;
+                assert_eq!(status, 200, "{path}: {body}");
+                if path.contains("events") { assert!(body.contains(CHECK_URL), "{path}: {body}"); }
+            }
+            assert_eq!(gateway.permission_calls(), 2, "matching grants retain the normal cache");
+            for grant in recycled {
+                assert_eq!(runtime.dashboard::<serde_json::Value>(&grant, DashboardOperation::PrEvents { pr: 7 }).await,
+                    Err(BackendError::RepositoryMismatch));
+            }
+            stop_tx.send_replace(true);
+            actor.await.unwrap();
+            proxy.abort();
+        }).await;
+    }
 
     #[tokio::test]
     async fn lifecycle_regression_dashboard_api_exposes_queue_status_and_suppresses_legacy_scan() {
@@ -1322,7 +1473,18 @@ mod tests {
         RepositoryCommand,
         oneshot::Receiver<Result<AcceptOutcome, ServiceError>>,
     ) {
-        let hint = hint_for(repo_id, id);
+        // A relevant queue-label hint, not an advisory check for some other
+        // SHA. An unrelated delivery is deliberately a zero-write 202 and
+        // must not be used to drive the scheduler.
+        let mut hint = hint_for(repo_id, id);
+        hint.event = "pull_request".into();
+        hint.action = Some("labeled".into());
+        hint.data = HintData::PullRequestLabel {
+            number: 7,
+            head_sha: "b".repeat(40),
+            changed_label: "queue".into(),
+            sender_login: Some("alice".into()),
+        };
         let identity = Identity::from_hint(&hint).unwrap();
         let (reply, response) = oneshot::channel();
         (
@@ -1366,6 +1528,7 @@ mod tests {
             repository_owner: "acme".into(),
             repository_name: "demo".into(),
             installation_id: 2,
+            default_branch: None,
             data: mergespan_engine::hint::HintData::CheckRun {
                 id: 1,
                 name: "ci".into(),
@@ -1403,6 +1566,7 @@ mod tests {
             repository_owner: "acme".into(),
             repository_name: "demo".into(),
             installation_id: 2,
+            default_branch: None,
             data: mergespan_engine::hint::HintData::CheckRun {
                 id: 1,
                 name: "ci".into(),
@@ -1429,12 +1593,18 @@ mod tests {
             comment_probes: Default::default(),
             comment_probe: false,
             uninstalled_failures: 0,
+            retention_deadline_ms: None,
+            binding_verified: false,
+            terminal_comments: Default::default(),
+            spent_evidence: Default::default(),
+            delivery_log: Default::default(),
+            write_budget: Default::default(),
         };
         (snapshot, "seed")
     }
 
     #[test]
-    fn lifecycle_regression_startup_rearms_only_dormant_repositories_with_pending_probes() {
+    fn startup_recovers_legacy_dormant_stores_and_pending_comment_probes() {
         install_adapters();
         let directory = TempDir::new().unwrap();
         let database = directory.path().join("repos").join("repo-1.sqlite3");
@@ -1466,10 +1636,9 @@ mod tests {
             SliceProbe::default(),
         )
         .unwrap();
-        assert_eq!(
-            core.alarm.armed_at(),
-            None,
-            "startup must not turn dormant into a polling loop"
+        assert!(
+            core.alarm.armed_at().is_some(),
+            "startup schedules an access-only check"
         );
         let mut hint = hint_for(1, "restart-comment");
         hint.event = "issue_comment".into();
@@ -1491,7 +1660,16 @@ mod tests {
         rt.block_on(async {
             assert_eq!(
                 core.durable()
-                    .accept_hint(identity, &hint, platform::now_ms().unwrap())
+                    .accept_hint(
+                        identity,
+                        &hint,
+                        platform::now_ms().unwrap(),
+                        &NativeConnector::new(
+                            core.app_id,
+                            core.key.clone(),
+                            core.transport.clone()
+                        )
+                    )
                     .await
                     .unwrap(),
                 AcceptOutcome::Accepted
@@ -1515,8 +1693,150 @@ mod tests {
             run_slice(reopened.clone()).await;
             assert_eq!(transport.requests.get(), 1);
             assert!(reopened.durable().load().unwrap().unwrap().1.dormant);
-            assert_eq!(reopened.alarm.armed_at(), None);
+            assert!(
+                reopened.alarm.armed_at().is_some(),
+                "only the periodic access check remains"
+            );
         });
+    }
+
+    #[test]
+    fn startup_rearms_a_retained_dormant_repository_for_its_recheck() {
+        install_adapters();
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("repos").join("repo-1.sqlite3");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let mut snapshot = pending_snapshot(1);
+        snapshot.dormant = true;
+        snapshot.dormant_reason = Some(mergespan_engine::orchestration::DormantReason::Removed);
+        snapshot.retry_at = 0;
+        snapshot.retention_deadline_ms = Some(
+            platform::now_ms().unwrap() + mergespan_engine::orchestration::RETENTION_WINDOW_MS,
+        );
+        let backend = SqliteBackend::open(&database).unwrap();
+        let store = SqlStore::open(backend).unwrap();
+        store
+            .commit_inbound(mergespan_engine::store::InboundCommit {
+                delivery_id: "retained-seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        drop(store);
+
+        let core = open_repository_core(
+            directory.path(),
+            1,
+            42,
+            SigningKey::from_pem(&test_key_pem()).unwrap(),
+            RuntimeTransport::Test(Rc::new(TestTransport::default())),
+            SliceProbe::default(),
+        )
+        .unwrap();
+        assert!(
+            core.alarm.armed_at().is_some(),
+            "a retained dormant repository must wake for its low-frequency recheck"
+        );
+    }
+
+    #[test]
+    fn retention_deadline_purges_the_native_store_and_timer() {
+        install_adapters();
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("repos").join("repo-1.sqlite3");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let now = platform::now_ms().unwrap();
+        let mut snapshot = pending_snapshot(1);
+        snapshot.dormant = true;
+        snapshot.dormant_reason = Some(mergespan_engine::orchestration::DormantReason::Removed);
+        snapshot.retry_at = 0;
+        // Test-only short window: the deadline is already past. The real
+        // window is the fixed 30-day constant.
+        snapshot.retention_deadline_ms = Some(now.saturating_sub(1));
+        let backend = SqliteBackend::open(&database).unwrap();
+        let store = SqlStore::open(backend).unwrap();
+        store
+            .commit_inbound(mergespan_engine::store::InboundCommit {
+                delivery_id: "retention-seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: serde_json::to_string(&snapshot).unwrap(),
+                outbox: Vec::new(),
+            })
+            .unwrap();
+        drop(store);
+
+        let transport = Rc::new(TestTransport::default());
+        let core = open_repository_core(
+            directory.path(),
+            1,
+            42,
+            SigningKey::from_pem(&test_key_pem_with_bits(2048)).unwrap(),
+            RuntimeTransport::Test(transport.clone()),
+            SliceProbe::default(),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            run_slice(core.clone()).await;
+            assert_eq!(core.durable().load().unwrap(), None);
+            assert_eq!(core.store.load_state().unwrap(), None);
+            assert_eq!(core.store.pending_count().unwrap(), 0);
+            assert!(
+                !core
+                    .store
+                    .delivery_receipt_exists("retention-seed")
+                    .unwrap()
+            );
+            assert_eq!(
+                core.alarm.armed_at(),
+                None,
+                "the timer disappears with the purged state"
+            );
+
+            // A later delivery starts a completely fresh checkpoint.
+            let hint = hint_for(1, "after-purge");
+            assert_eq!(
+                core.durable()
+                    .accept(
+                        Identity::from_hint(&hint).unwrap(),
+                        &hint.delivery_id,
+                        Some(mergespan_engine::coordinator::Signal::Pull(7)),
+                        platform::now_ms().unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+                AcceptOutcome::Accepted
+            );
+            let (generation, fresh) = core.durable().load().unwrap().unwrap();
+            assert_eq!(generation, 1);
+            assert!(fresh.coordinator.is_none());
+            assert!(!fresh.binding_verified);
+        });
+    }
+
+    #[tokio::test]
+    async fn alarm_settlement_replaces_only_the_owned_backstop() {
+        let alarm = NativeAlarm::default();
+        alarm.backstop(120_000).await.unwrap();
+        alarm.settle(1_800_000, 0).await.unwrap();
+        assert_eq!(alarm.armed_at(), Some(1_800_000));
+
+        alarm.clear(); // the scheduler, not the clock, consumes an alarm
+        alarm.backstop(120_000).await.unwrap();
+        alarm.arm(5_000, true).await.unwrap();
+        alarm.settle(1_800_000, 0).await.unwrap();
+        assert_eq!(alarm.armed_at(), Some(5_000));
+
+        alarm.settle(1_800_000, 600_000).await.unwrap();
+        assert_eq!(alarm.armed_at(), Some(600_000));
     }
 
     #[tokio::test]
@@ -1530,11 +1850,14 @@ mod tests {
         install_adapters();
         let directory = TempDir::new().unwrap();
         let slice_runs = Rc::new(Cell::new(0));
-        let test_slice_gate = Rc::new(RefCell::new(None));
         let (gate_tx, gate_rx) = oneshot::channel();
-        *test_slice_gate.borrow_mut() = Some(gate_rx);
+        let transport = Rc::new(TestTransport {
+            gate: RefCell::new(Some(gate_rx)),
+            ..Default::default()
+        });
 
-        let (snapshot, _) = blocked_snapshot(1);
+        let (mut snapshot, _) = blocked_snapshot(1);
+        snapshot.start_retention(platform::now_ms().unwrap());
         let database = directory.path().join("repos").join("repo-1.sqlite3");
         std::fs::create_dir_all(database.parent().unwrap()).unwrap();
         let backend = SqliteBackend::open(&database).unwrap();
@@ -1555,11 +1878,11 @@ mod tests {
             directory.path(),
             1,
             42,
-            SigningKey::from_pem(&test_key_pem()).unwrap(),
-            RuntimeTransport::Test(Rc::new(TestTransport::default())),
+            SigningKey::from_pem(&test_key_pem_with_bits(2048)).unwrap(),
+            RuntimeTransport::Test(transport.clone()),
             SliceProbe {
                 runs: slice_runs.clone(),
-                gate: test_slice_gate,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1567,14 +1890,19 @@ mod tests {
         let (stop_tx, stop) = watch::channel(false);
         let handle = tokio::task::spawn_local(actor_loop(core, inbox, stop));
 
-        // The first slice starts and blocks on the latch.
+        // The first retained slice starts and blocks at the access check.
         for _ in 0..100 {
-            if slice_runs.get() == 1 {
+            if transport.requests.get() == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(slice_runs.get(), 1, "the first slice did not start");
+        assert_eq!(
+            transport.requests.get(),
+            1,
+            "the access check did not start"
+        );
 
         // An accept commits and arms an alarm while the slice is still active.
         let (accept, response) = delivery(1, "d-accept");

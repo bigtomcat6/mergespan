@@ -79,6 +79,7 @@ pub enum StatusReason {
     CheckFailed,
     TimedOut,
     MergeConflict,
+    WorkflowPermission,
     Panel,
 }
 
@@ -92,6 +93,7 @@ impl From<DequeueReason> for StatusReason {
             DequeueReason::CheckFailed => Self::CheckFailed,
             DequeueReason::TimedOut => Self::TimedOut,
             DequeueReason::MergeConflict => Self::MergeConflict,
+            DequeueReason::WorkflowPermission => Self::WorkflowPermission,
             DequeueReason::Panel => Self::Panel,
         }
     }
@@ -613,7 +615,9 @@ impl State {
         now_ms: u64,
     ) -> StatusSnapshot {
         let (reason, reason_summary) = match active.phase {
-            CandidatePhase::Creating { .. } => (StatusReason::CandidateCreating, None),
+            CandidatePhase::Creating { .. } | CandidatePhase::ProvingReuse { .. } => {
+                (StatusReason::CandidateCreating, None)
+            }
             CandidatePhase::Validating => match self.saved_refusal(record, active) {
                 Some(summary) => (StatusReason::SquashRefused, Some(summary)),
                 None => (StatusReason::ChecksRunning, None),

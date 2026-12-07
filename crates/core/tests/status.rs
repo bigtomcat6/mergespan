@@ -25,6 +25,7 @@ fn config() -> Config {
         required_checks: vec!["ci".into()],
         timeout_minutes: 60,
         same_repo_only: false,
+        ci_mode: Default::default(),
     }
 }
 
@@ -129,6 +130,19 @@ fn create_command(commands: &[Command]) -> Command {
 
 fn begin_candidate(harness: &mut Harness, pr: PrNumber, head: &str) -> Command {
     let commands = harness.observe(pr_obs(pr, head, 1));
+    if let Some(proof) = commands
+        .iter()
+        .find(|command| matches!(command.action, Action::VerifyPullRequestHeadReuse { .. }))
+    {
+        // These status tests exercise the ordinary candidate path. Withdraw
+        // the head-reuse proof so the next command creates a real candidate.
+        let commands = harness.settle(
+            proof.id,
+            1_000,
+            CommandOutcome::PullRequestHeadReuseUnavailable,
+        );
+        return create_command(&commands);
+    }
     create_command(&commands)
 }
 

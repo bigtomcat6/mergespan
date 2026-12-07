@@ -3,13 +3,14 @@ resolver = "2"
 members = ["crates/core", "crates/engine", "crates/github", "runtimes/cloudflare", "runtimes/native"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.91"
 
 [workspace.dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
+semver = "1.0.28"
 toml = "1.1.8"
 
 [profile.release]

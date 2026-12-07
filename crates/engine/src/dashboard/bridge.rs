@@ -64,10 +64,6 @@ pub enum DashboardOperation {
     RawState,
     Action {
         action: PanelAction,
-        /// Console-authorized repository identity. The durable driver uses it
-        /// to create a fresh checkpoint only for a reconcile and to refuse a
-        /// stored snapshot that belongs to a different identity.
-        identity: Identity,
         pr: Option<u64>,
         actor: String,
         request_id: String,
@@ -80,10 +76,8 @@ pub enum DashboardOperation {
 impl DashboardOperation {
     /// Convert the runtime wire action plus its target PR into task A's
     /// PR-less action.
-    #[allow(clippy::too_many_arguments)]
     pub fn action(
         action: WireAction,
-        identity: Identity,
         actor: String,
         request_id: String,
         permission: Permission,
@@ -103,7 +97,6 @@ impl DashboardOperation {
         };
         Self::Action {
             action,
-            identity,
             pr,
             actor,
             request_id,
@@ -126,6 +119,65 @@ pub fn idle_summary(repo: RepoRef, permission: super::Permission) -> RepoSummary
 
 /// Execute one dashboard operation against task A's durable driver.
 pub async fn dispatch<B, G, A>(
+    durable: &Durable<'_, B, G, A>,
+    identity: Identity,
+    operation: DashboardOperation,
+) -> Result<Value, BackendError>
+where
+    B: SqlExecutor,
+    G: crate::durable::Exclusive,
+    A: Alarm<Error = <G as crate::durable::Exclusive>::Error>,
+{
+    if let DashboardOperation::Action {
+        action,
+        pr,
+        actor,
+        request_id,
+        permission,
+        acknowledged,
+        now_ms,
+    } = operation
+    {
+        let request = PanelRequest {
+            request_id,
+            action,
+            pr,
+            actor,
+            permission,
+            acknowledged,
+        };
+        return match durable.panel(now_ms, identity, request).await {
+            Ok(PanelOutcome::Accepted(accepted)) => {
+                Ok(serde_json::json!({ "request_id": accepted.request_id }))
+            }
+            Ok(PanelOutcome::Rejected(reason)) => Err(rejection(reason)),
+            Err(_) => Err(BackendError::Unavailable),
+        };
+    }
+    // Check the complete grant and serve the view under the same checkpoint
+    // lock. A queued rename/rebind cannot interleave with the synchronous reads.
+    durable
+        .gate
+        .exclusive(async || {
+            if durable
+                .load()?
+                .is_some_and(|(_, snapshot)| snapshot.identity != identity)
+            {
+                return Ok(match operation {
+                    DashboardOperation::Summary {
+                        repo, permission, ..
+                    } => serde_json::to_value(idle_summary(repo, permission.into()))
+                        .map_err(|_| BackendError::Unavailable),
+                    _ => Err(BackendError::RepositoryMismatch),
+                });
+            }
+            Ok(read(durable, operation))
+        })
+        .await
+        .map_err(|_| BackendError::Unavailable)?
+}
+
+fn read<B, G, A>(
     durable: &Durable<'_, B, G, A>,
     operation: DashboardOperation,
 ) -> Result<Value, BackendError>
@@ -223,6 +275,13 @@ where
                     .unwrap_or_default(),
                 candidate_shas,
                 checks,
+                drift: coordinator
+                    .and_then(|state| state.default_branch_drift.as_ref())
+                    .map(|drift| crate::dashboard::setup::DriftView {
+                        bound: drift.bound.clone(),
+                        current: drift.current.clone(),
+                        at_ms: drift.at_ms,
+                    }),
             };
             serde_json::to_value(context).map_err(unavailable)
         }
@@ -240,32 +299,7 @@ where
             Ok(None) => Ok(Value::Null),
             Err(_) => Err(BackendError::Unavailable),
         },
-        DashboardOperation::Action {
-            action,
-            identity,
-            pr,
-            actor,
-            request_id,
-            permission,
-            acknowledged,
-            now_ms,
-        } => {
-            let request = PanelRequest {
-                request_id,
-                action,
-                pr,
-                actor,
-                permission,
-                acknowledged,
-            };
-            match durable.panel(now_ms, identity, request).await {
-                Ok(PanelOutcome::Accepted(accepted)) => {
-                    Ok(serde_json::json!({ "request_id": accepted.request_id }))
-                }
-                Ok(PanelOutcome::Rejected(reason)) => Err(rejection(reason)),
-                Err(_) => Err(BackendError::Unavailable),
-            }
-        }
+        DashboardOperation::Action { .. } => unreachable!("actions are dispatched separately"),
     }
 }
 
@@ -334,7 +368,6 @@ mod tests {
     fn action_wire_shape_maps_to_task_a() {
         let op = DashboardOperation::action(
             WireAction::Urgent { pr: 17 },
-            Identity::from_parts(42, 11, "acme", "demo").unwrap(),
             "alice".into(),
             "req-1".into(),
             Permission::Write,

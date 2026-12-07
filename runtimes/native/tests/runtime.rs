@@ -17,7 +17,7 @@ use mergespan_core::{
     CommandOutcome, Event, HeadActor, MergeReadinessObservation, PrState, PullRequestObservation,
 };
 use mergespan_engine::coordinator::{
-    Coordinator, PullRequestFetch, WebhookHint, WorkOp, WorkResult,
+    Coordinator, LabelActivity, PullRequestFetch, Signal, WebhookHint, WorkOp, WorkResult,
 };
 use mergespan_engine::dashboard::{
     Dashboard, DashboardConfig, Permission, Session, SessionSigner, StubBackend,
@@ -27,7 +27,7 @@ use mergespan_engine::hint::HintEnvelope;
 use mergespan_engine::orchestration::{Identity, Snapshot};
 use mergespan_engine::platform;
 use mergespan_engine::queue_api::CommandExecution;
-use mergespan_engine::store::{InboundCommit, SqlStore, StoreError};
+use mergespan_engine::store::{InboundCommit, SqlStore};
 use mergespan_github::api::{Method, Transport, TransportRequest, TransportResponse};
 use mergespan_github::auth::Signer;
 use mergespan_github::error::{SignerError, TransportError};
@@ -47,6 +47,93 @@ use mergespan_runtime_native::service::{
 };
 use tempfile::TempDir;
 use tower::ServiceExt;
+
+#[tokio::test]
+async fn spent_evidence_noops_survive_sqlite_reopen() {
+    let directory = TempDir::new().unwrap();
+    let label = |login: &str| Signal::PullLabel {
+        number: 7,
+        activity: LabelActivity {
+            login: Some(login.into()),
+            added: true,
+            head_sha: "b".repeat(40),
+            label: Some("queue".into()),
+        },
+    };
+    let identity: Identity = serde_json::from_value(serde_json::json!({
+        "id": 123, "installation": 456, "repo": "acme/demo"
+    }))
+    .unwrap();
+    for (kind, signal) in [
+        ("label", label("alice")),
+        ("removal", Signal::Removal { installation: 456 }),
+    ] {
+        let db = directory.path().join(format!("{kind}.sqlite3"));
+        let now = platform::now_ms().unwrap();
+        let gate = NativeExclusive::default();
+        let alarm = NativeAlarm::default();
+        {
+            let store = SqlStore::open(SqliteBackend::open(&db).unwrap()).unwrap();
+            let durable = Durable {
+                store: &store,
+                gate: &gate,
+                alarm: &alarm,
+            };
+            durable
+                .accept(identity.clone(), "seed", Some(Signal::Pull(7)), 1)
+                .await
+                .unwrap();
+            // A removal only retires a binding that proved access; mark the
+            // seeded queue verified as a successful slice would.
+            let (revision, mut seeded) = durable.load().unwrap().unwrap();
+            seeded.binding_verified = true;
+            durable.checkpoint(revision, &seeded, 1).unwrap();
+            for id in ["first", "second"] {
+                durable
+                    .accept(identity.clone(), id, Some(signal.clone()), now)
+                    .await
+                    .unwrap();
+            }
+            // Model the already-observed pending work; the markers must
+            // remain after the ordinary hint set is drained and SQLite closes.
+            let (revision, mut snapshot) = durable.load().unwrap().unwrap();
+            snapshot.pending.clear();
+            durable.checkpoint(revision, &snapshot, now).unwrap();
+        }
+        let store = SqlStore::open(SqliteBackend::open(&db).unwrap()).unwrap();
+        let durable = Durable {
+            store: &store,
+            gate: &gate,
+            alarm: &alarm,
+        };
+        durable
+            .accept(identity.clone(), "fresh-label", Some(label("bob")), now + 1)
+            .await
+            .unwrap();
+        let reopened = durable.load().unwrap().unwrap().1;
+        if kind == "removal" {
+            assert!(
+                reopened.dormant,
+                "a fresh label is evidence, not proof of restored access"
+            );
+            assert!(reopened.retention_deadline_ms.is_some());
+        } else {
+            assert!(!reopened.dormant);
+        }
+        let before = store.load_state().unwrap();
+        let writes = store.total_changes();
+        durable
+            .accept(identity.clone(), "second", Some(signal), now + 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.total_changes() - writes,
+            0,
+            "replayed {kind} changed SQLite"
+        );
+        assert_eq!(store.load_state().unwrap(), before);
+    }
+}
 
 fn test_secret() -> &'static str {
     "synthetic-webhook-secret"
@@ -603,19 +690,6 @@ async fn webhook_ack_waits_for_the_durable_commit_and_statuses_match() {
     assert_eq!(sink.calls.load(Ordering::SeqCst), 1);
 }
 
-fn state_commit(delivery: &str, hint: &HintEnvelope, generation: u64) -> InboundCommit {
-    let identity = Identity::from_hint(hint).unwrap();
-    let snapshot = mergespan_engine::orchestration::Snapshot::new(identity);
-    InboundCommit {
-        delivery_id: delivery.into(),
-        received_at_ms: 1,
-        expected_generation: None,
-        new_generation: generation,
-        state_json: serde_json::to_string(&snapshot).unwrap(),
-        outbox: vec![],
-    }
-}
-
 #[tokio::test]
 async fn dedupe_and_state_survive_a_real_reopen() {
     install_adapters();
@@ -657,9 +731,10 @@ async fn dedupe_and_state_survive_a_real_reopen() {
                 .unwrap(),
             AcceptOutcome::Accepted
         );
-        // The engine maps a duplicate delivery to Accepted, exactly like the
-        // Worker's DO (which answers 200 for an already-recorded delivery).
-        // The meaningful assertion is that state did not advance twice.
+        // An exact pending replay is a zero-write duplicate: state and
+        // generation do not advance and no receipt row is created.
+        let writes = store.total_changes();
+        let before = store.load_state().unwrap();
         assert_eq!(
             durable
                 .accept(
@@ -672,13 +747,21 @@ async fn dedupe_and_state_survive_a_real_reopen() {
                 .unwrap(),
             AcceptOutcome::Accepted
         );
+        assert_eq!(store.total_changes(), writes);
+        assert_eq!(store.load_state().unwrap(), before);
         let after = store.load_state().unwrap().unwrap();
         assert_eq!(after.generation, 1);
+        assert!(
+            !store.delivery_receipt_exists("d-dup").unwrap(),
+            "no receipt row was created"
+        );
         // The WAL file is live and the exact engine schema exists.
         assert!(directory.path().join("dedupe.sqlite3-wal").exists());
     }
 
     {
+        // A real reboot reopens SQLite and drives the same pending webhook
+        // through the public Durable.accept path.
         let backend = SqliteBackend::open(&db).unwrap();
         let store = SqlStore::open(backend).unwrap();
         let record = store.load_state().unwrap().expect("persisted snapshot");
@@ -690,8 +773,32 @@ async fn dedupe_and_state_survive_a_real_reopen() {
                 .pending
                 .contains(&mergespan_engine::coordinator::Signal::Pull(7))
         );
-        let replay = store.commit_inbound(state_commit("d-dup", &hint, record.generation + 1));
-        assert!(matches!(replay, Err(StoreError::DuplicateDelivery)));
+        let writes = store.total_changes();
+        let before = store.load_state().unwrap();
+        let durable = Durable {
+            store: &store,
+            gate: &NativeExclusive::default(),
+            alarm: &NativeAlarm::default(),
+        };
+        let identity = Identity::from_hint(&hint).unwrap();
+        assert_eq!(
+            durable
+                .accept(
+                    identity,
+                    "d-dup",
+                    mergespan_engine::coordinator::Signal::from_hint(&hint),
+                    platform::now_ms().unwrap(),
+                )
+                .await
+                .unwrap(),
+            AcceptOutcome::Accepted
+        );
+        assert_eq!(store.total_changes(), writes);
+        assert_eq!(store.load_state().unwrap(), before);
+        assert!(
+            !store.delivery_receipt_exists("d-dup").unwrap(),
+            "no receipt row was created"
+        );
     }
 }
 
@@ -883,19 +990,43 @@ fn reach_merge(
 }
 
 fn complete_create(coordinator: &mut Coordinator, now: u64) {
-    let (work, command) = next_command(coordinator, now);
-    assert!(matches!(command.action, Action::CreateCandidate { .. }));
-    coordinator
-        .apply_work(
-            now,
-            work.key,
-            settle(CommandOutcome::CandidateCreated {
-                base_sha: BASE.into(),
-                candidate_sha: CANDIDATE.into(),
-                candidate_tree_sha: TREE.into(),
-            }),
-        )
-        .unwrap();
+    loop {
+        let (work, command) = next_command(coordinator, now);
+        match &command.action {
+            Action::VerifyPullRequestHeadReuse { .. } => {
+                // This regression test exercises the ordinary candidate crash
+                // path. The optional PR-head proof must not change its first
+                // real action, so settle the proof as unavailable.
+                coordinator
+                    .apply_work(
+                        now,
+                        work.key,
+                        settle(CommandOutcome::PullRequestHeadReuseUnavailable),
+                    )
+                    .unwrap();
+            }
+            Action::PublishCheckRun { .. } => {
+                coordinator
+                    .apply_work(now, work.key, settle(CommandOutcome::Completed))
+                    .unwrap();
+            }
+            Action::CreateCandidate { .. } => {
+                coordinator
+                    .apply_work(
+                        now,
+                        work.key,
+                        settle(CommandOutcome::CandidateCreated {
+                            base_sha: BASE.into(),
+                            candidate_sha: CANDIDATE.into(),
+                            candidate_tree_sha: TREE.into(),
+                        }),
+                    )
+                    .unwrap();
+                return;
+            }
+            other => panic!("unexpected command before candidate creation: {other:?}"),
+        }
+    }
 }
 
 fn record_merge_intent(coordinator: &mut Coordinator, merge: &mergespan_core::Command) {
@@ -924,6 +1055,7 @@ fn record_merge_intent(coordinator: &mut Coordinator, merge: &mergespan_core::Co
             gate_may_be_green: true,
             deadline_skipped_put: false,
             attempt_check_identity: true,
+            reuse_pr_head: false,
         },
     );
     coordinator.session_mut().branches.insert(
@@ -1081,6 +1213,12 @@ async fn interrupted_squash_restarts_read_first_without_a_second_put() {
                     comment_probes: Default::default(),
                     comment_probe: false,
                     uninstalled_failures: 0,
+                    retention_deadline_ms: None,
+                    binding_verified: false,
+                    terminal_comments: Default::default(),
+                    spent_evidence: Default::default(),
+                    delivery_log: Default::default(),
+                    write_budget: Default::default(),
                 };
                 store
                     .commit_inbound(InboundCommit {

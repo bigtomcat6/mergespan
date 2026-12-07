@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use mergespan_core::ConfigWarning;
+
 use super::policy::Permission;
 
 /// Repository queue status.
@@ -215,6 +217,9 @@ pub enum EventKind {
     /// P1 optional freeze controls.
     Frozen,
     Unfrozen,
+    /// The queue followed a verified repository rename. Read-only here; the
+    /// durable event owner records it.
+    RepositoryRenamed,
 }
 
 impl EventKind {
@@ -238,6 +243,7 @@ impl EventKind {
             Self::ManualResumed => "manual_resumed",
             Self::Frozen => "frozen",
             Self::Unfrozen => "unfrozen",
+            Self::RepositoryRenamed => "repository_renamed",
         }
     }
 
@@ -261,6 +267,7 @@ impl EventKind {
             "manual_resumed" => Self::ManualResumed,
             "frozen" => Self::Frozen,
             "unfrozen" => Self::Unfrozen,
+            "repository_renamed" => Self::RepositoryRenamed,
             _ => return None,
         })
     }
@@ -356,6 +363,11 @@ pub struct SnapshotView {
 /// `version` and `commit` are the running build's identity, filled by the
 /// service from compile-time metadata so an uninitialized repository reports
 /// them too.
+///
+/// `ignored_fields` lists any top-level settings from `.github/mergespan.toml`
+/// that were ignored (for example unknown keys or typos). Each entry contains
+/// the key name and an optional suggestion for a close known key. They do not
+/// change queue policy; they are evidence only.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsView {
     pub deliveries: Vec<DeliveryView>,
@@ -369,9 +381,19 @@ pub struct DiagnosticsView {
     pub version: String,
     #[serde(default)]
     pub commit: String,
+    /// Confirmed repository-default drift from the backend. Omitted when
+    /// absent or on old payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch_drift: Option<serde_json::Value>,
     /// Why the repository is sleeping. Omitted while awake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dormant_reason: Option<String>,
+    /// Approximate write rows by hour. Omitted on old payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_budget: Option<serde_json::Value>,
+    /// Ignored top-level configuration settings with optional suggestions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_fields: Vec<ConfigWarning>,
 }
 
 #[cfg(test)]
@@ -424,11 +446,55 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_ignored_fields_are_optional_and_keep_suggestions() {
+        let mut view = DiagnosticsView::default();
+        assert!(!serde_json::to_string(&view)
+            .unwrap()
+            .contains("ignored_fields"));
+        view.ignored_fields = vec![ConfigWarning {
+            field: "requird_checks".into(),
+            suggestion: Some("required_checks".into()),
+        }];
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(value["ignored_fields"][0]["field"], "requird_checks");
+        assert_eq!(value["ignored_fields"][0]["suggestion"], "required_checks");
+        let parsed: DiagnosticsView = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, view);
+    }
+
+    #[test]
     fn event_kind_parse_accepts_contract_names() {
         assert_eq!(
             EventKind::parse("candidate_created"),
             Some(EventKind::CandidateCreated)
         );
+        assert_eq!(
+            EventKind::parse("repository_renamed"),
+            Some(EventKind::RepositoryRenamed)
+        );
         assert_eq!(EventKind::parse("nope"), None);
+    }
+
+    #[test]
+    fn event_view_decodes_a_repository_renamed_row() {
+        let value = serde_json::json!({
+            "id": "1",
+            "at_ms": 1_700_000_000_000u64,
+            "kind": "repository_renamed",
+            "pr": null,
+            "generation": null,
+            "source": "system",
+            "actor": null,
+            "request_id": null,
+            "shas": {},
+            "detail": {"type": "repository_renamed", "from": "acme/old", "to": "acme/new"}
+        });
+        let event: EventView = serde_json::from_value(value).unwrap();
+        assert_eq!(event.kind, EventKind::RepositoryRenamed);
+        assert_eq!(event.detail["from"], "acme/old");
+        assert_eq!(
+            serde_json::to_value(&event).unwrap()["kind"],
+            "repository_renamed"
+        );
     }
 }

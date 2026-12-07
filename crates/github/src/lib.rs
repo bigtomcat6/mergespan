@@ -36,9 +36,10 @@
 //! request, refs, and check runs through REST before merging.
 //!
 //! Request URLs are fixed to `api.github.com`, credentials are only placed in
-//! the `Authorization` header, redirects are refused, request/response debug
-//! output redacts credentials, and API error messages are sanitized with the
-//! active token removed.
+//! the `Authorization` header, redirects are refused except bounded
+//! same-origin redirects for an explicitly opted-in documented GET, request/
+//! response debug output redacts credentials, and API error messages are
+//! sanitized with the active token removed.
 
 #![forbid(unsafe_code)]
 
@@ -67,13 +68,15 @@ pub use error::{ApiError, ApiErrorKind, Error, SignerError, TransportError, Webh
 pub use model::{
     Branch, BranchCommit, BranchRule, CheckApp, CheckConclusion, CheckRun, CheckRunIdentity,
     CheckRunOutput, CheckRunOutputSummary, CheckRunQuery, CheckRunUpsert, CheckRunsAll,
-    CheckRunsPage, CheckStatus, CheckSuiteRef, CreateCheckRun, CreateInstallationTokenRequest,
-    CreateRefRequest, FileContent, GitCommit, GitObjectRef, GitPerson, GitRef, GitShaRef, GitTree,
-    GitTreeEntry, IssueComment, IssueCommentRequest, Label, MERGESPAN_CONFIG_PATH,
-    MergeBranchRequest, MergeCommitDetails, MergeCommitResponse, MergeMethod, MergeOutcome,
-    MergePullRequest, MergePullResult, PermissionLevel, PullRequest, PullRequestBranch, Repo,
-    RepositorySummary, SquashExpectation, SquashReconciliation, UpdateCheckRun, User, WorkflowRun,
-    WorkflowRunQuery, WorkflowRunsPage,
+    CheckRunsPage, CheckStatus, CheckSuiteRef, CommitComparison, CommitFile, CreateCheckRun,
+    CreateInstallationTokenRequest, CreateRefRequest, FileContent, GitCommit, GitObjectRef,
+    GitPerson, GitRef, GitShaRef, GitTree, GitTreeEntry, InstallationTokenPresence, IssueComment,
+    IssueCommentRequest, Label, MERGESPAN_CONFIG_PATH, MergeBranchRequest, MergeCommitDetails,
+    MergeCommitResponse, MergeMethod, MergeOutcome, MergePullRequest, MergePullResult,
+    PermissionLevel, PullRequest, PullRequestBranch, Repo, RepositoryInstallation,
+    RepositoryInstallationLookup, RepositoryInstallationRoute, RepositorySummary,
+    SquashExpectation, SquashReconciliation, UpdateCheckRun, User, WorkflowRun, WorkflowRunQuery,
+    WorkflowRunsPage,
 };
 pub use webhook::{
     CheckRunHint, CheckSuiteHint, HEADER_DELIVERY, HEADER_EVENT, HEADER_SIGNATURE_256, PingHint,

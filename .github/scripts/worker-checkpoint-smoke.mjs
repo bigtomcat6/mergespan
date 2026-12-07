@@ -1,657 +1,558 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: AGPL-3.0-only
-//
-// Local Worker release-package checkpoint smoke.
-//
-// This loads the extracted release tarball (not a source rebuild) into
-// Miniflare/workerd, keeps the Durable Object SQLite storage in one directory,
-// and drives it through a signed synthetic webhook. It proves:
-//   * the packaged Worker starts and creates the REPOSITORY / RepositoryObject
-//     SQLite Durable Object for repository ID 123;
-//   * a signed delivery leaves a receipt + pending checkpoint that survives a
-//     full Miniflare restart with the same state directory, class and ID;
-//   * replaying the exact delivery deduplicates without a second receipt;
-//   * a distinct delivery after restart is still processed;
-//   * a pre-merge checkpoint (the original candidate/alarm) resumes read-first
-//     after restart and does not issue a second merge PUT (merge-effect
-//     deduplication);
-//   * a wrong squash parent/tree pauses with PostMergeMismatch instead of
-//     reporting success (I1 through the real Worker path).
-//
-// All outbound fetch request is intercepted locally. Only a synthetic
-// installation-token response and the state-double responses needed by the
-// seeded candidate are recognized; every other request fails with 502. No
-// real GitHub request and no real token is used.
-//
-// I3 (convergence after inputs stop) and I4 (specific dequeue reasons) are
-// printed as BLOCKED for the Worker path: the local harness does not implement
-// a full check/merge state double. They remain covered by the engine's
-// full_ci suite, not by this smoke.
-//
-// Usage:
-//   node worker-checkpoint-smoke.mjs --package-dir /path/to/extracted-package
-//   MINIFLARE_MODULE=/path/to/miniflare node worker-checkpoint-smoke.mjs \
-//     --package-dir /path/to/extracted-package
-//   # Cross-version continuation: the previous release seeds the checkpoint and
-//   # the current package reads it after a real Miniflare restart.
-//   node worker-checkpoint-smoke.mjs \
-//     --previous-tarball previous/mergespan-worker-0.0.9.tar.gz \
-//     --tarball dist/mergespan-worker-0.1.0.tar.gz
-//
-// With --package-dir/--tarball the current package is loaded; the optional
-// --previous-* pair is only the seeding package. Both packages must have the
-// same Deployment and the same RepositoryObject class/repository ID.
-//
-// A missing/unsupported Miniflare, tarball or fixture is reported as BLOCKED
-// and exits 2. The script never calls /health as a substitute for this
-// evidence, and I3/I4 are not claimed when they cannot be exercised.
+// Run extracted release packages in real local workerd, not a source shim.
+// Each case owns a fresh DO store; only its writer/reader share that store.
+// Exit 0 and the final WORKER_PROOF lines mean every case ran. Exit 1 is a
+// failed check; exit 2 is missing tooling/artifacts. Artifact provenance is
+// the caller's responsibility, not inferred from the package's name.
 
-import fs from "node:fs";
-import path from "node:path";
-import os from "node:os";
+import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFile, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { github, BASE, HEAD, CANDIDATE, TREE, SQUASH, OTHER, FRESH } from "./worker-smoke-github.mjs";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-function usage() {
-  console.error(
-    "usage: worker-checkpoint-smoke.mjs (--package-dir DIR | --tarball FILE) " +
-      "[--previous-package-dir DIR | --previous-tarball FILE] " +
-      "[--state-dir DIR] [--fixture FILE] [--keep]",
-  );
-}
-
-class SmokeFailure extends Error {
-  constructor(message, exitCode) {
-    super(message);
-    this.exitCode = exitCode;
-  }
-}
-
-function fail(message) {
-  throw new SmokeFailure(message, 1);
-}
+const here = path.dirname(fileURLToPath(import.meta.url));
+const fixture = path.join(here, "../../runtimes/cloudflare/tests/fixtures/upgrade/checkpoint-v1-merge.json");
+const require = createRequire(import.meta.url);
+const exec = promisify(execFile);
+const keys = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+const secret = crypto.randomBytes(32).toString("hex");
+const SLICE_WAIT = 90_000;
+const ALARM_WAIT = 110_000;
 
 function blocked(message) {
-  throw new SmokeFailure(message, 2);
+  throw Object.assign(new Error(message), { exitCode: 2 });
 }
 
-function parseArgs(argv) {
+function readArgs(args) {
   const options = {
-    packageDir: process.env.WORKER_PACKAGE_DIR || "",
-    tarball: process.env.WORKER_TARBALL || "",
-    previousPackageDir: process.env.WORKER_PREVIOUS_PACKAGE_DIR || "",
-    previousTarball: process.env.WORKER_PREVIOUS_TARBALL || "",
-    stateDir: process.env.WORKER_STATE_DIR || "",
-    fixture:
-      process.env.WORKER_MERGE_FIXTURE ||
-      path.join(__dirname, "..", "..", "runtimes", "cloudflare", "tests", "fixtures", "upgrade", "checkpoint-v1-merge.json"),
+    "package-dir": process.env.WORKER_PACKAGE_DIR,
+    tarball: process.env.WORKER_TARBALL,
+    "previous-package-dir": process.env.WORKER_PREVIOUS_PACKAGE_DIR,
+    "previous-tarball": process.env.WORKER_PREVIOUS_TARBALL,
+    "state-dir": process.env.WORKER_STATE_DIR,
+    fixture: process.env.WORKER_MERGE_FIXTURE || fixture,
     keep: process.env.KEEP_TMP === "1",
   };
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "--package-dir") options.packageDir = argv[++index] || "";
-    else if (arg === "--tarball") options.tarball = argv[++index] || "";
-    else if (arg === "--previous-package-dir") options.previousPackageDir = argv[++index] || "";
-    else if (arg === "--previous-tarball") options.previousTarball = argv[++index] || "";
-    else if (arg === "--state-dir") options.stateDir = argv[++index] || "";
-    else if (arg === "--fixture") options.fixture = argv[++index] || "";
-    else if (arg === "--keep") options.keep = true;
-    else if (arg === "-h" || arg === "--help") {
-      usage();
-      process.exit(0);
-    } else fail(`unknown argument: ${arg}`);
+  while (args.length) {
+    const arg = args.shift();
+    if (arg === "--keep") options.keep = true;
+    else if (arg.startsWith("--") && Object.hasOwn(options, arg.slice(2)) && args[0] && !args[0].startsWith("--")) {
+      options[arg.slice(2)] = args.shift();
+    } else throw new Error(`invalid argument: ${arg}`);
   }
   return options;
 }
 
-/// Extract a `mergespan-worker-X.Y.Z.tar.gz` release tarball and return the
-/// package root. The tarball has exactly one top-level directory.
-function extractTarball(tarball, destination) {
-  if (!fs.existsSync(tarball)) blocked(`release tarball not found: ${tarball}`);
-  fs.mkdirSync(destination, { recursive: true });
-  const listing = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" })
-    .split("\n")
-    .filter((name) => name && !name.startsWith("./"));
-  const roots = new Set(listing.map((name) => name.split("/")[0]));
-  if (roots.size !== 1) fail(`release tarball must have one top-level directory, found ${roots.size}`);
-  execFileSync("tar", ["-xzf", tarball, "-C", destination]);
-  return path.join(destination, [...roots][0]);
-}
-
-function resolveMiniflare() {
-  const candidates = [];
-  if (process.env.MINIFLARE_MODULE) candidates.push(process.env.MINIFLARE_MODULE);
-  const requireHere = createRequire(__filename);
-  try {
-    candidates.push(requireHere.resolve("miniflare"));
-  } catch {}
-  const npmRoot = process.env.NPM_GLOBAL_ROOT;
-  if (npmRoot) candidates.push(path.join(npmRoot, "miniflare"));
-  const bunRoot = path.join(os.homedir(), ".bun", "install", "global", "node_modules");
-  candidates.push(path.join(bunRoot, "miniflare"));
-  for (const candidate of candidates) {
-    try {
-      const miniflare = requireHere(candidate);
-      // v5 exposes convertV4MiniflareOptions; v3/v4 use the older
-      // durableObjectsPersist option shape. Both are accepted; miniflareOptions
-      // picks the matching branch below.
-      if (typeof miniflare.Miniflare === "function") {
-        return miniflare;
-      }
-    } catch {}
+function packageConfig(options, prefix, temp) {
+  let directory = options[`${prefix}package-dir`];
+  const tarball = options[`${prefix}tarball`];
+  assert(!(directory && tarball), `choose one ${prefix}package input`);
+  if (tarball) {
+    if (!fs.existsSync(tarball)) blocked(`release tarball not found: ${tarball}`);
+    const entries = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).trimEnd().split("\n");
+    assert(entries.every((name) => name && !name.startsWith("/") && !name.split("/").includes("..")), "invalid archive paths");
+    const roots = new Set(entries.map((name) => name.split("/")[0]));
+    assert.equal(roots.size, 1, "release tarball must have one top-level directory");
+    const extracted = fs.mkdtempSync(path.join(temp, "package-"));
+    execFileSync("tar", ["-xzf", tarball, "-C", extracted]);
+    directory = path.join(extracted, [...roots][0]);
   }
-  return null;
-}
-
-function packageConfig(packageDir) {
-  const packageRoot = path.resolve(packageDir);
-  const build = path.join(packageRoot, "build");
-  for (const required of ["index.js", "index_bg.wasm", "worker/shim.mjs"]) {
-    if (!fs.existsSync(path.join(build, required))) {
-      blocked(`release package is missing build/${required}: ${packageRoot}`);
-    }
+  if (!directory) return null;
+  if (!fs.existsSync(directory)) blocked(`release package not found: ${directory}`);
+  directory = fs.realpathSync(directory);
+  const build = path.join(directory, "build");
+  for (const file of ["index.js", "index_bg.wasm", "worker/shim.mjs"]) {
+    if (!fs.existsSync(path.join(build, file))) blocked(`missing build/${file} in ${directory}`);
   }
-  const wrangler = fs.readFileSync(path.join(packageRoot, "wrangler.toml"), "utf8");
-  const date = /^compatibility_date\s*=\s*"([^"]+)"/m.exec(wrangler)?.[1];
-  if (!date) blocked("release package wrangler.toml has no compatibility_date");
-  return { packageRoot, build, compatibilityDate: date };
+  const date = /^compatibility_date\s*=\s*"([^"]+)"/m.exec(fs.readFileSync(path.join(directory, "wrangler.toml"), "utf8"))?.[1];
+  if (!date) blocked(`missing compatibility_date in ${directory}`);
+  return { build, date };
 }
 
-function mysqlite(script, args) {
-  try {
-    return execFileSync("python3", ["-c", script, ...args], {
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    });
-  } catch (error) {
-    throw new Error(`SQLite helper failed: ${error.stderr || error.message}`);
-  }
+async function sqlite(script, ...args) {
+  return (await exec("python3", ["-c", script, ...args])).stdout;
 }
-
-const FIND_DB = String.raw`
-import pathlib, sqlite3, sys
-root = pathlib.Path(sys.argv[1])
-for candidate in sorted(root.rglob("*.sqlite")):
-    try:
-        connection = sqlite3.connect(f"file:{candidate}?mode=ro", uri=True, timeout=2)
-        row = connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='repository_state'"
-        ).fetchone()
-        if row:
-            print(candidate)
-            sys.exit(0)
-    except sqlite3.Error:
-        pass
-sys.exit(3)
-`;
 
 const INSPECT_DB = String.raw`
-import json, sqlite3, sys
-path = sys.argv[1]
-connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
-try:
-    row = connection.execute(
-        "SELECT generation, state_json FROM repository_state WHERE singleton = 1"
-    ).fetchone()
-    receipts = connection.execute("SELECT COUNT(*) FROM delivery_receipts").fetchone()[0]
-    attempts = [
-        {"delivery": delivery, "result": result}
-        for delivery, result in connection.execute(
-            "SELECT delivery_id, result FROM delivery_attempts ORDER BY id"
-        )
-    ]
-finally:
-    connection.close()
-print(json.dumps({
-    "generation": row[0] if row else None,
-    "snapshot": json.loads(row[1]) if row else None,
-    "receipts": receipts,
-    "attempts": attempts,
-}))
+import json, pathlib, sqlite3, sys
+found = []
+for path in sorted(pathlib.Path(sys.argv[1]).rglob("*.sqlite")):
+    if path.name == "metadata.sqlite":
+        continue
+    try:
+        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+            db.execute("BEGIN")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='repository_state'").fetchone():
+                continue
+            row = db.execute("SELECT generation, state_json FROM repository_state WHERE singleton=1").fetchone()
+            if row:
+                receipts = db.execute("SELECT delivery_id FROM delivery_receipts ORDER BY delivery_id")
+                attempts = db.execute("SELECT delivery_id, result FROM delivery_attempts ORDER BY id")
+                events = db.execute("SELECT kind, pr, generation, at_ms, detail_json FROM queue_events ORDER BY id")
+                found.append(dict(database=str(path), revision=row[0], snapshot=json.loads(row[1]),
+                    receipts=[r[0] for r in receipts], attempts=list(attempts),
+                    events=[dict(kind=k, pr=p, generation=g, at=t, detail=json.loads(d)) for k,p,g,t,d in events]))
+    except sqlite3.OperationalError as error:
+        # Workerd may be opening or recycling the WAL sidecars during a sample.
+        if getattr(error, "sqlite_errorcode", -1) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_CANTOPEN):
+            raise
+assert len(found) <= 1, "expected one repository checkpoint"
+print(json.dumps(found[0] if found else None))
 `;
 
-const SEED_DB = String.raw`
+function seedLegacy(database, filename) {
+  return sqlite(String.raw`
 import sqlite3, sys
-path, fixture = sys.argv[1], sys.argv[2]
-raw = open(fixture, encoding="utf-8").read()
-connection = sqlite3.connect(path)
-try:
-    connection.execute(
-        "UPDATE repository_state SET generation = 1, state_json = ?, updated_at_ms = 1 "
-        "WHERE singleton = 1",
-        (raw,),
-    )
-    connection.commit()
-finally:
-    connection.close()
-`;
+with sqlite3.connect(sys.argv[1]) as db:
+    changed = db.execute("UPDATE repository_state SET generation=1, state_json=?, updated_at_ms=1 WHERE singleton=1",
+                         (open(sys.argv[2], encoding="utf-8").read(),))
+    assert changed.rowcount == 1
+`, database, filename);
+}
 
-function findDatabase(stateDir) {
-  try {
-    return mysqlite(FIND_DB, [stateDir]).trim();
-  } catch {
-    return null;
+const coordinator = (state) => state?.snapshot.coordinator;
+const terminal = (state, pr = 7) => state?.events.filter((event) => event.pr === pr && ["merged", "dequeued"].includes(event.kind)) ?? [];
+
+function onlyTerminal(state, kind, expected, pr = 7) {
+  const events = terminal(state, pr);
+  assert.equal(events.length, 1, "expected exactly one durable PR terminal event");
+  const [event] = events;
+  assert.equal(event.kind, kind);
+  for (const [key, value] of Object.entries(expected)) assert.deepEqual(event.detail[key], value, key);
+  return event;
+}
+
+function idle(state) {
+  const c = coordinator(state);
+  return c && !state.snapshot.dormant && !c.core.active && !c.core.paused && !c.blocked && !c.reconcile &&
+    !c.reconcile_requested_at_ms && !c.active_poll &&
+    !c.core.queue.length && !Object.keys(c.hints).length && !Object.keys(c.core.pending_cleanup).length &&
+    !Object.keys(c.outbox).length && !state.snapshot.pending.length;
+}
+
+// Read the writer's actual durable ownership instead of assuming what a
+// previous package persisted. The cleanup path deletes only a ref whose
+// deterministic branch still maps to the selected alias; a checkpoint without
+// that entry must fail closed and leave the ref alone.
+function ownsCandidateRef(state) {
+  const c = coordinator(state);
+  const active = c?.core.active;
+  const owned = c?.session?.recovery_branches?.[`mergespan/queue/${active?.pr}`];
+  return Boolean(active) && owned === active.branch;
+}
+
+function matched(state) {
+  onlyTerminal(state, "merged", { matched: true, merge_sha: SQUASH, parent_sha: BASE, tree_sha: TREE });
+  assert.equal(coordinator(state).core.paused, null);
+}
+
+function assertHandoff(state) {
+  const c = coordinator(state);
+  const active = c?.core.active;
+  assert.equal(active?.phase.phase, "merging", "writer must durably hand off before its PUT");
+  assert.equal(active.pr, 7);
+  assert.equal(active.candidate_sha, CANDIDATE);
+  const intent = c.session.merges[active.phase.command_id];
+  assert.equal(intent?.generation, active.generation);
+  assert.equal(intent?.base_sha, BASE);
+  assert.equal(intent?.head_sha, HEAD);
+  assert.equal(intent?.candidate_tree_sha, TREE);
+  assert.equal(intent?.accepted_sha, null, "writer must not have received the PUT reply");
+  assert.equal(c.outbox[active.phase.command_id]?.command.action.action, "merge_pull_request");
+  assert.equal(terminal(state).length, 0);
+}
+
+async function upgradeCleanup(run, recovered) {
+  const g = run.github;
+  const oldRef = [g.branch, g.refCreates, g.creates, g.refDeletes];
+  const oldTerminal = terminal(recovered)[0];
+  const fresh = g.fresh = { branch: null, label: true, closed: false, refCreates: 0, refDeletes: 0 };
+  const lastInput = await run.send("fresh-pr", "labeled", FRESH.pr);
+  const validating = await run.wait((s) => {
+    const c = coordinator(s);
+    return c?.core.active?.pr === FRESH.pr && c.core.active.phase.phase === "validating" &&
+      !c.reconcile && c.next_reconcile_at_ms > Date.now() &&
+      !Object.keys(c.hints).length && !Object.keys(c.outbox).length;
+  }, "fresh PR validating before the next reconciliation alarm");
+  const c = coordinator(validating);
+  const { generation } = c.core.active;
+  assert.equal(validating.database, recovered.database);
+  assert(validating.revision > recovered.revision && generation > oldTerminal.generation);
+  assert.equal(c.core.active.branch, FRESH.branch);
+  assert.equal(c.core.active.candidate_sha, FRESH.candidate);
+  assert.equal(c.session.recovery_branches[FRESH.branch], FRESH.branch, "fresh ref ownership must be durable");
+  assert.equal(fresh.branch, FRESH.candidate);
+  assert.equal(fresh.refCreates, 1);
+  assert.equal(fresh.refDeletes, 0);
+  assert.equal(terminal(validating, FRESH.pr).length, 0);
+  const offset = g.requests.length;
+  const closedAt = Date.now();
+  // Close only in GitHub, withholding the webhook. Workerd must discover
+  // the close, settle, and delete the owned ref on its own alarms.
+  fresh.closed = true;
+  const settled = await run.wait((s) => {
+    const event = terminal(s, FRESH.pr)[0];
+    return event && idle(s) && !Object.keys(coordinator(s).pending_comments ?? {}).length &&
+      coordinator(s).last_reconcile_result === "ok" && coordinator(s).last_reconcile_ms > lastInput &&
+      coordinator(s).last_reconcile_ms >= event.at;
+  }, "post-upgrade alarm cleanup and successful post-input reconciliation", ALARM_WAIT);
+  assert.equal(settled.database, recovered.database);
+  const event = onlyTerminal(settled, "dequeued", { reason: "closed" }, FRESH.pr);
+  assert.equal(event.generation, generation);
+  assert(event.at >= closedAt);
+  const readsAndWrites = g.requests.slice(offset);
+  const observation = readsAndWrites.indexOf(`GET /pulls/${FRESH.pr}`);
+  const deletion = `DELETE /git/refs/heads/${FRESH.branch}`;
+  assert(observation >= 0 && readsAndWrites.lastIndexOf(deletion) > observation, "alarm must observe the close before deleting its ref");
+  assert.equal(fresh.refDeletes, 1);
+  assert.equal(fresh.branch, null);
+  assert.deepEqual([g.branch, g.refCreates, g.creates, g.refDeletes], oldRef, "old ref must remain untouched");
+  assert.deepEqual(terminal(settled), [oldTerminal]);
+  assert.equal(g.puts, 1, "the original handoff must still be the only squash PUT");
+  console.log(`ok: upgrade I3 PR #${FRESH.pr} generation=${generation} alarm observed close, ${deletion}, reconciled; original PR #7 ref stayed settled`);
+  return event;
+}
+
+async function recovery(run, writer, next, outcome) {
+  const g = run.github;
+  // Give the normal one-minute reconcile room to observe the withheld close
+  // before validation times out. Keep the independent timeout case at 1m.
+  if (writer !== next && outcome === "correct") g.timeoutMinutes = 2;
+  g.check = "success";
+  g.squash = outcome;
+  await run.start(writer);
+  await run.send("queue");
+  await run.wait(() => g.applied, "writer's withheld squash reply");
+  const before = await run.inspect();
+  assertHandoff(before);
+  assert.equal(g.puts, 1);
+  await run.stop();
+  const checkpoint = await run.inspect();
+  assert.equal(checkpoint.database, before.database);
+  assertHandoff(checkpoint);
+
+  const requestOffset = g.requests.length;
+  await run.start(next);
+  // A restarted local runtime does not dispatch the persisted alarm on a
+  // cold namespace. Reopen the DO with the squash's signed close delivery;
+  // everything after this last input must advance on actual workerd alarms.
+  const lastInput = await run.send("squash-closed", "closed");
+  const state = await run.wait((s) => outcome === "correct" ? terminal(s).length :
+    coordinator(s)?.core.paused, "reader's durable post-squash decision", ALARM_WAIT);
+  assert.equal(state.database, before.database, "reader must reopen the writer's DO SQLite");
+  assert.equal(g.puts, 1, "reader repeated the squash PUT");
+  const reads = g.requests.slice(requestOffset);
+  const prRead = reads.indexOf("GET /pulls/7");
+  assert(prRead >= 0 && reads.indexOf(`GET /git/commits/${SQUASH}`) > prRead, "reader must read PR then squash commit");
+  if (outcome === "correct") {
+    matched(state);
+    const settled = await run.wait((s) => idle(s) && coordinator(s).last_reconcile_result === "ok" &&
+      coordinator(s).last_reconcile_ms > lastInput && coordinator(s).last_reconcile_ms >= terminal(s)[0]?.at,
+    "alarm-driven terminal, cleanup and successful post-input reconciliation", ALARM_WAIT);
+    matched(settled);
+    assert.equal(g.puts, 1);
+    // The ref must have really existed; an empty SQLite cleanup field is not proof.
+    assert(g.refCreates > 0, "I3: candidate ref was never created");
+    assert.equal(g.refDeletes > 0, g.branch === null, "I3: delete count disagrees with ref state");
+    if (writer === next) {
+      assert(g.refDeletes > 0, "I3: candidate-owned ref must be really deleted");
+      assert.equal(g.branch, null, "I3: candidate-owned ref still exists after convergence");
+    } else {
+      // The previous release may already persist recovery_branches ownership.
+      // Mirror the reader's exact decision from the writer's checkpoint: an
+      // owned alias is deleted, an unowned ref fails closed. Then exercise I3
+      // with a fresh candidate-owned ref on this same reopened DO.
+      if (ownsCandidateRef(checkpoint)) {
+        assert(g.refDeletes > 0, "I3: cross-version owned ref was not deleted");
+        assert.equal(g.branch, null, "I3: cross-version owned ref still exists after convergence");
+      } else {
+        assert.equal(g.branch, CANDIDATE, "cross-version ref should remain under fail-closed ownership");
+        assert.equal(g.refDeletes, 0, "cross-version reader must not delete an unowned ref");
+      }
+      return upgradeCleanup(run, settled);
+    }
+  } else {
+    const pause = coordinator(state).core.paused;
+    assert.equal(pause.reason, "post_merge_mismatch");
+    assert.deepEqual(pause.expected, { parent: BASE, tree: TREE });
+    assert.deepEqual(pause.actual, { parent: outcome === "wrong-parent" ? OTHER : BASE, tree: outcome === "wrong-tree" ? OTHER : TREE });
+    onlyTerminal(state, "merged", { matched: false, merge_sha: SQUASH, parent_sha: pause.actual.parent, tree_sha: pause.actual.tree });
   }
 }
 
-function inspect(stateDir) {
-  const database = findDatabase(stateDir);
-  if (!database) return null;
-  return { database, ...JSON.parse(mysqlite(INSPECT_DB, [database])) };
+async function dequeue(run, next, name, reason, writer) {
+  const g = run.github;
+  // Only cleanup evidence captured from the writer can decide whether the
+  // candidate ref is owned. A same-version run always owns what it created.
+  let writerOwned = true;
+  if (name === "check-failed") g.check = "failure";
+  if (name === "create-conflict") g.createConflict = true;
+  if (name === "workflow-evidence-timeout") g.workflowRefused = true;
+  if (name === "squash-conflict") {
+    g.check = "success";
+    g.squash = "conflict";
+  }
+  await run.start(writer ?? next);
+  await run.send("queue");
+  let deadline;
+  if (["external-push", "closed", "timed-out"].includes(name)) {
+    const validating = await run.wait((s) => {
+      const c = coordinator(s);
+      // Measure replay between normal alarms, not during the writer's first rescan.
+      const quiet = name !== "external-push" || (c?.last_reconcile_result === "ok" &&
+        Math.min(c.next_reconcile_at_ms, c.active_poll?.next_at_ms ?? 0) > Date.now() + 5_000);
+      return c?.core.active?.phase.phase === "validating" && c.active_checks && !c.reconcile &&
+        !Object.keys(c.hints).length && !Object.keys(c.outbox).length && quiet;
+    }, "candidate validating a pending check");
+    if (name === "external-push") {
+      await run.stop();
+      const before = await run.inspect();
+      writerOwned = writer === next || ownsCandidateRef(before);
+      assert(before.snapshot.pending.length || coordinator(before).core.active, "writer persisted live queue work");
+      // Only a previous-release writer may still use legacy receipt rows. The
+      // candidate same-version writer must keep legacy tables empty and persist
+      // the bounded in-snapshot spent_evidence/delivery_log evidence for dedup.
+      const legacyReceipts = (writer ?? next) !== next && before.receipts.length > 0;
+      if (legacyReceipts) {
+        assert.deepEqual(before.receipts, ["external-push-queue"], "writer's legacy receipt set");
+        assert.deepEqual(before.attempts, [["external-push-queue", "processed"]], "writer's legacy attempt set");
+      } else {
+        assert.deepEqual(before.receipts, [], "snapshot-format writer must not keep legacy receipts");
+        assert.deepEqual(before.attempts, [], "snapshot-format writer must not keep legacy attempts");
+        assert.equal(before.snapshot.delivery_log?.filter((entry) => entry.delivery_id === "external-push-queue").length, 1,
+          "writer must persist exactly one snapshot delivery record");
+        assert(before.snapshot.spent_evidence?.includes("label:external-push-queue"),
+          "writer must persist spent label evidence for the exact delivery");
+      }
+      await run.start(next);
+      const offset = g.requests.length;
+      await run.send("queue");
+      // The legacy receipt path still logs diagnostic attempts. The snapshot
+      // path must stay byte-identical. Neither may change queue effects.
+      const expectedReplay = legacyReceipts
+        ? { ...before, attempts: [...before.attempts, ["external-push-queue", "duplicate"]] }
+        : before;
+      const replay = await run.inspect();
+      assert.deepEqual(replay, expectedReplay, "exact replay changed durable work or added a receipt");
+      await delay(1500); // Allow a prompt alarm; normal alarm/legacy repair reads are not effects.
+      const mutations = g.requests.slice(offset).filter((request) => !request.startsWith("GET ") &&
+        request !== "POST /app/installations/456/access_tokens");
+      assert.deepEqual(mutations, [], "exact replay caused outbound mutations");
+      g.head = OTHER;
+      await run.send("external-input", "synchronize");
+      const after = await run.wait((s) => s?.snapshot.delivery_log?.some((entry) => entry.delivery_id === "external-push-external-input"), "new actionable input recorded by candidate");
+      assert.equal(after.database, before.database);
+      assert(after.revision > before.revision);
+      assert.deepEqual(after.receipts, before.receipts, "candidate wrote a legacy receipt for new input");
+      assert.deepEqual(after.attempts, replay.attempts, "candidate wrote legacy attempt rows for new input");
+      const log = after.snapshot.delivery_log ?? [];
+      if (legacyReceipts) {
+        assert.equal(log.filter((entry) => entry.delivery_id === "external-push-queue").length, 0,
+          "legacy writer's original delivery must stay in receipt rows");
+        assert.deepEqual(after.snapshot.spent_evidence, before.snapshot.spent_evidence,
+          "legacy replay must not touch snapshot-format evidence");
+      } else {
+        assert.equal(log.filter((entry) => entry.delivery_id === "external-push-queue").length, 1,
+          "exact replay added a snapshot delivery record");
+        assert(after.snapshot.spent_evidence?.includes("label:external-push-queue"), "distinct input lost spent evidence");
+      }
+      assert.equal(log.filter((entry) => entry.delivery_id === "external-push-external-input").length, 1,
+        "distinct input did not add exactly one snapshot delivery record");
+    } else if (name === "closed") {
+      g.closed = true;
+      await run.send("closed", "closed");
+    } else {
+      const c = coordinator(validating);
+      deadline = c.core.active.validation_started_at_ms + 60_000;
+      assert.equal(c.config.timeout_minutes, 1);
+      assert(deadline > Date.now(), "validation deadline was not live");
+    }
+  }
+  if (g.workflowRefused) await run.wait(() => g.stalledCompareAt, "advisory compare headers");
+  const state = await run.wait((s) => terminal(s).length && idle(s), `durable ${reason} and cleanup`,
+    g.workflowRefused ? 15_000 : deadline ? ALARM_WAIT : SLICE_WAIT);
+  const event = onlyTerminal(state, "dequeued", { reason });
+  if (g.workflowRefused) {
+    assert.match(event.detail.message, /Workflow permission refusal:/);
+    assert.match(event.detail.message, /could not determine whether/);
+    assert.equal(g.label, false);
+    assert(g.requests.includes("POST /issues/7/comments"));
+  }
+  // I3/I4 cleanup: a candidate ref must really have existed and, when the
+  // writer durably owned it, be really deleted by the adapter. A ref without
+  // that ownership evidence must instead fail closed.
+  const ownsRef = writerOwned;
+  assert(g.refCreates > 0, `candidate ref was never created in ${name}`);
+  if (ownsRef) {
+    assert(g.refDeletes > 0, `candidate-owned ref was not actually deleted in ${name}`);
+    assert.equal(g.branch, null, `candidate-owned ref still exists after ${name}`);
+  } else {
+    assert.equal(g.refDeletes, 0, `cross-version reader deleted an unowned ref in ${name}`);
+    assert.equal(g.branch, CANDIDATE, `cross-version ref should remain under fail-closed ownership in ${name}`);
+  }
+  if (deadline) assert(event.at >= deadline, "timeout was recorded before the real validation deadline");
+  assert.equal(g.applied, false);
+  assert.equal(g.puts, name === "squash-conflict" ? 1 : 0, "unexpected squash mutation attempt");
+  assert.equal(g.creates, 1, "case did not exercise candidate creation");
 }
 
-function makeBody(delivery) {
-  return JSON.stringify({
-    action: "labeled",
-    pull_request: {
-      number: 7,
-      state: "open",
-      draft: false,
-      merged: false,
-      head: { sha: "b".repeat(40), ref: "topic", repo: { id: 123 } },
-      base: { sha: "a".repeat(40), ref: "main", repo: { id: 123 } },
-      labels: [{ name: "queue" }],
-      user: { login: "alice" },
-      updated_at: "2026-11-28T00:00:00Z",
-    },
-    repository: {
-      id: 123,
-      full_name: "acme/demo",
-      name: "demo",
-      owner: { login: "acme" },
-      default_branch: "main",
-      private: true,
-    },
-    installation: { id: 456 },
-    sender: { login: "alice" },
-    delivery_id: delivery,
-  });
-}
-
-const HEAD = "b".repeat(40);
-const BASE = "a".repeat(40);
-const TREE = "d".repeat(40);
-const MERGE = "e".repeat(40);
-
-function pullRequest(merged) {
+function checkout(miniflare, name, mode, root) {
+  const state = path.join(root, name);
+  const g = github(keys.publicKey);
+  let instance;
+  async function inspect() {
+    return JSON.parse(await sqlite(INSPECT_DB, state));
+  }
   return {
-    number: 7,
-    state: merged ? "closed" : "open",
-    draft: false,
-    merged,
-    merge_commit_sha: merged ? MERGE : null,
-    title: "Synthetic queued pull request",
-    head: { sha: HEAD, ref: "topic", repo: { id: 123, full_name: "acme/demo", name: "demo", owner: { login: "acme" }, private: true } },
-    base: { sha: BASE, ref: "main", repo: { id: 123, full_name: "acme/demo", name: "demo", owner: { login: "acme" }, private: true } },
-    labels: [{ name: "queue" }],
-    user: { login: "alice" },
-    updated_at: "2026-11-28T00:00:00Z",
-    merged_at: merged ? "2026-11-28T00:01:00Z" : null,
+    github: g,
+    inspect,
+    async wait(predicate, label, timeout = SLICE_WAIT) {
+      const until = Date.now() + timeout;
+      let latest;
+      while (Date.now() < until) {
+        g.assertClean();
+        latest = await inspect();
+        if (latest && predicate(latest)) return latest;
+        await delay(350);
+      }
+      throw new Error(`timed out waiting for ${label}; active=${JSON.stringify(coordinator(latest)?.core.active)}, blocked=${JSON.stringify(coordinator(latest)?.blocked ?? latest?.snapshot.dormant_reason)}, requests=${g.requests.slice(-16).join(", ")}`);
+    },
+    async start(pkg) {
+      assert(!instance);
+      const v4 = {
+        name: "mergespan-qualification",
+        unsafeRegisterWorker: false,
+        modules: [
+          { type: "ESModule", path: path.join(pkg.build, "worker/shim.mjs") },
+          { type: "ESModule", path: path.join(pkg.build, "index.js") },
+          { type: "CompiledWasm", path: path.join(pkg.build, "index_bg.wasm") },
+        ],
+        modulesRoot: pkg.build,
+        compatibilityDate: pkg.date,
+        bindings: {
+          GITHUB_APP_ID: "42",
+          GITHUB_WEBHOOK_SECRET: secret,
+          GITHUB_APP_PRIVATE_KEY: keys.privateKey.export({ type: "pkcs8", format: "pem" }),
+        },
+        durableObjects: { REPOSITORY: { className: "RepositoryObject", useSQLite: true } },
+        outboundService: g.fetch,
+      };
+      const options = miniflare.convertV4MiniflareOptions
+        ? miniflare.convertV4MiniflareOptions({ ...v4, resourcePersistencePath: state })
+        : { ...v4, durableObjectsPersist: state };
+      instance = new miniflare.Miniflare(options);
+      await instance.ready;
+    },
+    async stop() {
+      const current = instance;
+      instance = null;
+      if (current) await current.dispose();
+      g.assertClean();
+    },
+    async send(id, action = "labeled", number = 7) {
+      const body = JSON.stringify({
+        action, number, label: { name: "queue" }, pull_request: g.pull(number),
+        repository: g.repository, installation: { id: 456 }, sender: { login: "alice" },
+      });
+      const sentAt = Date.now();
+      const response = await instance.dispatchFetch("http://localhost/webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json", "x-github-event": "pull_request", "x-github-delivery": `${name}-${id}`,
+          "x-hub-signature-256": `sha256=${crypto.createHmac("sha256", secret).update(body).digest("hex")}`,
+        },
+        body,
+      });
+      assert.equal(response.status, 202, `signed delivery ${id}: ${await response.text()}`);
+      return sentAt;
+    },
+    pass() { console.log(`ok: ${mode} ${name}`); },
   };
-}
-
-function commit(sha, tree, parents) {
-  return {
-    sha,
-    tree: { sha: tree },
-    parents: parents.map((parent) => ({ sha: parent })),
-    commit: { message: "synthetic", author: { name: "test", date: "2026-11-28T00:00:00Z" } },
-  };
-}
-
-function json(status, value) {
-  return new Response(JSON.stringify(value), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
 }
 
 async function main() {
-  const options = parseArgs(process.argv.slice(2));
-  let packageDir = options.packageDir;
-  let previousDir = options.previousPackageDir;
-  const extractedDirs = [];
-  if (!packageDir && options.tarball) {
-    const extracted = fs.mkdtempSync(path.join(os.tmpdir(), "mergespan-worker-package-"));
-    extractedDirs.push(extracted);
-    packageDir = extractTarball(options.tarball, extracted);
+  if (process.argv.includes("--help") || process.argv.includes("-h")) {
+    console.log("usage: worker-checkpoint-smoke.mjs (--package-dir DIR | --tarball FILE) [--previous-package-dir DIR | --previous-tarball FILE] [--state-dir DIR] [--fixture FILE] [--keep]");
+    return;
   }
-  if (!previousDir && options.previousTarball) {
-    const extracted = fs.mkdtempSync(path.join(os.tmpdir(), "mergespan-worker-previous-"));
-    extractedDirs.push(extracted);
-    previousDir = extractTarball(options.previousTarball, extracted);
-  }
-  if (!packageDir) {
-    usage();
-    blocked("--package-dir or --tarball is required");
-  }
-  // Cross-version restart: the previous release seeds the checkpoint, the
-  // current release reads it. Same-package runs set both to the same path.
-  if (!previousDir) previousDir = packageDir;
-  const miniflare = resolveMiniflare();
-  if (!miniflare) {
-    blocked(
-      "Miniflare is not installed. Install it (for example `npm install -g miniflare`) " +
-        "or set MINIFLARE_MODULE to a Miniflare package directory.",
-    );
-  }
-  const primary = packageConfig(previousDir);
-  const next = packageConfig(packageDir);
-  const stateDir = options.stateDir
-    ? path.resolve(options.stateDir)
-    : fs.mkdtempSync(path.join(os.tmpdir(), "mergespan-worker-smoke-"));
-  fs.mkdirSync(stateDir, { recursive: true });
-  if (!fs.existsSync(options.fixture)) {
-    blocked(`Worker merge checkpoint fixture is missing: ${options.fixture}`);
-  }
-
-  const secret = crypto.randomBytes(32).toString("hex");
-  const { privateKey } = crypto.generateKeyPairSync("rsa", {
-    modulusLength: 2048,
-    privateKeyEncoding: { type: "pkcs8", format: "pem" },
-    publicKeyEncoding: { type: "spki", format: "pem" },
-  });
-
-  let outbound = [];
-  let scenario = "reject-unrecognized";
-
-  function miniflareOptions(pkg) {
-    const base = {
-      rootPath: pkg.build,
-      modules: [
-        { type: "ESModule", path: "worker/shim.mjs" },
-        { type: "ESModule", path: "index.js" },
-        { type: "CompiledWasm", path: "index_bg.wasm" },
-      ],
-      modulesRoot: pkg.build,
-      compatibilityDate: pkg.compatibilityDate,
-      bindings: {
-        GITHUB_APP_ID: "42",
-        GITHUB_WEBHOOK_SECRET: secret,
-        GITHUB_APP_PRIVATE_KEY: privateKey,
-      },
-      durableObjects: {
-        REPOSITORY: { className: "RepositoryObject", useSQLite: true },
-      },
-      outboundService: async (request) => {
-        const url = new URL(request.url);
-        const entry = { method: request.method, host: url.host, path: url.pathname, scenario };
-        outbound.push(entry);
-        if (url.host !== "api.github.com") {
-          return new Response("unrecognized host", { status: 502 });
-        }
-        if (request.method === "POST" && url.pathname === "/app/installations/456/access_tokens") {
-          return json(201, { token: "synthetic-installation-token", expires_at: "2099-01-01T00:00:00Z" });
-        }
-        if ((scenario === "merged" || scenario === "mismatch" || scenario === "wrong-parent") && request.method === "GET" && url.pathname === "/repos/acme/demo/pulls/7") {
-          return json(200, pullRequest(true));
-        }
-        if (scenario === "merged" && request.method === "GET" && url.pathname === `/repos/acme/demo/git/commits/${MERGE}`) {
-          return json(200, commit(MERGE, TREE, [BASE]));
-        }
-        if (scenario === "mismatch" && request.method === "GET" && url.pathname === `/repos/acme/demo/git/commits/${MERGE}`) {
-          return json(200, commit(MERGE, "f".repeat(40), [BASE]));
-        }
-        if (scenario === "wrong-parent" && request.method === "GET" && url.pathname === `/repos/acme/demo/git/commits/${MERGE}`) {
-          return json(200, commit(MERGE, TREE, ["f".repeat(40)]));
-        }
-        // Check-run doubles. They are local state used only so the recovery
-        // path can revoke the merge gate; no approval is real.
-        if (request.method === "GET" && /^\/repos\/acme\/demo\/commits\/[0-9a-f]{40}\/check-runs$/.test(url.pathname)) {
-          return json(200, { total_count: 0, check_runs: [] });
-        }
-        if (request.method === "POST" && url.pathname === "/repos/acme/demo/check-runs") {
-          const body = await request.json();
-          return json(201, {
-            id: 555,
-            name: body.name,
-            head_sha: body.head_sha,
-            external_id: body.external_id,
-            status: "in_progress",
-            conclusion: null,
-            app: { id: 42 },
-          });
-        }
-        if (request.method === "PATCH" && url.pathname === "/repos/acme/demo/check-runs/555") {
-          const body = await request.json();
-          return json(200, {
-            id: 555,
-            name: "mergespan",
-            head_sha: HEAD,
-            external_id: `mergespan:7:${HEAD}`,
-            status: body.status || "completed",
-            conclusion: body.conclusion || null,
-            app: { id: 42 },
-          });
-        }
-        return json(404, { message: "not found" });
-      },
-    };
-    if (typeof miniflare.convertV4MiniflareOptions === "function") {
-      // Miniflare 5's compatibility adapter: one shared persistence root.
-      return miniflare.convertV4MiniflareOptions({
-        ...base,
-        resourcePersistencePath: stateDir,
-      });
-    }
-    // Miniflare 3/4: the same option names with the Durable Object storage
-    // root; the compatibility adapter is not available.
-    return { ...base, durableObjectsPersist: stateDir };
-  }
-
-  function signedRequest(delivery) {
-    const body = makeBody(delivery);
-    const signature =
-      "sha256=" + crypto.createHmac("sha256", secret).update(body).digest("hex");
-    return {
-      url: "http://localhost/webhook",
-      init: {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-github-event": "pull_request",
-          "x-github-delivery": delivery,
-          "x-hub-signature-256": signature,
-        },
-        body,
-      },
-    };
-  }
-
-  async function start(pkg = next) {
-    return new miniflare.Miniflare(miniflareOptions(pkg));
-  }
-
-  async function stop(instance) {
-    await instance.dispose();
-  }
-
-  async function waitFor(check, label, timeoutMs = 8000) {
-    const started = Date.now();
-    while (Date.now() - started < timeoutMs) {
-      if (await check()) return;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    fail(`timed out waiting for ${label}`);
-  }
-
-  function pausedState() {
-    return inspect(stateDir)?.snapshot?.coordinator?.core?.paused || null;
-  }
-
-  const cleanup = () => {
-    if (!options.keep && !process.env.WORKER_STATE_DIR) {
-      fs.rmSync(stateDir, { recursive: true, force: true });
-    } else {
-      console.error(`kept: ${stateDir}`);
-    }
-    for (const dir of extractedDirs) fs.rmSync(dir, { recursive: true, force: true });
-  };
-
+  const options = readArgs(process.argv.slice(2));
+  if (!options["package-dir"] && !options.tarball) blocked("--package-dir or --tarball is required");
+  if (!fs.existsSync(options.fixture)) blocked(`missing legacy fixture: ${options.fixture}`);
+  let miniflare;
+  try { miniflare = require(process.env.MINIFLARE_MODULE || "miniflare"); }
+  catch (error) { blocked(`cannot load Miniflare: ${error.message}`); }
+  const parent = path.resolve(options["state-dir"] || os.tmpdir());
+  fs.mkdirSync(parent, { recursive: true });
+  const root = fs.mkdtempSync(path.join(parent, "mergespan-worker-smoke-"));
+  // Covers runtime initialization, stalled outbound IO and teardown as well as case waits.
+  const watchdog = setTimeout(() => { console.error(`FAIL: qualification exceeded 5 minutes (${root})`); process.exit(1); }, 300_000);
   try {
-    // ---------------------------------------------------------------------
-    // Fresh delivery, restart and exact-delivery deduplication.
-    // ---------------------------------------------------------------------
-    let instance = await start(primary);
-    let response = await instance.dispatchFetch(signedRequest("smoke-fresh-1").url, signedRequest("smoke-fresh-1").init);
-    if (response.status !== 202) fail(`fresh delivery returned HTTP ${response.status}, expected 202`);
-    await stop(instance);
-
-    let state = inspect(stateDir);
-    if (!state) fail("fresh delivery did not create the SQLite Durable Object state");
-    if (state.receipts !== 1) fail(`expected one receipt after fresh delivery, got ${state.receipts}`);
-    if (!state.snapshot || state.snapshot.identity.id !== 123) fail("DO state has the wrong repository identity");
-    if (!(state.snapshot.pending || []).length && !state.snapshot.coordinator) {
-      fail("fresh delivery did not persist pending work");
+    const next = packageConfig(options, "", root);
+    const previous = packageConfig(options, "previous-", root);
+    if (previous) assert.notEqual(previous.build, next.build, "upgrade requires distinct packages");
+    const writer = previous || next;
+    const mode = previous ? "upgrade" : "same-version";
+    let upgradeI3;
+    const cases = [
+      ["handoff-correct", async (run) => { upgradeI3 = await recovery(run, writer, next, "correct"); }],
+      ...["wrong-parent", "wrong-tree"].map((outcome) => [`handoff-${outcome}`, (run) => recovery(run, writer, next, outcome)]),
+      ["external-push", (run) => dequeue(run, next, "external-push", "external_push", writer)],
+      ...[["check-failed", "check_failed"], ["create-conflict", "merge_conflict"], ["squash-conflict", "merge_conflict"],
+        ["closed", "closed"], ["timed-out", "timed_out"], ["workflow-evidence-timeout", "workflow_permission"]]
+        .map(([name, reason]) => [name, (run) => dequeue(run, next, name, reason)]),
+      ["legacy-v1", async (run) => {
+        await run.start(next);
+        await run.send("initialize");
+        await run.stop();
+        const before = await run.inspect();
+        assert.equal(before?.snapshot.identity.id, 123);
+        await seedLegacy(before.database, options.fixture);
+        run.github.applied = true;
+        run.github.branch = CANDIDATE;
+        await run.start(next);
+        await run.send("resume");
+        const state = await run.wait((s) => terminal(s).length && idle(s), "frozen v1 read-back and cleanup");
+        assert.equal(state.database, before.database);
+        matched(state);
+        assert.equal(run.github.puts, 0);
+        // The frozen v1 checkpoint has no recovery_branches entry. The reader
+        // must observe the existing ref and then refuse to delete it.
+        assert(run.github.requests.includes("GET /branches/mergespan/queue/7"),
+          "frozen v1 cleanup must observe the candidate ref");
+        assert.equal(run.github.branch, CANDIDATE, "frozen v1 ref has no durable ownership and must not be deleted");
+        assert.equal(run.github.refDeletes, 0, "frozen v1 reader deleted an unowned ref");
+      }],
+    ];
+    // Separate stores and outbound adapters; exercise the real 60s alarms in parallel.
+    const results = await Promise.allSettled(cases.map(async ([name, test]) => {
+      const run = checkout(miniflare, name, mode, root);
+      try { await test(run); }
+      catch (error) { throw new Error(`${name}: ${error.message}`, { cause: error }); }
+      finally { await run.stop(); }
+      run.pass();
+    }));
+    const errors = results.filter((r) => r.status === "rejected").map((r) => r.reason.message);
+    if (errors.length) throw new Error(errors.join("\n"));
+    if (previous) assert(upgradeI3, "upgrade I3 did not observe cleanup of a fresh candidate-owned ref on the reopened DO");
+    for (const level of ["resume", "I1", "I2", "I3", "I4", "legacy-v1"]) {
+      console.log(`WORKER_PROOF ${mode} ${level} PASS`);
     }
-    const pendingGeneration = state.generation;
-    console.log("ok: release package created the RepositoryObject SQLite checkpoint for repo 123");
-
-    instance = await start();
-    response = await instance.dispatchFetch(signedRequest("smoke-fresh-1").url, signedRequest("smoke-fresh-1").init);
-    if (response.status !== 202) fail(`duplicate delivery returned HTTP ${response.status}, expected 202`);
-    await stop(instance);
-    state = inspect(stateDir);
-    if (state.receipts !== 1) fail(`duplicate delivery created a second receipt: ${state.receipts}`);
-    if (state.generation !== pendingGeneration) fail("duplicate delivery advanced the checkpoint generation");
-    if (!state.attempts.some((entry) => entry.result === "duplicate")) {
-      fail("duplicate delivery was not recorded as a duplicate attempt");
-    }
-    console.log("ok: same state directory/class/repo ID survived restart and deduplicated the exact delivery");
-
-    instance = await start();
-    response = await instance.dispatchFetch(signedRequest("smoke-fresh-2").url, signedRequest("smoke-fresh-2").init);
-    if (response.status !== 202) fail(`post-restart delivery returned HTTP ${response.status}, expected 202`);
-    await stop(instance);
-    state = inspect(stateDir);
-    if (state.receipts !== 2) fail(`post-restart delivery expected two receipts, got ${state.receipts}`);
-    if (state.generation === null || state.generation <= pendingGeneration) {
-      fail("post-restart delivery did not advance the checkpoint");
-    }
-    console.log("ok: restarted Worker processed a distinct verified delivery");
-
-    // ---------------------------------------------------------------------
-    // Original candidate/alarm resume and merge-effect deduplication.
-    // ---------------------------------------------------------------------
-    outbound = [];
-    scenario = "merged";
-    mysqlite(SEED_DB, [state.database, options.fixture]);
-    instance = await start();
-    // Wake the persisted alarm with a fresh signed delivery. The alarm then
-    // resumes the seeded candidate; the merge double reports the already
-    // applied squash so recovery may only read back, never PUT again.
-    response = await instance.dispatchFetch(signedRequest("smoke-resume").url, signedRequest("smoke-resume").init);
-    if (response.status !== 202) fail(`resume delivery returned HTTP ${response.status}, expected 202`);
-    await waitFor(
-      () => outbound.some((entry) => entry.method === "GET" && entry.path === "/repos/acme/demo/pulls/7"),
-      "the resumed candidate's read-back",
-    );
-    await stop(instance);
-
-    const mergePuts = outbound.filter(
-      (entry) => entry.method === "PUT" && entry.path === "/repos/acme/demo/pulls/7/merge",
-    );
-    if (mergePuts.length !== 0) {
-      fail(`restart repeated the ambiguous squash PUT (${mergePuts.length} times)`);
-    }
-    const mergeReads = outbound.filter(
-      (entry) => entry.method === "GET" && entry.path === "/repos/acme/demo/pulls/7",
-    );
-    if (mergeReads.length === 0) fail("resumed candidate never read the pull request back");
-    console.log("ok: original candidate/alarm resumed read-first with no second merge PUT");
-
-    state = inspect(stateDir);
-    if (!state || !state.snapshot) fail("resumed checkpoint is unreadable");
-    if (state.snapshot.identity.id !== 123) fail("resumed checkpoint has the wrong identity");
-    console.log("ok: seeded v1 checkpoint remained readable after Worker restart");
-
-    // Replay the same delivery after the resumed alarm. It must dedupe and
-    // must not create another merge effect.
-    outbound = [];
-    instance = await start();
-    response = await instance.dispatchFetch(signedRequest("smoke-resume").url, signedRequest("smoke-resume").init);
-    if (response.status !== 202) fail(`resume replay returned HTTP ${response.status}, expected 202`);
-    await stop(instance);
-    if (outbound.some((entry) => entry.method === "PUT" && entry.path === "/repos/acme/demo/pulls/7/merge")) {
-      fail("delivery replay repeated the merge PUT");
-    }
-    console.log("ok: resumed delivery replay did not repeat the merge effect");
-
-    // ---------------------------------------------------------------------
-    // I1 through the real Worker recovery path: wrong parent/tree must pause.
-    // ---------------------------------------------------------------------
-    // Re-seed the same candidate; the merge double now reports a merge commit
-    // with the wrong tree. Recovery must pause with PostMergeMismatch, not
-    // report success.
-    outbound = [];
-    scenario = "mismatch";
-    state = inspect(stateDir);
-    mysqlite(SEED_DB, [state.database, options.fixture]);
-    instance = await start();
-    response = await instance.dispatchFetch(signedRequest("smoke-mismatch").url, signedRequest("smoke-mismatch").init);
-    if (response.status !== 202) fail(`I1 mismatch delivery returned HTTP ${response.status}, expected 202`);
-    await waitFor(
-      () => outbound.some((entry) => entry.method === "GET" && entry.path === `/repos/acme/demo/git/commits/${MERGE}`),
-      "the mismatch read-back",
-    );
-    await waitFor(
-      () => pausedState()?.reason === "post_merge_mismatch",
-      "post_merge_mismatch after the wrong tree",
-    );
-    await stop(instance);
-    if (outbound.some((entry) => entry.method === "PUT" && entry.path === "/repos/acme/demo/pulls/7/merge")) {
-      fail("I1 mismatch path issued a merge PUT");
-    }
-    const pause = pausedState();
-    if (pause?.actual?.tree !== "f".repeat(40) || pause?.expected?.tree !== TREE) {
-      fail("I1 mismatch pause does not carry the expected/actual parent and tree");
-    }
-    console.log("ok: I1 wrong squash tree pauses with post_merge_mismatch in the Worker");
-
-    outbound = [];
-    scenario = "wrong-parent";
-    state = inspect(stateDir);
-    mysqlite(SEED_DB, [state.database, options.fixture]);
-    instance = await start();
-    response = await instance.dispatchFetch(signedRequest("smoke-wrong-parent").url, signedRequest("smoke-wrong-parent").init);
-    if (response.status !== 202) fail(`I1 wrong-parent delivery returned HTTP ${response.status}, expected 202`);
-    await waitFor(
-      () => outbound.some((entry) => entry.method === "GET" && entry.path === `/repos/acme/demo/git/commits/${MERGE}`),
-      "the wrong-parent read-back",
-    );
-    await waitFor(
-      () => pausedState()?.reason === "post_merge_mismatch",
-      "post_merge_mismatch after the wrong parent",
-    );
-    await stop(instance);
-    if (outbound.some((entry) => entry.method === "PUT" && entry.path === "/repos/acme/demo/pulls/7/merge")) {
-      fail("I1 wrong-parent path issued a merge PUT");
-    }
-    const parentPause = pausedState();
-    if (parentPause?.actual?.parent !== "f".repeat(40) || parentPause?.expected?.parent !== BASE) {
-      fail("I1 wrong-parent pause does not carry the expected/actual parent");
-    }
-    console.log("ok: I1 wrong squash parent also pauses with post_merge_mismatch in the Worker");
-
-    console.log("I2: replaying the exact delivery added no second receipt/checkpoint (pass)");
-    console.log("I3: BLOCKED for this Worker smoke; it does not drive checks to idle");
-    console.log("I4: BLOCKED for this Worker smoke; it does not drive a dequeue-reason flow");
-    console.log("worker checkpoint smoke passed");
   } finally {
-    cleanup();
+    clearTimeout(watchdog);
+    if (options.keep || options["state-dir"]) console.error(`kept: ${root}`);
+    else fs.rmSync(root, { recursive: true, force: true });
   }
 }
 
 main().catch((error) => {
-  if (error instanceof SmokeFailure) {
-    console.error(`${error.exitCode === 2 ? "BLOCKED" : "FAIL"}: ${error.message}`);
-    process.exit(error.exitCode);
-  }
-  console.error(`FAIL: ${error && error.stack ? error.stack : String(error)}`);
-  process.exit(1);
+  console.error(`${error.exitCode === 2 ? "BLOCKED" : "FAIL"}: ${error.message}`);
+  process.exitCode = error.exitCode || 1;
 });

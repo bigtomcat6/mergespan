@@ -19,6 +19,41 @@ pub fn candidate_branch(pr: PrNumber) -> String {
     format!("mergespan/queue/{pr}")
 }
 
+/// Fresh sibling candidate branch for a pull request.
+///
+/// A rebuilt runtime may find the deterministic [`candidate_branch`] already
+/// occupied by a ref it cannot prove it created. It must never overwrite,
+/// claim or delete that ref; it creates this equally small sibling instead.
+pub fn candidate_sibling_branch(pr: PrNumber, nonce: u64) -> String {
+    format!("mergespan/queue/{pr}-r{nonce}")
+}
+
+/// Pull request number encoded by either candidate ref shape.
+///
+/// Accepts only the exact deterministic ref and its `-r<nonce>` sibling, so a
+/// malformed or unrelated branch can never be mistaken for a candidate.
+pub fn candidate_branch_pr(branch: &str) -> Option<PrNumber> {
+    let tail = branch.strip_prefix("mergespan/queue/")?;
+    let (number, nonce) = match tail.split_once("-r") {
+        Some((number, nonce)) => (number, Some(nonce)),
+        None => (tail, None),
+    };
+    if number.is_empty() || number.starts_with('0') || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if nonce.is_some_and(|nonce| {
+        nonce.is_empty() || nonce.starts_with('0') || !nonce.bytes().all(|b| b.is_ascii_digit())
+    }) {
+        return None;
+    }
+    number.parse().ok()
+}
+
+/// Whether `branch` is the deterministic or recovery candidate ref for `pr`.
+pub fn is_candidate_branch(pr: PrNumber, branch: &str) -> bool {
+    pr != 0 && candidate_branch_pr(branch) == Some(pr)
+}
+
 /// MergeSpan check run name on the original pull request head.
 pub const CHECK_NAME: &str = "mergespan";
 
@@ -187,4 +222,31 @@ pub struct MergeReadinessObservation {
     pub candidate_ref_sha: Sha,
     /// Tree of the current candidate commit.
     pub candidate_tree_sha: Sha,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_refs_accept_only_the_two_expected_shapes() {
+        assert_eq!(candidate_branch_pr("mergespan/queue/7"), Some(7));
+        assert_eq!(candidate_branch_pr("mergespan/queue/7-r4"), Some(7));
+        assert_eq!(candidate_sibling_branch(7, 4), "mergespan/queue/7-r4");
+        assert!(is_candidate_branch(7, "mergespan/queue/7-r4"));
+        assert!(!is_candidate_branch(8, "mergespan/queue/7-r4"));
+
+        for invalid in [
+            "mergespan/queue/0",
+            "mergespan/queue/07",
+            "mergespan/queue/7-r",
+            "mergespan/queue/7-r0",
+            "mergespan/queue/7-r4x",
+            "mergespan/queue/7/extra",
+            "mergespan/queue/7-r4/extra",
+            "refs/heads/mergespan/queue/7",
+        ] {
+            assert_eq!(candidate_branch_pr(invalid), None, "{invalid}");
+        }
+    }
 }

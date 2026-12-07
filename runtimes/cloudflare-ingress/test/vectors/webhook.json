@@ -258,9 +258,34 @@
       "expected": {
         "status": 202,
         "body": "",
-        "hint_json": "{\"delivery_id\":\"delivery-push-main\",\"event\":\"push\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"push\",\"ref_name\":\"refs/heads/main\",\"before\":\"0000000000000000000000000000000000000000\",\"after\":\"cccccccccccccccccccccccccccccccccccccccc\",\"created\":true,\"deleted\":false,\"forced\":false,\"head_commit_id\":\"cccccccccccccccccccccccccccccccccccccccc\"}}",
+        "hint_json": "{\"delivery_id\":\"delivery-push-main\",\"event\":\"push\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"default_branch\":\"main\",\"data\":{\"kind\":\"push\",\"ref_name\":\"refs/heads/main\",\"before\":\"0000000000000000000000000000000000000000\",\"after\":\"cccccccccccccccccccccccccccccccccccccccc\",\"created\":true,\"deleted\":false,\"forced\":false,\"head_commit_id\":\"cccccccccccccccccccccccccccccccccccccccc\"}}",
         "forward": true,
-        "internal_signature": "7b179b141e57dc24bfd33a38558539c352e9a7f3aca6d2c80b5be4899fbae89b",
+        "internal_signature": "fd712d0ee6d67b3f9dfb492518ade8daf0f4886cb174193a1e0c04030380a7bb",
+        "object_name": "123"
+      }
+    },
+    {
+      "name": "push_trunk_forward",
+      "event": "push",
+      "delivery": "delivery-push-trunk",
+      "signature": "valid",
+      "fixture": "push_candidate.json",
+      "replace": [
+        [
+          "refs/heads/mergespan/queue/42",
+          "refs/heads/trunk"
+        ],
+        [
+          "\"default_branch\": \"main\"",
+          "\"default_branch\": \"trunk\""
+        ]
+      ],
+      "expected": {
+        "status": 202,
+        "body": "",
+        "hint_json": "{\"delivery_id\":\"delivery-push-trunk\",\"event\":\"push\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"default_branch\":\"trunk\",\"data\":{\"kind\":\"push\",\"ref_name\":\"refs/heads/trunk\",\"before\":\"0000000000000000000000000000000000000000\",\"after\":\"cccccccccccccccccccccccccccccccccccccccc\",\"created\":true,\"deleted\":false,\"forced\":false,\"head_commit_id\":\"cccccccccccccccccccccccccccccccccccccccc\"}}",
+        "forward": true,
+        "internal_signature": "ea1a040173a3eab503ff3d990c5573c7898947b2af3a7dcae98193ccf1bb090b",
         "object_name": "123"
       }
     },
@@ -273,7 +298,7 @@
       "expected": {
         "status": 202,
         "body": "",
-        "hint_json": "{\"delivery_id\":\"delivery-push-candidate\",\"event\":\"push\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"data\":{\"kind\":\"push\",\"ref_name\":\"refs/heads/mergespan/queue/42\",\"before\":\"0000000000000000000000000000000000000000\",\"after\":\"cccccccccccccccccccccccccccccccccccccccc\",\"created\":true,\"deleted\":false,\"forced\":false,\"head_commit_id\":\"cccccccccccccccccccccccccccccccccccccccc\"}}",
+        "hint_json": "{\"delivery_id\":\"delivery-push-candidate\",\"event\":\"push\",\"repository_id\":123,\"repository_owner\":\"acme\",\"repository_name\":\"demo\",\"installation_id\":456,\"default_branch\":\"main\",\"data\":{\"kind\":\"push\",\"ref_name\":\"refs/heads/mergespan/queue/42\",\"before\":\"0000000000000000000000000000000000000000\",\"after\":\"cccccccccccccccccccccccccccccccccccccccc\",\"created\":true,\"deleted\":false,\"forced\":false,\"head_commit_id\":\"cccccccccccccccccccccccccccccccccccccccc\"}}",
         "forward": false,
         "internal_signature": null,
         "object_name": null

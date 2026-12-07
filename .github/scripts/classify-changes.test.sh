@@ -104,6 +104,12 @@ expect_list "candidate web is full" full refs/heads/mergespan/queue/7 web/js/mai
 expect_list "candidate source is full" full refs/heads/mergespan/queue/7 crates/core/src/lib.rs
 expect_list "candidate zero is not a valid ref" full refs/heads/mergespan/queue/0 docs/quick-start.md
 expect_list "candidate suffix is not a valid ref" full refs/heads/mergespan/queue/7/extra docs/quick-start.md
+expect_list "recovery sibling docs stays docs" docs refs/heads/mergespan/queue/7-r4 docs/quick-start.md
+expect_list "recovery sibling web is full" full refs/heads/mergespan/queue/7-r4 web/js/main.js
+expect_list "recovery sibling source is full" full refs/heads/mergespan/queue/7-r4 crates/core/src/lib.rs
+expect_list "recovery sibling zero nonce is invalid" full refs/heads/mergespan/queue/7-r0 docs/quick-start.md
+expect_list "recovery sibling empty nonce is invalid" full refs/heads/mergespan/queue/7-r docs/quick-start.md
+expect_list "recovery sibling mixed suffix is invalid" full refs/heads/mergespan/queue/7-r4x docs/quick-start.md
 expect_list "non-candidate ref uses normal rules" docs refs/heads/main docs/quick-start.md
 
 # An explicit --files path is supported for workflow use.
@@ -269,6 +275,8 @@ expect_git "git frontend-test-only merge is full" full "$base" "$frontend_tests_
 expect_git "git frontend-test deletion is full" full "$frontend_tests_head" "$delete_frontend_tests_merge"
 expect_git "git candidate docs merge" docs "$base" "$docs_merge" refs/heads/mergespan/queue/7
 expect_git "git candidate web merge is full" full "$base" "$web_merge" refs/heads/mergespan/queue/7
+expect_git "git recovery sibling docs merge" docs "$base" "$docs_merge" refs/heads/mergespan/queue/7-r4
+expect_git "git recovery sibling web merge is full" full "$base" "$web_merge" refs/heads/mergespan/queue/7-r4
 expect_git "git invalid base is full" full deadbeef "$docs_merge"
 expect_git "git invalid head is full" full "$base" deadbeef
 

@@ -306,8 +306,14 @@ export async function handleWebhook(request, env, now = Date.now) {
       if (signalFromHint(hint) === null) {
         continue;
       }
-      const accepted = await notifyQueue(env, hint, secret, now());
-      if (!accepted) {
+      const status = await notifyQueue(env, hint, secret, now());
+      if (status === 403) {
+        return errorResponse("identity mismatch", 403);
+      }
+      if (status === 503) {
+        return errorResponse("queue temporarily unavailable; redeliver the webhook", 503);
+      }
+      if (status < 200 || status >= 300) {
         return errorResponse("queue notification failed", 502);
       }
     }
@@ -464,9 +470,10 @@ export function signalFromHint(hint) {
     case "pull_request_label":
       return data.number !== 0 ? { type: "pull", number: data.number } : null;
     case "push":
+      const defaultBranch = hint.default_branch ?? DEFAULT_BASE;
       if (
-        data.ref_name.startsWith("refs/heads/") &&
-        data.ref_name.slice("refs/heads/".length) === DEFAULT_BASE
+        hint.data.ref_name.startsWith("refs/heads/") &&
+        hint.data.ref_name.slice("refs/heads/".length) === defaultBranch
       ) {
         return { type: "reconcile" };
       }
@@ -642,7 +649,7 @@ export async function notifyQueue(env, hint, secret, timestampMs) {
     headers,
     body,
   });
-  return response.status >= 200 && response.status < 300;
+  return response.status;
 }
 
 export async function signInternalRequest(secret, timestampMs, body) {
@@ -935,7 +942,7 @@ function parseRepository(node) {
   }
   defaultBool(fields, "private");
 
-  return { id, owner, name };
+  return { id, owner, name, defaultBranch };
 }
 
 function parseInstallation(node) {
@@ -1174,6 +1181,9 @@ function parsePush(delivery, root) {
     repository_owner: repository.owner,
     repository_name: repository.name,
     installation_id: installationId,
+    ...(repository.defaultBranch !== undefined
+      ? { default_branch: repository.defaultBranch }
+      : {}),
     data: {
       kind: "push",
       ref_name: refName,

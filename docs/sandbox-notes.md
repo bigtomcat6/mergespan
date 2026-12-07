@@ -67,8 +67,8 @@ timeout_minutes = 60
 same_repo_only = true
 ```
 
-- `required_checks` are exact GitHub Actions check-run names from push suites bound to the candidate branch and SHA. Only completed `success` counts, not `neutral` or `skipped`.
-- This runtime bootstraps from `main`; its configuration is read from the exact base commit, never from the candidate.
+- `required_checks` are exact GitHub Actions check-run names on the tested commit: the PR head when its green checks are reused, otherwise the candidate branch and SHA. Only completed `success` counts, not `neutral` or `skipped`.
+- This runtime bootstraps from the repository's actual default branch (the sandbox repositories use `main`); its configuration is read from the exact base commit, never from the candidate.
 - `same_repo_only = true` is required in v0.1 (the parser defaults it to `false`): only PR heads from this repository are queued; fork heads are not.
 - `urgent` jumps the queue and interrupts the candidate being verified; the interrupted PR is re-queued.
 - v0.1 supports squash only; there is no merge-method option.
@@ -104,7 +104,7 @@ jobs:
     uses: ./.github/workflows/verify.yml
 ```
 
-- Candidate push C runs (`created == false`); creation push A is skipped. Only C produces the required check runs.
+- Candidate push C runs (`created == false`); creation push A is skipped. Only C produces candidate check runs on the queue branch. In the current default `pr_and_queue` mode, a completed green run on the exact PR head can be reused instead when that head already contains the base; the push run remains the fallback.
 - A same-repository PR runs; a fork PR is skipped because its head repository differs. On a `pull_request` event, `github.event.repository.full_name` is the base repository, so it cannot make that distinction.
 - The concurrency group keeps a late A run from cancelling C. `cancel-in-progress` still replaces an obsolete C run when the candidate ref is pushed again.
 - Keep the caller and called job names unchanged: the required names carry the caller prefix, for example `verify / fast (...)` and `verify / integration (...)`.
@@ -218,11 +218,11 @@ wrangler secret put GITHUB_WEBHOOK_SECRET    # or: ... < /path/outside/repo/secr
 
 **GitHub has no base CAS.** The merge API's `sha` pins PR head B, not the base branch. There is no atomic compare-and-swap on `main`. MergeSpan re-reads the PR and main immediately before merging, then reconciles: the squash commit's parent must be A and its tree must equal candidate C. A concurrent merge can still land first; reconciliation detects the mismatch and pauses that queue. Do not describe the merge as atomic.
 
-**Check success is not a lock.** Any actor with write/merge permission can merge the PR once the required check is green, and other Apps with `checks: write` can create check runs. MergeSpan verifies check name, source, exact candidate SHA, and candidate generation before merging, and rejects stale events, but it cannot stop another actor from merging first.
+**Check success is not a lock.** Any actor with write/merge permission can merge the PR once the required check is green, and other Apps with `checks: write` can create check runs. MergeSpan verifies check name, source, exact tested-commit SHA, and validation generation before merging, and rejects stale events, but it cannot stop another actor from merging first.
 
 **Same-repository code is trusted code.** Candidate C contains the repository's own workflows and scripts, so running it executes repository-controlled code with the job's credentials and network access. `same_repo_only = true` blocks fork heads; it does not sandbox same-repository contributors. Only rely on it for repositories whose writers are trusted.
 
-**Fail closed.** A moved base requires a new candidate; a stale head or ineligible PR cannot merge. The outbox publishes the App-owned ruleset gate immediately before the guarded squash, then re-reads PR and refs. An unknown squash result permits read-back only; the Worker attempts to revoke the green gate and pauses if the result cannot be confirmed. After merging, a parent/tree mismatch pauses the queue and comments on the PR; it is never reported as success. Failed checks, timeouts, or conflicts dequeue the PR, remove `queue`, and comment with a failing-check link when available.
+**Fail closed.** A moved base requires fresh verification: on the candidate path the candidate is rebuilt, and reused head proof is discarded in favor of the ordinary candidate flow. A stale head or ineligible PR cannot merge. The outbox publishes the App-owned ruleset gate immediately before the guarded squash, then re-reads PR and refs. An unknown squash result permits read-back only; the Worker attempts to revoke the green gate and pauses if the result cannot be confirmed. After merging, a parent/tree mismatch pauses the queue and comments on the PR; it is never reported as success. Failed checks, timeouts, or conflicts dequeue the PR, remove `queue`, and comment with a failing-check link when available.
 
 Diagnose a pause without wiping state:
 
@@ -275,8 +275,9 @@ The cache/toolchain/check/build steps live in `.github/actions/ci-build` and are
 shared with the release workflow, so the commands cannot drift; the `ci` job
 name, trigger, runner, permissions and required-check status are unchanged. The
 job still classifies docs/web/full changes first. It records the compressed
-Worker size in the job summary and fails above the 1 MB budget — a target, not a
-measurement.
+Worker size in the job summary and fails above the 1.02 MB budget — a
+self-imposed target, not a platform limit (Cloudflare only enforces the 64 MiB
+uncompressed bundle).
 
 The shared `ci-build` action's `cargo test --locked --workspace` step also runs a short seeded merge-queue invariant sample (Full CI A: real coordinator transitions, randomized SHA/checks/base/parent/tree inputs) inside the normal PR budget; there is no separate short-test CI step. The longer sample is `#[ignore]`d so it never runs in the default `cargo test --workspace`; the explicit long command, reused by the scheduled `full-ci-nightly` workflow and by downstream CI workstreams, is:
 
@@ -291,8 +292,8 @@ Set `MERGESPAN_FULL_CI_SEEDS` / `MERGESPAN_FULL_CI_STEPS` to scale the long samp
 After U1–U3, deployment, ruleset, and config:
 
 1. Open a non-draft PR to `main`; add `queue`.
-2. Expect a `mergespan` check run on the PR head, branch `mergespan/queue/<n>`, and the verification workflow on the candidate SHA.
-3. On green, the gate may still be before the final freshness reads and squash: do not clean up from the check alone. Confirm GitHub shows the PR merged with the expected parent/tree and the console Merged event, then expect candidate branch deletion.
+2. Expect a `mergespan` check run on the PR head. In the current default `pr_and_queue` mode, green required checks on the exact PR head can be reused, so a `mergespan/queue/<n>` branch and candidate run may be absent; otherwise expect the branch and the verification workflow on the candidate SHA.
+3. On green, the gate may still be before the final freshness reads and squash: do not clean up from the check alone. Confirm GitHub shows the PR merged with the expected parent/tree and the console Merged event; if a candidate branch was created, then expect its deletion.
 4. Then exercise the v0.1 scenarios: two queued PRs, failed check, push while queued, `urgent` interruption, close while verifying, main advance before merge, merge conflict, webhook replay, and redeploy mid-check.
 
 ### Zero-event initialization (supersedes "first webhook required")

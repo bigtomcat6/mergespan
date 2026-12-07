@@ -4,19 +4,29 @@
 # Same-checkpoint restart smoke for a native release binary.
 #
 # The binary is driven only through its loopback listener with a synthetic,
-# correctly signed pull_request webhook. The test makes no GitHub write and
-# needs no real App: a broken/fake App key is sufficient because the point is
-# the durable SQLite boundary, not a GitHub response.
+# correctly signed pull_request webhook. The App key is fake: no live App,
+# hidden TLS trust, proxy override or insecure flag exists in the production
+# binary. Any outbound attempt is pinned to https://api.github.com and fails
+# authentication. The test therefore proves durable admission and real alarm
+# retry progress, never an external merge. It makes no GitHub write.
 #
-# Steps:
-#   1. start the binary on 127.0.0.1 with a temporary data directory;
-#   2. deliver a signed PR label webhook;
-#   3. require the SQLite delivery receipt and a persisted checkpoint;
-#   4. SIGTERM, restart the same binary on the same data directory;
-#   5. replay the exact delivery and require one receipt plus a duplicate
-#      attempt, proving the original delivery was deduplicated;
-#   6. deliver one distinct signed delivery and require it to be processed and
-#      to advance the checkpoint, proving the restarted process resumed.
+# Steps (old→new continuation):
+#   1. start the OLD binary (for example the published v0.1.0) on 127.0.0.1
+#      with a temporary data directory;
+#   2. deliver a signed PR #7 label "queue" webhook;
+#   3. require persisted identity and pending work, and capture the legacy
+#      receipt/attempt proof exactly as the OLD writer left it;
+#   4. SIGTERM, restart the NEW binary on the SAME data directory;
+#   5. replay the EXACT delivery and require NO second operation
+#      (legacy evidence, pending work and coordinator preserved);
+#   6. deliver one DISTINCT actionable input (PR #8 label "queue")
+#      and require its pending work to be checkpointed and generation to advance,
+#      without any new generic `processed` receipt/attempt (post #14).
+#
+# Candidate→candidate restart case (seed = next = same binary):
+#   Runs the same sequence but without legacy evidence. The first delivery
+#   produces no `delivery_receipts`/`delivery_attempts` rows (write-budget
+#   format). The test still validates restart deduplication and continuation.
 #
 # This proves restart/deduplication/continuation, not merge-queue invariants
 # I1-I4. Do not report it as I1-I4 evidence. A real previous-version check also
@@ -31,13 +41,14 @@
 #
 # Environment:
 #   NATIVE_BIN  Binary that seeds the checkpoint (same as --binary).
-#   NEXT_BIN    Binary that reads it after restart (same as --next-binary).
+#   NEXT_BIN    Binary that reopens it after restart (same as --next-binary).
 #               Defaults to NATIVE_BIN.
 #   DATA_DIR    Optional existing data directory. By default a temporary one.
 #   KEEP_TMP=1  Keep the temporary directory and print its path.
 
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 binary=${NATIVE_BIN:-}
 next_binary=${NEXT_BIN:-}
 data_dir=${DATA_DIR:-}
@@ -58,7 +69,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h | --help)
-            sed -n '2,38p' "$0"
+            sed -n '2,58p' "$0"
             exit 0
             ;;
         *)
@@ -146,16 +157,17 @@ pathlib.Path(sys.argv[1]).write_text(secrets.token_hex(32), encoding="utf-8")
 PY
 
 write_payload() {
-    local out=$1 delivery=$2
-    python3 - "$out" "$delivery" <<'PY'
+    local out=$1 delivery=$2 pr_number=$3
+    python3 - "$out" "$delivery" "$pr_number" <<'PY'
 import json
 import pathlib
 import sys
 
+pr_number = int(sys.argv[3])
 value = {
     "action": "labeled",
     "pull_request": {
-        "number": 7,
+        "number": pr_number,
         "state": "open",
         "draft": False,
         "merged": False,
@@ -201,7 +213,7 @@ PY
 # delivery.
 delivery="checkpoint-smoke-$(date +%s)-$$"
 payload="$tmp/pull-request.json"
-write_payload "$payload" "$delivery"
+write_payload "$payload" "$delivery" 7
 signature=$(sign_payload "$payload")
 
 start_service() {
@@ -241,10 +253,151 @@ send_delivery() {
         --data-binary "@$payload"
 }
 
+# Wait until the NEXT process alone writes a strictly newer checkpoint with
+# observable retry/failure progress relative to the inherited baseline. A
+# retry/failure budget advanced by an invalid App credential is real work:
+# the restarted runtime is doing more than reopening the file. A nonzero
+# inherited old value is not progress; a candidate that opens but never runs
+# its alarm must fail rather than let a background slice race the replay.
+wait_for_alarm_progress() {
+    local baseline="$1"
+    python3 - "$data_dir" "$baseline" <<'PY'
+import hashlib
+import json
+import pathlib
+import sqlite3
+import sys
+import time
+
+data_dir = pathlib.Path(sys.argv[1])
+baseline_value = json.loads(sys.argv[2])
+baseline_retry_at = baseline_value.get("retry_at", 0)
+baseline_failures = baseline_value.get("failures", 0)
+baseline_generation = baseline_value.get("generation")
+baseline_state_sha = baseline_value.get("state_sha256", "")
+database = pathlib.Path(data_dir) / "repos" / "repo-123.sqlite3"
+last = None
+stable = 0
+for _ in range(200):
+    try:
+        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2)
+        try:
+            row = connection.execute(
+                "SELECT generation, state_json FROM repository_state WHERE singleton = 1"
+            ).fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        row = None
+    if row is None:
+        last = None
+        stable = 0
+        time.sleep(0.1)
+        continue
+    generation, state_json = row
+    state = json.loads(state_json)
+    retry_at = state.get("retry_at", 0)
+    failures = state.get("failures", 0)
+    state_sha = hashlib.sha256(state_json.encode()).hexdigest()
+    # Next process alone must write: state must differ from inherited baseline.
+    # A nonzero inherited old value is not progress.
+    newer_checkpoint = (baseline_generation is not None and generation > baseline_generation) or \
+                       (state_sha and baseline_state_sha and state_sha != baseline_state_sha)
+    retry_progress = retry_at > baseline_retry_at
+    failure_progress = failures > baseline_failures
+    attempted = newer_checkpoint and (retry_progress or failure_progress)
+    token = (generation, state_json)
+    if not attempted:
+        last = None
+        stable = 0
+    elif token == last:
+        stable += 1
+    else:
+        stable = 0
+        last = token
+    if attempted and stable >= 3:
+        print(f"alarm progressed: generation={generation} retry_at={retry_at} failures={failures}")
+        sys.exit(0)
+    time.sleep(0.1)
+raise SystemExit("alarm did not attempt the persisted pending work within 20s")
+PY
+}
+
+# Wait for a known future retry window: the earliest scheduled alarm is
+# beyond `margin` ms and the checkpoint has been byte-stable for three polls.
+# This gives the exact replay a deterministic window in which any state change
+# is attributable to the replay (or to a slipped alarm, which must fail rather
+# than be reported as dedupe).
+wait_for_quiet_window() {
+    local margin_ms=${1:-5000}
+    python3 - "$data_dir" "$margin_ms" <<'PY'
+import json
+import pathlib
+import sqlite3
+import sys
+import time
+
+database = pathlib.Path(sys.argv[1]) / "repos" / "repo-123.sqlite3"
+margin_ms = int(sys.argv[2])
+
+def scheduled_times(value):
+    """Every positive scheduling timestamp in the state, recursively."""
+    found = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in ("retry_at", "next_at_ms", "next_attempt_at_ms",
+                       "next_reconcile_at_ms", "reconcile_requested_at_ms") and isinstance(item, int) and item > 0:
+                found.append(item)
+            found.extend(scheduled_times(item))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(scheduled_times(item))
+    return found
+
+last = None
+stable = 0
+for _ in range(300):
+    try:
+        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2)
+        try:
+            row = connection.execute(
+                "SELECT generation, state_json FROM repository_state WHERE singleton = 1"
+            ).fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        row = None
+    if row is None:
+        last = None
+        stable = 0
+        time.sleep(0.1)
+        continue
+    generation, state_json = row
+    now_ms = int(time.time() * 1000)
+    scheduled = scheduled_times(json.loads(state_json))
+    quiet = not scheduled or min(scheduled) > now_ms + margin_ms
+    token = (generation, state_json)
+    if not quiet:
+        last = None
+        stable = 0
+    elif token == last:
+        stable += 1
+    else:
+        stable = 0
+        last = token
+    if quiet and stable >= 3:
+        print(f"quiet retry window: generation={generation} earliest_alarm_ms={min(scheduled) if scheduled else 0} now_ms={now_ms}")
+        sys.exit(0)
+    time.sleep(0.1)
+raise SystemExit("no quiet retry window within 30s; cannot isolate the exact replay")
+PY
+}
+
 inspect_sqlite() {
     local phase=$1 id=${2:-$delivery}
     python3 - "$data_dir" "$id" "$phase" <<'PY'
 import json
+import hashlib
 import pathlib
 import sqlite3
 import sys
@@ -258,6 +411,7 @@ if not database.exists():
     sys.exit(0)
 connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2)
 try:
+    connection.execute("BEGIN")
     receipts = connection.execute(
         "SELECT COUNT(*) FROM delivery_receipts WHERE delivery_id = ?", (delivery,)
     ).fetchone()[0]
@@ -268,12 +422,34 @@ try:
             (delivery,),
         )
     ]
+    # Full tables: a generic row under another delivery ID or a state:… key
+    # must not hide behind a delivery-scoped count.
+    all_attempts = [
+        list(row)
+        for row in connection.execute(
+            "SELECT id, delivery_id, at_ms, event, action, result FROM delivery_attempts ORDER BY id"
+        )
+    ]
+    all_receipts = [
+        list(row)
+        for row in connection.execute("SELECT delivery_id, received_at_ms FROM delivery_receipts ORDER BY delivery_id")
+    ]
     row = connection.execute(
         "SELECT generation, state_json FROM repository_state WHERE singleton = 1"
     ).fetchone()
 finally:
     connection.close()
 state = None
+state_json = None
+generation = None
+persisted = False
+pending = []
+pending_numbers = []
+retry_at = 0
+failures = 0
+coordinator = None
+outbox_len = 0
+hints_keys = []
 if row is not None:
     generation, state_json = row
     state = json.loads(state_json)
@@ -281,101 +457,243 @@ if row is not None:
     coordinator = state.get("coordinator")
     outbox = (coordinator or {}).get("outbox") or {}
     hints = (coordinator or {}).get("hints") or {}
+    hints_keys = list(hints.keys())[:10]
+    outbox_len = len(outbox)
+    retry_at = state.get("retry_at", 0)
+    failures = state.get("failures", 0)
     persisted = bool(pending) or bool(outbox) or bool(hints) or coordinator is not None
-else:
-    generation = None
-    persisted = False
+    # Extract PR numbers from pending signals
+    for sig in pending:
+        if isinstance(sig, dict):
+            if "Pull" in sig:
+                pending_numbers.append(sig["Pull"])
+            elif "PullLabel" in sig:
+                pl = sig["PullLabel"]
+                if isinstance(pl, dict) and "number" in pl:
+                    pending_numbers.append(pl["number"])
+state_sha256 = hashlib.sha256(state_json.encode()).hexdigest() if state_json else ""
+legacy_evidence = receipts == 1 and attempts == ["processed"]
 print(
     json.dumps(
         {
-            "ok": receipts == 1 and persisted,
+            "ok": persisted,
             "phase": phase,
             "receipts": receipts,
             "attempts": attempts,
+            "all_receipts": all_receipts,
+            "all_attempts": all_attempts,
+            "legacy_evidence": legacy_evidence,
             "generation": generation,
-            "persisted": persisted,
+            "state_json": state_json,
+            "state_sha256": state_sha256,
+            "pending": pending,
+            "pending_numbers": pending_numbers,
+            "retry_at": retry_at,
+            "failures": failures,
+            "coordinator": coordinator,
+            "outbox_len": outbox_len,
+            "hints_keys": hints_keys,
         }
     )
 )
 PY
 }
 
-start_service "$tmp/service-1.log" "$binary"
-code=$(send_delivery "$tmp/response-1" "$delivery" "$signature" "$payload")
-[[ $code == 202 ]] || die "first delivery returned HTTP $code, expected 202"
-first=$(inspect_sqlite first)
-python3 - "$first" <<'PY'
+# ===== Phase 1: Seed with OLD binary =====
+start_service "$tmp/service-seed.log" "$binary"
+code=$(send_delivery "$tmp/response-seed" "$delivery" "$signature" "$payload")
+[[ $code == 202 ]] || die "seed delivery returned HTTP $code, expected 202"
+seed=$(inspect_sqlite seed)
+python3 - "$seed" <<'PY'
 import json
 import sys
 value = json.loads(sys.argv[1])
 if not value.get("ok"):
-    raise SystemExit(f"first delivery did not leave a durable receipt/checkpoint: {value}")
-if value["receipts"] != 1:
-    raise SystemExit(f"expected one delivery receipt, got {value['receipts']}")
-if value["attempts"] != ["processed"]:
-    raise SystemExit(f"expected a processed delivery attempt, got {value['attempts']}")
-print("ok: first delivery committed a receipt and persisted queue work")
+    raise SystemExit(f"seed delivery did not leave a durable checkpoint: {value}")
+if value["generation"] is None:
+    raise SystemExit(f"seed checkpoint missing generation: {value}")
+if value["legacy_evidence"]:
+    if value["receipts"] != 1:
+        raise SystemExit(f"old writer legacy: expected one delivery receipt, got {value['receipts']}")
+    if value["attempts"] != ["processed"]:
+        raise SystemExit(f"old writer legacy: expected a processed delivery attempt, got {value['attempts']}")
+    print("ok: old writer left legacy receipt + processed attempt")
+else:
+    # write-budget seed: no receipts/attempts, but state persisted
+    if value["receipts"] != 0:
+        raise SystemExit(f"write-budget seed: expected zero receipts, got {value['receipts']}")
+    if value["attempts"]:
+        raise SystemExit(f"write-budget seed: expected zero attempts, got {value['attempts']}")
+    print("ok: write-budget seed persisted checkpoint without legacy rows")
+print(f"  generation={value['generation']} pending={value['pending_numbers']} state_sha={value['state_sha256'][:16]}")
 PY
+LEGACY_EVIDENCE=$(python3 -c "import json,sys; v=json.loads(sys.argv[1]); print(1 if v['legacy_evidence'] else 0)" "$seed")
 stop_service
 
-start_service "$tmp/service-2.log" "$next_binary"
-second=$(inspect_sqlite restart)
-python3 - "$second" <<'PY'
+# ===== Phase 2: Restart with NEXT binary =====
+# Capture the stable baseline from the same SQLite DB after the old process
+# exited and before the next starts, so the next process alone must write a
+# strictly newer checkpoint with observable retry/failure progress.
+baseline=$(inspect_sqlite baseline)
+python3 "$script_dir/checkpoint-smoke-rows.py" old-exit "$seed" "$baseline"
+python3 - "$baseline" "$tmp/restart-baseline.json" <<'PY'
 import json
 import sys
 value = json.loads(sys.argv[1])
 if not value.get("ok"):
-    raise SystemExit(f"restart did not recover the persisted checkpoint: {value}")
-if value["receipts"] != 1:
-    raise SystemExit(f"restart changed the receipt count: {value}")
-print("ok: restart kept the original receipt and persisted queue work")
+    raise SystemExit(f"cannot capture restart baseline: {value}")
+with open(sys.argv[2], "w") as f:
+    json.dump({"generation": value.get("generation"), "retry_at": value.get("retry_at", 0),
+               "failures": value.get("failures", 0), "state_sha256": value.get("state_sha256", ""),
+               "receipts": value.get("receipts"), "attempts": value.get("attempts"),
+               "pending_numbers": value.get("pending_numbers")}, f)
 PY
-code=$(send_delivery "$tmp/response-2" "$delivery" "$signature" "$payload")
-[[ $code == 202 ]] || die "duplicate delivery returned HTTP $code, expected 202"
-after=$(inspect_sqlite duplicate)
-python3 - "$after" <<'PY'
+start_service "$tmp/service-restart.log" "$next_binary"
+wait_for_alarm_progress "$(cat "$tmp/restart-baseline.json")"
+restart=$(inspect_sqlite restart)
+python3 "$script_dir/checkpoint-smoke-rows.py" restart "$baseline" "$restart"
+python3 - "$restart" "$baseline" <<'PY'
 import json
 import sys
 value = json.loads(sys.argv[1])
-if value["receipts"] != 1:
-    raise SystemExit(f"duplicate delivery created a second receipt: {value}")
-attempts = value["attempts"]
-if "duplicate" not in attempts:
-    raise SystemExit(f"duplicate delivery was not recorded as a duplicate attempt: {attempts}")
-print("ok: exact delivery replay was deduplicated without a second receipt")
+baseline = json.loads(sys.argv[2])
+if not value.get("ok"):
+    raise SystemExit(f"restart did not recover the persisted checkpoint: {value}")
+# The next process alone must have written a strictly newer checkpoint with
+# observable retry/failure progress relative to the post-exit baseline. A
+# nonzero inherited old value is not progress.
+if value["generation"] is None or baseline["generation"] is None or value["generation"] <= baseline["generation"]:
+    raise SystemExit(
+        f"restarted runtime did not write a strictly newer checkpoint: "
+        f"{baseline['generation']} -> {value['generation']}"
+    )
+if not (value["retry_at"] > baseline["retry_at"] or value["failures"] > baseline["failures"]):
+    raise SystemExit(
+        f"restarted runtime did not make observable retry/failure progress: "
+        f"retry_at {baseline['retry_at']} -> {value['retry_at']}, "
+        f"failures {baseline['failures']} -> {value['failures']}"
+    )
+print("next runtime alone advanced the checkpoint with retry/failure progress")
+if value["receipts"] != baseline["receipts"]:
+    raise SystemExit(f"restart changed receipt count: {baseline['receipts']} -> {value['receipts']}")
+if value["attempts"] != baseline["attempts"]:
+    raise SystemExit(f"restart changed attempts: {baseline['attempts']} -> {value['attempts']}")
+if value["pending_numbers"] != baseline["pending_numbers"]:
+    raise SystemExit(f"restart changed pending: {baseline['pending_numbers']} -> {value['pending_numbers']}")
+before_state = json.loads(baseline["state_json"])
+after_state = json.loads(value["state_json"])
+if before_state.get("identity") != after_state.get("identity"):
+    raise SystemExit("restart changed the persisted repository identity")
+if before_state.get("pending") != after_state.get("pending"):
+    raise SystemExit("restart changed persisted pending signals")
+if before_state.get("coordinator") != after_state.get("coordinator"):
+    raise SystemExit("restart changed the persisted coordinator")
+# A real alarm slice may legitimately update only its retry/failure budget
+# while the process is alive. Reopening the database must not rewrite any
+# other durable field, and must never replace the fixture.
+changed = {
+    key
+    for key in set(before_state) | set(after_state)
+    if before_state.get(key) != after_state.get(key)
+}
+allowed = {
+    "retry_at",
+    "failures",
+    "uninstalled_failures",
+    "lifecycle_generation",
+    "write_budget",
+}
+if changed - allowed:
+    raise SystemExit(f"restart rewrote durable state outside the alarm budget: {sorted(changed)}")
+print("ok: restart kept legacy evidence, identity, pending work and coordinator unchanged")
+if changed:
+    print(f"  alarm-only state keys updated during restart: {sorted(changed)}")
+print(f"  generation={value['generation']} pending={value['pending_numbers']} state_sha={value['state_sha256'][:16]}")
 PY
 
-# Continuation: after restart, a distinct verified delivery must still be
-# accepted and checkpointed. Deduplication alone would also pass if the
-# restarted process had silently stopped processing new hints.
-continued_delivery="$delivery-next"
-continuation_payload="$tmp/pull-request-next.json"
-write_payload "$continuation_payload" "$continued_delivery"
-continuation_signature=$(sign_payload "$continuation_payload")
-code=$(send_delivery "$tmp/response-3" "$continued_delivery" "$continuation_signature" "$continuation_payload")
-[[ $code == 202 ]] || die "post-restart delivery returned HTTP $code, expected 202"
-continued=$(inspect_sqlite continued "$continued_delivery")
-python3 - "$continued" "$after" <<'PY'
+# ===== Phase 3: Replay EXACT original delivery (no second operation) =====
+# Enter a known future retry window first: no alarm is due, so any checkpoint
+# change after the replay is attributable to the replay itself. A slipped
+# retry inside the window must fail, not be reported as silently deduped.
+wait_for_quiet_window
+replay_before=$(inspect_sqlite replay-before "$delivery")
+python3 "$script_dir/checkpoint-smoke-rows.py" quiet-window "$baseline" "$replay_before"
+code=$(send_delivery "$tmp/response-replay" "$delivery" "$signature" "$payload")
+[[ $code == 202 ]] || die "replay delivery returned HTTP $code, expected 202"
+replay=$(inspect_sqlite replay "$delivery")
+python3 "$script_dir/checkpoint-smoke-rows.py" replay "$replay_before" "$replay" "$delivery"
+python3 - "$replay" "$replay_before" <<'PY'
 import json
 import sys
 value = json.loads(sys.argv[1])
 before = json.loads(sys.argv[2])
-if value["receipts"] != 1:
-    raise SystemExit(f"post-restart delivery did not commit exactly one receipt: {value}")
-if value["attempts"] != ["processed"]:
-    raise SystemExit(f"post-restart delivery was not processed: {value}")
+# Inside the quiet window nothing is due: the exact replay must leave the
+# checkpoint byte-identical. A generation/state change here means a retry
+# slipped into the window and this run cannot attribute dedupe.
+if value["generation"] != before["generation"]:
+    raise SystemExit(
+        f"replay advanced generation inside the quiet window: "
+        f"{before['generation']} -> {value['generation']}; a retry slipped, do not accept as dedupe"
+    )
+if value["state_json"] != before["state_json"]:
+    raise SystemExit(
+        f"replay changed state inside the quiet window: "
+        f"{before['state_sha256'][:16]} -> {value['state_sha256'][:16]}; a retry slipped"
+    )
+print("ok: exact delivery replay deduplicated with NO second operation inside a quiet retry window")
+if value["attempts"] != before["attempts"]:
+    print(f"  legacy dedupe diagnostic preserved: {before['attempts']} -> {value['attempts']}")
+else:
+    print(f"  legacy evidence unchanged: {value['attempts']}")
+print(f"  generation={value['generation']} pending={value['pending_numbers']} state_sha={value['state_sha256'][:16]}")
+PY
+
+# ===== Phase 4: Distinct actionable input (PR #8 queue label) =====
+continued_delivery="$delivery-next-pr8"
+continuation_payload="$tmp/pull-request-8.json"
+write_payload "$continuation_payload" "$continued_delivery" 8
+continuation_signature=$(sign_payload "$continuation_payload")
+code=$(send_delivery "$tmp/response-continue" "$continued_delivery" "$continuation_signature" "$continuation_payload")
+[[ $code == 202 ]] || die "post-restart distinct delivery returned HTTP $code, expected 202"
+continued=$(inspect_sqlite continued "$continued_delivery")
+python3 "$script_dir/checkpoint-smoke-rows.py" distinct "$replay" "$continued"
+python3 - "$continued" "$replay" <<'PY'
+import json
+import sys
+value = json.loads(sys.argv[1])
+before = json.loads(sys.argv[2])
+# No new generic receipt/attempt for the distinct delivery (post #14).
+if value["receipts"] != 0:
+    raise SystemExit(f"distinct delivery created a generic receipt: {value['receipts']}")
+if value["attempts"]:
+    raise SystemExit(f"distinct delivery created a generic attempt: {value['attempts']}")
+# Generation must advance.
 if value["generation"] is None or before["generation"] is None:
     raise SystemExit(f"missing checkpoint generation: {value}")
 if value["generation"] <= before["generation"]:
     raise SystemExit(
-        "post-restart delivery did not advance the checkpoint: "
+        f"distinct delivery did not advance checkpoint: "
         f"{before['generation']} -> {value['generation']}"
     )
-print("ok: restarted binary resumed and checkpointed a new verified delivery")
+# Pending must now include PR #8 and keep PR #7.
+if 8 not in value["pending_numbers"]:
+    raise SystemExit(f"distinct PR #8 not reflected in pending: {value['pending_numbers']}")
+if 7 not in value["pending_numbers"]:
+    raise SystemExit(f"original PR #7 lost from pending: {value['pending_numbers']}")
+print("ok: restarted binary resumed and checkpointed distinct actionable input")
+print(f"  generation={value['generation']} pending={value['pending_numbers']} state_sha={value['state_sha256'][:16]}")
+print(f"  distinct delivery receipts={value['receipts']} attempts={value['attempts']} (post #14: none required)")
+print(f"  original receipts={before['receipts']} attempts={before['attempts']} (unchanged)")
 PY
+
 stop_service
 
 printf 'checkpoint restart smoke passed: seed=%s next=%s\n' "$binary" "$next_binary"
+if [[ $LEGACY_EVIDENCE -eq 1 ]]; then
+    printf 'legacy evidence captured: old writer receipt+attempt preserved through restart and continuation\n'
+else
+    printf 'write-budget seed: no legacy rows; continuation advanced checkpoint via state only\n'
+fi
 printf 'not covered: merge-queue invariants I1-I4; report them separately\n'
 if [[ $created_data_dir == 0 ]]; then
     printf 'data directory left in place: %s\n' "$data_dir"

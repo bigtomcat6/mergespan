@@ -11,12 +11,10 @@
 //! retry/block policy depends on.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
-use mergespan_core::{
-    config::DEFAULT_BASE, Action, CommandOutcome, Event, FailureKind, HeadActor, PrState,
-};
+use mergespan_core::{Action, CommandOutcome, Event, FailureKind, HeadActor, PrState};
 use mergespan_github::api::{GitHubApi, Transport, TransportRequest, TransportResponse};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::error::TransportError;
@@ -94,6 +92,11 @@ impl Identity {
     /// Canonical lower-case `owner/name`.
     pub fn repo(&self) -> &str {
         &self.repo
+    }
+
+    /// The numeric repository and installation both match, regardless of slug.
+    pub(crate) fn same_binding(&self, other: &Self) -> bool {
+        self.id == other.id && self.installation == other.installation
     }
 
     /// True when both identities name the same numeric repository and
@@ -183,6 +186,170 @@ pub struct Snapshot {
     /// Older checkpoints omit the field and deserialize as zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub uninstalled_failures: u32,
+    /// First instant this repository's retained state may be deleted, or
+    /// `None` while it is not awaiting deletion. A matched signed removal or
+    /// the seventh definitive not-installed refusal starts the fixed
+    /// [`RETENTION_WINDOW_MS`] window once; later removals never extend it.
+    /// Only live access proven and checkpointed before the deadline clears it.
+    /// At expiry the checkpoint stays frozen. Older checkpoints omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_deadline_ms: Option<u64>,
+    /// Access-only proof for a store that has not built a coordinator. New
+    /// receipts (including after a purge) do not establish a binding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binding_verified: bool,
+    /// Exact numeric comment IDs that reached a terminal disposition. The ID
+    /// replaces the generic delivery receipt as the comment execution key, so
+    /// a replay with a fresh webhook delivery UUID can never redo an effect.
+    /// Retained with the state (no age or count cutoff, matching the previous
+    /// retained receipts) and across restart, dormancy and removal.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub terminal_comments: BTreeSet<u64>,
+    /// Exact delivery UUIDs whose matched removal or label/actor evidence was
+    /// already spent. A replay is suppressed without a new receipt row; the
+    /// marker is written in the same transaction as the first accepted effect
+    /// or evidence. It is keyed by the webhook UUID, not by PR/head/login, so
+    /// a fresh delivery still contributes independent authority.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub spent_evidence: BTreeSet<String>,
+    /// Bounded in-snapshot delivery summary. This replaces the per-delivery
+    /// `delivery_attempts` rows for the current runtime: entries piggyback on
+    /// the state write an accepted delivery already needs, and no-op replays
+    /// append nothing. Older checkpoints omit the field.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub delivery_log: VecDeque<DeliveryRecord>,
+    /// Bounded, approximate write diagnostics. Counts are only folded into a
+    /// checkpoint that another change already requires, never written on their
+    /// own. Older checkpoints omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_budget: Option<WriteBudget>,
+}
+
+/// Maximum in-snapshot delivery entries retained for diagnostics.
+pub const MAX_DELIVERY_LOG: usize = 50;
+
+/// One accepted delivery summary, bounded in the snapshot for the console.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryRecord {
+    pub at_ms: u64,
+    pub delivery_id: String,
+    pub event: Option<String>,
+    pub action: Option<String>,
+    pub result: String,
+}
+
+/// Maximum hourly buckets retained for write diagnostics (25 = current hour
+/// plus the last 24 complete hours).
+pub const WRITE_BUDGET_HOURS: usize = 25;
+
+/// Approximate rows written, bucketed by UTC hour. `sql_rows` comes from the
+/// backend's cumulative counter (native `changes()`, Workers `rowsWritten`);
+/// `alarms` counts successful alarm sets separately from SQL rows. A live
+/// sample is folded into the next ordinary checkpoint, never its own write.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteBudget {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hours: BTreeMap<u64, WriteSample>,
+    /// Increments once per observed store lifetime, not on counter decreases.
+    #[serde(default)]
+    pub lifetime: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_write_at_ms: Option<u64>,
+    /// Samples after this instant are visible live but not crash-durable yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteSample {
+    #[serde(default)]
+    pub sql_rows: u64,
+    #[serde(default)]
+    pub alarms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    /// Actual SQL rows attributed to each engine operation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operations: BTreeMap<String, u64>,
+}
+
+const WRITE_HOUR_MS: u64 = 3_600_000;
+
+fn write_hour(now_ms: u64) -> u64 {
+    now_ms / WRITE_HOUR_MS * WRITE_HOUR_MS
+}
+
+fn first_write_hour(now_ms: u64) -> u64 {
+    write_hour(now_ms).saturating_sub((WRITE_BUDGET_HOURS as u64 - 1) * WRITE_HOUR_MS)
+}
+
+/// Process-local tail of one repository's store. Created empty on every
+/// reopen, even when the last persisted counters happened to be zero.
+#[derive(Default)]
+pub(crate) struct WriteMeter {
+    folded: bool,
+    live_since_ms: std::cell::Cell<Option<u64>>,
+    tail: WriteBudget,
+}
+
+impl WriteMeter {
+    pub fn record(&mut self, now: u64, sql_rows: u64, alarms: u64, operation: &str) {
+        if sql_rows == 0 && alarms == 0 {
+            return;
+        }
+        self.live_since_ms
+            .set(self.live_since_ms.get().or(Some(now)));
+        self.tail
+            .hours
+            .retain(|hour, _| *hour >= first_write_hour(now));
+        let sample = self.tail.hours.entry(write_hour(now)).or_default();
+        sample.sql_rows += sql_rows;
+        sample.alarms += alarms;
+        if sql_rows != 0 {
+            *sample.operations.entry(operation.to_owned()).or_default() += sql_rows;
+        }
+        self.tail.last_write_at_ms = Some(now);
+    }
+
+    pub fn sample(&self, previous: Option<WriteBudget>, now: u64) -> WriteBudget {
+        let live_since = self.live_since_ms.get().unwrap_or(now);
+        self.live_since_ms.set(Some(live_since));
+        let start = first_write_hour(now);
+        let end = write_hour(now);
+        let old = previous.is_some();
+        let mut view = previous.unwrap_or_default();
+        view.hours.retain(|hour, _| (start..=end).contains(hour));
+        if !self.folded {
+            view.lifetime = view.lifetime.saturating_add(1);
+            view.live_since_ms = Some(live_since);
+            let gap_through = write_hour(live_since).min(end);
+            let gap_start = if old {
+                write_hour(view.folded_at_ms.unwrap_or(start)).max(start)
+            } else {
+                gap_through
+            };
+            for hour in (gap_start..=gap_through).step_by(WRITE_HOUR_MS as usize) {
+                view.hours.entry(hour).or_default().partial = true;
+            }
+        }
+        for (&hour, delta) in self.tail.hours.range(start..=end) {
+            let row = view.hours.entry(hour).or_default();
+            row.sql_rows += delta.sql_rows;
+            row.alarms += delta.alarms;
+            for (operation, count) in &delta.operations {
+                *row.operations.entry(operation.clone()).or_default() += count;
+            }
+        }
+        view.last_write_at_ms = view.last_write_at_ms.max(self.tail.last_write_at_ms);
+        view
+    }
+
+    pub fn committed(&mut self) {
+        self.folded = true;
+        self.tail = WriteBudget::default();
+    }
 }
 
 /// Why the runtime stopped scheduling a repository. Persisted so diagnostics
@@ -220,6 +387,17 @@ impl DormantReason {
 /// failures cannot make a first lost-installation refusal go dormant.
 pub const DORMANT_AFTER_FAILURES: u32 = 7;
 
+/// Fixed window after which a removed (or definitively not-installed)
+/// repository's retained state is deleted. Deliberately not configurable: a
+/// shorter window could erase state a delayed redelivery still needs, and a
+/// per-repository knob would make the guarantee hard to reason about.
+pub const RETENTION_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// How often a dormant repository awaiting deletion rechecks whether the App
+/// sees it again. Keeps a reinstall from waiting out the whole window without
+/// turning a dead repository into a busy timer.
+pub const RETENTION_CHECK_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }
@@ -240,7 +418,17 @@ impl Snapshot {
             comment_probes: BTreeSet::new(),
             comment_probe: false,
             uninstalled_failures: 0,
+            retention_deadline_ms: None,
+            binding_verified: false,
+            terminal_comments: BTreeSet::new(),
+            spent_evidence: BTreeSet::new(),
+            delivery_log: VecDeque::new(),
+            write_budget: None,
         }
+    }
+
+    pub(crate) fn provisional_binding(&self) -> bool {
+        !self.binding_verified && self.coordinator.is_none()
     }
 
     /// Ends dormancy so newly accepted work runs at the next slice. The
@@ -248,7 +436,7 @@ impl Snapshot {
     /// the next refusal makes the queue dormant again without another ten
     /// minutes of retries. An ordinary backoff is left untouched.
     pub fn wake(&mut self) {
-        if self.dormant {
+        if self.dormant && self.retention_deadline_ms.is_none() {
             self.dormant = false;
             self.dormant_reason = None;
             self.comment_probes.clear();
@@ -266,8 +454,69 @@ impl Snapshot {
         self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
     }
 
-    pub fn needs_alarm(&self) -> bool {
-        !self.dormant || !self.comment_probes.is_empty()
+    pub fn access_only(&self) -> bool {
+        self.retention_deadline_ms.is_some()
+            || if self.dormant {
+                self.comment_probes.is_empty()
+            } else {
+                self.coordinator
+                    .as_ref()
+                    .is_some_and(|state| state.is_hard_blocked() && !state.has_blocked_feedback())
+            }
+    }
+
+    /// Starts the fixed retention window once. A repeat removal or a later
+    /// not-installed refusal during the same episode never moves the deadline:
+    /// a repository cannot be kept alive by redelivering the evidence that
+    /// retired it. A cancellation clears the field, so a genuinely new episode
+    /// starts a fresh window.
+    pub fn start_retention(&mut self, now_ms: u64) {
+        if self.retention_deadline_ms.is_none() {
+            self.retention_deadline_ms = Some(now_ms.saturating_add(RETENTION_WINDOW_MS));
+        }
+    }
+
+    /// Cancels a pending deletion on positive access evidence. Bumps the
+    /// lifecycle fence so a slice that already decided to purge under the old
+    /// lifecycle cannot delete state that newer evidence has re-admitted.
+    ///
+    /// This deliberately cancels at or after the deadline too: a repository
+    /// that answers a repository-scoped token is live, and the marker must
+    /// not keep it eligible for deletion. The purge decision has its own
+    /// stricter freshness fence (`checked_at >= deadline`), so only the purge
+    /// path depends on when the evidence was gathered.
+    pub fn cancel_retention(&mut self) {
+        if self.retention_deadline_ms.take().is_some() {
+            self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn retention_expired(&self, now_ms: u64) -> bool {
+        self.retention_deadline_ms
+            .is_some_and(|deadline| now_ms >= deadline)
+    }
+
+    /// Keeps the pending deletion but invalidates any check that was selected
+    /// before newer evidence arrived.
+    ///
+    /// A fresh signed delivery is not proof of restoration, so the deadline
+    /// itself must survive. It is still new evidence that the repository may
+    /// be live, so a final check already in flight must re-verify instead of
+    /// deleting the delivery that just landed.
+    pub fn fence_retention(&mut self) {
+        if self.retention_deadline_ms.is_some() {
+            self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
+        }
+    }
+
+    /// Next instant a dormant retained queue must wake. Before the deadline it
+    /// wakes at the low-frequency recheck interval; at or after the deadline a
+    /// completed check waits one more interval rather than spinning.
+    pub fn access_check_at(&self, now_ms: u64) -> u64 {
+        let next = now_ms.saturating_add(RETENTION_CHECK_INTERVAL_MS);
+        self.retention_deadline_ms
+            .filter(|&deadline| now_ms < deadline)
+            .map_or(next, |deadline| deadline.min(next))
     }
 
     pub(crate) fn migrate_comment_probes(&mut self) {
@@ -326,6 +575,9 @@ impl Snapshot {
             if self.uninstalled_failures >= DORMANT_AFTER_FAILURES {
                 self.dormant(DormantReason::NotInstalled);
                 self.retry_at = 0;
+                // Seven definitive refusals are enough to schedule deletion,
+                // but the window starts only once per episode.
+                self.start_retention(now_ms);
                 return;
             }
         } else {
@@ -395,7 +647,11 @@ pub struct Budget {
 impl Budget {
     /// True when this slice may not issue another GitHub request.
     pub fn exhausted(&self) -> bool {
-        self.calls.get() >= MAX_SLICE_CALLS || self.retry_at.get() != 0
+        !self.has_capacity(1)
+    }
+
+    fn has_capacity(&self, requests: u8) -> bool {
+        requests <= MAX_SLICE_CALLS.saturating_sub(self.calls.get()) && self.retry_at.get() == 0
     }
 
     /// Records one admitted request.
@@ -449,6 +705,10 @@ impl<T> Budgeted<T> {
 }
 
 impl<T: Transport> Transport for Budgeted<T> {
+    fn has_capacity(&self, requests: u8) -> bool {
+        self.budget.has_capacity(requests) && self.inner.has_capacity(requests)
+    }
+
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
         // One coordinator work item per alarm, with room below the Free limit.
         if self.budget.exhausted() || request.follow_redirects {
@@ -470,6 +730,10 @@ impl<T: Transport> Transport for Budgeted<T> {
 pub(crate) struct LifecycleTransport<T, F>(pub T, pub F);
 
 impl<T: Transport, F: Fn() -> bool> Transport for LifecycleTransport<T, F> {
+    fn has_capacity(&self, requests: u8) -> bool {
+        self.0.has_capacity(requests)
+    }
+
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
         if !(self.1)() {
             return Err(TransportError::new("stale queue lifecycle"));
@@ -501,6 +765,52 @@ pub trait Connector {
 
     /// Rate-limit retry instant recorded by this slice's transport.
     fn retry_at(&self) -> u64;
+
+    /// True when the shared per-slice call budget has no room for another
+    /// GitHub request. Read batching stops before it issues a guaranteed
+    /// rejection; everything already read still settles in one checkpoint.
+    fn budget_exhausted(&self) -> bool {
+        false
+    }
+
+    /// Mint a token scoped to exactly `repository_id` under
+    /// `installation_id` and report whether the installation can see that
+    /// numeric repository.
+    ///
+    /// `Present` is positive evidence and cancels retention. `Absent` is
+    /// deletion evidence only when GitHub authenticated the refusal: a 404,
+    /// or a 422 confirmed against the same installation's complete documented
+    /// repository listing. An unconfirmed 422, permission/auth failure, rate
+    /// limit, transport error or incomplete listing is `Unknown` and never
+    /// authorizes deletion. Runtime implementations delegate to the GitHub
+    /// `repository_token_presence` helper; the default is deliberately
+    /// conservative.
+    fn repository_token_presence(
+        &self,
+        _app_id: u64,
+        _installation_id: u64,
+        _repository_id: u64,
+        _now_unix: u64,
+    ) -> impl std::future::Future<Output = TokenPresence> {
+        async { TokenPresence::Unknown }
+    }
+
+    /// Resolve the installation that currently covers `repo` with an App JWT
+    /// through the documented `GET /repos/{owner}/{repo}/installation`
+    /// route.
+    ///
+    /// Implementations must follow only bounded (at most three) same-origin
+    /// `https://api.github.com/repos/...` rename redirects and must never
+    /// scan all installations or call an undocumented numeric route
+    /// directly. A 404 is `Absent`; every other failure is `Unknown`.
+    fn repository_installation_lookup(
+        &self,
+        _app_id: u64,
+        _repo: &Repo,
+        _now_unix: u64,
+    ) -> impl std::future::Future<Output = InstallationLookup> {
+        async { InstallationLookup::Unknown }
+    }
 }
 
 /// Why [`connect`] could not build a session.
@@ -607,6 +917,266 @@ pub(crate) async fn authenticate<C: Connector, F: Fn() -> bool>(
     Ok((api, Auth::InstallationToken(token.token), app_id))
 }
 
+/// Whether a repository-scoped installation token proves access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Constructed by each runtime's `Connector` implementation.
+pub enum TokenPresence {
+    /// The installation minted a token scoped to the exact numeric repository.
+    Present,
+    /// The installation authenticated but definitively does not cover the
+    /// repository: a 404, or a 422 confirmed against the same installation's
+    /// complete documented repository listing.
+    Absent,
+    /// Anything else, including an unconfirmed 422, permission/auth failure,
+    /// rate limit or transport error.
+    Unknown,
+}
+
+/// The installation that currently covers a repository, resolved by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Constructed by each runtime's `Connector` implementation.
+pub enum InstallationLookup {
+    /// The name route resolved one installation for this repository.
+    Found(u64),
+    /// GitHub answered 404 for the current name; the repository is gone or
+    /// the App is not installed on it.
+    Absent,
+    /// A redirect we could not follow safely, an incomplete response, or any
+    /// transport/auth/rate-limit failure. Never deletion evidence.
+    Unknown,
+}
+
+pub(crate) enum InstallationStatus {
+    /// A repository-scoped token was minted under the stored or pending
+    /// installation. This is positive evidence and cancels retention.
+    Live(Identity),
+    /// The scoped probe definitively proved absence for every candidate
+    /// installation. Deletion still requires a current name lookup at or
+    /// after the deadline.
+    Absent,
+    /// Inconclusive. Never deletion evidence.
+    Unknown,
+}
+
+/// Retention evidence for one access check.
+///
+/// A successful repository-scoped token is positive proof and cancels the
+/// marker. Only a definitive refusal for both the stored and pending
+/// installation is `Absent`; an ambiguous answer for either candidate keeps
+/// the whole check inconclusive.
+pub(crate) async fn installation_status<C: Connector>(
+    connector: &C,
+    snapshot: &Snapshot,
+    time_ms: u64,
+) -> InstallationStatus {
+    let Some(app_id) = connector.app_id() else {
+        return InstallationStatus::Unknown;
+    };
+    let repo_id = snapshot.identity.id();
+    let stored_id = snapshot.identity.installation();
+    let now_unix = time_ms / 1000;
+    let stored = match connector
+        .repository_token_presence(app_id, stored_id, repo_id, now_unix)
+        .await
+    {
+        TokenPresence::Present => return InstallationStatus::Live(snapshot.identity.clone()),
+        TokenPresence::Absent => TokenPresence::Absent,
+        TokenPresence::Unknown => TokenPresence::Unknown,
+    };
+    let Some(candidate) = snapshot.pending_installation.filter(|id| *id != stored_id) else {
+        return if stored == TokenPresence::Absent {
+            InstallationStatus::Absent
+        } else {
+            InstallationStatus::Unknown
+        };
+    };
+    let pending = match connector
+        .repository_token_presence(app_id, candidate, repo_id, now_unix)
+        .await
+    {
+        TokenPresence::Present => {
+            return InstallationStatus::Live(snapshot.identity.with_installation(candidate));
+        }
+        TokenPresence::Absent => TokenPresence::Absent,
+        TokenPresence::Unknown => TokenPresence::Unknown,
+    };
+    if stored == TokenPresence::Absent && pending == TokenPresence::Absent {
+        InstallationStatus::Absent
+    } else {
+        InstallationStatus::Unknown
+    }
+}
+
+/// Ask the documented name route for the installation that currently covers
+/// the repository. The runtime follows bounded same-origin rename redirects
+/// before answering.
+pub(crate) async fn installation_lookup<C: Connector>(
+    connector: &C,
+    snapshot: &Snapshot,
+    time_ms: u64,
+) -> InstallationLookup {
+    let Some(app_id) = connector.app_id() else {
+        return InstallationLookup::Unknown;
+    };
+    let Ok(repo) = Repo::from_full_name(snapshot.identity.repo()) else {
+        return InstallationLookup::Unknown;
+    };
+    connector
+        .repository_installation_lookup(app_id, &repo, time_ms / 1000)
+        .await
+}
+
+/// At/after the retention deadline, only the stored installation may supply
+/// the first answer, regardless of any pending replacement hint.
+#[derive(Clone)]
+pub(crate) enum DeadlineRetention {
+    /// A repository-scoped token proved the original numeric repository is
+    /// live under the stored or newly resolved installation.
+    Live(Identity),
+    /// Both independent stages proved the original numeric repository is
+    /// absent. Safe to purge.
+    Purge,
+    /// Anything else. The caller keeps the deadline and retries tomorrow.
+    Unknown,
+}
+
+/// Retention evidence gathered at/after the deadline.
+///
+/// The order is fixed and never starts from a pending installation hint:
+/// probe the stored installation against the original numeric repository;
+/// only a definite refusal authorizes the documented name lookup; every 200
+/// from that lookup (including the same installation) gets an immediate
+/// second scoped-token attempt for the same numeric repository. A second
+/// success is live evidence, a second definite refusal is purge authority,
+/// and any unknown result retains the deadline.
+pub(crate) async fn retention_deadline_evidence<C: Connector>(
+    connector: &C,
+    snapshot: &Snapshot,
+    time_ms: u64,
+) -> DeadlineRetention {
+    let Some(app_id) = connector.app_id() else {
+        return DeadlineRetention::Unknown;
+    };
+    let repo_id = snapshot.identity.id();
+    let stored = snapshot.identity.installation();
+    let now_unix = time_ms / 1000;
+    match connector
+        .repository_token_presence(app_id, stored, repo_id, now_unix)
+        .await
+    {
+        TokenPresence::Present => {
+            return DeadlineRetention::Live(snapshot.identity.clone());
+        }
+        TokenPresence::Unknown => return DeadlineRetention::Unknown,
+        TokenPresence::Absent => {}
+    }
+
+    match installation_lookup(connector, snapshot, time_ms).await {
+        InstallationLookup::Absent => DeadlineRetention::Purge,
+        InstallationLookup::Unknown => DeadlineRetention::Unknown,
+        InstallationLookup::Found(installation) => {
+            // The repository may have been renamed or moved to a different
+            // installation. Every resolved installation, including the
+            // stored one, must prove the original numeric repository with a
+            // fresh scoped token before it can cancel or authorize deletion.
+            match connector
+                .repository_token_presence(app_id, installation, repo_id, now_unix)
+                .await
+            {
+                TokenPresence::Present => {
+                    DeadlineRetention::Live(snapshot.identity.with_installation(installation))
+                }
+                TokenPresence::Absent => DeadlineRetention::Purge,
+                TokenPresence::Unknown => DeadlineRetention::Unknown,
+            }
+        }
+    }
+}
+
+/// Probe the repository-scoped token through the GitHub helper and map its
+/// answer to retention evidence.
+///
+/// Only an authenticated 404 is [`TokenPresence::Absent`]. A 422 is
+/// corroborated solely by the same installation's complete, unscoped
+/// documented repository listing: absence there is definitive, presence (or
+/// any listing failure) stays ambiguous. A validation/spam 422 can therefore
+/// never become absence on its own. Nothing here scans all installations.
+pub async fn probe_repository_token<T: Transport, S: Signer>(
+    api: &GitHubApi<T, S>,
+    app_id: u64,
+    installation_id: u64,
+    repository_id: u64,
+    now_unix: u64,
+) -> TokenPresence {
+    use mergespan_github::model::{CreateInstallationTokenRequest, InstallationTokenPresence};
+    match api
+        .repository_token_presence(app_id, installation_id, repository_id, now_unix)
+        .await
+    {
+        Ok(InstallationTokenPresence::Present(_)) => TokenPresence::Present,
+        Ok(InstallationTokenPresence::Unavailable) => TokenPresence::Absent,
+        Err(mergespan_github::Error::Api(error)) if error.status == 422 => {
+            // GitHub also uses 422 for validation/spam. Only the same
+            // installation's complete documented listing can corroborate
+            // that this numeric repository is really outside its scope.
+            let Ok(token) = api
+                .create_installation_token(
+                    app_id,
+                    installation_id,
+                    &CreateInstallationTokenRequest::default(),
+                    now_unix,
+                )
+                .await
+            else {
+                return TokenPresence::Unknown;
+            };
+            let Ok(repositories) = api
+                .list_installation_repositories(&Auth::InstallationToken(token.token))
+                .await
+            else {
+                return TokenPresence::Unknown;
+            };
+            if repositories
+                .iter()
+                .all(|repository| repository.id != repository_id)
+            {
+                TokenPresence::Absent
+            } else {
+                TokenPresence::Unknown
+            }
+        }
+        Err(_) => TokenPresence::Unknown,
+    }
+}
+
+/// Resolve the installation through the documented, bounded-redirect name
+/// route and map the helper result to retention evidence.
+pub async fn route_repository_installation<T: Transport, S: Signer>(
+    api: &GitHubApi<T, S>,
+    app_id: u64,
+    repo: &Repo,
+    now_unix: u64,
+) -> InstallationLookup {
+    use mergespan_github::model::RepositoryInstallationLookup;
+    match api
+        .repository_installation_lookup(app_id, repo, now_unix)
+        .await
+    {
+        Ok(RepositoryInstallationLookup::Installed {
+            installation,
+            route,
+        }) if installation.id != 0
+            && route.final_path.starts_with("/repos/")
+            && route.final_path.ends_with("/installation") =>
+        {
+            InstallationLookup::Found(installation.id)
+        }
+        Ok(RepositoryInstallationLookup::Installed { .. }) => InstallationLookup::Unknown,
+        Ok(RepositoryInstallationLookup::NotInstalled { .. }) => InstallationLookup::Absent,
+        Err(_) => InstallationLookup::Unknown,
+    }
+}
+
 /// Build an active session, bootstrapping the coordinator if necessary.
 pub(crate) async fn connect<T: Transport, S: Signer>(
     api: GitHubApi<T, S>,
@@ -627,10 +1197,9 @@ pub(crate) async fn connect<T: Transport, S: Signer>(
         .map_err(|_| ConnectError::InvalidStoredConfig)?;
         (session, None)
     } else {
-        let (session, base) =
-            QueueSession::load(api, &snapshot.identity.repo, app_id, DEFAULT_BASE, auth)
-                .await
-                .map_err(ConnectError::from_bootstrap)?;
+        let (session, base) = QueueSession::load(api, &snapshot.identity.repo, app_id, auth)
+            .await
+            .map_err(ConnectError::from_bootstrap)?;
         let coordinator = Coordinator::new_with_source(
             &snapshot.identity.repo,
             base.config,
@@ -947,7 +1516,25 @@ pub async fn execute<T: Transport, S: Signer>(
                 _ => PullRequestFetch::Failed("PR observation unavailable".into()),
             },
         ),
+        WorkOp::VerifyDefaultBranch => {
+            WorkResult::DefaultBranch(match session.current_default_branch(auth).await {
+                Ok(branch) => Ok(branch),
+                Err(_) => Err("repository default branch could not be read".into()),
+            })
+        }
         WorkOp::ObserveQueue => {
+            // Prove the actual default branch before this listing advances.
+            // A mismatch holds the queue; a read failure retries this pass.
+            // The proof never rebinds.
+            match session.current_default_branch(auth).await {
+                Ok(current) if current == session.config().base => {}
+                Ok(current) => return WorkResult::DefaultBranch(Ok(current)),
+                Err(_) => {
+                    return WorkResult::Queue(Err(
+                        "the repository default branch could not be verified".into(),
+                    ))
+                }
+            }
             // Refresh an inferred configuration before the idle label scan so
             // an explicit file appearing at `main` can switch the queue label
             // and adopt labels that an older inferred label would have missed.
@@ -960,7 +1547,7 @@ pub async fn execute<T: Transport, S: Signer>(
                     Err(_) => {
                         return WorkResult::Queue(Err(
                             "inferred base branch could not be read".into()
-                        ))
+                        ));
                     }
                 };
                 let (new_config, new_source) = match session
@@ -1769,6 +2356,123 @@ mod tests {
         );
     }
 
+    struct CountingTransport {
+        calls: Rc<Cell<u64>>,
+        fail: bool,
+    }
+
+    impl Transport for CountingTransport {
+        async fn send(
+            &self,
+            _request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            self.calls.set(self.calls.get().saturating_add(1));
+            if self.fail {
+                return Err(TransportError::new("synthetic send failure"));
+            }
+            Ok(TransportResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }
+    }
+
+    fn budget_request(follow_redirects: bool) -> TransportRequest {
+        TransportRequest {
+            method: mergespan_github::api::Method::Get,
+            url: "https://api.github.com/repos/acme/demo".into(),
+            headers: Vec::new(),
+            body: None,
+            follow_redirects,
+            observe_only: false,
+            timeout_ms: None,
+        }
+    }
+
+    #[test]
+    fn slice_budget_caps_actual_transport_sends_including_failures() {
+        let calls = Rc::new(Cell::new(0));
+        let budget = Rc::new(Budget::default());
+        let transport = Budgeted::new(
+            budget.clone(),
+            CountingTransport {
+                calls: calls.clone(),
+                fail: false,
+            },
+        );
+        for _ in 0..MAX_SLICE_CALLS {
+            run_ready(transport.send(budget_request(false))).unwrap();
+        }
+        assert_eq!(calls.get(), u64::from(MAX_SLICE_CALLS));
+        assert!(budget.exhausted());
+        let rejected = run_ready(transport.send(budget_request(false))).unwrap_err();
+        assert!(rejected.message().contains("budget"));
+        assert_eq!(calls.get(), u64::from(MAX_SLICE_CALLS));
+
+        // A redirect is rejected before any hidden send. A failed send is still
+        // admitted, so retries can never exceed the shared cap.
+        let redirect_calls = Rc::new(Cell::new(0));
+        let redirect_budget = Rc::new(Budget::default());
+        let redirect = Budgeted::new(
+            redirect_budget.clone(),
+            CountingTransport {
+                calls: redirect_calls.clone(),
+                fail: false,
+            },
+        );
+        assert!(run_ready(redirect.send(budget_request(true))).is_err());
+        assert_eq!(redirect_calls.get(), 0);
+
+        let failure_calls = Rc::new(Cell::new(0));
+        let failure_budget = Rc::new(Budget::default());
+        let failing = Budgeted::new(
+            failure_budget.clone(),
+            CountingTransport {
+                calls: failure_calls.clone(),
+                fail: true,
+            },
+        );
+        for _ in 0..MAX_SLICE_CALLS {
+            assert!(run_ready(failing.send(budget_request(false))).is_err());
+        }
+        assert_eq!(failure_calls.get(), u64::from(MAX_SLICE_CALLS));
+        assert!(failure_budget.exhausted());
+    }
+
+    #[test]
+    fn write_budget_samples_wall_hours_and_marks_zero_counter_recreation() {
+        let hour = WRITE_HOUR_MS;
+        let meter = WriteMeter::default();
+        let mut base = meter.sample(None, 10);
+        assert_eq!(base.lifetime, 1);
+        base.folded_at_ms = Some(10);
+        assert_eq!(base.hours[&0].sql_rows, 0);
+
+        // No counters rolled backwards: both old and new start at zero.
+        let mut meter = WriteMeter::default();
+        let reopened = meter.sample(Some(base.clone()), 2 * hour + 1);
+        assert_eq!(reopened.lifetime, 2);
+        assert_eq!(reopened.live_since_ms, Some(2 * hour + 1));
+        for at in [0, hour, 2 * hour] {
+            assert!(reopened.hours[&at].partial);
+        }
+        meter.record(3 * hour - 1, 5, 0, "prune");
+        meter.record(3 * hour + 1, 0, 1, "alarm");
+        meter.record(3 * hour + 2, 2, 0, "inbound");
+        let sampled = meter.sample(Some(base), 3 * hour + 3);
+        assert_eq!(sampled.hours[&(2 * hour)].operations["prune"], 5);
+        assert_eq!(sampled.hours[&(3 * hour)].operations["inbound"], 2);
+        assert_eq!(sampled.hours[&(3 * hour)].alarms, 1);
+        meter.committed();
+        assert_eq!(meter.sample(Some(sampled.clone()), 4 * hour), sampled);
+        let aged = meter.sample(Some(sampled), 29 * hour);
+        assert!(
+            aged.hours.is_empty(),
+            "sparse hours age out without new writes"
+        );
+    }
+
     #[test]
     fn snapshots_written_before_bootstrap_receipts_still_decode() {
         let json = r#"{"identity":{"id":1,"installation":2,"repo":"acme/demo"},
@@ -1776,6 +2480,7 @@ mod tests {
         let snapshot: Snapshot = serde_json::from_str(json).unwrap();
         assert!(snapshot.bootstrap_panel_requests.is_empty());
         assert!(!snapshot.dormant);
+        assert!(snapshot.write_budget.is_none());
         // An awake snapshot is written exactly as before, so a rollback to a
         // build without the field reads it unchanged.
         let written = serde_json::to_string(&snapshot).unwrap();

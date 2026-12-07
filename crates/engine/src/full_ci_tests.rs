@@ -33,9 +33,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mergespan_core::{
-    Action, CheckConclusion, CheckObservation, CheckSource, CheckStatus, ChecksObservation,
-    Command, CommandOutcome, DequeueReason, Event, EventDetail, EventKind, FailureKind, HeadActor,
-    MergeReadinessObservation, PrNumber, PrState, PullRequestObservation, Seq, Sha,
+    Action, CheckConclusion, CheckObservation, CheckSource, CheckState, CheckStatus,
+    ChecksObservation, Command, CommandOutcome, DequeueReason, Event, EventDetail, EventKind,
+    FailureKind, HeadActor, MergeReadinessObservation, PrNumber, PrState, PullRequestObservation,
+    Seq, Sha, WorkflowOverlap,
 };
 
 use super::coordinator_tests::{coordinator, create_and_reach_merge, record_merge_intent};
@@ -584,7 +585,9 @@ fn mutation_kind(action: &Action) -> Option<&'static str> {
         Action::PublishCheckRun { .. } => Some("check"),
         Action::Comment { .. } => Some("comment"),
         Action::React { .. } => Some("react"),
-        Action::VerifyCandidateChecks { .. } | Action::VerifyMergeReadiness { .. } => None,
+        Action::VerifyCandidateChecks { .. }
+        | Action::VerifyMergeReadiness { .. }
+        | Action::VerifyPullRequestHeadReuse { .. } => None,
     }
 }
 
@@ -613,6 +616,11 @@ fn answer(
             stats.commands += 1;
             let mut may_have_landed = false;
             let result = match &command.action {
+                Action::VerifyPullRequestHeadReuse { .. } => {
+                    // The seeded harness stays on the ordinary candidate path;
+                    // reuse has its own production-path tests in queue_api.
+                    settle(CommandOutcome::PullRequestHeadReuseUnavailable)
+                }
                 Action::CreateCandidate { base_sha, .. } => {
                     if case.mode == Mode::CreateConflict
                         && command.pr == case.prs[0]
@@ -879,6 +887,14 @@ fn answer(
             }
             Ok(false)
         }
+        WorkOp::VerifyDefaultBranch => coordinator
+            .apply_work(
+                now,
+                work.key,
+                WorkResult::DefaultBranch(Ok(coordinator.state().config.base.clone())),
+            )
+            .map_err(|error| format!("default-branch apply failed: {error:?}"))
+            .map(|_| false),
         WorkOp::ObserveQueue => {
             stats.reconciles += 1;
             let observations = world.list();
@@ -1397,6 +1413,7 @@ fn describe(work: &Work) -> String {
     let op = match &work.op {
         WorkOp::Command(command) => format!("command/{:?}", command.action.kind()),
         WorkOp::ObservePullRequest { number } => format!("observe-pr-{number}"),
+        WorkOp::VerifyDefaultBranch => "verify-default".into(),
         WorkOp::ObserveQueue => "observe-queue".into(),
         WorkOp::Comment { comment_id } => format!("comment-{comment_id}"),
     };
@@ -1909,9 +1926,558 @@ fn full_ci_i4_dequeue_reasons_are_specific() {
 }
 
 // ---------------------------------------------------------------------------
-// I5: urgent reorder cancels an unissued merge, not a handoff
+// Workflow App permission refusal: production adapter + persisted outputs
 // ---------------------------------------------------------------------------
 
+#[test]
+fn full_ci_workflow_permission_refusal_uses_the_actual_api_mock_and_persists_detail() {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::task::{Context as TaskContext, Poll, Waker};
+
+    use crate::queue_api::{CommandExecution as ApiExecution, QueueSession, SessionContext};
+    use mergespan_core::Config;
+    use mergespan_github::api::{
+        GitHubApi, Method, Transport, TransportRequest, TransportResponse,
+    };
+    use mergespan_github::auth::{Auth, Signer};
+    use mergespan_github::error::{SignerError, TransportError};
+    use mergespan_github::model::Repo;
+
+    struct NoSign;
+    impl Signer for NoSign {
+        async fn sign_rs256(&self, _: &[u8]) -> Result<Vec<u8>, SignerError> {
+            Ok(vec![0x5a; 256])
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordedRequest {
+        method: Method,
+        url: String,
+        observe_only: bool,
+        timeout_ms: Option<u64>,
+    }
+
+    #[derive(Clone, Default)]
+    struct WorkflowApi {
+        requests: std::rc::Rc<RefCell<Vec<RecordedRequest>>>,
+        compare_rate_limited: bool,
+    }
+
+    impl Transport for WorkflowApi {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            let url = request.url.split('?').next().unwrap().to_owned();
+            self.requests.borrow_mut().push(RecordedRequest {
+                method: request.method,
+                url: url.clone(),
+                observe_only: request.observe_only,
+                timeout_ms: request.timeout_ms,
+            });
+            let a = "a".repeat(40);
+            let b = "b".repeat(40);
+            let merge_base = "c".repeat(40);
+            if self.compare_rate_limited && url.contains("/compare/") {
+                return Ok(TransportResponse {
+                    status: 429,
+                    body: br#"{"message":"rate limited"}"#.to_vec(),
+                    headers: vec![
+                        ("retry-after".into(), "1".into()),
+                        ("x-ratelimit-remaining".into(), "0".into()),
+                    ],
+                });
+            }
+            let (status, body) = if url.ends_with("/pulls/7") {
+                (
+                    200,
+                    serde_json::json!({
+                        "number": 7, "state": "open", "draft": false, "merged": false,
+                        "labels": [{"name": "queue"}],
+                        "head": {"sha": b, "ref": "topic",
+                                 "repo": {"id": 1, "full_name": "acme/demo"}},
+                        "base": {"sha": a, "ref": "main",
+                                 "repo": {"id": 1, "full_name": "acme/demo"}}
+                    }),
+                )
+            } else if url.ends_with("/contents/.github/mergespan.toml") {
+                (
+                    200,
+                    serde_json::json!({
+                        "type": "file", "encoding": "base64",
+                        "content": "cmVxdWlyZWRfY2hlY2tzID0gWydidWlsZCddCnNhbWVfcmVwb19vbmx5ID0gdHJ1ZQo=",
+                        "sha": "f".repeat(40), "path": ".github/mergespan.toml", "size": 51
+                    }),
+                )
+            } else if url.ends_with("/branches/main") {
+                (
+                    200,
+                    serde_json::json!({"name": "main", "commit": {"sha": a}}),
+                )
+            } else if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
+                (404, serde_json::json!({"message": "Not Found"}))
+            } else if request.method == Method::Post && url.ends_with("/git/refs") {
+                (
+                    201,
+                    serde_json::json!({
+                        "ref": "refs/heads/mergespan/queue/7",
+                        "object": {"sha": a}
+                    }),
+                )
+            } else if request.method == Method::Post && url.ends_with("/merges") {
+                (
+                    409,
+                    serde_json::json!({
+                        "message": "Repository rule violations found refusing to allow a GitHub \
+                                    App to create or update workflow \
+                                    .github/workflows/verify.yml without workflows permission"
+                    }),
+                )
+            } else if url.contains("/compare/") {
+                let requested = url.split_once("/compare/").unwrap().1;
+                let (left, _right) = requested.split_once("...").unwrap();
+                if left == merge_base {
+                    (
+                        200,
+                        serde_json::json!({
+                            "status": "ahead", "ahead_by": 1, "behind_by": 0,
+                            "total_commits": 1,
+                            "base_commit": {"sha": merge_base},
+                            "merge_base_commit": {"sha": merge_base},
+                            "commits": [],
+                            "files": [
+                                {"filename": ".github/workflows/verify.yml",
+                                 "status": "modified"}
+                            ]
+                        }),
+                    )
+                } else {
+                    (
+                        200,
+                        serde_json::json!({
+                            "status": "diverged", "ahead_by": 1, "behind_by": 2,
+                            "total_commits": 3,
+                            "base_commit": {"sha": a},
+                            "merge_base_commit": {"sha": merge_base},
+                            "commits": [],
+                            "files": [
+                                {"filename": ".github/workflows/verify.yml",
+                                 "status": "modified"}
+                            ]
+                        }),
+                    )
+                }
+            } else {
+                panic!("unexpected request {url}");
+            };
+            Ok(TransportResponse {
+                status,
+                body: serde_json::to_vec(&body).unwrap(),
+                headers: vec![],
+            })
+        }
+    }
+
+    fn poll_ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("test transport yielded"),
+        }
+    }
+
+    let base_sha = "a".repeat(40);
+    let head_sha = "b".repeat(40);
+    let config = Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+    let mut queue = Coordinator::new(
+        "acme/demo",
+        Config::from_toml(
+            "required_checks = ['build']\nsame_repo_only = true\nci_mode = 'queue_only'",
+        )
+        .unwrap(),
+        Some("cfg".into()),
+    );
+    queue.state.next_reconcile_at_ms = 9_000_000;
+    queue.on_webhook_hint(1_000, WebhookHint::PullRequest { number: 7 });
+    let work = next_work(&mut queue, 1_000);
+    assert!(matches!(work.op, WorkOp::ObservePullRequest { number: 7 }));
+    let observation = PullRequestObservation {
+        number: 7,
+        state: PrState::Open,
+        draft: false,
+        base_ref: "main".into(),
+        base_repo_full_name: "acme/demo".into(),
+        head_repo_full_name: "acme/demo".into(),
+        head_sha: head_sha.clone(),
+        base_sha: base_sha.clone(),
+        labels: BTreeSet::from(["queue".to_owned()]),
+        head_actor: HeadActor::External,
+        seq: work.seq,
+    };
+    queue
+        .apply_work(
+            1_000,
+            work.key,
+            WorkResult::PullRequest(PullRequestFetch::Found(observation)),
+        )
+        .unwrap();
+    let (work, command) = next_command(&mut queue, 1_000);
+    assert!(matches!(
+        &command.action,
+        Action::CreateCandidate { base_sha: base, head_sha: head, branch, .. }
+            if base == &base_sha && head == &head_sha && branch == "mergespan/queue/7"
+    ));
+
+    let api = WorkflowApi::default();
+    let requests = api.requests.clone();
+    let session = QueueSession::new(
+        GitHubApi::new(api, NoSign),
+        Repo::new("acme", "demo").unwrap(),
+        9,
+        config,
+    )
+    .unwrap();
+    let auth = Auth::installation_token("test-only");
+    let mut context = SessionContext::default();
+    session.record_intent(&command, &mut context).unwrap();
+    let execution = poll_ready(session.execute(&auth, &command, work.seq, &mut context)).unwrap();
+    let ApiExecution::Settle(outcome) = execution else {
+        panic!("unexpected execution: {execution:?}");
+    };
+    let CommandOutcome::WorkflowPermissionRefused { branch, evidence } = &outcome else {
+        panic!("unexpected outcome: {outcome:?}");
+    };
+    assert_eq!(branch.as_deref(), Some("mergespan/queue/7"));
+    assert_eq!(evidence.refused_path, ".github/workflows/verify.yml");
+    assert_eq!(evidence.behind_by, Some(2));
+    assert_eq!(evidence.overlap, WorkflowOverlap::Confirmed);
+    assert_eq!(
+        evidence.overlapping_workflows,
+        [".github/workflows/verify.yml"]
+    );
+
+    queue.apply_work(1_000, work.key, settle(outcome)).unwrap();
+
+    let mut cleanup = None;
+    let mut removed_label = None;
+    let mut check_summary = None;
+    let mut comment_body = None;
+    for entry in queue.state().outbox.values() {
+        match &entry.command.action {
+            Action::CleanupCandidate { branch, .. } => cleanup = Some(branch.clone()),
+            Action::RemoveLabel { label } => removed_label = Some(label.clone()),
+            Action::PublishCheckRun {
+                summary,
+                state: CheckState::Failure,
+                ..
+            } => check_summary = Some(summary.clone()),
+            Action::Comment { body, .. } => comment_body = Some(body.clone()),
+            Action::MergePullRequest { .. } => panic!("a refused candidate must not merge"),
+            Action::AddLabel { .. } | Action::AddLabels { .. } => {
+                panic!("a refused candidate must not be requeued")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(cleanup.as_deref(), Some("mergespan/queue/7"));
+    assert_eq!(removed_label.as_deref(), Some("queue"));
+    let check_summary = check_summary.expect("failure check summary");
+    let comment_body = comment_body.expect("pull request comment");
+    // The check summary carries the exact transition detail. The status
+    // comment renders the same evidence through the escaped status surface,
+    // so it must still name the cause and remediation without the raw fence.
+    let surface = &check_summary;
+    assert!(surface.contains("Workflow permission refusal:"));
+    assert!(surface.contains(".github/workflows/verify.yml"));
+    assert!(surface.contains("2 commits behind the `main` base"));
+    assert!(surface.contains("confirmed overlaps"));
+    assert!(surface.contains("```sh\ngit fetch origin && git merge 'origin/main'\n```"));
+    assert!(surface.contains("Synchronizing the branch is a workaround"));
+    assert!(surface.contains("approved Workflows write access and has accepted it"));
+    for surface in [&check_summary, &comment_body] {
+        assert!(surface.contains("Workflow permission refusal:"));
+        assert!(surface.contains(".github/workflows/verify.yml"));
+        assert!(surface.contains("confirmed overlaps"));
+        assert!(surface.contains("Synchronizing the branch is a workaround"));
+        assert!(surface.contains("approved Workflows write access and has accepted it"));
+        assert!(!surface.contains("No need to grant"));
+        assert!(!surface.contains("Repository rule violations found"));
+        assert!(!surface.contains("GitHub response:"));
+        assert!(!surface.contains("conflicts with the base branch"));
+    }
+
+    let events = queue.take_events();
+    let dequeued = events
+        .iter()
+        .find(|event| event.kind == EventKind::Dequeued)
+        .expect("dequeue event");
+    match &dequeued.detail {
+        EventDetail::Dequeued {
+            reason, message, ..
+        } => {
+            assert_eq!(*reason, DequeueReason::WorkflowPermission);
+            let message = message.as_deref().expect("dequeue message");
+            assert!(message.contains(".github/workflows/verify.yml"));
+            assert!(message.contains("2 commits behind"));
+            assert!(message.contains("Synchronizing the branch is a workaround"));
+            assert!(!message.contains("GitHub response:"));
+        }
+        other => panic!("unexpected dequeue detail: {other:?}"),
+    }
+
+    let requests = requests.borrow();
+    let compare = requests
+        .iter()
+        .find(|request| {
+            request.method == Method::Get
+                && request.url.contains("/compare/")
+                && request.url.ends_with(&format!("{base_sha}...{head_sha}"))
+        })
+        .expect("head compare request");
+    assert!(
+        compare.observe_only,
+        "diagnostic compare must be observe-only"
+    );
+    assert!(
+        compare.timeout_ms.is_some_and(|timeout| timeout <= 3_000),
+        "diagnostic compare must carry the short whole-read deadline"
+    );
+}
+
+#[test]
+fn full_ci_workflow_permission_budgeted_429_keeps_cleanup_check_and_comment_unblocked() {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::task::{Context as TaskContext, Poll, Waker};
+
+    use crate::orchestration::{Budget, Budgeted};
+    use crate::queue_api::{CommandExecution as ApiExecution, QueueSession, SessionContext};
+    use mergespan_core::Config;
+    use mergespan_github::api::{
+        GitHubApi, Method, Transport, TransportRequest, TransportResponse,
+    };
+    use mergespan_github::auth::{Auth, Signer};
+    use mergespan_github::error::{SignerError, TransportError};
+    use mergespan_github::model::Repo;
+
+    struct NoSign;
+    impl Signer for NoSign {
+        async fn sign_rs256(&self, _: &[u8]) -> Result<Vec<u8>, SignerError> {
+            Ok(vec![0x5a; 256])
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RateLimitedCompare {
+        requests: RequestLog,
+    }
+
+    type RequestLog = std::rc::Rc<RefCell<Vec<(Method, String, bool, Option<u64>)>>>;
+
+    impl Transport for RateLimitedCompare {
+        async fn send(
+            &self,
+            request: TransportRequest,
+        ) -> Result<TransportResponse, TransportError> {
+            let url = request.url.split('?').next().unwrap().to_owned();
+            self.requests.borrow_mut().push((
+                request.method,
+                url.clone(),
+                request.observe_only,
+                request.timeout_ms,
+            ));
+            if url.contains("/compare/") {
+                return Ok(TransportResponse {
+                    status: 429,
+                    body: br#"{"message":"rate limited"}"#.to_vec(),
+                    headers: vec![
+                        ("retry-after".into(), "1".into()),
+                        ("x-ratelimit-remaining".into(), "0".into()),
+                    ],
+                });
+            }
+            let a = "a".repeat(40);
+            let b = "b".repeat(40);
+            let (status, body) = if url.ends_with("/pulls/7") {
+                (
+                    200,
+                    serde_json::json!({
+                        "number": 7, "state": "open", "draft": false, "merged": false,
+                        "labels": [{"name": "queue"}],
+                        "head": {"sha": b, "ref": "topic",
+                                 "repo": {"id": 1, "full_name": "acme/demo"}},
+                        "base": {"sha": a, "ref": "main",
+                                 "repo": {"id": 1, "full_name": "acme/demo"}}
+                    }),
+                )
+            } else if url.ends_with("/contents/.github/mergespan.toml") {
+                (
+                    200,
+                    serde_json::json!({
+                        "type": "file", "encoding": "base64",
+                        "content": "cmVxdWlyZWRfY2hlY2tzID0gWydidWlsZCddCnNhbWVfcmVwb19vbmx5ID0gdHJ1ZQo=",
+                        "sha": "f".repeat(40), "path": ".github/mergespan.toml", "size": 51
+                    }),
+                )
+            } else if url.ends_with("/branches/main") {
+                (
+                    200,
+                    serde_json::json!({"name": "main", "commit": {"sha": a}}),
+                )
+            } else if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
+                (404, serde_json::json!({"message": "Not Found"}))
+            } else if request.method == Method::Post && url.ends_with("/git/refs") {
+                (
+                    201,
+                    serde_json::json!({
+                        "ref": "refs/heads/mergespan/queue/7",
+                        "object": {"sha": a}
+                    }),
+                )
+            } else if request.method == Method::Post && url.ends_with("/merges") {
+                (
+                    409,
+                    serde_json::json!({
+                        "message": "Repository rule violations found refusing to allow a GitHub \
+                                    App to create or update workflow \
+                                    .github/workflows/verify.yml without workflows permission"
+                    }),
+                )
+            } else {
+                panic!("unexpected request {url}");
+            };
+            Ok(TransportResponse {
+                status,
+                body: serde_json::to_vec(&body).unwrap(),
+                headers: vec![],
+            })
+        }
+    }
+
+    fn poll_ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("test transport yielded"),
+        }
+    }
+
+    let base_sha = "a".repeat(40);
+    let head_sha = "b".repeat(40);
+    let mut queue = Coordinator::new(
+        "acme/demo",
+        Config::from_toml(
+            "required_checks = ['build']\nsame_repo_only = true\nci_mode = 'queue_only'",
+        )
+        .unwrap(),
+        Some("cfg".into()),
+    );
+    queue.state.next_reconcile_at_ms = 9_000_000;
+    queue.on_webhook_hint(1_000, WebhookHint::PullRequest { number: 7 });
+    let work = next_work(&mut queue, 1_000);
+    queue
+        .apply_work(
+            1_000,
+            work.key,
+            WorkResult::PullRequest(PullRequestFetch::Found(PullRequestObservation {
+                number: 7,
+                state: PrState::Open,
+                draft: false,
+                base_ref: "main".into(),
+                base_repo_full_name: "acme/demo".into(),
+                head_repo_full_name: "acme/demo".into(),
+                head_sha: head_sha.clone(),
+                base_sha: base_sha.clone(),
+                labels: BTreeSet::from(["queue".to_owned()]),
+                head_actor: HeadActor::External,
+                seq: work.seq,
+            })),
+        )
+        .unwrap();
+    let (work, command) = next_command(&mut queue, 1_000);
+
+    let api = RateLimitedCompare::default();
+    let requests = api.requests.clone();
+    let budget = std::rc::Rc::new(Budget::default());
+    let session = QueueSession::new(
+        GitHubApi::new(Budgeted::new(budget.clone(), api), NoSign),
+        Repo::new("acme", "demo").unwrap(),
+        9,
+        Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap(),
+    )
+    .unwrap();
+    let auth = Auth::installation_token("test-only");
+    let mut context = SessionContext::default();
+    session.record_intent(&command, &mut context).unwrap();
+    let execution = poll_ready(session.execute(&auth, &command, work.seq, &mut context)).unwrap();
+    let ApiExecution::Settle(outcome) = execution else {
+        panic!("unexpected execution: {execution:?}");
+    };
+    let CommandOutcome::WorkflowPermissionRefused { evidence, .. } = &outcome else {
+        panic!("unexpected outcome: {outcome:?}");
+    };
+    assert_eq!(evidence.behind_by, None);
+    assert_eq!(evidence.overlap, WorkflowOverlap::Unknown);
+    assert_eq!(
+        budget.retry_at(),
+        0,
+        "an observe-only compare must not defer the slice after a 429"
+    );
+    assert!(!budget.exhausted());
+    let requests = requests.borrow();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(_, url, _, _)| url.contains("/compare/"))
+            .count(),
+        1,
+        "the first rate-limited advisory read ends the whole comparison"
+    );
+    assert!(requests
+        .iter()
+        .filter(|(_, url, _, _)| url.contains("/compare/"))
+        .all(|(_, _, observe_only, timeout_ms)| {
+            *observe_only && timeout_ms.is_some_and(|timeout| timeout <= 3_000)
+        }));
+
+    queue.apply_work(1_000, work.key, settle(outcome)).unwrap();
+
+    let mut cleanup = false;
+    let mut removed_label = false;
+    let mut failure_check = false;
+    let mut comment = false;
+    for entry in queue.state().outbox.values() {
+        match &entry.command.action {
+            Action::CleanupCandidate { .. } => cleanup = true,
+            Action::RemoveLabel { .. } => removed_label = true,
+            Action::PublishCheckRun {
+                state: CheckState::Failure,
+                ..
+            } => failure_check = true,
+            Action::Comment { .. } => comment = true,
+            Action::AddLabel { .. } | Action::AddLabels { .. } => {
+                panic!("a refused candidate must not be requeued")
+            }
+            _ => {}
+        }
+    }
+    assert!(cleanup, "ref cleanup must not wait for the advisory read");
+    assert!(removed_label, "label removal must not wait");
+    assert!(failure_check, "failure check must not wait");
+    assert!(comment, "refusal comment must not wait");
+}
+
+// ---------------------------------------------------------------------------
+// I5: urgent reorder cancels an unissued merge, not a handoff
+// ---------------------------------------------------------------------------
 fn enqueue_urgent(queue: &mut Coordinator, now: u64, number: PrNumber) {
     queue.on_webhook_hint(now, WebhookHint::PullRequest { number });
     let mut observation = pr_obs(number, "head-urgent", "base1", queue.state().next_seq + 1);

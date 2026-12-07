@@ -129,6 +129,13 @@ pub trait SqlExecutor: SqlSession {
         &self,
         body: &mut dyn FnMut(&dyn SqlSession) -> Result<T, StoreError>,
     ) -> Result<T, StoreError>;
+
+    /// Cumulative rows written by this backend. The native rusqlite backend
+    /// reports cumulative logical changes; the Workers SQL cursor reports
+    /// `rowsWritten`. The engine samples the delta around each write.
+    fn total_changes(&self) -> u64 {
+        0
+    }
 }
 
 impl<T: SqlSession + ?Sized> SqlSession for &T {
@@ -147,6 +154,10 @@ impl<T: SqlExecutor + ?Sized> SqlExecutor for &T {
         body: &mut dyn FnMut(&dyn SqlSession) -> Result<U, StoreError>,
     ) -> Result<U, StoreError> {
         (*self).transaction(body)
+    }
+
+    fn total_changes(&self) -> u64 {
+        (*self).total_changes()
     }
 }
 
@@ -287,22 +298,78 @@ impl std::error::Error for StoreError {}
 /// SQLite.
 pub struct SqlStore<B> {
     backend: B,
+    meter: std::sync::Mutex<crate::orchestration::WriteMeter>,
+    /// Replay-safe read progress, valid only against the exact SQLite revision.
+    pub(crate) observed: std::sync::Mutex<Option<(u64, crate::orchestration::Snapshot)>>,
 }
 
 impl<B: SqlExecutor> SqlStore<B> {
     /// Opens (or reopens) the store and applies idempotent schema migrations.
     pub fn open(backend: B) -> Result<Self, StoreError> {
+        let store = Self {
+            backend,
+            meter: Default::default(),
+            observed: Default::default(),
+        };
+        store.ensure_schema()?;
+        Ok(store)
+    }
+
+    /// Applies the idempotent schema. Exposed so a runtime that drops the whole
+    /// store (Cloudflare `deleteAll`) can leave empty tables behind for the
+    /// next request instead of a transient missing-table error.
+    pub fn ensure_schema(&self) -> Result<(), StoreError> {
         for statement in SCHEMA {
-            backend.execute(statement, &[])?;
+            self.backend.execute(statement, &[])?;
+        }
+        for statement in DROPPED_INDEXES {
+            self.backend.execute(statement, &[])?;
         }
         for (table, column, declaration) in MIGRATION_COLUMNS {
-            add_column_if_missing(&backend, table, column, declaration)?;
+            add_column_if_missing(&self.backend, table, column, declaration)?;
         }
-        Ok(Self { backend })
+        Ok(())
+    }
+
+    pub(crate) fn sample_writes(
+        &self,
+        previous: Option<crate::orchestration::WriteBudget>,
+        now: u64,
+    ) -> crate::orchestration::WriteBudget {
+        self.meter.lock().unwrap().sample(previous, now)
+    }
+
+    /// A genuine provider alarm write (not a native in-process timer).
+    pub fn record_alarm_set(&self, now: u64) {
+        self.meter.lock().unwrap().record(now, 0, 1, "alarm");
+    }
+
+    pub(crate) fn record_sql(&self, now: u64, before: u64, operation: &str, folded: bool) {
+        let rows = self.total_changes().saturating_sub(before);
+        let mut meter = self.meter.lock().unwrap();
+        if folded {
+            meter.committed();
+        }
+        meter.record(now, rows, 0, operation);
     }
 
     /// Returns the persisted snapshot, or `None` before the first commit.
+    ///
+    /// A Cloudflare retention purge deletes the Durable Object's whole
+    /// storage, which also drops the SQL tables. Recreate the idempotent
+    /// schema once on a read failure so the next delivery starts a fresh
+    /// repository instead of failing on a missing table.
     pub fn load_state(&self) -> Result<Option<StateRecord>, StoreError> {
+        match self.query_state() {
+            Ok(state) => Ok(state),
+            Err(_) => {
+                self.ensure_schema()?;
+                self.query_state()
+            }
+        }
+    }
+
+    fn query_state(&self) -> Result<Option<StateRecord>, StoreError> {
         let rows = self.backend.query(
             "SELECT generation, state_json, updated_at_ms \
              FROM repository_state WHERE singleton = 1",
@@ -356,60 +423,73 @@ impl<B: SqlExecutor> SqlStore<B> {
     /// cannot record a delivery without committing its state, or commit state
     /// without recording the delivery.
     pub fn commit_inbound(&self, commit: InboundCommit) -> Result<CommitOutcome, StoreError> {
-        self.commit_inbound_inner(commit, None)
+        self.commit_inbound_inner(commit, None, false)
     }
 
     /// Accept an inbound delivery and write its event/action plus the
     /// `processed` diagnostic attempt in the same transaction as the receipt
     /// and state. A replay never updates the original receipt.
+    ///
+    /// The runtime no longer calls this path: generic receipt/diagnostic rows
+    /// are not part of the write budget. The legacy tables and this helper are
+    /// retained for older readers and for upgrade fixtures.
     pub fn commit_inbound_meta(
         &self,
         commit: InboundCommit,
         meta: &ReceiptMeta,
     ) -> Result<CommitOutcome, StoreError> {
-        self.commit_inbound_inner(commit, Some(meta))
+        self.commit_inbound_inner(commit, Some(meta), false)
+    }
+
+    /// Commit accepted state without creating a delivery receipt or attempt
+    /// row. Ingress deduplication now relies on the encoded snapshot bytes:
+    /// an exact replay that changes nothing never reaches this call.
+    pub fn commit_state(&self, commit: InboundCommit) -> Result<CommitOutcome, StoreError> {
+        self.commit_inbound_inner(commit, None, true)
     }
 
     fn commit_inbound_inner(
         &self,
         commit: InboundCommit,
         meta: Option<&ReceiptMeta>,
+        receipt_free: bool,
     ) -> Result<CommitOutcome, StoreError> {
         validate_commit(&commit)?;
         let new_generation = to_i64(commit.new_generation, "new_generation")?;
         let received_at_ms = commit.received_at_ms;
 
         self.backend.transaction(&mut |tx| {
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO delivery_receipts \
-                 (delivery_id, received_at_ms, event, action, result) \
-                 VALUES (?, ?, ?, ?, 'processed')",
-                &[
-                    SqlValue::Text(commit.delivery_id.clone()),
-                    SqlValue::Integer(received_at_ms),
-                    optional_text(meta.and_then(|meta| meta.event.as_deref())),
-                    optional_text(meta.and_then(|meta| meta.action.as_deref())),
-                ],
-            )?;
-            if inserted == 0 {
-                return Err(StoreError::DuplicateDelivery);
-            }
-            if let Some(meta) = meta {
-                // Diagnostic only, but written atomically so an accepted
-                // delivery never appears in the log without its metadata.
-                tx.execute(
-                    "INSERT INTO delivery_attempts \
-                     (delivery_id, at_ms, event, action, result) \
+            if !receipt_free {
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO delivery_receipts \
+                     (delivery_id, received_at_ms, event, action, result) \
                      VALUES (?, ?, ?, ?, 'processed')",
                     &[
                         SqlValue::Text(commit.delivery_id.clone()),
                         SqlValue::Integer(received_at_ms),
-                        optional_text(meta.event.as_deref()),
-                        optional_text(meta.action.as_deref()),
+                        optional_text(meta.and_then(|meta| meta.event.as_deref())),
+                        optional_text(meta.and_then(|meta| meta.action.as_deref())),
                     ],
                 )?;
+                if inserted == 0 {
+                    return Err(StoreError::DuplicateDelivery);
+                }
+                if let Some(meta) = meta {
+                    // Diagnostic only, but written atomically so an accepted
+                    // delivery never appears in the log without its metadata.
+                    tx.execute(
+                        "INSERT INTO delivery_attempts \
+                         (delivery_id, at_ms, event, action, result) \
+                         VALUES (?, ?, ?, ?, 'processed')",
+                        &[
+                            SqlValue::Text(commit.delivery_id.clone()),
+                            SqlValue::Integer(received_at_ms),
+                            optional_text(meta.event.as_deref()),
+                            optional_text(meta.action.as_deref()),
+                        ],
+                    )?;
+                }
             }
-
             let actual = current_generation(tx)?;
             if let Some(expected) = commit.expected_generation {
                 if actual != expected {
@@ -586,6 +666,20 @@ impl<B: SqlExecutor> SqlStore<B> {
         &self.backend
     }
 
+    /// Cumulative backend write counter, used only to fold diagnostics into a
+    /// checkpoint that is already being written.
+    pub fn total_changes(&self) -> u64 {
+        self.backend.total_changes()
+    }
+
+    /// True when the stored operational document already equals `state_json`.
+    /// Lets a caller skip work that would only rewrite identical bytes.
+    pub fn state_json_equals(&self, state_json: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .load_state()?
+            .is_some_and(|record| record.state_json == state_json))
+    }
+
     /// Number of rows still waiting for successful delivery.
     pub fn pending_count(&self) -> Result<u64, StoreError> {
         let rows = self.backend.query("SELECT COUNT(*) FROM outbox", &[])?;
@@ -624,6 +718,21 @@ impl<B: SqlExecutor> SqlStore<B> {
         let at_ms = record.updated_at_ms;
 
         self.backend.transaction(&mut |tx| {
+            // Operational state that is byte-identical does not need a new
+            // generation or timestamp. Events and check-failure evidence are
+            // never suppressed: they still force the write below.
+            if events.is_empty() && evidence.is_none() {
+                let current = tx.query(
+                    "SELECT state_json FROM repository_state WHERE singleton = 1",
+                    &[],
+                )?;
+                if current.first().is_some_and(|row| {
+                    row.text(0)
+                        .is_ok_and(|json| json == record.state_json.as_str())
+                }) {
+                    return Ok(());
+                }
+            }
             // Upsert so the first console reconcile can create the state row;
             // the generation predicate keeps the same monotonic fence once it
             // exists.
@@ -776,6 +885,21 @@ impl<B: SqlExecutor> SqlStore<B> {
             Ok((events + attempts) as u64)
         })
     }
+
+    /// Removes all repository data in one transaction. Used at the retention
+    /// deadline when an authoritative check confirms the App is absent. After
+    /// this call, `load_state()` returns `None` and a fresh event will
+    /// initialize a new snapshot.
+    pub fn purge_repository(&self) -> Result<(), StoreError> {
+        self.backend.transaction(&mut |tx| {
+            tx.execute("DELETE FROM outbox", &[])?;
+            tx.execute("DELETE FROM queue_events", &[])?;
+            tx.execute("DELETE FROM delivery_attempts", &[])?;
+            tx.execute("DELETE FROM delivery_receipts", &[])?;
+            tx.execute("DELETE FROM repository_state", &[])?;
+            Ok(())
+        })
+    }
 }
 
 const SCHEMA: &[&str] = &[
@@ -816,10 +940,6 @@ const SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS queue_events_at_id_idx ON queue_events (at_ms, id)",
     "CREATE INDEX IF NOT EXISTS queue_events_pr_at_idx ON queue_events (pr, at_ms)",
     "CREATE INDEX IF NOT EXISTS queue_events_pr_at_id_desc_idx      ON queue_events (pr, at_ms DESC, id DESC)",
-    "CREATE INDEX IF NOT EXISTS queue_events_a_idx ON queue_events (a)",
-    "CREATE INDEX IF NOT EXISTS queue_events_b_idx ON queue_events (b)",
-    "CREATE INDEX IF NOT EXISTS queue_events_c_idx ON queue_events (c)",
-    "CREATE INDEX IF NOT EXISTS queue_events_s_idx ON queue_events (s)",
     "CREATE TABLE IF NOT EXISTS outbox (
          seq INTEGER PRIMARY KEY AUTOINCREMENT,
          dedupe_key TEXT NOT NULL UNIQUE,
@@ -833,9 +953,21 @@ const SCHEMA: &[&str] = &[
      )",
     "CREATE INDEX IF NOT EXISTS outbox_due_idx \
      ON outbox (available_at_ms, lease_until_ms)",
-    "CREATE INDEX IF NOT EXISTS delivery_receipts_received_idx \
-     ON delivery_receipts (received_at_ms)",
     "CREATE INDEX IF NOT EXISTS delivery_attempts_at_idx ON delivery_attempts (at_ms)",
+];
+
+/// Idempotent removal of indexes with no query plan that uses them against a
+/// populated database. Constraint-backed indexes are untouched and no table
+/// is rebuilt. `queue_events_at_id_idx` and `queue_events_pr_at_id_desc_idx`
+/// stay: stats names them with `INDEXED BY`. `queue_events_pr_at_idx` serves
+/// the events page. The four sha/hint indexes and the receipt timestamp index
+/// are not referenced by any retained query.
+const DROPPED_INDEXES: &[&str] = &[
+    "DROP INDEX IF EXISTS queue_events_a_idx",
+    "DROP INDEX IF EXISTS queue_events_b_idx",
+    "DROP INDEX IF EXISTS queue_events_c_idx",
+    "DROP INDEX IF EXISTS queue_events_s_idx",
+    "DROP INDEX IF EXISTS delivery_receipts_received_idx",
 ];
 
 /// Columns added to pre-existing tables. SQLite has no `ADD COLUMN IF NOT
@@ -1067,6 +1199,10 @@ mod tests {
     }
 
     impl SqlExecutor for Connection {
+        fn total_changes(&self) -> u64 {
+            Connection::total_changes(self)
+        }
+
         fn transaction<T>(
             &self,
             body: &mut dyn FnMut(&dyn SqlSession) -> Result<T, StoreError>,
@@ -1099,6 +1235,10 @@ mod tests {
     }
 
     impl SqlExecutor for TestDb {
+        fn total_changes(&self) -> u64 {
+            self.conn.total_changes()
+        }
+
         fn transaction<T>(
             &self,
             body: &mut dyn FnMut(&dyn SqlSession) -> Result<T, StoreError>,
@@ -1135,6 +1275,103 @@ mod tests {
             SqlStore::open(&db).expect("first file open");
         }
         SqlStore::open(&db).expect("second file open");
+    }
+
+    #[test]
+    fn populated_old_schema_keeps_rows_and_drops_only_unused_indexes() {
+        let db = TestDb::file();
+        {
+            SqlStore::open(&db).expect("create current schema");
+        }
+        // Recreate the indexes an older binary created, and add populated
+        // history the old schema must keep readable.
+        for sql in [
+            "CREATE INDEX queue_events_a_idx ON queue_events (a)",
+            "CREATE INDEX queue_events_b_idx ON queue_events (b)",
+            "CREATE INDEX queue_events_c_idx ON queue_events (c)",
+            "CREATE INDEX queue_events_s_idx ON queue_events (s)",
+            "CREATE INDEX delivery_receipts_received_idx ON delivery_receipts (received_at_ms)",
+        ] {
+            execute(&db.conn, sql, &[]).expect("old index");
+        }
+        execute(
+            &db.conn,
+            "INSERT INTO queue_events (at_ms, kind, source, detail_json) VALUES (1, 'old', 'system', '{}')",
+            &[],
+        )
+        .expect("old event");
+        execute(
+            &db.conn,
+            "INSERT INTO queue_events (at_ms, kind, source, detail_json) VALUES (?, 'recent', 'system', '{}')",
+            &[SqlValue::Integer(90 * 24 * 60 * 60 * 1000 + 1)],
+        )
+        .expect("recent event");
+
+        let store = SqlStore::open(&db).expect("old database opens");
+        let rows = query(&db.conn, "PRAGMA index_list(queue_events)", &[]).unwrap();
+        let names: Vec<String> = rows
+            .iter()
+            .map(|row| row.text(1).unwrap().to_owned())
+            .collect();
+        for dropped in [
+            "queue_events_a_idx",
+            "queue_events_b_idx",
+            "queue_events_c_idx",
+            "queue_events_s_idx",
+        ] {
+            assert!(!names.iter().any(|name| name == dropped), "{names:?}");
+        }
+        assert!(names.iter().any(|name| name == "queue_events_at_id_idx"));
+        assert!(names
+            .iter()
+            .any(|name| name == "queue_events_pr_at_id_desc_idx"));
+
+        // Ninety-day retention still removes only the older row.
+        let deleted = store
+            .prune_history(90 * 24 * 60 * 60 * 1000, 90 * 24 * 60 * 60 * 1000, 100)
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let kept = query(&db.conn, "SELECT kind FROM queue_events ORDER BY id", &[]).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text(0).unwrap(), "recent");
+    }
+
+    #[test]
+    fn unused_non_constraint_indexes_are_dropped_idempotently() {
+        let db = TestDb::file();
+        {
+            SqlStore::open(&db).expect("first open");
+        }
+        SqlStore::open(&db).expect("second open");
+        for table in ["queue_events", "delivery_receipts"] {
+            let rows = query(&db.conn, &format!("PRAGMA index_list({table})"), &[]).unwrap();
+            let names: Vec<String> = rows
+                .iter()
+                .map(|row| row.text(1).unwrap().to_owned())
+                .collect();
+            for dropped in [
+                "queue_events_a_idx",
+                "queue_events_b_idx",
+                "queue_events_c_idx",
+                "queue_events_s_idx",
+                "delivery_receipts_received_idx",
+            ] {
+                assert!(
+                    !names.iter().any(|name| name == dropped),
+                    "{dropped} must stay dropped on {table}: {names:?}"
+                );
+            }
+        }
+        // Stats names these two explicitly with INDEXED BY; they must survive.
+        let rows = query(&db.conn, "PRAGMA index_list(queue_events)", &[]).unwrap();
+        let names: Vec<String> = rows
+            .iter()
+            .map(|row| row.text(1).unwrap().to_owned())
+            .collect();
+        assert!(names.iter().any(|name| name == "queue_events_at_id_idx"));
+        assert!(names
+            .iter()
+            .any(|name| name == "queue_events_pr_at_id_desc_idx"));
     }
 
     #[test]
@@ -1812,6 +2049,117 @@ mod tests {
             .unwrap();
         assert_eq!(attempts[0].integer(0).unwrap(), 0);
         assert_eq!(store.prune_history(10_000, 10_000, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn purge_removes_every_row_and_a_later_delivery_starts_fresh() {
+        let store = SqlStore::open(TestDb::memory()).unwrap();
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "before-purge".into(),
+                received_at_ms: 100,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: "{\"n\":1}".into(),
+                outbox: vec![transition("cmd-1", 100)],
+            })
+            .unwrap();
+        store
+            .record_delivery_attempt(DeliveryAttempt {
+                delivery_id: "ignored-1".into(),
+                at_ms: 100,
+                event: None,
+                action: None,
+                result: "ignored".into(),
+            })
+            .unwrap();
+        store
+            .checkpoint_with_events(
+                StateRecord {
+                    generation: 2,
+                    state_json: "{\"n\":2}".into(),
+                    updated_at_ms: 200,
+                },
+                &[QueueEventRow {
+                    at_ms: 200,
+                    kind: "enqueued".into(),
+                    pr: Some(7),
+                    generation: Some(1),
+                    source: "system".into(),
+                    actor: None,
+                    request_id: None,
+                    a: None,
+                    b: None,
+                    c: None,
+                    s: None,
+                    detail_json: "{}".into(),
+                }],
+            )
+            .unwrap();
+
+        store.purge_repository().unwrap();
+        assert_eq!(store.load_state().unwrap(), None);
+        assert_eq!(store.pending_count().unwrap(), 0);
+        for table in [
+            "delivery_receipts",
+            "delivery_attempts",
+            "queue_events",
+            "outbox",
+            "repository_state",
+        ] {
+            let rows = store
+                .backend
+                .query(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                .unwrap();
+            assert_eq!(rows[0].integer(0).unwrap(), 0, "{table} must be empty");
+        }
+
+        // The same store accepts a first-ever delivery with no stale fence.
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "after-purge".into(),
+                received_at_ms: 300,
+                expected_generation: Some(0),
+                new_generation: 1,
+                state_json: "{\"n\":3}".into(),
+                outbox: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            store.load_state().unwrap(),
+            Some(state(1, "{\"n\":3}", 300))
+        );
+    }
+
+    #[test]
+    fn a_missing_schema_is_recreated_on_the_next_state_read() {
+        let store = SqlStore::open(TestDb::memory()).unwrap();
+        // A Cloudflare `deleteAll` purge drops the tables as well as the rows.
+        for table in [
+            "outbox",
+            "queue_events",
+            "delivery_attempts",
+            "delivery_receipts",
+            "repository_state",
+        ] {
+            store
+                .backend
+                .execute(&format!("DROP TABLE {table}"), &[])
+                .unwrap();
+        }
+        assert_eq!(store.load_state().unwrap(), None);
+        // The read recreated the schema, so a fresh commit works.
+        store
+            .commit_inbound(InboundCommit {
+                delivery_id: "fresh".into(),
+                received_at_ms: 10,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: "{}".into(),
+                outbox: vec![],
+            })
+            .unwrap();
+        assert_eq!(store.load_state().unwrap(), Some(state(1, "{}", 10)));
     }
 
     #[test]

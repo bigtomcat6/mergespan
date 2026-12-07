@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 
 use mergespan_core::{
     Action, CheckConclusion, CheckObservation, CheckSource, CheckState, CheckStatus,
-    ChecksObservation, Command, CommandId, CommandOutcome, CommandSettlement, Config,
+    ChecksObservation, CiMode, Command, CommandId, CommandOutcome, CommandSettlement, Config,
     DequeueReason, Event, EventDetail, EventKind, EventSource, FailureKind, Generation, HeadActor,
     MergeReadinessObservation, ObservationActor, PrNumber, PrState, PullRequestObservation,
-    QueueEvent, Sha, State, reduce,
+    QueueEvent, Sha, State, WorkflowOverlap, WorkflowPermissionEvidence, reduce,
 };
 
 const BASE: &str = "a1";
@@ -18,6 +18,7 @@ fn config() -> Config {
         required_checks: vec!["ci".into()],
         timeout_minutes: 60,
         same_repo_only: false,
+        ci_mode: CiMode::PrAndQueue,
     }
 }
 
@@ -65,12 +66,33 @@ impl Harness {
         }
     }
 
-    fn apply(&mut self, event: Event) -> Vec<Command> {
+    fn apply_raw(&mut self, event: Event) -> Vec<Command> {
         let transition = reduce(self.state.clone(), event);
         self.state = transition.state;
         self.commands.extend(transition.commands.iter().cloned());
         self.events.extend(transition.events);
         transition.commands
+    }
+
+    /// Legacy tests exercise ordinary candidates. In pr_and_queue the first
+    /// queue-front command is now a reuse proof; settle it as unproven here so
+    /// existing tests keep asserting the ordinary candidate path. Reuse tests
+    /// use [`Self::apply_raw`] to see the proof itself.
+    fn apply(&mut self, event: Event) -> Vec<Command> {
+        let mut all = self.apply_raw(event);
+        let mut latest = all.clone();
+        while let Some(proof) = find_action(&latest, |action| {
+            matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+        }) {
+            let id = proof.id;
+            latest = self.apply_raw(Event::CommandSettled(CommandSettlement {
+                command_id: id,
+                at_ms: 0,
+                outcome: CommandOutcome::PullRequestHeadReuseUnavailable,
+            }));
+            all.extend(latest.iter().cloned());
+        }
+        all
     }
 
     /// Apply one event and return only the events it produced.
@@ -341,6 +363,34 @@ fn config_applies_documented_defaults() {
     assert_eq!(parsed.urgent_label, "urgent");
     assert_eq!(parsed.timeout_minutes, 60);
     assert!(!parsed.same_repo_only);
+    assert_eq!(parsed.ci_mode, CiMode::PrAndQueue);
+}
+
+#[test]
+fn config_parses_both_ci_modes_with_snake_case_values() {
+    let pr_and_queue = Config::from_toml("required_checks = [\"ci\"]\nci_mode = \"pr_and_queue\"")
+        .expect("explicit default mode");
+    assert_eq!(pr_and_queue.ci_mode, CiMode::PrAndQueue);
+
+    let queue_only = Config::from_toml("required_checks = [\"ci\"]\nci_mode = \"queue_only\"")
+        .expect("queue-only mode");
+    assert_eq!(queue_only.ci_mode, CiMode::QueueOnly);
+    assert!(queue_only.validate().is_ok());
+    assert!(Config::from_toml("required_checks = []\nci_mode = \"queue_only\"").is_err());
+}
+
+#[test]
+fn config_rejects_unknown_ci_mode_with_the_allowed_values() {
+    for value in ["queue-only", "QueueOnly", "queue"] {
+        let error = Config::from_toml(&format!(
+            "required_checks = [\"ci\"]\nci_mode = \"{value}\""
+        ))
+        .expect_err("only the documented snake_case values are accepted");
+        let message = error.to_string();
+        assert!(message.contains("ci_mode"), "{message}");
+        assert!(message.contains("pr_and_queue"), "{message}");
+        assert!(message.contains("queue_only"), "{message}");
+    }
 }
 
 #[test]
@@ -352,12 +402,13 @@ fn inferred_config_uses_safe_defaults_and_requires_checks() {
     assert_eq!(inferred.required_checks, vec!["ci"]);
     assert_eq!(inferred.timeout_minutes, 60);
     assert!(inferred.same_repo_only);
+    assert_eq!(inferred.ci_mode, CiMode::PrAndQueue);
     assert!(inferred.validate().is_ok());
     assert!(Config::inferred("main", Vec::new()).validate().is_err());
 }
 
 #[test]
-fn config_rejects_unsafe_or_unknown_settings() {
+fn config_rejects_unsafe_settings() {
     assert!(Config::from_toml("required_checks = []").is_err());
     assert!(
         Config::from_toml(
@@ -369,8 +420,123 @@ required_checks = ["ci"]
         )
         .is_err()
     );
-    assert!(Config::from_toml("required_checks = [\"ci\"]\nunknown = 1").is_err());
     assert!(Config::from_toml("required_checks = [\"ci\"]\ntimeout_minutes = 0").is_err());
+}
+
+#[test]
+fn config_collects_unknown_top_level_fields_with_optional_suggestions() {
+    let (parsed, warnings) = Config::from_toml_with_warnings(
+        r#"
+required_checks = ["ci"]
+requird_checks = ["lint"]
+future_option = true
+
+[future_table]
+enabled = true
+"#,
+    )
+    .expect("unknown top-level settings are ignored");
+
+    assert_eq!(parsed.required_checks, vec!["ci"]);
+    let names: Vec<&str> = warnings
+        .iter()
+        .map(|warning| warning.field.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["future_option", "future_table", "requird_checks"]
+    );
+
+    let typo = warnings
+        .iter()
+        .find(|warning| warning.field == "requird_checks")
+        .expect("typo warning");
+    assert_eq!(typo.suggestion.as_deref(), Some("required_checks"));
+    let future = warnings
+        .iter()
+        .find(|warning| warning.field == "future_option")
+        .expect("future option warning");
+    assert_eq!(future.suggestion, None);
+}
+
+#[test]
+fn config_unknown_fields_alone_do_not_invalidate_the_config() {
+    let parsed = Config::from_toml(
+        "required_checks = [\"ci\"]\nfuture_option = true\nlegacy_label = \"old\"\n",
+    )
+    .expect("unknown top-level settings stay non-blocking");
+    assert_eq!(parsed.required_checks, vec!["ci"]);
+    assert_eq!(parsed.queue_label, "queue");
+}
+
+#[test]
+fn config_accepts_typed_u64_values_and_ignores_unknown_integers() {
+    let (parsed, warnings) = Config::from_toml_with_warnings(
+        "required_checks = [\"ci\"]\n\
+         timeout_minutes = 9223372036854775808\n\
+         future_option = 18446744073709551615\n",
+    )
+    .expect("typed u64 values stay valid");
+    assert_eq!(parsed.timeout_minutes, 9223372036854775808);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].field, "future_option");
+}
+
+#[test]
+fn config_warnings_survive_typed_failures_but_not_syntax_errors() {
+    let warnings = Config::warnings_from_toml("requird_checks = [\"ci\"]\n");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].field, "requird_checks");
+    assert_eq!(warnings[0].suggestion.as_deref(), Some("required_checks"));
+
+    assert!(Config::warnings_from_toml("required_checks = [\n").is_empty());
+}
+
+#[test]
+fn config_min_version_accepts_lower_equal_and_ignores_build_metadata() {
+    Config::from_toml("required_checks = [\"ci\"]\nmin_version = \"0.0.1\"")
+        .expect("an older minimum is satisfied");
+    let current = env!("CARGO_PKG_VERSION");
+    Config::from_toml(&format!(
+        "required_checks = [\"ci\"]\nmin_version = \"{current}+build.9\""
+    ))
+    .expect("build metadata does not affect semver precedence");
+}
+
+#[test]
+fn config_min_version_above_the_running_version_fails_with_both_versions() {
+    let error = Config::from_toml("required_checks = [\"ci\"]\nmin_version = \"999.0.0\"\n")
+        .expect_err("a newer minimum must fail closed");
+    let message = error.to_string();
+    assert!(message.contains("min_version"), "{message}");
+    assert!(message.contains("999.0.0"), "{message}");
+    assert!(message.contains(env!("CARGO_PKG_VERSION")), "{message}");
+}
+
+#[test]
+fn config_min_version_requires_a_strict_semver_string() {
+    for source in [
+        "required_checks = [\"ci\"]\nmin_version = \"v0.2.0\"\n",
+        "required_checks = [\"ci\"]\nmin_version = \"0.2\"\n",
+        "required_checks = [\"ci\"]\nmin_version = 2\n",
+    ] {
+        let error = Config::from_toml(source).expect_err("invalid minimum must fail closed");
+        let message = error.to_string();
+        assert!(message.contains("min_version"), "{message}");
+    }
+}
+
+#[test]
+fn config_min_version_is_parse_only() {
+    let (parsed, warnings) =
+        Config::from_toml_with_warnings("required_checks = [\"ci\"]\nmin_version = \"0.0.1\"\n")
+            .expect("valid minimum");
+    assert!(warnings.is_empty(), "min_version is a known key");
+    let encoded = toml::to_string(&parsed).expect("config serializes");
+    assert!(
+        !encoded.contains("min_version"),
+        "checkpoints must not gain a parse-only field: {encoded}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -466,7 +632,343 @@ fn candidate_creation_records_exact_abc_and_tree() {
         })
         .collect::<Vec<_>>();
     assert_eq!(commands.len(), 1);
-    assert_eq!(started.create_id, 1);
+    // The reuse proof is settled as unproven before the candidate command, so
+    // the legacy helper no longer sees command id 1 here.
+    assert!(started.create_id > 1);
+}
+
+#[test]
+fn pr_head_reuse_proof_hands_off_to_guarded_merge_with_reuse_only_cleanup() {
+    let mut harness = Harness::new();
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(70, "b70", 1)));
+    let proof = find_action(&commands, |action| {
+        matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+    })
+    .expect("reuse proof")
+    .clone();
+    assert_eq!(
+        proof.action,
+        Action::VerifyPullRequestHeadReuse {
+            branch: "mergespan/queue/70".into(),
+            base_ref: "main".into(),
+            base_sha: BASE.into(),
+            head_sha: "b70".into(),
+        }
+    );
+    assert!(create_command_or_none(&commands).is_none());
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::ProvingReuse { command_id } if command_id == proof.id
+    ));
+
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: proof.id,
+        at_ms: 1_000,
+        outcome: CommandOutcome::PullRequestHeadReusable {
+            base_sha: BASE.into(),
+            head_sha: "b70".into(),
+            head_tree_sha: "t70".into(),
+        },
+    }));
+    let merge = merge_command(&commands).expect("guarded merge").clone();
+    assert_eq!(
+        merge.action,
+        Action::MergePullRequest {
+            branch: "mergespan/queue/70".into(),
+            head_sha: "b70".into(),
+            base_sha: BASE.into(),
+            candidate_sha: "b70".into(),
+            candidate_tree_sha: "t70".into(),
+            validation_deadline_at_ms: Some(1_000 + 60 * 60_000),
+            reuse_pr_head: true,
+        }
+    );
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::PreparingMerge { command_id } if command_id == merge.id
+    ));
+
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: merge.id,
+        at_ms: 2_000,
+        outcome: CommandOutcome::PullRequestMerged {
+            merge_sha: "m70".into(),
+            parent_sha: BASE.into(),
+            tree_sha: "t70".into(),
+        },
+    }));
+    assert!(harness.state.active.is_none());
+    assert!(check_states(&commands).contains(&CheckState::Success));
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary.contains("Reused the pull request head checks"))
+    );
+    let cleanup = cleanup_commands(&commands);
+    assert_eq!(cleanup.len(), 1);
+    assert!(matches!(
+        cleanup[0].action,
+        Action::CleanupCandidate {
+            candidate_sha: None,
+            reuse_pr_head: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn pr_head_reuse_unavailable_builds_candidate_without_a_ref_cleanup() {
+    let mut harness = Harness::new();
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(71, "b71", 1)));
+    let proof = find_action(&commands, |action| {
+        matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+    })
+    .expect("reuse proof")
+    .clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: proof.id,
+        at_ms: 1_000,
+        outcome: CommandOutcome::PullRequestHeadReuseUnavailable,
+    }));
+    let create = create_command(&commands);
+    assert!(matches!(
+        create.action,
+        Action::CreateCandidate { ref head_sha, .. } if head_sha == "b71"
+    ));
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(matches!(
+        harness.active().phase,
+        mergespan_core::CandidatePhase::Creating { command_id } if command_id == create.id
+    ));
+    assert!(!harness.active().reuse_pr_head);
+    assert!(harness.active().reuse_pr_head_disallowed);
+}
+
+#[test]
+fn reuse_final_unavailable_before_green_rebuilds_and_retires_only_local_intent() {
+    let mut harness = Harness::new();
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(72, "b72", 1)));
+    let proof = find_action(&commands, |action| {
+        matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+    })
+    .expect("reuse proof")
+    .clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: proof.id,
+        at_ms: 1_000,
+        outcome: CommandOutcome::PullRequestHeadReusable {
+            base_sha: BASE.into(),
+            head_sha: "b72".into(),
+            head_tree_sha: "t72".into(),
+        },
+    }));
+    let merge = merge_command(&commands).expect("reuse merge").clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: merge.id,
+        at_ms: 2_000,
+        outcome: CommandOutcome::PullRequestHeadReuseUnavailable,
+    }));
+    let cleanup = cleanup_commands(&commands);
+    assert_eq!(cleanup.len(), 1);
+    assert!(matches!(
+        cleanup[0].action,
+        Action::CleanupCandidate {
+            candidate_sha: None,
+            reuse_pr_head: true,
+            ..
+        }
+    ));
+    let create = create_command(&commands);
+    assert!(cleanup[0].id < create.id);
+    assert!(!harness.active().reuse_pr_head);
+    assert!(harness.active().reuse_pr_head_disallowed);
+    assert!(harness.state.pending_cleanup.contains_key(&cleanup[0].id));
+}
+
+#[test]
+fn reuse_parent_mismatch_after_put_pauses_and_fails_the_gate() {
+    // The reducer, not only the direct engine command call, must turn a
+    // post-preflight parent mismatch on a reused head into a pause and a
+    // visible failed gate. The merge is already committed by GitHub; the
+    // queue must never report it as matched success.
+    let mut harness = Harness::new();
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(75, "b75", 1)));
+    let proof = find_action(&commands, |action| {
+        matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+    })
+    .expect("reuse proof")
+    .clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: proof.id,
+        at_ms: 1_000,
+        outcome: CommandOutcome::PullRequestHeadReusable {
+            base_sha: BASE.into(),
+            head_sha: "b75".into(),
+            head_tree_sha: "t75".into(),
+        },
+    }));
+    let merge = merge_command(&commands).expect("reuse merge").clone();
+
+    let event_mark = harness.events.len();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: merge.id,
+        at_ms: 2_000,
+        outcome: CommandOutcome::PullRequestMerged {
+            merge_sha: "m75".into(),
+            parent_sha: "f75".into(),
+            tree_sha: "t75".into(),
+        },
+    }));
+    let events = &harness.events[event_mark..];
+
+    assert!(harness.state.active.is_none());
+    let pause = harness.state.paused.as_ref().expect("paused queue");
+    assert_eq!(pause.reason, mergespan_core::PauseReason::PostMergeMismatch);
+    assert_eq!(pause.pr, Some(75));
+    assert_eq!(
+        pause
+            .expected
+            .as_ref()
+            .map(|expected| expected.parent.as_str()),
+        Some(BASE)
+    );
+    assert_eq!(
+        pause.actual.as_ref().map(|actual| actual.parent.as_str()),
+        Some("f75")
+    );
+    assert_eq!(kinds(events), vec![EventKind::Merged, EventKind::Paused]);
+    assert!(matches!(
+        &events[0].detail,
+        EventDetail::Merged { matched: false, .. }
+    ));
+    assert!(check_states(&commands).contains(&CheckState::Failure));
+    assert!(
+        check_summaries(&commands)
+            .iter()
+            .any(|summary| summary.contains("Post-merge verification failed"))
+    );
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert!(matches!(
+        cleanup_commands(&commands)[0].action,
+        Action::CleanupCandidate {
+            candidate_sha: None,
+            reuse_pr_head: true,
+            ..
+        }
+    ));
+    assert!(comment_commands(&commands).len() == 1);
+}
+
+#[test]
+fn stale_reuse_merge_keeps_ordinary_path_until_a_base_refresh() {
+    let mut harness = Harness::new();
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(73, "b73", 1)));
+    let proof = find_action(&commands, |action| {
+        matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+    })
+    .expect("reuse proof")
+    .clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: proof.id,
+        at_ms: 1_000,
+        outcome: CommandOutcome::PullRequestHeadReusable {
+            base_sha: BASE.into(),
+            head_sha: "b73".into(),
+            head_tree_sha: "t73".into(),
+        },
+    }));
+    let merge = merge_command(&commands).expect("reuse merge").clone();
+    let commands = harness.apply_raw(Event::CommandSettled(CommandSettlement {
+        command_id: merge.id,
+        at_ms: 2_000,
+        outcome: CommandOutcome::Failed {
+            kind: FailureKind::Stale,
+            message: "head moved before PUT".into(),
+        },
+    }));
+    assert!(cleanup_commands(&commands).iter().all(|command| matches!(
+        command.action,
+        Action::CleanupCandidate {
+            reuse_pr_head: true,
+            ..
+        }
+    )));
+    assert!(
+        harness
+            .record(73)
+            .queue
+            .is_some_and(|queue| queue.reuse_pr_head_disallowed)
+    );
+
+    let commands = acknowledge_cleanup(&mut harness, &commands);
+    assert!(
+        find_action(&commands, |action| matches!(
+            action,
+            Action::VerifyPullRequestHeadReuse { .. }
+        ))
+        .is_none(),
+        "the requeued generation must stay ordinary"
+    );
+    assert_eq!(create_command(&commands).pr, 73);
+    let next_create = create_command(&commands).clone();
+
+    // The ordinary rebuild is active on the old base. An authoritative base
+    // move requeues it, but the discarded proof must stay discarded: the next
+    // action builds a candidate at the fresh base instead of re-proving the
+    // same head against a new ancestor.
+    let mut moved = pr_obs(73, "b73", 2);
+    moved.base_sha = "a2".into();
+    let commands = harness.apply_raw(Event::PullRequestObserved(moved));
+    assert!(cleanup_commands(&commands).iter().all(|command| matches!(
+        command.action,
+        Action::CleanupCandidate {
+            reuse_pr_head: false,
+            ..
+        }
+    )));
+    assert!(
+        harness
+            .record(73)
+            .queue
+            .is_some_and(|queue| queue.reuse_pr_head_disallowed),
+        "a base refresh must not resurrect the discarded reuse proof"
+    );
+
+    // The same PR is at the queue front again. Acknowledge the ordinary
+    // cleanup and observe the next action: it is a creation at a2, never a
+    // second reuse probe.
+    let commands = acknowledge_cleanup(&mut harness, &commands);
+    assert!(
+        find_action(&commands, |action| matches!(
+            action,
+            Action::VerifyPullRequestHeadReuse { .. }
+        ))
+        .is_none(),
+        "no re-probe until a new queue entry"
+    );
+    let rebuilt = create_command(&commands);
+    assert!(rebuilt.id > next_create.id);
+    assert!(matches!(
+        rebuilt.action,
+        Action::CreateCandidate { ref base_sha, .. } if base_sha == "a2"
+    ));
+}
+
+#[test]
+fn queue_only_never_emits_the_reuse_proof() {
+    let mut config = config();
+    config.ci_mode = CiMode::QueueOnly;
+    let mut harness = Harness::with_config(config);
+    let commands = harness.apply_raw(Event::PullRequestObserved(pr_obs(74, "b74", 1)));
+    assert!(
+        find_action(&commands, |action| {
+            matches!(action, Action::VerifyPullRequestHeadReuse { .. })
+        })
+        .is_none()
+    );
+    assert_eq!(create_command(&commands).pr, 74);
 }
 
 #[test]
@@ -723,6 +1225,276 @@ fn merge_conflict_dequeues_without_auto_retry() {
             .any(|summary| summary.contains("Merge conflict while building candidate: conflict"))
     );
     assert_no_merge(&commands);
+}
+
+#[test]
+fn workflow_permission_refusal_dequeues_with_shared_actionable_detail_and_cleanup() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(73, "b73", 1));
+    let create = create_command(&commands).clone();
+    let evidence = WorkflowPermissionEvidence {
+        refused_path: ".github/workflows/verify.yml".into(),
+        behind_by: Some(2),
+        overlap: WorkflowOverlap::Confirmed,
+        overlapping_workflows: vec![".github/workflows/verify.yml".into()],
+    };
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::WorkflowPermissionRefused {
+            branch: Some("mergespan/queue/73".into()),
+            evidence,
+        },
+    );
+
+    assert!(harness.state.active.is_none());
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body, .. } => body,
+        _ => unreachable!(),
+    };
+    for expected in [
+        "workflow-permission grounds",
+        ".github/workflows/verify.yml",
+        "2 commits behind the `main` base",
+        "confirmed overlaps",
+        "```sh\ngit fetch origin && git merge 'origin/main'\n```",
+        "add the `queue` label again",
+        "Synchronizing the branch is a workaround",
+        "approved Workflows write access and has accepted it",
+    ] {
+        assert!(body.contains(expected), "missing {expected:?} in {body}");
+    }
+    assert!(!body.contains("No need to grant"));
+    assert!(!body.contains("GitHub response:"));
+    assert!(!body.contains("conflicts with the base branch"));
+
+    let summaries = check_summaries(&commands);
+    assert!(
+        summaries.iter().any(|summary| {
+            summary.contains("Workflow permission refusal:")
+                && summary.contains(".github/workflows/verify.yml")
+                && summary.contains("2 commits behind the `main` base")
+                && summary.contains("```sh\ngit fetch origin && git merge 'origin/main'\n```")
+                && summary.contains("Synchronizing the branch is a workaround")
+                && !summary.contains("GitHub response:")
+        }),
+        "{summaries:?}"
+    );
+
+    let dequeued = harness
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::Dequeued)
+        .expect("dequeue event");
+    match &dequeued.detail {
+        EventDetail::Dequeued {
+            reason, message, ..
+        } => {
+            assert_eq!(*reason, DequeueReason::WorkflowPermission);
+            let message = message.as_deref().expect("dequeue message");
+            assert!(message.contains(".github/workflows/verify.yml"));
+            assert!(message.contains("2 commits behind"));
+            assert!(message.contains("Synchronizing the branch is a workaround"));
+            assert!(!message.contains("GitHub response:"));
+        }
+        other => panic!("unexpected detail: {other:?}"),
+    }
+    assert_no_merge(&commands);
+}
+
+#[test]
+fn workflow_permission_refusal_without_owned_ref_skips_cleanup_but_keeps_detail() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(74, "b74", 1));
+    let create = create_command(&commands).clone();
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::WorkflowPermissionRefused {
+            branch: None,
+            evidence: WorkflowPermissionEvidence {
+                refused_path: ".github/workflows/verify.yml".into(),
+                behind_by: None,
+                overlap: WorkflowOverlap::Unknown,
+                overlapping_workflows: Vec::new(),
+            },
+        },
+    );
+
+    assert!(harness.state.active.is_none());
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(harness.state.pending_cleanup.is_empty());
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body, .. } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("could not determine whether the pull request head"));
+    assert!(body.contains("If the head is behind"));
+    assert!(body.contains("If the head already includes the base"));
+    assert!(body.contains("approved Workflows write access and has accepted it"));
+    assert!(!body.contains("No need to grant"));
+    assert!(!body.contains("conflicts with the base branch"));
+}
+
+#[test]
+fn workflow_permission_refusal_for_current_head_asks_an_administrator() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(75, "b75", 1));
+    let create = create_command(&commands).clone();
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::WorkflowPermissionRefused {
+            branch: Some("mergespan/queue/75".into()),
+            evidence: WorkflowPermissionEvidence {
+                refused_path: ".github/workflows/verify.yml".into(),
+                behind_by: Some(0),
+                overlap: WorkflowOverlap::Unknown,
+                overlapping_workflows: Vec::new(),
+            },
+        },
+    );
+
+    let body = match &comment_commands(&commands)[0].action {
+        Action::Comment { body, .. } => body,
+        _ => unreachable!(),
+    };
+    assert!(body.contains("already includes the current `main` base"));
+    assert!(body.contains("Ask a repository administrator"));
+    assert!(body.contains("workflow rules"));
+    assert!(body.contains("approved Workflows write access and has accepted it"));
+    assert!(!body.contains("git fetch origin"));
+    assert!(!body.contains("No need to grant"));
+    assert!(!body.contains("conflicts with the base branch"));
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+}
+
+#[test]
+fn recovery_sibling_branch_is_persisted_and_used_for_readiness_and_merge() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(70, "b70", 1));
+    let create = create_command(&commands).clone();
+    let base_sha = match &create.action {
+        Action::CreateCandidate { base_sha, .. } => base_sha.clone(),
+        _ => unreachable!(),
+    };
+    let generation = create.generation;
+    let branch = "mergespan/queue/70-r4";
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreatedOnBranch {
+            base_sha: base_sha.clone(),
+            candidate_sha: "c70".into(),
+            candidate_tree_sha: "t70".into(),
+            branch: branch.into(),
+        },
+    );
+    assert_eq!(harness.active().branch, branch);
+    assert!(create_command_or_none(&commands).is_none());
+
+    let commands = harness.apply(Event::ChecksObserved(ChecksObservation {
+        pr: 70,
+        generation,
+        candidate_sha: "c70".into(),
+        checks: vec![check("ci", "c70", CheckConclusion::Success, 10, None)],
+        seq: 2,
+    }));
+    let verify = verify_command(&commands).expect("verify");
+    assert!(matches!(
+        &verify.action,
+        Action::VerifyMergeReadiness { branch: selected, .. } if selected == branch
+    ));
+    let commands = harness.apply(Event::MergeReadinessObserved(MergeReadinessObservation {
+        request_id: verify.id,
+        pr: 70,
+        generation,
+        pull_request: pr_obs(70, "b70", 3),
+        base_sha: base_sha.clone(),
+        candidate_ref_sha: "c70".into(),
+        candidate_tree_sha: "t70".into(),
+    }));
+    let merge = merge_command(&commands).expect("merge");
+    assert!(matches!(
+        &merge.action,
+        Action::MergePullRequest { branch: selected, .. } if selected == branch
+    ));
+
+    let commands = harness.timer(1_000 + 60 * 60_000);
+    let cleanup = cleanup_commands(&commands);
+    assert_eq!(cleanup.len(), 1);
+    assert!(matches!(
+        &cleanup[0].action,
+        Action::CleanupCandidate { branch: selected, .. } if selected == branch
+    ));
+}
+
+#[test]
+fn candidate_creation_failed_on_sibling_cleans_only_that_ref() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(71, "b71", 1));
+    let create = create_command(&commands).clone();
+    let branch = "mergespan/queue/71-r5";
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreationFailed {
+            kind: FailureKind::MergeConflict,
+            message: "conflict on sibling".into(),
+            branch: Some(branch.into()),
+        },
+    );
+    assert!(harness.state.active.is_none());
+    let cleanup = cleanup_commands(&commands);
+    assert_eq!(cleanup.len(), 1);
+    assert!(matches!(
+        &cleanup[0].action,
+        Action::CleanupCandidate { branch: selected, .. } if selected == branch
+    ));
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
+}
+
+#[test]
+fn candidate_creation_failed_without_owned_ref_never_cleans_the_deterministic_branch() {
+    let mut harness = Harness::new();
+    let commands = harness.observe(pr_obs(72, "b72", 1));
+    let create = create_command(&commands).clone();
+    let commands = harness.settle(
+        create.id,
+        1_000,
+        CommandOutcome::CandidateCreationFailed {
+            kind: FailureKind::Other,
+            message: "deterministic ref is not ours".into(),
+            branch: None,
+        },
+    );
+    assert!(harness.state.active.is_none());
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(harness.state.pending_cleanup.is_empty());
+    assert_eq!(
+        remove_label_command(&commands).action,
+        Action::RemoveLabel {
+            label: "queue".into()
+        }
+    );
 }
 
 #[test]
@@ -1108,6 +1880,7 @@ fn final_freshness_success_merges_with_b() {
             candidate_sha: "c60".into(),
             candidate_tree_sha: "t60".into(),
             validation_deadline_at_ms: Some(1_000 + 60 * 60_000),
+            reuse_pr_head: false,
         }
     );
     assert!(cleanup_commands(&commands).is_empty());
@@ -1635,6 +2408,7 @@ fn urgent_preempts_and_reports_interrupted_and_rebuilt_candidates() {
         Some(mergespan_core::QueuedPullRequest {
             urgent: true,
             interrupted: false,
+            reuse_pr_head_disallowed: false,
         });
     let events = harness.apply_events(Event::PullRequestObserved(moved));
     assert!(kinds(&events).is_empty());

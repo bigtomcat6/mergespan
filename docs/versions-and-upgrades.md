@@ -575,6 +575,16 @@ It never adopts, overwrites, or migrates these files. This is a deliberate safet
 
 `SqlStore::open` applies idempotent schema migrations via `MIGRATION_COLUMNS` (`crates/engine/src/store.rs`). These are additive column additions only; they do not change semantics or drop data. They run on every open and are safe to re-run.
 
+### Retention state and upgrades
+
+`retention_deadline_ms` is an optional absolute deadline in the queue checkpoint. Older checkpoints have no marker. Older binaries that do not enforce the marker can resume a held queue; do not use a downgrade as a recovery procedure for expired state.
+
+Native startup rediscovers its existing per-repository SQLite files. Cloudflare can schedule an existing object when it receives a routed hook, authorized console request, or alarm. There is no global repository index or backfill: legacy Cloudflare objects that never receive a request and have no alarm are not discovered. Known dormant, terminal and hard-blocked stores get low-frequency access-only checks (normally daily, with prompt validation after removal), not periodic merge work. Legacy Durable Object alarms created by earlier releases keep running and are served by the same access checks.
+
+Recovery and deletion use [repository-scoped installation tokens](https://docs.github.com/en/rest/apps/apps?apiVersion=2022-11-28#create-an-installation-access-token-for-an-app), the [complete authenticated installation repository list](https://docs.github.com/en/rest/apps/installations?apiVersion=2022-11-28#list-repositories-accessible-to-the-app-installation), and the [documented repository installation route](https://docs.github.com/en/rest/apps/installations?apiVersion=2022-11-28#get-a-repository-installation-for-the-authenticated-app) with at most three same-origin rename redirects. At the deadline the stored installation is probed first, even when a pending hint exists; only its definite refusal opens the name route; every resolved installation then gets a second scoped probe for the original numeric repository. An authenticated 404 is definite; a 422 is corroborated only by the same installation's complete unscoped listing; a second unknown keeps the deadline. Scope refusals, permission failures, rate limits, redirects and incomplete reads never prove absence. There is no all-installation scan, no backfill and no direct undocumented numeric route.
+
+A successful purge removes only MergeSpan's own logical store for that repository: every queue, delivery, event and outbox row plus the timer. On Cloudflare this is [SQLite `deleteAll`](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#deleteall), which includes the alarm at the pinned compatibility date; the store recreates its idempotent schema on the next read. Native deletes the rows in one transaction and then cancels its in-process timer. The accepted loss is local MergeSpan state only. GitHub artifacts — branches, labels, comments, checks, releases, pull requests and App settings — and provider logs, analytics and backups are not touched. A later event or a console **Reconcile** rebuilds the queue from GitHub labels and configuration.
+
 ## Upgrade procedure
 
 These steps apply whether you deploy a verified release asset or, for a non-production target, a pinned commit. Because there is no automatic schema migration in v0.1:
@@ -607,9 +617,82 @@ For native deployments, replace the binary or rebuild the container using the ea
 A dormant queue written by this lifecycle still decodes in an older reader: `dormant` remains a boolean and the additive optional `dormant_reason` field is ignored. Rollback behavior differs by runtime:
 
 - **Cloudflare:** a dormant Durable Object without pending authorization probes has had its alarm deleted, and an older reader does not know how to recreate it. After rollback, deliver a relevant event (a configured or default `queue`/`urgent` label activity, a recognized comment command, a base-branch push, or a console Reconcile) to recreate the alarm. A pre-lifecycle reader does not recognize dormant probe IDs; accepted comment commands remain in the queue document.
-- **Native:** the current runtime rediscovers a dormant snapshot on startup and only re-arms it if authorization probes are pending. Rolling back to the **pre-lifecycle v0.1 native reader** does not understand dormancy; its startup rediscovery re-arms every persisted repository, including a dormant one. Treat that rollback as turning a dormant queue back into polling until the old binary is replaced.
+- **Native:** the current runtime rediscovers every persisted repository on startup and schedules one access check, including dormant and retained stores. Rolling back to the **pre-lifecycle v0.1 native reader** does not understand dormancy; its startup rediscovery re-arms every persisted repository, including a dormant one. Treat that rollback as turning a dormant queue back into polling until the old binary is replaced.
 
-No SQL migration is involved; queue, outbox and retained history are preserved.
+No SQL table or checkpoint format migration is involved; queue, outbox and retained history are preserved. The newer binary may idempotently drop five unused indexes (`queue_events_{a,b,c,s}_idx` and `delivery_receipts_received_idx`); an older binary recreates them on its next open because its schema still names them. That is harmless and only restores the old write cost.
+
+A repository whose logical store was purged at its retention deadline is not restored by a rollback. Deliver a relevant event or use console **Reconcile** to rebuild that repository from its GitHub labels and configuration.
+
+### Restricted rollback across the write-budget release
+
+The write-budget release stops writing generic `delivery_receipts` and
+`delivery_attempts` rows for the runtime. Comment idempotence moves into the
+snapshot as exact numeric `terminal_comments` IDs. `spent_evidence` stores
+only label evidence and matched removal delivery IDs. Advisory pending hints
+are deduplicated by content. An older binary can read the JSON, but cannot
+honor these markers and drops both `terminal_comments` and `spent_evidence`
+when it saves the snapshot. Re-upgrading does not recover them.
+
+Before rolling back to a pre-write-budget binary:
+
+1. **Quiesce ingress.** Stop forwarding new webhooks and drain already
+   accepted work before switching either writer.
+2. **Drain commands.** Wait until the dashboard shows an empty outbox, no
+   active candidate and no pending comment command. Do not roll back during a
+   squash handoff, a merge recovery or a pending comment reply.
+3. **Exclude old command and evidence replays.** Previously accepted comments,
+   label evidence and installation removals must not be redelivered to the
+   old writer or replayed later after re-upgrade. Drain delivery buffers and
+   exclude automatic and manual redeliveries of those events before resuming
+   ingress. If you cannot guarantee this, do not downgrade over live state.
+4. **Never acknowledge failed persistence.** The state document is capped at
+   1 MiB (`MAX_STATE_JSON_BYTES`); terminal comment IDs are retained without an
+   age or count cutoff, matching the previously retained receipts. If a
+   checkpoint or inbound commit fails (size, generation fence, SQLite error),
+   ingress returns an error and the delivery is not acknowledged. Do not retry
+   a failed persistence as if it had succeeded; fix the database or restore a
+   backup first.
+
+### Restricted rollback across the repository-default release
+
+This release adds only optional serde state: `default_branch` on the internal
+hint envelope and `default_branch_drift` on the coordinator. It does **not**
+add a persisted `ReconcilePlan` variant or a schema bump, so a same-version
+checkpoint keeps reading. A historical v1 checkpoint (written before
+`ci_mode`) still decodes; a current checkpoint carries `ci_mode`, which the
+v0.1.0 `Config` parser rejects as an unknown field under
+`deny_unknown_fields`. A direct warm downgrade to v0.1.0 is therefore **not
+supported**, even for a queue that is bound to a non-`main` base.
+
+An older v0.1.0 reader also cannot bootstrap a new non-`main` queue: on a cold
+start it assumes `main`; it ignores the advisory hint field (so it routes only
+`main` pushes), and it drops the drift hold when it saves the snapshot. A
+warm non-`main` queue that the older reader can decode (for example, a
+pre-`ci_mode` checkpoint) can keep working on its persisted base, but that is
+not a downgrade path from the current format.
+
+Before any downgrade attempt:
+
+1. **Quiesce ingress** and drain the outbox, the active candidate and pending
+   comment commands, as in the write-budget rollback above. Do not switch
+   writers during a squash handoff, a merge recovery or a pending comment
+   reply.
+2. **Resolve every drift hold first.** If the console or diagnostics reports a
+   default-branch drift, restore the bound default branch (or finish moving the
+   repository to a queue bound to the new default) before downgrading. An older
+   reader cannot see the hold and could merge under a renamed default.
+3. **Use a compatible checkpoint or exclude the repository.** A v0.1.0 reader
+   needs a checkpoint it can decode and safely resume. If you have a
+   backup/restore process for such a checkpoint, use it; this document does not
+   prescribe one and no restore is performed automatically. Otherwise exclude
+   the repository from the old deployment rather than downgrade over live
+   state.
+4. **Do not let a warmed non-`main` queue go cold on the old code.** Keep its
+   Durable Object state (or native database) intact; a cold bootstrap on old
+   code binds `main`, and there is no rebind. Excluding the repository from the
+   old ingress is safer than deleting its state.
+5. **Skip rollback if any step cannot be guaranteed.** Re-upgrading recovers
+   nothing that the old writer already dropped or silently rewrote.
 
 Downgrading to an older version that expects a lower `SCHEMA_VERSION` will fail on load with `StateError::Schema`. There is no downgrade path in v0.1. If you must downgrade across a schema version, restore from backup.
 

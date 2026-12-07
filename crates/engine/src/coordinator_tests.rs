@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 
 use mergespan_core::{
     CheckConclusion, CheckObservation, CheckSource, CheckState, CheckStatus, ChecksObservation,
-    CommandOutcome, Event, HeadActor, MergeReadinessObservation, PrState, PullRequestObservation,
+    CiMode, CommandOutcome, Event, HeadActor, MergeReadinessObservation, PrState,
+    PullRequestObservation,
 };
 
 use super::*;
@@ -22,6 +23,7 @@ fn config() -> Config {
         required_checks: vec!["ci".into()],
         timeout_minutes: 60,
         same_repo_only: true,
+        ci_mode: CiMode::QueueOnly,
     }
 }
 
@@ -102,13 +104,39 @@ fn command_of(work: &Work) -> Command {
 }
 
 fn next_work(coordinator: &mut Coordinator, now: u64) -> Work {
-    coordinator.on_alarm(now).expect("expected work")
+    loop {
+        let work = coordinator.on_alarm(now).expect("expected work");
+        if matches!(work.op, WorkOp::VerifyDefaultBranch) {
+            // These tests bind the queue to `main`; answer the reconcile
+            // default proof with the bound base and continue to real work.
+            let bound = coordinator.state.config.base.clone();
+            coordinator
+                .apply_work(now, work.key, WorkResult::DefaultBranch(Ok(bound)))
+                .unwrap();
+            continue;
+        }
+        return work;
+    }
 }
 
 fn next_command(coordinator: &mut Coordinator, now: u64) -> (Work, Command) {
-    let work = next_work(coordinator, now);
-    let command = command_of(&work);
-    (work, command)
+    loop {
+        let work = next_work(coordinator, now);
+        let command = command_of(&work);
+        if matches!(command.action, Action::VerifyPullRequestHeadReuse { .. }) {
+            // Most coordinator tests target the ordinary candidate path.
+            // Settle the optional reuse proof as unproven and continue.
+            coordinator
+                .apply_work(
+                    now,
+                    work.key,
+                    settle(CommandOutcome::PullRequestHeadReuseUnavailable),
+                )
+                .unwrap();
+            continue;
+        }
+        return (work, command);
+    }
 }
 
 /// Answer the hint and stop with the candidate's create command pending.
@@ -129,15 +157,27 @@ fn boot_queued_pr(coordinator: &mut Coordinator, now: u64) {
 
 /// Close the candidate-creation command with C = cand1/tree1.
 fn complete_create(coordinator: &mut Coordinator, now: u64) {
-    let (work, command) = next_command(coordinator, now);
-    assert!(matches!(
-        command.action,
-        Action::CreateCandidate {
-            ref base_sha,
-            ref head_sha,
-            ..
-        } if base_sha == "base1" && head_sha == "head1"
-    ));
+    let (work, command) = loop {
+        let (work, command) = next_command(coordinator, now);
+        if matches!(command.action, Action::PublishCheckRun { .. }) {
+            coordinator
+                .apply_work(now, work.key, settle(CommandOutcome::Completed))
+                .unwrap();
+            continue;
+        }
+        break (work, command);
+    };
+    assert!(
+        matches!(
+            command.action,
+            Action::CreateCandidate {
+                ref base_sha,
+                ref head_sha,
+                ..
+            } if base_sha == "base1" && head_sha == "head1"
+        ),
+        "{command:?}"
+    );
     coordinator
         .apply_work(
             now,
@@ -567,6 +607,7 @@ fn persisted_candidate_hint_fences_both_checkpoints_and_revocation_precedes_urge
             gate_may_be_green: false,
             deadline_skipped_put: false,
             attempt_check_identity: true,
+            reuse_pr_head: false,
         },
     );
     let candidate_signal = || Signal::Checks(candidate_sha.clone());
@@ -720,6 +761,7 @@ pub(crate) fn record_merge_intent(queue: &mut Coordinator, merge: &Command) {
             gate_may_be_green: false,
             deadline_skipped_put: false,
             attempt_check_identity: true,
+            reuse_pr_head: false,
         },
     );
 }
@@ -2787,7 +2829,8 @@ fn idle_reconciles_back_off_from_one_minute_to_thirty_minutes_and_cap() {
     for expected in [
         60_000_u64, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000,
     ] {
-        let work = queue.on_alarm(now).expect("idle reconcile");
+        let work = next_work(&mut queue, now);
+        assert!(matches!(work.op, WorkOp::ObserveQueue));
         assert!(matches!(work.key, WorkKey::ListQueue { .. }));
         queue
             .apply_work(now, work.key, WorkResult::Queue(Ok(Vec::new())))
@@ -2826,7 +2869,7 @@ fn accepted_hint_resets_idle_backoff() {
     let mut queue = coordinator();
     queue.state.next_reconcile_at_ms = 0;
     for (level, now) in (0..4).zip([1_000_000_u64, 1_060_000, 1_180_000, 1_420_000]) {
-        let work = queue.on_alarm(now).expect("idle reconcile");
+        let work = next_work(&mut queue, now);
         queue
             .apply_work(now, work.key, WorkResult::Queue(Ok(Vec::new())))
             .unwrap();
@@ -2843,7 +2886,7 @@ fn a_nonempty_queue_resets_idle_backoff() {
     let mut queue = coordinator();
     queue.state.next_reconcile_at_ms = 0;
     for now in [1_000_000_u64, 1_060_000, 1_180_000] {
-        let work = queue.on_alarm(now).expect("idle reconcile");
+        let work = next_work(&mut queue, now);
         queue
             .apply_work(now, work.key, WorkResult::Queue(Ok(Vec::new())))
             .unwrap();
@@ -2866,6 +2909,13 @@ fn a_nonempty_queue_resets_idle_backoff() {
         let work = queue.on_alarm(1_300_000).expect("reconcile work");
         match work.op {
             WorkOp::ObserveQueue => break work,
+            WorkOp::VerifyDefaultBranch => queue
+                .apply_work(
+                    1_300_000,
+                    work.key,
+                    WorkResult::DefaultBranch(Ok(queue.state.config.base.clone())),
+                )
+                .unwrap(),
             WorkOp::Command(_) => queue
                 .apply_work(1_300_000, work.key, settle(CommandOutcome::Completed))
                 .unwrap(),
@@ -4007,6 +4057,7 @@ fn selected_add_is_fenced_before_a_newer_panel_dequeue_replay() {
             queue: Some(mergespan_core::QueuedPullRequest {
                 urgent: false,
                 interrupted: false,
+                reuse_pr_head_disallowed: false,
             }),
             unlabel_pending: None,
             last_check: None,
@@ -4181,6 +4232,7 @@ fn queue_only_supersession_keeps_the_untargeted_bundled_urgent_intent() {
             queue: Some(mergespan_core::QueuedPullRequest {
                 urgent: true,
                 interrupted: false,
+                reuse_pr_head_disallowed: false,
             }),
             unlabel_pending: Some(800),
             last_check: None,
@@ -4672,6 +4724,7 @@ fn dequeue_404_is_confirmation_and_emits_only_one_panel_lifecycle() {
             queue: Some(mergespan_core::QueuedPullRequest {
                 urgent: false,
                 interrupted: false,
+                reuse_pr_head_disallowed: false,
             }),
             unlabel_pending: None,
             last_check: None,
@@ -4744,6 +4797,7 @@ fn panel_dequeue_always_deletes_both_labels_and_emits_one_lifecycle() {
             queue: Some(mergespan_core::QueuedPullRequest {
                 urgent: false,
                 interrupted: false,
+                reuse_pr_head_disallowed: false,
             }),
             unlabel_pending: None,
             last_check: None,
@@ -5422,6 +5476,7 @@ fn dequeue_write_confirmation_emits_one_canonical_lifecycle_for_panel_and_commen
                 queue: Some(mergespan_core::QueuedPullRequest {
                     urgent: false,
                     interrupted: false,
+                    reuse_pr_head_disallowed: false,
                 }),
                 unlabel_pending: None,
                 last_check: None,
@@ -6253,4 +6308,152 @@ fn dashboard_add_urgent_schedules_one_durable_label_write() {
     assert_eq!(events[0].source, EventSource::Panel);
     assert_eq!(events[0].actor.as_deref(), Some("alice"));
     assert_eq!(events[0].request_id.as_deref(), Some("add-urgent"));
+}
+
+#[test]
+fn default_branch_drift_proves_before_reconcile_and_never_rebinds() {
+    let mut queue = coordinator();
+    queue.state.next_reconcile_at_ms = 0;
+
+    // The existing listing read carries the fresh default-branch proof. A
+    // mismatch stops that pass before it lists anything.
+    let list = queue.on_alarm(1_000).expect("listing work");
+    assert!(matches!(list.op, WorkOp::ObserveQueue));
+    assert!(matches!(list.key, WorkKey::ListQueue { .. }));
+    queue
+        .apply_work(
+            1_000,
+            list.key,
+            WorkResult::DefaultBranch(Ok("trunk".into())),
+        )
+        .unwrap();
+    assert!(queue.state.reconcile.is_none());
+    let drift = queue.state.default_branch_drift.as_ref().unwrap();
+    assert_eq!(drift.bound, "main");
+    assert_eq!(drift.current, "trunk");
+    assert!(drift.message().contains("bound to `main`"));
+    assert!(drift.message().contains("`trunk`"));
+    let diagnostics = crate::read_model::diagnostics_view(&queue.state, Vec::new(), 1_500);
+    let wire = diagnostics.default_branch_drift.as_ref().unwrap();
+    assert_eq!(wire.bound, "main");
+    assert_eq!(wire.current, "trunk");
+
+    // Nothing but the restore probe is produced while drifted.
+    let restore = queue.on_alarm(61_000).expect("restore probe");
+    assert!(matches!(restore.op, WorkOp::VerifyDefaultBranch));
+    assert!(matches!(restore.key, WorkKey::VerifyDefault));
+
+    // A second mismatch keeps the hold without changing the bound base.
+    queue
+        .apply_work(
+            61_000,
+            restore.key,
+            WorkResult::DefaultBranch(Ok("trunk".into())),
+        )
+        .unwrap();
+    assert_eq!(
+        queue
+            .state
+            .default_branch_drift
+            .as_ref()
+            .map(|drift| drift.bound.as_str()),
+        Some("main")
+    );
+
+    // Restoring the bound default clears only the drift hold.
+    queue
+        .apply_work(
+            121_000,
+            WorkKey::VerifyDefault,
+            WorkResult::DefaultBranch(Ok("main".into())),
+        )
+        .unwrap();
+    assert!(queue.state.default_branch_drift.is_none());
+    assert!(queue.state.blocked.is_none());
+    assert!(queue.state.core.manual_pause.is_none());
+
+    // A normal reconcile then runs again, including the listing proof.
+    let next = queue.on_alarm(121_000).expect("normal reconcile resumes");
+    assert!(matches!(next.op, WorkOp::ObserveQueue));
+    assert!(matches!(next.key, WorkKey::ListQueue { .. }));
+}
+
+#[test]
+fn drift_survives_read_failures_and_operator_reconcile_requests() {
+    let mut queue = coordinator();
+    queue.state.next_reconcile_at_ms = 0;
+    let verify = queue.on_alarm(1_000).expect("verify work");
+    queue
+        .apply_work(
+            1_000,
+            verify.key,
+            WorkResult::DefaultBranch(Ok("release".into())),
+        )
+        .unwrap();
+    assert!(queue.state.default_branch_drift.is_some());
+
+    // A failed REST read is a retry, never proof of drift or restoration.
+    queue
+        .apply_work(
+            2_000,
+            WorkKey::VerifyDefault,
+            WorkResult::DefaultBranch(Err("unavailable".into())),
+        )
+        .unwrap();
+    assert_eq!(
+        queue
+            .state
+            .default_branch_drift
+            .as_ref()
+            .map(|drift| drift.current.as_str()),
+        Some("release")
+    );
+
+    // An operator Reconcile request is not an override: the next work is the
+    // restore probe, not a listing.
+    queue.on_webhook_hint(3_000, WebhookHint::Reconcile);
+    let next = queue.on_alarm(3_000).expect("restore probe");
+    assert!(matches!(next.key, WorkKey::VerifyDefault));
+}
+
+#[test]
+fn drift_hold_does_not_clear_unrelated_holds() {
+    let mut queue = coordinator();
+    queue.state.next_reconcile_at_ms = 0;
+    let verify = queue.on_alarm(1_000).expect("verify work");
+    queue
+        .apply_work(
+            1_000,
+            verify.key,
+            WorkResult::DefaultBranch(Ok("trunk".into())),
+        )
+        .unwrap();
+
+    queue.state.blocked = Some(BlockedState {
+        pr: None,
+        command_id: None,
+        message: "unrelated failure".into(),
+        at_ms: 1_500,
+        gate_revocation: None,
+    });
+    queue.state.core.manual_pause =
+        Some(mergespan_core::state::ManualHold::new("maintenance", "alice", 1_500).unwrap());
+
+    queue
+        .apply_work(
+            2_000,
+            WorkKey::VerifyDefault,
+            WorkResult::DefaultBranch(Ok("main".into())),
+        )
+        .unwrap();
+    assert!(queue.state.default_branch_drift.is_none());
+    assert_eq!(
+        queue
+            .state
+            .blocked
+            .as_ref()
+            .map(|blocked| blocked.message.as_str()),
+        Some("unrelated failure")
+    );
+    assert!(queue.state.core.manual_pause.is_some());
 }

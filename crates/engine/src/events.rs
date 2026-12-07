@@ -389,7 +389,7 @@ fn event_result(kind: &str, detail: &Value) -> Option<String> {
 }
 
 /// Every event kind in the dashboard contract, in a stable order.
-pub const KINDS: [EventKind; 17] = [
+pub const KINDS: [EventKind; 18] = [
     EventKind::Enqueued,
     EventKind::Urgent,
     EventKind::CandidateCreated,
@@ -407,6 +407,7 @@ pub const KINDS: [EventKind; 17] = [
     EventKind::Frozen,
     EventKind::Unfrozen,
     EventKind::CommandRequested,
+    EventKind::RepositoryRenamed,
 ];
 
 /// Parse a dashboard `kinds` query value. Unknown values are ignored.
@@ -464,6 +465,7 @@ pub fn kind_str(kind: EventKind) -> &'static str {
         EventKind::Frozen => "frozen",
         EventKind::Unfrozen => "unfrozen",
         EventKind::CommandRequested => "command_requested",
+        EventKind::RepositoryRenamed => "repository_renamed",
     }
 }
 

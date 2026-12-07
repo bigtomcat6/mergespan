@@ -19,8 +19,11 @@ pub mod model;
 pub mod state;
 pub mod status;
 
-pub use command::{Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind};
-pub use config::{Config, ConfigError};
+pub use command::{
+    Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind, WorkflowOverlap,
+    WorkflowPermissionEvidence,
+};
+pub use config::{CiMode, Config, ConfigError, ConfigWarning};
 pub use event::{Event, ManualControl};
 pub use events::{
     DequeueReason, EventDetail, EventKind, EventShas, EventSource, MergeExpectation,
@@ -30,7 +33,8 @@ pub use machine::{Transition, reduce};
 pub use model::{
     BaseCheckFailure, CHECK_NAME, CheckConclusion, CheckObservation, CheckSource, CheckStatus,
     ChecksObservation, CommandId, Generation, HeadActor, MergeReadinessObservation, PrNumber,
-    PrState, PullRequestObservation, Seq, Sha, candidate_branch,
+    PrState, PullRequestObservation, Seq, Sha, candidate_branch, candidate_branch_pr,
+    candidate_sibling_branch, is_candidate_branch,
 };
 pub use state::{
     ActiveCandidate, CandidatePhase, CleanupRef, MAX_MANUAL_REASON_CHARS, ManualHold, PauseReason,

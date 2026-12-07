@@ -781,6 +781,18 @@ test("DO unavailability and a read-error stream return fixed 502/400 responses",
   assert.equal(withoutBinding.status, 502);
   assert.equal(await withoutBinding.text(), "queue notification failed");
 
+  for (const [status, message] of [
+    [403, "identity mismatch"],
+    [503, "queue temporarily unavailable; redeliver the webhook"],
+  ]) {
+    const response = await handleRequest(
+      new Request("https://ingress.test/webhook", { method: "POST", headers, body }),
+      { GITHUB_WEBHOOK_SECRET: secret, REPOSITORY: new FakeRepository({ status }) },
+    );
+    assert.equal(response.status, status);
+    assert.equal(await response.text(), message);
+  }
+
   const erroringStream = new ReadableStream({
     pull(controller) {
       controller.error(new Error("transport failure"));
