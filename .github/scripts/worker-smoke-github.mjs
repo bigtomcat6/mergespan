@@ -58,6 +58,10 @@ export function github(publicKey) {
   let unexpected;
   const checks = new Map();
   const comments = { 7: [], 8: [] };
+  // Comment IDs are repository-wide on GitHub; status-comment edits address them by ID alone.
+  let nextCommentId = 789;
+  const app = { id: 42, slug: "mergespan-smoke" };
+  const bot = { login: `${app.slug}[bot]`, id: 4242, type: "Bot" };
   const checkRun = {
     id: 3, name: "ci", head_sha: CANDIDATE, app: { id: 15368 }, check_suite: { id: 20 },
     status: "completed", started_at: new Date().toISOString(),
@@ -67,13 +71,25 @@ export function github(publicKey) {
   async function respond(request, url, route) {
     assert.equal(url.origin, "https://api.github.com");
     const auth = request.headers.get("authorization");
-    if (route === "POST /app/installations/456/access_tokens") {
+    const assertAppJwt = () => {
       const [header, payload, signature, extra] = auth?.match(/^Bearer (.+)$/i)?.[1].split(".") ?? [];
       assert(header && payload && signature && !extra, "expected a synthetic App JWT");
-      assert.equal(String(JSON.parse(Buffer.from(payload, "base64url")).iss), "42");
+      assert.equal(String(JSON.parse(Buffer.from(payload, "base64url")).iss), String(app.id));
       assert(crypto.verify("RSA-SHA256", Buffer.from(`${header}.${payload}`), publicKey, Buffer.from(signature, "base64url")), "invalid synthetic App JWT");
+    };
+    if (route === "POST /app/installations/456/access_tokens") {
+      assertAppJwt();
       assert.deepEqual(await request.json(), { repository_ids: [123] }, "token must be scoped to the fixture repository");
       return json(201, { token: TOKEN, expires_at: "2099-01-01T00:00:00Z" });
+    }
+    // The App's own identity: its slug names the squash co-author trailer.
+    if (route === "GET /app") {
+      assertAppJwt();
+      return json(200, { ...app, name: "MergeSpan smoke" });
+    }
+    if (route === `GET /users/${bot.login}`) {
+      assert.equal(auth, `Bearer ${TOKEN}`);
+      return json(200, bot);
     }
     assert(url.pathname === REPO || url.pathname.startsWith(`${REPO}/`) || url.pathname === "/installation/repositories", "outside synthetic repository");
     assert.equal(auth, `Bearer ${TOKEN}`);
@@ -94,6 +110,11 @@ export function github(publicKey) {
         assert.equal(url.searchParams.get("state"), "open");
         return json(200, [world.pull(), ...(fresh ? [world.pull(FRESH.pr)] : [])].filter((pr) => pr.state === "open"));
       case "GET /pulls/7": return json(200, world.pull());
+      // Squash attribution lists the PR's commits; alice is the PR author, so only the bot trailer remains.
+      case "GET /pulls/7/commits": return json(200, [{
+        sha: world.head, parents: [{ sha: BASE }], author: { login: "alice", id: 1, type: "User" },
+        commit: { message: "Synthetic change", author: { name: "Alice", email: "alice@example.com" } },
+      }]);
       case `GET /pulls/${FRESH.pr}`: return json(200, world.pull(FRESH.pr));
       case `GET /compare/${SQUASH}...${FRESH.head}`:
       case `GET /compare/${BASE}...${HEAD}`: {
@@ -197,7 +218,18 @@ export function github(publicKey) {
         world.puts++;
         assert.equal(world.puts, 1, "repeated squash PUT");
         assert.equal(world.applied, false);
-        assert.deepEqual(await request.json(), { sha: HEAD, merge_method: "squash" });
+        // A release with squash attribution adds the GitHub-style title and
+        // listing plus this App's co-author trailer; an older writer sends
+        // the plain body. Either way the guarded fields are exact.
+        const { commit_title: title, commit_message: message, ...guarded } = await request.json();
+        assert.deepEqual(guarded, { sha: HEAD, merge_method: "squash" });
+        assert.equal(title === undefined, message === undefined, "squash title and message must travel together");
+        if (title !== undefined) {
+          assert.equal(title, "Synthetic queued pull request (#7)");
+          // One body-less commit by the PR author: no listing, only the bot trailer.
+          assert.equal(message, `---------\n\nCo-authored-by: ${bot.login} <${bot.id}+${bot.login}@users.noreply.github.com>`);
+          world.attributed = true;
+        }
         if (world.squash === "conflict") return json(405, { message: "Pull Request is not mergeable" });
         world.applied = true;
         // Do not send any HTTP status, body, or error before the old runtime stops.
@@ -222,11 +254,22 @@ export function github(publicKey) {
         const thread = comments[route.split("/")[2]];
         const { body } = await request.json();
         assert.equal(typeof body, "string");
-        const comment = { id: 789 + thread.length, body };
+        // App-authored, as GitHub reports it: only performed_via_github_app proves ownership.
+        const comment = { id: nextCommentId++, body, user: bot, performed_via_github_app: app };
         thread.push(comment);
         return json(201, comment);
       }
       default: {
+        // The single status comment is edited in place by its repository-wide ID.
+        const commentId = Number(/^PATCH \/issues\/comments\/(\d+)$/.exec(route)?.[1]);
+        if (commentId) {
+          const comment = [...comments[7], ...comments[8]].find((c) => c.id === commentId);
+          assert(comment, "edited comment was never created");
+          const { body } = await request.json();
+          assert.equal(typeof body, "string");
+          comment.body = body;
+          return json(200, comment);
+        }
         const checkId = Number(/^PATCH \/check-runs\/(\d+)$/.exec(route)?.[1]);
         assert(checks.has(checkId), "route is not allowlisted");
         const record = { ...checks.get(checkId), ...(await request.json()) };
