@@ -38,7 +38,7 @@ enum RequeueCause {
     Stale,
 }
 
-const SQUASH_REFUSAL_PREFIX: &str = "squash refused:";
+pub const SQUASH_REFUSAL_PREFIX: &str = "squash refused:";
 
 /// New state plus every durable command the runtime must enqueue. Persist both
 /// in the same transaction.
@@ -541,6 +541,12 @@ impl Reducer {
     }
 
     fn maybe_preempt(&mut self, urgent_pr: PrNumber) {
+        // A fail-closed pause protects the exact active attempt until an
+        // operator resumes. A new urgent label must queue behind it instead of
+        // emitting a cleanup that would invalidate the paused command.
+        if self.state.paused.is_some() {
+            return;
+        }
         let Some(active) = self.state.active.as_ref() else {
             return;
         };

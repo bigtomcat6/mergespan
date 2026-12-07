@@ -112,9 +112,9 @@ use std::fmt;
 
 use mergespan_core::{
     reduce, Action, CheckState, Command, CommandId, CommandOutcome, CommandSettlement, Config,
-    DequeueReason, Event, EventDetail, EventKind, Generation, PrNumber, PrState,
-    PullRequestObservation, QueueEvent, Seq, Sha, State, StatusSnapshot, CHECK_NAME,
-    STATUS_MARKER_PREFIX,
+    DequeueReason, Event, EventDetail, EventKind, Generation, PauseReason, PrNumber, PrState,
+    PullRequestObservation, QueueEvent, QueuePause, Seq, Sha, State, StatusReason, StatusSnapshot,
+    StatusState, CHECK_NAME, SQUASH_REFUSAL_PREFIX, STATUS_MARKER_PREFIX,
 };
 use serde::{Deserialize, Serialize};
 
@@ -158,6 +158,15 @@ pub const PANEL_COMMAND_ID_BASE: CommandId = 3 << 62;
 /// Reserved command-id range for synthesized status-comment publications.
 /// Kept distinct from polls and dashboard operations.
 pub const STATUS_COMMAND_ID_BASE: CommandId = 2 << 62;
+
+/// Canonical title of the fail-closed pause feedback on the blocked pull
+/// request. Other queued pull requests carry [`PAUSED_CHECK_SUFFIX`] after
+/// their normal title instead.
+const PAUSED_CHECK_TITLE: &str = "Queue paused";
+const PAUSED_CHECK_SUFFIX: &str = " (queue paused)";
+
+/// One-line instruction shared by every paused check and status comment.
+const RESUME_INSTRUCTION: &str = "Ask a maintainer to investigate and resume the MergeSpan queue.";
 
 /// Queue events, delivery attempts and cached pull-request display data are
 /// retained for 90 days.
@@ -297,6 +306,11 @@ pub struct CoordinatorState {
     /// body-hash-deduplicated upsert.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub status_published: BTreeMap<PrNumber, String>,
+    /// Last paused check content enqueued per pull request while the queue is
+    /// fail-closed blocked. Advisory publication bookkeeping: losing it only
+    /// causes one redundant check update after a restart.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paused_check_published: BTreeMap<PrNumber, String>,
     /// Operator requests already accepted, keyed by `X-MergeSpan-Request-Id`.
     /// Bounded; a replay returns the original outcome without acting twice.
     #[serde(default)]
@@ -431,14 +445,77 @@ impl CoordinatorState {
             .is_some_and(|blocked| blocked.gate_revocation.is_none())
     }
 
-    /// A hard block still permits one append-only command-reply attempt. It
-    /// cannot touch labels, refs or merge state.
+    /// A hard block still permits one append-only feedback attempt and
+    /// read-only discovery of a pull request that was queued during the pause.
+    /// Neither can touch labels, refs or merge state.
     pub fn has_blocked_feedback(&self) -> bool {
         self.is_hard_blocked()
-            && self
+            && (self
                 .outbox
                 .values()
                 .any(|entry| !entry.superseded && is_blocked_feedback(&entry.command.action))
+                || self.has_blocked_hint_discovery())
+    }
+
+    /// True when a persisted fail-closed block predates the mirrored core pause.
+    /// The next slice must establish it before it can discover new work.
+    pub fn needs_blocked_pause_repair(&self) -> bool {
+        self.blocked.is_some() && self.core.paused.is_none()
+    }
+
+    /// A core pause can predate paused feedback. The paused check's enqueue
+    /// record is checkpointed with the status publication, and survives drain.
+    pub(crate) fn needs_blocked_feedback_backfill(&self) -> bool {
+        let Some(blocked) = self.blocked.as_ref() else {
+            return false;
+        };
+        self.blocked_feedback_targets().into_iter().any(|pr| {
+            !self.paused_check_published.contains_key(&pr)
+                && if blocked.pr == Some(pr) {
+                    blocked.gate_revocation.is_none() && self.core.pull_requests.contains_key(&pr)
+                } else {
+                    self.core.status_snapshot(pr, blocked.at_ms).is_some()
+                }
+        })
+    }
+
+    /// The blocked PR, the active attempt, and everything waiting in the queue.
+    fn blocked_feedback_targets(&self) -> BTreeSet<PrNumber> {
+        let mut targets: BTreeSet<PrNumber> = self.core.queue.iter().copied().collect();
+        if let Some(active) = &self.core.active {
+            targets.insert(active.pr);
+        }
+        if let Some(pr) = self.blocked.as_ref().and_then(|blocked| blocked.pr) {
+            targets.insert(pr);
+        }
+        targets
+    }
+
+    /// A blocked queue may read a hint only for a pull request that is not
+    /// already active or waiting. Applying that observation cannot start a
+    /// candidate because the core is parked; it can only discover a newly
+    /// tagged PR so its paused feedback can be published.
+    pub fn blocked_hint_discovery(&self, number: PrNumber) -> bool {
+        if self.blocked.is_none() {
+            return false;
+        }
+        let active = self
+            .core
+            .active
+            .as_ref()
+            .is_some_and(|active| active.pr == number);
+        let queued = self
+            .core
+            .pull_requests
+            .get(&number)
+            .is_some_and(|record| record.queue.is_some());
+        !active && !queued
+    }
+
+    fn has_blocked_hint_discovery(&self) -> bool {
+        self.hints
+            .keys()
+            .any(|number| self.blocked_hint_discovery(*number))
     }
 }
 
@@ -1137,6 +1214,7 @@ impl Coordinator {
                 next_panel_id: PANEL_COMMAND_ID_BASE,
                 next_status_id: STATUS_COMMAND_ID_BASE,
                 status_published: BTreeMap::new(),
+                paused_check_published: BTreeMap::new(),
                 panel_requests: BTreeMap::new(),
                 pending_panel: BTreeMap::new(),
                 recorded_exits: BTreeMap::new(),
@@ -1442,8 +1520,10 @@ impl Coordinator {
         let (WorkKey::Command(id), WorkOp::Command(command)) = (&work.key, &work.op) else {
             return false;
         };
-        if self.is_blocked()
-            || self.state.next_seq != work.seq
+        // The single status comment is display-only and remains authorized
+        // while the queue is blocked: a pull request tagged during the pause
+        // may not have a comment yet. Every other create stays fenced.
+        if self.state.next_seq != work.seq
             || !is_status_comment(&command.action)
             || !self.state.outbox.get(id).is_some_and(|entry| {
                 entry.command == *command
@@ -1855,6 +1935,8 @@ impl Coordinator {
     }
 
     fn release_pause(&mut self, now_ms: u64) {
+        let paused_checks: Vec<PrNumber> =
+            self.state.paused_check_published.keys().copied().collect();
         self.state.blocked = None;
         self.state.reconcile_attempts = 0;
         let merge_pr = self.unresolved_merge_pr();
@@ -1872,7 +1954,19 @@ impl Coordinator {
                 entry.last_error = None;
             }
         }
+        self.state.paused_check_published.clear();
+        // Clearing the coordinator block also drops the mirrored core pause,
+        // which lets the reducer pump the next queued pull request again.
         self.apply_core_event(now_ms, Event::ResumeQueue);
+        // The core skips a check whose rendered content did not change. A
+        // paused check did replace the visible run, so restore the normal
+        // attempt explicitly for every PR whose check surface was overridden.
+        for pr in paused_checks {
+            self.publish_current_check(pr, now_ms);
+        }
+        // A paused surface for a PR whose status evidence was pruned cannot be
+        // restored normally; never let that stale check run after resume.
+        self.drop_paused_checks();
     }
 
     /// Apply one idempotent dashboard request.
@@ -2766,10 +2860,47 @@ impl Coordinator {
         self.release_pause(now_ms);
         self.sync_active_environment(now_ms);
     }
+    /// True when at least one append-only feedback command may run now. This
+    /// is the read-only counterpart of the blocked feedback selection.
+    fn blocked_feedback_work_due(&self, now_ms: u64) -> bool {
+        self.state.outbox.values().any(|entry| {
+            !entry.superseded
+                && is_blocked_feedback(&entry.command.action)
+                && match entry.phase {
+                    OutboxPhase::Ready | OutboxPhase::Ambiguous => {
+                        now_ms >= entry.next_attempt_at_ms
+                    }
+                    OutboxPhase::Sending | OutboxPhase::Recovering | OutboxPhase::Reading => true,
+                    OutboxPhase::Blocked => false,
+                }
+        })
+    }
+
     /// Produce at most one serial side effect. This is the only entry point
     /// that may lead to a GitHub call.
     pub fn on_alarm(&mut self, now_ms: u64) -> Option<Work> {
         if self.state.blocked.is_some() {
+            // Re-assert the feedback surface on every wake. This also repairs
+            // a checkpoint written before the mirrored pause existed, before
+            // any read-only discovery can observe a new pull request.
+            let repaired = self.ensure_blocked_pause();
+            self.publish_status_comments(now_ms);
+            self.publish_blocked_checks(now_ms);
+            if repaired {
+                // Persist the mirrored pause and its feedback before the next
+                // slice is allowed to discover a newly tagged pull request.
+                // A due revocation or due feedback is safe to run first: its
+                // effect path checkpoints this repair before the network call.
+                let revocation_due = self
+                    .state
+                    .blocked
+                    .as_ref()
+                    .and_then(|blocked| blocked.gate_revocation.as_ref())
+                    .is_some_and(|revocation| now_ms >= revocation.next_attempt_at_ms);
+                if !revocation_due && !self.blocked_feedback_work_due(now_ms) {
+                    return None;
+                }
+            }
             // A fail-closed block normally stops the queue. The only
             // exceptions are the operator's exact App gate revocation, a
             // comment-scoped feedback reply, and an already-queued `confused`
@@ -2780,10 +2911,18 @@ impl Coordinator {
                 .blocked
                 .as_ref()
                 .and_then(|blocked| blocked.gate_revocation.as_ref())
-                .map(|revocation| revocation.revocation_command_id)
             {
-                return self.advance_outbox(revocation, now_ms);
+                if now_ms >= revocation.next_attempt_at_ms {
+                    if let Some(work) =
+                        self.advance_outbox(revocation.revocation_command_id, now_ms)
+                    {
+                        return Some(work);
+                    }
+                }
             }
+            // During the exact revocation's backoff, safe feedback and
+            // discovery still run. The revocation keeps its exact check id
+            // and is selected first again as soon as it is due.
             let replies: Vec<CommandId> = self
                 .state
                 .outbox
@@ -2796,7 +2935,10 @@ impl Coordinator {
                     return Some(work);
                 }
             }
-            return None;
+            // Read-only discovery for a pull request tagged during the pause.
+            // Applying its observation cannot start a candidate because the
+            // core is parked, so only display feedback can be produced.
+            return self.next_blocked_hint_work(now_ms);
         }
         // Revoke and reconcile a skipped PUT before a timer or hint can
         // discard its attempt, even if the gate has already been revoked.
@@ -2854,17 +2996,19 @@ impl Coordinator {
     /// Earliest instant at which [`Self::on_alarm`] should run again.
     ///
     /// `None` while a hard block has neither an operator gate revocation, one
-    /// append-only comment feedback reply, nor a queued `confused` rejection
-    /// to finish.
+    /// append-only feedback command, nor one read-only hint for a pull request
+    /// tagged during the pause to finish.
     pub fn next_alarm_at_ms(&self, now_ms: u64) -> Option<u64> {
         if let Some(blocked) = &self.state.blocked {
-            // A pending operator-resume gate revocation, comment-scoped
-            // feedback and an already-queued `confused` rejection may still
-            // wake a blocked queue. Nothing else may.
-            if let Some(revocation) = &blocked.gate_revocation {
-                return Some(revocation.next_attempt_at_ms.max(now_ms));
-            }
-            let mut next = None;
+            // A pending operator-resume gate revocation, feedback and
+            // read-only discovery of a newly tagged pull request may still
+            // wake a blocked queue. The revocation is prioritized when due;
+            // during its backoff the other safe work may run. No critical
+            // command may.
+            let mut next = blocked
+                .gate_revocation
+                .as_ref()
+                .map(|revocation| revocation.next_attempt_at_ms.max(now_ms));
             for entry in self.state.outbox.values() {
                 if !is_blocked_feedback(&entry.command.action) {
                     continue;
@@ -2873,6 +3017,17 @@ impl Coordinator {
                     OutboxPhase::Ready | OutboxPhase::Ambiguous => entry.next_attempt_at_ms,
                     OutboxPhase::Sending | OutboxPhase::Recovering | OutboxPhase::Reading => now_ms,
                     OutboxPhase::Blocked => continue,
+                };
+                next = Some(next.map_or(at, |current: u64| current.min(at)));
+            }
+            for (number, hint) in &self.state.hints {
+                if !self.state.blocked_hint_discovery(*number) {
+                    continue;
+                }
+                let at = if hint.in_flight {
+                    now_ms
+                } else {
+                    hint.next_attempt_at_ms
                 };
                 next = Some(next.map_or(at, |current: u64| current.min(at)));
             }
@@ -4923,6 +5078,37 @@ impl Coordinator {
             at_ms: now_ms,
             gate_revocation: None,
         });
+        self.ensure_blocked_pause();
+        self.publish_status_comments(now_ms);
+        self.publish_blocked_checks(now_ms);
+    }
+
+    /// Establish the core's mirrored pause before any paused feedback or
+    /// read-only discovery. A checkpoint written by a build that predates the
+    /// mirror has `blocked` set but `core.paused == None`; repairing it here
+    /// prevents the pump from starting a candidate when the first ingress
+    /// signal arrives and makes the waiting status derive `QueuePaused`.
+    fn ensure_blocked_pause(&mut self) -> bool {
+        let Some(blocked) = self.state.blocked.as_ref() else {
+            return false;
+        };
+        if self.state.core.paused.is_some() {
+            return false;
+        }
+        let pr = blocked.pr;
+        let reason = sanitize_comment_reason(&blocked.message);
+        self.state.core.paused = Some(QueuePause {
+            reason: PauseReason::CommandFailure,
+            pr,
+            message: if reason.is_empty() {
+                "a critical queue command failed".to_owned()
+            } else {
+                reason
+            },
+            expected: None,
+            actual: None,
+        });
+        true
     }
 
     fn poll_failed(&mut self, now_ms: u64, generation: Generation, message: String) {
@@ -5330,6 +5516,12 @@ impl Coordinator {
         // the core's rendered snapshot. The runtime detects its marker and
         // upserts the single status comment in place.
         self.publish_status_comments(now_ms);
+        // A blocked queue still makes progress on feedback only. Re-assert the
+        // paused check after every core transition so a newly tagged pull
+        // request cannot publish a normal queued/validating run.
+        if self.state.blocked.is_some() {
+            self.publish_blocked_checks(now_ms);
+        }
     }
 
     /// Enqueue the newest core-rendered status snapshot for every pull request
@@ -5341,12 +5533,20 @@ impl Coordinator {
     /// generation fencing and the in-place upsert.
     fn publish_status_comments(&mut self, now_ms: u64) {
         let prs: Vec<PrNumber> = self.state.core.pull_requests.keys().copied().collect();
+        let paused_reason = self.blocked_feedback_reason();
+        let paused_targets = self.state.blocked_feedback_targets();
         let mut retained = BTreeSet::new();
         for pr in prs {
             let Some(snapshot) = self.state.core.status_snapshot(pr, now_ms) else {
                 continue;
             };
             retained.insert(pr);
+            let snapshot = match &paused_reason {
+                Some(reason) if paused_targets.contains(&pr) => {
+                    paused_status_snapshot(snapshot, reason, now_ms)
+                }
+                _ => snapshot,
+            };
             let generation = self
                 .state
                 .core
@@ -5383,7 +5583,7 @@ impl Coordinator {
         // its older attempt settles and removes the entry; a fresh command
         // then carries the newer snapshot.
         let pending = self.state.outbox.iter_mut().find(|(_, entry)| {
-            matches!(entry.phase, OutboxPhase::Ready | OutboxPhase::Ambiguous)
+            entry.phase == OutboxPhase::Ready
                 && entry.command.pr == pr
                 && matches!(
                     &entry.command.action,
@@ -5400,6 +5600,29 @@ impl Coordinator {
             };
             return;
         }
+        // The previous body was already handed to GitHub, may have reached it,
+        // or is being read. Keep the exact attempt for its legitimate
+        // settlement and comment ID, but fence any replay so an obsolete
+        // paused body cannot publish after the replacement. This applies in
+        // both directions: entering a pause and resuming from one.
+        for entry in self.state.outbox.values_mut() {
+            if entry.command.pr == pr
+                && matches!(
+                    entry.phase,
+                    OutboxPhase::Sending
+                        | OutboxPhase::Recovering
+                        | OutboxPhase::Reading
+                        | OutboxPhase::Ambiguous
+                )
+                && matches!(
+                    &entry.command.action,
+                    Action::Comment { body, reply_to: None, .. }
+                        if body.contains(STATUS_MARKER_PREFIX)
+                )
+            {
+                entry.superseded = true;
+            }
+        }
         let id = self.state.next_status_id.max(STATUS_COMMAND_ID_BASE);
         self.state.next_status_id = id.saturating_add(1);
         self.enqueue(Command {
@@ -5412,6 +5635,226 @@ impl Coordinator {
                 check_failure: None,
             },
         });
+    }
+
+    /// The concrete fail-closed reason, bounded for one Markdown line.
+    fn blocked_feedback_reason(&self) -> Option<String> {
+        let blocked = self.state.blocked.as_ref()?;
+        let reason = sanitize_comment_reason(&blocked.message);
+        Some(if reason.is_empty() {
+            "a critical queue command failed".to_owned()
+        } else {
+            reason
+        })
+    }
+
+    /// Publish one paused `mergespan` check per feedback target. The blocked
+    /// pull request gets a Failure (the queue stopped on its command); every
+    /// other queued pull request keeps its position and state but is visibly
+    /// paused. Each target is one outbox command, so a free-plan invocation
+    /// sends at most one check update.
+    fn publish_blocked_checks(&mut self, now_ms: u64) {
+        let Some(reason) = self.blocked_feedback_reason() else {
+            return;
+        };
+        let blocked_pr = self.state.blocked.as_ref().and_then(|blocked| blocked.pr);
+        let revocation_pending = self
+            .state
+            .blocked
+            .as_ref()
+            .and_then(|blocked| blocked.gate_revocation.as_ref())
+            .is_some();
+        let targets = self.state.blocked_feedback_targets();
+        for pr in targets {
+            // The gate revocation is the one command that must run before a
+            // resume. A paused check shares its check-run identity, so adding
+            // one here would remove the revocation from the outbox.
+            if revocation_pending && Some(pr) == blocked_pr {
+                continue;
+            }
+            let Some(record) = self.state.core.pull_requests.get(&pr).cloned() else {
+                continue;
+            };
+            let paused = self
+                .state
+                .core
+                .status_snapshot(pr, now_ms)
+                .map(|snapshot| paused_status_snapshot(snapshot, &reason, now_ms));
+            let (state, title, summary) = if Some(pr) == blocked_pr {
+                let summary = paused
+                    .as_ref()
+                    .map(StatusSnapshot::summary)
+                    .unwrap_or_else(|| {
+                        paused_fallback_snapshot(pr, &record.head_sha, &reason, now_ms).summary()
+                    });
+                (CheckState::Failure, PAUSED_CHECK_TITLE.to_owned(), summary)
+            } else {
+                let Some(paused) = paused else {
+                    continue;
+                };
+                (
+                    check_state_for_snapshot(&paused),
+                    format!("{}{}", paused.title(), PAUSED_CHECK_SUFFIX),
+                    paused.summary(),
+                )
+            };
+            let key = paused_check_key(&state, &title, &summary);
+            if self.state.paused_check_published.get(&pr) == Some(&key) {
+                // A core transition may have queued a normal check for the
+                // same PR while the pause held the content steady. The paused
+                // command already owns the visible surface; the normal one
+                // must not run before the resume publishes its replacement.
+                self.drop_normal_checks(pr);
+                continue;
+            }
+            self.state.paused_check_published.insert(pr, key);
+            let command = self.allocate_core_command(
+                pr,
+                record.generation,
+                Action::PublishCheckRun {
+                    name: CHECK_NAME.into(),
+                    head_sha: record.head_sha,
+                    state,
+                    title: Some(title),
+                    summary,
+                    details_url: None,
+                },
+            );
+            self.enqueue(command);
+        }
+    }
+
+    /// Remove ordinary check publications for one PR while a paused check owns
+    /// the surface. The exact gate revocation is not a display update and is
+    /// never dropped.
+    fn drop_normal_checks(&mut self, pr: PrNumber) {
+        let stale: Vec<CommandId> = self
+            .state
+            .outbox
+            .iter()
+            .filter(|(id, entry)| {
+                entry.command.pr == pr
+                    && matches!(entry.command.action, Action::PublishCheckRun { .. })
+                    && !is_paused_check(&entry.command.action)
+                    && self.is_gate_revocation(**id).is_none()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.state.outbox.remove(&id);
+            self.state.session.revocation_merges.remove(&id);
+        }
+    }
+
+    /// Allocate a command id from the same monotonic space as core commands.
+    ///
+    /// Paused checks must sort after any normal check they replace, and the
+    /// normal check restored on resume must sort after them. Sharing the core
+    /// allocator keeps the existing latest-command-wins display rule intact;
+    /// a separate synthetic range would let an older paused check survive a
+    /// newer normal publication.
+    fn allocate_core_command(
+        &mut self,
+        pr: PrNumber,
+        generation: Generation,
+        action: Action,
+    ) -> Command {
+        self.state.core.next_command_id = self.state.core.next_command_id.saturating_add(1);
+        Command {
+            id: self.state.core.next_command_id,
+            pr,
+            generation,
+            action,
+        }
+    }
+
+    /// Remove every remaining paused check command after resume. A normal
+    /// replacement is allocated after these commands and removes them through
+    /// `enqueue`; this sweep covers a PR whose snapshot cannot be restored.
+    fn drop_paused_checks(&mut self) {
+        let stale: Vec<CommandId> = self
+            .state
+            .outbox
+            .iter()
+            .filter(|(_, entry)| is_paused_check(&entry.command.action))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.state.outbox.remove(&id);
+            self.state.session.revocation_merges.remove(&id);
+        }
+    }
+
+    /// Restore the ordinary check surface for one PR after the pause clears.
+    ///
+    /// This is unconditional for a PR whose check was overridden: the core's
+    /// `last_check` cache is intentionally untouched so the raw squash-refusal
+    /// evidence it carries survives. The restored command reuses that raw
+    /// display summary and details link instead of replacing them with the
+    /// rendered status body.
+    fn publish_current_check(&mut self, pr: PrNumber, now_ms: u64) {
+        let Some(record) = self.state.core.pull_requests.get(&pr).cloned() else {
+            return;
+        };
+        let Some(snapshot) = self.state.core.status_snapshot(pr, now_ms) else {
+            return;
+        };
+        let state = check_state_for_snapshot(&snapshot);
+        let mut summary = snapshot.summary();
+        let raw = record.last_check.as_ref().filter(|check| {
+            check.generation == record.generation && check.head_sha == record.head_sha
+        });
+        if let Some(raw_summary) = raw
+            .filter(|check| {
+                check.state == CheckState::Validating
+                    && check.summary.starts_with(SQUASH_REFUSAL_PREFIX)
+            })
+            .map(|check| check.summary.as_str())
+        {
+            if !summary.contains(raw_summary) {
+                summary.push_str("\n\n");
+                summary.push_str(raw_summary);
+            }
+        }
+        let details_url = raw.and_then(|check| check.details_url.clone());
+        let command = self.allocate_core_command(
+            pr,
+            record.generation,
+            Action::PublishCheckRun {
+                name: CHECK_NAME.into(),
+                head_sha: record.head_sha,
+                state,
+                title: Some(snapshot.title()),
+                summary,
+                details_url,
+            },
+        );
+        self.enqueue(command);
+    }
+
+    fn next_blocked_hint_work(&mut self, now_ms: u64) -> Option<Work> {
+        let number = self
+            .state
+            .hints
+            .iter()
+            .find(|(number, hint)| {
+                self.state.blocked_hint_discovery(**number)
+                    && (hint.in_flight || now_ms >= hint.next_attempt_at_ms)
+            })
+            .map(|(number, _)| *number)?;
+        if let Some(hint) = self.state.hints.get_mut(&number) {
+            hint.in_flight = true;
+            hint.attempts = hint.attempts.saturating_add(1);
+            hint.next_attempt_at_ms = now_ms;
+        }
+        let seq = self.allocate_seq();
+        Some(self.work(
+            WorkKey::Hint(number),
+            seq,
+            WorkOp::ObservePullRequest { number },
+            false,
+            now_ms,
+        ))
     }
 
     fn enqueue(&mut self, command: Command) {
@@ -5907,8 +6350,94 @@ fn is_blocked_feedback(action: &Action) -> bool {
         Action::Comment {
             reply_to: Some(_), ..
         } => true,
+        // The single status comment is the queue's feedback surface. It is
+        // display-only and is allowed to publish the paused snapshot.
+        action if is_status_comment(action) => true,
+        // Paused `mergespan` checks are display-only. They are identified by
+        // the title this coordinator writes; a normal check can never carry it.
+        action if is_paused_check(action) => true,
         _ => false,
     }
+}
+
+/// True for a check run this coordinator rewrote while the queue was paused.
+fn is_paused_check(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::PublishCheckRun { title: Some(title), .. }
+            if title == PAUSED_CHECK_TITLE || title.ends_with(PAUSED_CHECK_SUFFIX)
+    )
+}
+
+/// Overlay the fail-closed pause on a rendered core snapshot.
+///
+/// Queued and validating snapshots switch their reason to `queue_paused` so
+/// the visible status and strict marker agree. Terminal snapshots keep their
+/// real result and gain a hold line: the pull request is still merged or
+/// removed, but the queue itself needs a maintainer.
+fn paused_status_snapshot(
+    mut snapshot: StatusSnapshot,
+    reason: &str,
+    now_ms: u64,
+) -> StatusSnapshot {
+    snapshot.updated_at_ms = now_ms;
+    snapshot.next_action = Some(RESUME_INSTRUCTION.to_owned());
+    match snapshot.state {
+        StatusState::Queued | StatusState::Validating => {
+            snapshot.reason = StatusReason::QueuePaused;
+            snapshot.reason_summary = Some(format!("queue paused: {reason}"));
+            snapshot.wait_reason = None;
+            snapshot.hold = None;
+        }
+        StatusState::Merged | StatusState::Removed => {
+            snapshot.hold = Some(format!("Queue paused: {reason}"));
+        }
+    }
+    snapshot
+}
+
+/// Display-only fallback for a blocked PR whose checkpoints predate status
+/// evidence and therefore cannot render a snapshot.
+fn paused_fallback_snapshot(
+    pr: PrNumber,
+    head_sha: &str,
+    reason: &str,
+    now_ms: u64,
+) -> StatusSnapshot {
+    StatusSnapshot {
+        pr,
+        state: StatusState::Queued,
+        reason: StatusReason::QueuePaused,
+        head_sha: head_sha.to_owned(),
+        candidate_sha: None,
+        merge_sha: None,
+        merge_verified: false,
+        position: None,
+        urgent: false,
+        wait_reason: None,
+        checks: Vec::new(),
+        failures: Vec::new(),
+        check_failure: None,
+        base_check_failure: None,
+        reason_summary: Some(format!("queue paused: {reason}")),
+        next_action: Some(RESUME_INSTRUCTION.to_owned()),
+        hold: None,
+        updated_at_ms: now_ms,
+    }
+}
+
+fn check_state_for_snapshot(snapshot: &StatusSnapshot) -> CheckState {
+    match snapshot.state {
+        StatusState::Queued => CheckState::queued(snapshot.position.unwrap_or(1)),
+        StatusState::Validating => CheckState::Validating,
+        StatusState::Merged => CheckState::Success,
+        StatusState::Removed => CheckState::Failure,
+    }
+}
+
+/// Stable content identity for a paused check publication.
+fn paused_check_key(state: &CheckState, title: &str, summary: &str) -> String {
+    format!("{state:?}\n{title}\n{summary}")
 }
 
 /// True for the runtime's updatable per-PR status publication command.

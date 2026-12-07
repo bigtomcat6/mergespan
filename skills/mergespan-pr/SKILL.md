@@ -217,6 +217,11 @@ gh api "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" \
     still shows the previous failure or labels have not caught up. `removed`
     means use the body's links and next step; `merged` means confirm the PR
     is `MERGED`. The label alone does not establish a terminal result.
+- A `mergespan` check titled `Queue paused` (or ending `(queue paused)`), or a
+  status body naming a queue pause, means MergeSpan stopped itself after a
+  critical command failed. Do not requeue, remove the label, or push. Report the
+  concrete reason and ask a repository maintainer to investigate and resume the
+  queue. The normal check and status comment return after the pause is released.
 
 Wait in the background instead of ending your turn. `gh pr checks <number>
 --watch --interval 60` returns once the `mergespan` check completes. If it
