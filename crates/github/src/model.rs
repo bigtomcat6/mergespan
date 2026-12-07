@@ -323,6 +323,33 @@ pub struct PullRequestBranch {
     pub user: Option<User>,
 }
 
+/// One commit returned by the pull-request commits API.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PullRequestCommit {
+    /// Commit SHA.
+    pub sha: String,
+    /// Git commit metadata.
+    #[serde(default)]
+    pub commit: PullRequestCommitDetails,
+    /// GitHub user linked to the commit author, when recognized.
+    #[serde(default)]
+    pub author: Option<User>,
+    /// Parent commits.
+    #[serde(default)]
+    pub parents: Vec<GitShaRef>,
+}
+
+/// The Git portion of a pull-request commit.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize)]
+pub struct PullRequestCommitDetails {
+    /// Git author identity.
+    #[serde(default)]
+    pub author: Option<GitPerson>,
+    /// Full commit message.
+    #[serde(default)]
+    pub message: String,
+}
+
 /// A pull request returned by the pulls API.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct PullRequest {
@@ -342,6 +369,9 @@ pub struct PullRequest {
     /// Title.
     #[serde(default)]
     pub title: String,
+    /// Number of commits in the pull request, when present.
+    #[serde(default)]
+    pub commits: u64,
     /// Body, when present.
     #[serde(default)]
     pub body: Option<String>,
