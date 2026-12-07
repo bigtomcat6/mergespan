@@ -29,7 +29,7 @@ repositories are:
 
 | Role | Repository | Visibility | Purpose |
 | --- | --- | --- | --- |
-| `primary` | `bigtomcat6/mergespan-sandbox-e2e-primary` | public | S2-S6; hosted-runner smoke |
+| `primary` | `bigtomcat6/mergespan-sandbox-e2e-primary` | public | S2-S8; hosted-runner smoke |
 | `coldstart` | `bigtomcat6/mergespan-sandbox-e2e-coldstart` | public | S1, once |
 | `infer` | `bigtomcat6/mergespan-sandbox-e2e-infer` | public | S7 infer half |
 | `noinfer` | `bigtomcat6/mergespan-sandbox-e2e-noinfer` | private | S7 refusal half |
@@ -148,6 +148,50 @@ S5's two PRs change disjoint files, so the interrupted PR can rebuild on the
 urgent PR's new base without a fixture conflict. S6 uses a per-round conflict
 path under `.sandbox-e2e/conflicts/<run-id>.txt`.
 
+## PR status comment contract (S8)
+
+S8 expects one App-authored pull-request comment for the whole queue
+lifecycle, updated in place rather than replaced. The comment is rendered by
+`crates/core/src/status.rs`; the runtime only finds and edits it. It has one
+hidden machine marker (one line, strict JSON, no extra keys):
+
+```html
+<!-- mergespan:status v1 {"state":"removed","reason":"check_failed","head_sha":"<B>","candidate_sha":"<C>","failures":[{"name":"sandbox-verify / fast","url":"<job-url>"}],"updated_at":1796400000000} -->
+```
+
+- `state` is exactly one of `queued`, `validating`, `merged`, `removed`.
+- `reason` is the core snake_case status reason. A required-check failure is
+  `check_failed`; a confirmed merge is `merged`.
+- `head_sha` is the pull request head B; `candidate_sha` is the tested
+  candidate C, or `null` while queued/waiting for candidate creation.
+- `failures` is the current attempt's failed required-check list. Each entry is
+  `{name, url}`; `url` may be `null` when GitHub supplied no link. A removed
+  state must name the actual check and its job URL. A fresh queued/validating
+  state must have an empty list.
+- `updated_at` is an integer millisecond clock and must change when the comment
+  changes.
+- There must be exactly one status comment at every observation. The harness
+  identifies the App on the raw issue comment's `performed_via_github_app.id`,
+  not the human-readable bot login, so a forged human comment is ignored. A
+  second status comment, or an App comment that looks like a status marker but
+  does not parse as v1, fails S8.
+- The merge SHA is not part of the marker. It is visible in the comment body
+  (`- **Merge commit:** ...`) and in the final gate summary. S8 asserts both
+  only after the PR read-back confirms the merge SHA.
+
+The failed `mergespan` gate check must also name the actual required check and
+reason, and its output summary must include the failing job URL. Its
+`details_url` must equal the required check's `details_url` (the job URL).
+The final gate may briefly be completed/success with `Validation passed; merge
+pending` before the squash, so S8 waits for a completed summary naming the
+read-back merge SHA instead of accepting the first green completion.
+
+S8 uses the trusted fixture's fail marker and sleep control without pushing a
+new head for the retry. S3 remains the single-failure scenario; S5's
+queued-position summary was optional and is not relied on. S8 requires the
+fresh same-head queued/in_progress gate, the same status-comment id, a second
+failure, then a fixed new head and merge on the same comment id.
+
 ## Result semantics
 
 | Status | Meaning |
@@ -177,6 +221,7 @@ not because its job is green when the summary says otherwise.
 | S4 | Push while the candidate check is running; dequeue, exact run cancellation, no stale green merge. |
 | S5 | Wait for the old candidate check to be `in_progress`, then `urgent`; the exact old run is cancelled, urgent merges first, interrupted PR requeues and merges. |
 | S6 | Conflict after main advances, at a per-round unique path; unmerged, dequeued, explained. |
+| S8 | One App status comment follows queued/validating, a failed check with its job URL, a same-head requeue and second failure without a stale failure, then a fixed new head that merges; the same comment id ends at `merged` with the merge SHA. |
 | S7 | Two TOML-less sandboxes: infer merges through inferred checks; noinfer builds no candidate, publishes no gate and never merges. The refusal reason is verified only from a dedicated redacted Worker delivery record; otherwise S7 is `not_configured`. |
 | S0 | Hosted-runner smoke on the public primary sandbox. |
 

@@ -1054,6 +1054,7 @@ fn record_merge_intent(coordinator: &mut Coordinator, merge: &mergespan_core::Co
             accepted_sha: None,
             gate_may_be_green: true,
             deadline_skipped_put: false,
+            attempt_check_identity: true,
             reuse_pr_head: false,
         },
     );

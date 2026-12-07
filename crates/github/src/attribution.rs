@@ -514,6 +514,7 @@ mod tests {
         User {
             login: login.into(),
             id: Some(id),
+            account_type: None,
         }
     }
 

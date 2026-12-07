@@ -23,7 +23,7 @@ git fetch origin
 git rev-parse --verify origin/<base>
 git show origin/<base>:.github/mergespan.toml
 gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
-  --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'
+  --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | {context, integration_id}'
 ```
 
 - Any of these fails (network, permissions, a missing local ref): the answer
@@ -58,6 +58,10 @@ gh api 'repos/{owner}/{repo}/rules/branches/<base>' \
   MergeSpan, use `mergespan-setup`. If a `mergespan` check or a
   `mergespan[bot]` comment is already on your pull request, someone queued it:
   leave it to MergeSpan and do not merge it yourself.
+
+Keep the `integration_id` on the `mergespan` entry. It is the App that owns the
+gate; step 6 only trusts comments and checks from that App. If the entry has no
+ID, verify the App from the current check run instead.
 
 Do not wait for a `mergespan` check before deciding: it appears only after a
 pull request is queued. A `queue` label alone proves nothing: other tools use
@@ -94,10 +98,17 @@ gh pr create --base <base> --title "<title>" --body "<body>"
 - `pr_and_queue` (the default): wait for the pull request's own checks before
   queueing:
   ```sh
-  gh pr checks <number> --watch --fail-fast --interval 30
+  gh pr checks <number> --watch --interval 30
+  gh pr checks <number> --json name,state,link \
+    --jq '.[] | select(.name != "mergespan")'
   ```
   The queue verifies one pull request at a time, so a change that fails its own
   CI would block everyone behind it for a whole CI run.
+  The `mergespan` check is the queue gate, not your PR CI. Exclude it from this
+  preflight even when it still shows the previous attempt's removal. Do not use
+  `--fail-fast`: it stops on that stale gate result, not on your CI. `gh pr
+  checks --watch` may still exit non-zero because of the gate; ignore that exit
+  status and read the filtered list above.
 - `queue_only`: do not wait for pull request checks before queueing. There are
   none by design, and `gh pr checks` reports no checks. Run the repository's
   local checks, finish your pushes, open the ready pull request, then go
@@ -110,16 +121,23 @@ gh pr create --base <base> --title "<title>" --body "<body>"
 ## 5. Queue it
 
 ```sh
+queued_at=$(date +%s000)
 gh pr edit <number> --add-label queue
 ```
 
-Commenting `@mergespan queue` does the same thing.
+Commenting `@mergespan queue` does the same thing. Record `queued_at` (epoch
+milliseconds) before adding the label.
 
 In `queue_only` mode the queue's candidate run is the first CI. There is
 nothing to wait for before this step, and no pull request checks will appear.
 
 Within about five minutes the pull request should show a `mergespan` check in
-Queued or Validating state, or a 👍 on your comment. If nothing appears:
+Queued or Validating state, a 👍 on your comment, or a status comment that
+describes this attempt. Re-read the labels and status (step 6). The marker's
+`updated_at` uses the same epoch-millisecond unit. A failure or removal with
+`updated_at` below `queued_at` is from the previous attempt: wait for the
+status to update. Do not treat an immediately failed `mergespan` check as the
+result of this attempt. If nothing appears:
 
 1. Confirm the label is on the pull request and the pull request is open,
    ready, targets the base and comes from this repository.
@@ -139,7 +157,77 @@ result. Set an upper bound of roughly (your position in the queue + 1) × the CI
 duration, and never less than `timeout_minutes`. When the bound is hit, report
 where things stand.
 
-Then read the result:
+MergeSpan keeps one status comment on the pull request, edited in place. Its
+raw body contains:
+
+```text
+<!-- mergespan:status v1 {json} -->
+```
+
+The marker's `state` is the current state, `updated_at` is epoch milliseconds,
+and the visible text has the failure links, base evidence and next steps. The
+`mergespan` check output mirrors the state. Read the whole body, not just the
+marker.
+
+Verify the App first. The `mergespan` entry from step 1 has an
+`integration_id`; when it is present, require it on the status comment
+(`performed_via_github_app.id`) and the check run (`.app.id`). If it is absent,
+use the current check run's `.app` and its login. Never match any `[bot]` or a
+check name alone.
+
+```sh
+app_id=$(gh api "repos/{owner}/{repo}/rules/branches/<base>" \
+  --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.context == "mergespan")][0].integration_id')
+```
+
+Read the status comment from that App:
+
+```sh
+gh api "repos/{owner}/{repo}/issues/<number>/comments?per_page=100" --paginate \
+  --jq ".[] | select(.performed_via_github_app.id != null and .performed_via_github_app.id == ${app_id:-null}) | select(.body | contains(\"<!-- mergespan:status v1 \")) | .body"
+```
+
+If there is no status comment, read the current check run from the same App:
+
+```sh
+head=$(gh pr view <number> --json headRefOid --jq .headRefOid)
+gh api "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" \
+  --jq "[.check_runs[] | select(.name == \"mergespan\" and (${app_id:-null} == null or .app.id == ${app_id:-null}))] | sort_by(.id) | last | if . == null then null else {app_id:.app.id, login:(.app.slug + \"[bot]\"), output:.output} end"
+```
+
+- `gh pr checks --json description` is empty for check runs; use `.output`.
+- If `app_id` is a number, trust only that App. If neither output above appears,
+  the verified App has not acted yet: wait for the queue to publish them; do
+  not read another App's comment.
+- Only when the ruleset has no App ID, use the check run's `login` without
+  `[bot]`, or the deployment's login if there is no run. Read the latest
+  actionable status or removal comment from that exact login, skipping help
+  and replies; `mergespan-usage` shows the command. Sandbox/Mux use
+  `mergespan-nightly[bot]`; self-hosted deployments use `<slug>[bot]`.
+- The status describes MergeSpan's latest attempt. If its head is not the pull
+  request's current head, do not act on that result: finish any push, then
+  queue the current head.
+- Read the labels:
+  `gh pr view <number> --json labels --jq '.labels[].name'`.
+- With a status marker, compare `updated_at` with `queued_at` from step 5:
+  - below `queued_at`: previous attempt; do not act, wait for the status to
+    update.
+  - at or above `queued_at`: use the marker's `state`. `queued` or
+    `validating` means keep waiting for the current attempt, even if a check
+    still shows the previous failure or labels have not caught up. `removed`
+    means use the body's links and next step; `merged` means confirm the PR
+    is `MERGED`. The label alone does not establish a terminal result.
+
+Wait in the background instead of ending your turn. `gh pr checks <number>
+--watch --interval 60` returns once the `mergespan` check completes. If it
+returns at once with a failure, re-read the labels and status before
+concluding: the rules above decide whether it is current. If the status is
+current but the check still shows the old failure, wait for the new run to
+appear before watching again; do not loop on the old result. Set an upper
+bound of roughly (your position in the queue + 1) × the CI duration, and never
+less than `timeout_minutes`. When the bound is hit, report where things stand.
+
+Then re-run the status command above and read the labels and pull request:
 
 ```sh
 gh pr view <number> --json state,mergedAt,mergeCommit,labels
@@ -147,10 +235,14 @@ gh pr view <number> --json state,mergedAt,mergeCommit,labels
 
 - `state` is `MERGED`: done. Clean up your local branch and worktree as the
   repository asks.
-- Still open and still labelled `queue`: it is waiting, or its validation is
-  being rebuilt because the base moved or an urgent pull request went first.
-  Keep waiting.
-- The `queue` label is gone: read the newest `mergespan[bot]` comment.
+- A current `queued` or `validating` marker: keep waiting. The candidate may
+  be rebuilt because the base moved or an urgent pull request went first.
+- A current `removed` marker (`updated_at` at or above `queued_at`): act on
+  its links and next step. If no marker is available, use a current legacy
+  removal comment as evidence; label absence alone is not a removal result.
+  - Still open and still labelled `queue`: it is waiting, or its validation is
+    being rebuilt because the base moved or an urgent pull request went first.
+    Keep waiting.
   - In `queue_only`, "repeat step 4" below means push and queue again without a
     pull request wait.
   - In `pr_and_queue` mode, the same required check may also have failed on a

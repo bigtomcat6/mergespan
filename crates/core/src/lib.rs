@@ -17,6 +17,7 @@ pub mod events;
 pub mod machine;
 pub mod model;
 pub mod state;
+pub mod status;
 
 pub use command::{
     Action, CheckState, Command, CommandOutcome, CommandSettlement, FailureKind, WorkflowOverlap,
@@ -38,4 +39,8 @@ pub use model::{
 pub use state::{
     ActiveCandidate, CandidatePhase, CleanupRef, MAX_MANUAL_REASON_CHARS, ManualHold, PauseReason,
     PublishedCheck, QueuePause, QueuedPullRequest, State, TrackedPullRequest,
+};
+pub use status::{
+    RemovalEvidence, STATUS_MARKER_PREFIX, STATUS_MARKER_SUFFIX, StatusEvidence, StatusFailure,
+    StatusMarker, StatusReason, StatusSnapshot, StatusState, parse_status_marker,
 };

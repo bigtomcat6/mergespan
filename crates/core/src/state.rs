@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::command::{Action, CheckState, Command};
 use crate::config::Config;
 use crate::model::{CommandId, Generation, PrNumber, PrState, Seq, Sha, candidate_branch};
+use crate::status::StatusEvidence;
 
 /// A pull request known to the queue.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +236,11 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze: Option<ManualHold>,
     pub pull_requests: BTreeMap<PrNumber, TrackedPullRequest>,
+    /// Non-derivable status evidence for pull requests that entered the queue.
+    /// Old checkpoints omit this map. Exited pull requests from those
+    /// checkpoints are deliberately not backfilled.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub status_evidence: BTreeMap<PrNumber, StatusEvidence>,
     /// Reject snapshots issued before settled records were forgotten, without
     /// keeping a per-PR tombstone. The serial runtime advances this watermark.
     #[serde(default)]
@@ -286,6 +292,7 @@ impl State {
             manual_pause: None,
             freeze: None,
             pull_requests: BTreeMap::new(),
+            status_evidence: BTreeMap::new(),
             pruned_observations_through: None,
             queue: Vec::new(),
             pending_cleanup: BTreeMap::new(),

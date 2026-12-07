@@ -1,0 +1,1 @@
+[{"id":7,"body":"<!-- mergespan:status v1 not-json -->","html_url":"https://github.example/comment/7","user":{"id":5961926},"performed_via_github_app":{"id":5961926}},{"id":8,"body":"<!-- mergespan:status v2 {\"state\":\"merged\"} -->","html_url":"https://github.example/comment/8","user":{"id":5961926},"performed_via_github_app":{"id":5961926}}]

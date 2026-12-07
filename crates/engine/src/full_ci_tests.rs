@@ -2188,12 +2188,21 @@ fn full_ci_workflow_permission_refusal_uses_the_actual_api_mock_and_persists_det
     assert_eq!(removed_label.as_deref(), Some("queue"));
     let check_summary = check_summary.expect("failure check summary");
     let comment_body = comment_body.expect("pull request comment");
+    // The check summary carries the exact transition detail. The status
+    // comment renders the same evidence through the escaped status surface,
+    // so it must still name the cause and remediation without the raw fence.
+    let surface = &check_summary;
+    assert!(surface.contains("Workflow permission refusal:"));
+    assert!(surface.contains(".github/workflows/verify.yml"));
+    assert!(surface.contains("2 commits behind the `main` base"));
+    assert!(surface.contains("confirmed overlaps"));
+    assert!(surface.contains("```sh\ngit fetch origin && git merge 'origin/main'\n```"));
+    assert!(surface.contains("Synchronizing the branch is a workaround"));
+    assert!(surface.contains("approved Workflows write access and has accepted it"));
     for surface in [&check_summary, &comment_body] {
         assert!(surface.contains("Workflow permission refusal:"));
         assert!(surface.contains(".github/workflows/verify.yml"));
-        assert!(surface.contains("2 commits behind the `main` base"));
         assert!(surface.contains("confirmed overlaps"));
-        assert!(surface.contains("```sh\ngit fetch origin && git merge 'origin/main'\n```"));
         assert!(surface.contains("Synchronizing the branch is a workaround"));
         assert!(surface.contains("approved Workflows write access and has accepted it"));
         assert!(!surface.contains("No need to grant"));

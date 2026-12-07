@@ -420,6 +420,24 @@ pub fn create_issue_comment(
     )
 }
 
+/// `PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}`.
+///
+/// The single MergeSpan status comment is updated in place; historic comments
+/// are never patched, only appended to.
+pub fn update_issue_comment(
+    repo: &crate::model::Repo,
+    comment_id: u64,
+    body: &IssueCommentRequest,
+) -> Result<ApiRequest, Error> {
+    if comment_id == 0 {
+        return Err(Error::InvalidRequest("comment id is zero".into()));
+    }
+    ApiRequest::patch_json(
+        format!("{}/issues/comments/{}", repo_path(repo)?, comment_id),
+        body,
+    )
+}
+
 /// `GET /repos/{owner}/{repo}/contents/{path}`.
 pub fn get_repository_content(
     repo: &crate::model::Repo,
@@ -560,6 +578,19 @@ mod tests {
         );
         let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
         assert_eq!(body["ref"], "refs/heads/mergespan/queue/1");
+    }
+
+    #[test]
+    fn update_issue_comment_patches_body_in_place() {
+        let repo = crate::model::Repo::new("acme", "demo").unwrap();
+        let body = IssueCommentRequest::new("updated body".to_owned()).unwrap();
+        let request = update_issue_comment(&repo, 99, &body).unwrap();
+        assert_eq!(
+            request.url().unwrap(),
+            "https://api.github.com/repos/acme/demo/issues/comments/99"
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+        assert_eq!(parsed["body"], "updated body");
     }
 
     #[test]
