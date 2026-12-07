@@ -1462,13 +1462,12 @@ where
                 }
                 if !snapshot.dormant
                     && snapshot.coordinator.as_ref().is_some_and(|state| {
-                        state.is_hard_blocked() && !state.has_blocked_feedback()
+                        state.is_hard_blocked() && !snapshot.blocked_slice_ready(state)
                     })
                 {
                     // A plain fail-closed block sleeps until an operator
-                    // resume. A block that is waiting for the exact App gate
-                    // revocation or one append-only command reply must keep
-                    // running only that command.
+                    // resume. Only feedback, a legacy backfill, or an
+                    // eligible ingress signal can run without an operator.
                     return Ok(None::<(u64, Snapshot)>);
                 }
                 Ok(Some((revision, snapshot)))
@@ -1922,7 +1921,8 @@ where
                             if current.retry_at <= time_ms {
                                 current.retry_at = 0;
                             }
-                            if let Some(next) = coordinator.next_alarm_at_ms(time_ms) {
+                            let next_alarm = coordinator.next_alarm_at_ms(time_ms);
+                            if let Some(next) = next_alarm {
                                 self.alarm
                                     .settle(
                                         next.max(current.retry_at)
@@ -1936,6 +1936,12 @@ where
                             let events = coordinator.take_events();
                             self.checkpoint_with_evidence(stored_revision, &current, &events, time_ms,
                                 evidence.as_ref().map(|(pr, generation, evidence)| (*pr, *generation, evidence)))?;
+                            if next_alarm.is_none() && current.access_only() {
+                                // Keep the crash backstop until feedback is durably drained.
+                                self.alarm
+                                    .settle(current.access_check_at(time_ms), current.retry_at)
+                                    .await?;
+                            }
                             Ok(())
                         })
                         .await?;
@@ -2020,6 +2026,51 @@ where
         }
     }
 
+    /// Preserve the status-comment binding learned by an in-flight attempt
+    /// even when a newer ingress advanced the observation cursor. A newer
+    /// binding already persisted wins, except that this response can settle
+    /// the exact create claim checkpointed before its POST.
+    fn merge_status_comment_result(
+        settled: &mut Coordinator,
+        command: &mergespan_core::Command,
+        response: &SessionContext,
+    ) {
+        let pr = command.pr;
+        let Some(response) = response.status_comments.get(&pr) else {
+            return;
+        };
+        let replace = match settled.session().status_comments.get(&pr) {
+            None => true,
+            Some(current) if current.ambiguous_create != response.ambiguous_create => {
+                // Never restore a superseded claim, or clear another POST's
+                // claim with this attempt's success or definite rejection.
+                current.ambiguous_create == Some(command.id)
+                    && current.generation == command.generation
+                    && response.generation == command.generation
+                    && current.marker_prefix == response.marker_prefix
+                    && current.comment_id.is_none()
+                    && current.body_hash.is_none()
+                    && response.ambiguous_create.is_none()
+            }
+            Some(current) if current.generation != response.generation => {
+                response.generation > current.generation
+            }
+            Some(current) => {
+                let newer_id =
+                    current.comment_id.is_some() && current.comment_id != response.comment_id;
+                let newer_body =
+                    current.body_hash.is_some() && current.body_hash != response.body_hash;
+                !newer_id && !newer_body
+            }
+        };
+        if replace {
+            settled
+                .session_mut()
+                .status_comments
+                .insert(pr, response.clone());
+        }
+    }
+
     fn settle_work(
         latest: crate::coordinator::CoordinatorState,
         mut executed: Coordinator,
@@ -2064,6 +2115,7 @@ where
                     command.action,
                     Action::AddLabel { .. } | Action::AddLabels { .. } | Action::RemoveLabel { .. }
                 );
+                let status_comment = crate::coordinator::is_status_comment(&command.action);
                 let still_in_flight = latest.outbox.get(&command.id).is_some_and(|entry| {
                     matches!(
                         entry.phase,
@@ -2073,11 +2125,19 @@ where
                             | crate::coordinator::OutboxPhase::Reading
                     )
                 });
-                if !label_write || !still_in_flight {
+                if !(label_write || status_comment) || !still_in_flight {
                     return Err(G::Error::from_static("stale work checkpoint"));
                 }
-                executed = Coordinator::from_state(latest)
+                let mut settled = Coordinator::from_state(latest)
                     .map_err(|_| G::Error::from_static("invalid coordinator state"))?;
+                if status_comment {
+                    // Keep the exact comment binding this attempt learned. The
+                    // coordinator marked the obsolete body superseded, so
+                    // apply_work discards the replay without losing a confirmed
+                    // comment id or create claim.
+                    Self::merge_status_comment_result(&mut settled, command, executed.session());
+                }
+                executed = settled;
             }
         } else if latest.next_seq != work.seq {
             return Err(G::Error::from_static("stale work checkpoint"));
@@ -2906,6 +2966,8 @@ mod tests {
         requests: RefCell<Vec<String>>,
         /// Captured squash PUT bodies.
         merge_puts: RefCell<Vec<serde_json::Value>>,
+        status_post_response: Option<Cell<Option<u16>>>,
+        status_writes: RefCell<Vec<(mergespan_github::api::Method, String)>>,
     }
 
     #[derive(Clone, Default)]
@@ -3213,11 +3275,28 @@ mod tests {
             } else if url.ends_with("/issues/7/comments") {
                 match request.method {
                     Method::Get => (200, json!([])),
-                    Method::Post => (201, json!({"id": 501, "body": "status"})),
+                    Method::Post => {
+                        self.record_status_write(&request);
+                        let status = if let Some(response) = &self.status_post_response {
+                            std::future::poll_fn(|_| match response.get() {
+                                Some(status) => std::task::Poll::Ready(status),
+                                None => std::task::Poll::Pending,
+                            })
+                            .await
+                        } else {
+                            201
+                        };
+                        if status == 201 {
+                            (201, json!({"id": 501, "body": "status"}))
+                        } else {
+                            (status, json!({"message": "status comment POST failed"}))
+                        }
+                    }
                     other => panic!("unexpected status comment method: {other:?}"),
                 }
             } else if url.ends_with("/issues/comments/501") {
                 assert_eq!(request.method, Method::Patch);
+                self.record_status_write(&request);
                 (200, json!({"id": 501, "body": "status"}))
             } else if url.ends_with("/git/refs/heads/mergespan/queue/7") {
                 // A blocked/stale candidate is cleaned up normally. The
@@ -3233,6 +3312,16 @@ mod tests {
                 panic!("unexpected request {:?} {}", request.method, request.url);
             };
             Ok(json_response(status, body))
+        }
+    }
+
+    impl ConfigTransport {
+        fn record_status_write(&self, request: &TransportRequest) {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            self.status_writes
+                .borrow_mut()
+                .push((request.method, body["body"].as_str().unwrap().to_owned()));
         }
     }
 
@@ -7718,16 +7807,235 @@ mod tests {
     }
 
     #[test]
-    fn a_discoverable_hard_block_only_runs_access_checks() {
-        let mut snapshot = awake_dormant_snapshot(true);
-        snapshot.uninstalled_failures = 0;
-        snapshot.pending.insert(label_signal("queue"));
-        snapshot.coordinator.as_mut().unwrap().blocked = Some(crate::coordinator::BlockedState {
+    fn an_eligible_label_webhook_wakes_a_quiet_block_and_publishes_paused_feedback() {
+        let coordinator = Coordinator::new("acme/demo", config(), Some("a".repeat(40)));
+        let mut state = coordinator.state().clone();
+        state.next_reconcile_at_ms = 9_000_000;
+        state.blocked = Some(crate::coordinator::BlockedState {
             pr: None,
             command_id: None,
             message: "synthetic hard block".into(),
             at_ms: 1,
             gate_revocation: None,
+        });
+        state.core.paused = Some(mergespan_core::QueuePause {
+            reason: mergespan_core::PauseReason::CommandFailure,
+            pr: None,
+            message: "synthetic hard block".into(),
+            expected: None,
+            actual: None,
+        });
+        let mut snapshot = Snapshot::new(identity());
+        snapshot.coordinator = Some(state);
+        snapshot.dormant = false;
+        snapshot.retry_at = 0;
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let now = 1_000_000;
+        crate::platform::set_test_now(Some(now));
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "label-queue-7",
+                Some(label_signal("queue")),
+                now,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, accepted) = durable.load().unwrap().unwrap();
+        assert!(accepted.pending.contains(&label_signal("queue")));
+        assert!(!accepted.access_only());
+        assert_eq!(alarm.at_ms(), Some(now + SLICE_MS));
+
+        let fixture = Rc::new(ConfigFixture::default());
+        let mut last = accepted;
+        for _ in 0..8 {
+            futures_lite_block_on(durable.run_slice(&ConfigTransport(fixture.clone()))).unwrap();
+            last = durable.load().unwrap().unwrap().1;
+            if last
+                .coordinator
+                .as_ref()
+                .is_some_and(|state| state.paused_check_published.contains_key(&7))
+                && last
+                    .coordinator
+                    .as_ref()
+                    .is_some_and(|state| state.outbox.is_empty())
+            {
+                break;
+            }
+        }
+        crate::platform::set_test_now(None);
+        let state = last.coordinator.as_ref().unwrap();
+        assert!(state.blocked.is_some());
+        assert!(state.core.paused.is_some());
+        assert!(state.core.pull_requests[&7].queue.is_some());
+        assert!(state.paused_check_published.contains_key(&7));
+        assert!(state.outbox.is_empty(), "paused feedback drained");
+        assert!(
+            state.outbox.values().all(|entry| !matches!(
+                entry.command.action,
+                Action::CreateCandidate { .. }
+                    | Action::MergePullRequest { .. }
+                    | Action::CleanupCandidate { .. }
+                    | Action::RemoveLabel { .. }
+            )),
+            "no critical command may run while blocked"
+        );
+        assert!(
+            fixture
+                .requests
+                .borrow()
+                .iter()
+                .all(|url| !url.contains("/merge")
+                    && !url.contains("mergespan%2Fqueue")
+                    && !url.ends_with("/labels/queue")),
+            "the parked core must not build or merge a candidate: {:?}",
+            fixture.requests.borrow()
+        );
+        assert!(
+            last.access_only(),
+            "feedback drains back to the low-frequency access check"
+        );
+    }
+
+    #[test]
+    fn a_pre_change_alarm_less_block_repairs_before_an_urgent_ingress() {
+        use crate::coordinator::coordinator_tests::{
+            coordinator, create_and_reach_merge, record_merge_intent,
+        };
+
+        let mut queue = coordinator();
+        let (work, merge) = create_and_reach_merge(&mut queue, 200);
+        record_merge_intent(&mut queue, &merge);
+        queue
+            .apply_work(
+                200,
+                work.key,
+                WorkResult::Command(Ok(CommandExecution::Blocked(
+                    "squash outcome unknown".into(),
+                ))),
+            )
+            .unwrap();
+        let mut state = queue.state().clone();
+        let mut record = state.core.pull_requests.remove(&1).unwrap();
+        record.number = 7;
+        record.head_sha = "b".repeat(40);
+        state.core.pull_requests.insert(7, record);
+        let active = state.core.active.as_mut().unwrap();
+        active.pr = 7;
+        active.pr_head_sha = "b".repeat(40);
+        state.blocked.as_mut().unwrap().pr = Some(7);
+        state.blocked.as_mut().unwrap().command_id = None;
+        state.outbox.clear();
+        state.core.paused = None;
+        state.paused_check_published.clear();
+        state.status_published.clear();
+        state.next_reconcile_at_ms = 9_000_000;
+
+        let mut snapshot = Snapshot::new(identity());
+        snapshot.coordinator = Some(state);
+        snapshot.dormant = false;
+        snapshot.retry_at = 0;
+        let store = store_with_snapshot(snapshot);
+        let alarm = RecordingAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let now = 1_000_000;
+        crate::platform::set_test_now(Some(now));
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "urgent-active-7",
+                Some(label_signal("urgent")),
+                now,
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        let (_, accepted) = durable.load().unwrap().unwrap();
+        assert!(!accepted.access_only());
+        assert_eq!(alarm.at_ms(), Some(now + SLICE_MS));
+
+        let fixture = Rc::new(ConfigFixture::default());
+        let mut last = accepted;
+        for _ in 0..8 {
+            futures_lite_block_on(durable.run_slice(&ConfigTransport(fixture.clone()))).unwrap();
+            last = durable.load().unwrap().unwrap().1;
+            let state = last.coordinator.as_ref().unwrap();
+            if state.core.paused.is_some()
+                && state.paused_check_published.contains_key(&7)
+                && state.outbox.is_empty()
+            {
+                break;
+            }
+        }
+        crate::platform::set_test_now(None);
+        let state = last.coordinator.as_ref().unwrap();
+        assert!(state.blocked.is_some());
+        assert!(
+            state.core.paused.is_some(),
+            "the mirrored pause is established before discovery"
+        );
+        assert!(state.paused_check_published.contains_key(&7));
+        assert_eq!(
+            state.core.active.as_ref().map(|active| active.pr),
+            Some(7),
+            "the parked attempt is protected"
+        );
+        assert!(state.hints.contains_key(&7), "the urgent hint is retained");
+        assert!(
+            state.outbox.values().all(|entry| !matches!(
+                entry.command.action,
+                Action::CreateCandidate { .. }
+                    | Action::MergePullRequest { .. }
+                    | Action::CleanupCandidate { .. }
+                    | Action::RemoveLabel { .. }
+            )),
+            "no critical command may run while repairing a paused queue"
+        );
+        assert!(
+            fixture
+                .requests
+                .borrow()
+                .iter()
+                .all(|url| !url.contains("/merge")
+                    && !url.contains("mergespan%2Fqueue")
+                    && !url.ends_with("/labels/queue")),
+            "the parked core must not build or merge: {:?}",
+            fixture.requests.borrow()
+        );
+        assert!(
+            last.access_only(),
+            "one repair returns to the low-frequency access check"
+        );
+    }
+
+    #[test]
+    fn a_discoverable_hard_block_ignores_irrelevant_pending_ingress() {
+        let mut snapshot = awake_dormant_snapshot(true);
+        snapshot.uninstalled_failures = 0;
+        snapshot.pending.insert(label_signal("docs"));
+        let state = snapshot.coordinator.as_mut().unwrap();
+        state.blocked = Some(crate::coordinator::BlockedState {
+            pr: None,
+            command_id: None,
+            message: "synthetic hard block".into(),
+            at_ms: 1,
+            gate_revocation: None,
+        });
+        state.core.paused = Some(mergespan_core::QueuePause {
+            reason: mergespan_core::PauseReason::CommandFailure,
+            pr: None,
+            message: "synthetic hard block".into(),
+            expected: None,
+            actual: None,
         });
         let store = store_with_snapshot(snapshot);
         let alarm = RecordingAlarm::default();
@@ -7751,6 +8059,355 @@ mod tests {
         assert_eq!(after.pending, oldest.pending);
         assert_eq!(after.coordinator, oldest.coordinator);
         assert_eq!(connector.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn stale_status_comment_settlement_preserves_the_comment_binding() {
+        let coordinator = Coordinator::new("acme/demo", config(), None);
+        let pr = 7;
+        let id = 1;
+        let generation = 1;
+        let seq = 10;
+        let command = mergespan_core::Command {
+            id,
+            pr,
+            generation,
+            action: Action::Comment {
+                body: format!("{}{{}} -->", mergespan_core::STATUS_MARKER_PREFIX),
+                reply_to: None,
+                check_failure: None,
+            },
+        };
+        let mut latest = coordinator.state().clone();
+        latest.next_seq = seq + 1;
+        latest.outbox.insert(
+            id,
+            crate::coordinator::OutboxEntry {
+                command: command.clone(),
+                phase: crate::coordinator::OutboxPhase::Sending,
+                attempts: 1,
+                next_attempt_at_ms: 0,
+                last_attempt_at_ms: Some(1),
+                last_error: None,
+                issued_seq: None,
+                superseded: true,
+                comment_reply_owner: None,
+                panel_add: None,
+            },
+        );
+        // A newer status publication is already pending for the same PR. It
+        // keeps the PR-dependent session intent alive through compaction.
+        let successor = mergespan_core::Command {
+            id: id + 1,
+            pr,
+            generation,
+            action: Action::Comment {
+                body: "newer status".into(),
+                reply_to: None,
+                check_failure: None,
+            },
+        };
+        latest.outbox.insert(
+            successor.id,
+            crate::coordinator::OutboxEntry {
+                command: successor,
+                phase: crate::coordinator::OutboxPhase::Ready,
+                attempts: 0,
+                next_attempt_at_ms: 0,
+                last_attempt_at_ms: None,
+                last_error: None,
+                issued_seq: None,
+                superseded: false,
+                comment_reply_owner: None,
+                panel_add: None,
+            },
+        );
+        let mut executed = Coordinator::from_state(latest.clone()).unwrap();
+        executed.session_mut().status_comments.insert(
+            pr,
+            StatusCommentIntent {
+                generation,
+                marker_prefix: mergespan_core::STATUS_MARKER_PREFIX.to_owned(),
+                comment_id: Some(501),
+                body_hash: Some(77),
+                ambiguous_create: None,
+            },
+        );
+        assert_eq!(
+            executed.session().status_comments[&pr].comment_id,
+            Some(501)
+        );
+        let work = Work {
+            key: WorkKey::Command(id),
+            seq,
+            op: WorkOp::Command(command),
+            recovery: false,
+            backstop_at_ms: 1,
+        };
+        assert_eq!(latest.next_seq, seq + 1);
+        let settled = Durable::<Connection, Gate, AlarmTarget>::settle_work(
+            latest,
+            executed,
+            &work,
+            WorkResult::Command(Ok(CommandExecution::Settle(
+                mergespan_core::CommandOutcome::Completed,
+            ))),
+            100,
+            42,
+        )
+        .unwrap();
+        assert!(
+            !settled.state().outbox.contains_key(&id),
+            "the superseded body is discarded, not replayed"
+        );
+        assert_eq!(
+            settled.session().status_comments[&pr].comment_id,
+            Some(501),
+            "the confirmed in-flight comment id survives the stale cursor"
+        );
+    }
+
+    fn blocked_feedback_snapshot(pr: u64) -> Snapshot {
+        let mut state = Coordinator::new("acme/demo", config(), Some("a".repeat(40)))
+            .state()
+            .clone();
+        state.next_reconcile_at_ms = 9_000_000;
+        state.blocked = Some(crate::coordinator::BlockedState {
+            pr: Some(pr),
+            command_id: None,
+            message: "queue label removal retries exhausted".into(),
+            at_ms: 1,
+            gate_revocation: None,
+        });
+        state.core.paused = Some(mergespan_core::QueuePause {
+            reason: mergespan_core::PauseReason::CommandFailure,
+            pr: Some(pr),
+            message: "candidate cleanup failed".into(),
+            expected: None,
+            actual: None,
+        });
+        let mut snapshot = Snapshot::new(identity());
+        snapshot.coordinator = Some(state);
+        snapshot
+    }
+
+    #[test]
+    fn legacy_hard_block_with_core_pause_backfills_feedback_on_its_next_alarm() {
+        use mergespan_core::{Event, HeadActor, PrState, PullRequestObservation, StatusReason};
+
+        let mut snapshot = blocked_feedback_snapshot(7);
+        let state = snapshot.coordinator.as_mut().unwrap();
+        state.core = mergespan_core::reduce(
+            state.core.clone(),
+            Event::PullRequestObserved(PullRequestObservation {
+                number: 7,
+                state: PrState::Open,
+                draft: false,
+                base_ref: "main".into(),
+                base_repo_full_name: "acme/demo".into(),
+                head_repo_full_name: "acme/demo".into(),
+                head_sha: "b".repeat(40),
+                base_sha: "a".repeat(40),
+                labels: ["queue".into()].into(),
+                head_actor: HeadActor::External,
+                seq: 1,
+            }),
+        )
+        .state;
+        let core_pause = state.core.paused.clone();
+        assert!(snapshot.pending.is_empty() && state.hints.is_empty() && state.outbox.is_empty());
+        let store = store_with_snapshot(snapshot);
+        let alarm = TimedAlarm::default();
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &alarm,
+        };
+        let connector = ConfigTransport::default();
+        let now = 1_000_000;
+        alarm.at.set(Some(now));
+        alarm.fire(now);
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        let state = durable.load().unwrap().unwrap().1.coordinator.unwrap();
+        assert!(state.paused_check_published.contains_key(&7));
+        assert!(connector
+            .requests
+            .borrow()
+            .iter()
+            .any(|url| { url.ends_with("/repos/acme/demo/check-runs") }));
+        assert!(state.core.active.is_none());
+        assert_eq!(state.core.paused, core_pause);
+        assert!(
+            connector.status_writes.borrow().is_empty(),
+            "one command per alarm"
+        );
+
+        alarm.fire(now + SLICE_MS);
+        futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        let settled = durable.load().unwrap().unwrap().1;
+        let state = settled.coordinator.as_ref().unwrap();
+        assert!(state.outbox.is_empty());
+        assert!(state.core.active.is_none());
+        assert!(
+            settled.access_only(),
+            "backfilled block returns to access-only"
+        );
+        assert_eq!(
+            alarm.at.get(),
+            Some(settled.access_check_at(now + SLICE_MS))
+        );
+        let writes = connector.status_writes.borrow();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            mergespan_core::parse_status_marker(&writes[0].1)
+                .unwrap()
+                .reason,
+            StatusReason::QueuePaused
+        );
+        platform::set_test_now(None);
+    }
+
+    fn resume_during_first_paused_status_post(response: u16, preserve_newer_claim: bool) {
+        use mergespan_core::{parse_status_marker, StatusReason};
+        use mergespan_github::api::Method;
+        use std::task::{Context, Poll, Waker};
+
+        let store = store_with_snapshot(blocked_feedback_snapshot(1));
+        let durable = Durable {
+            store: &store,
+            gate: &Gate,
+            alarm: &AlarmTarget,
+        };
+        let connector = ConfigTransport(Rc::new(ConfigFixture {
+            status_post_response: Some(Cell::new(None)),
+            ..Default::default()
+        }));
+        let now = 1_000_000;
+        platform::set_test_now(Some(now));
+        assert_eq!(
+            futures_lite_block_on(durable.accept(
+                identity(),
+                "queue-7",
+                Some(label_signal("queue")),
+                now
+            )),
+            Ok(AcceptOutcome::Accepted)
+        );
+        // Discovery then paused check, one outbox command per alarm.
+        for _ in 0..2 {
+            futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+        }
+        let mut posting = std::pin::pin!(durable.run_slice(&connector));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(posting.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(connector.status_writes.borrow().len(), 1);
+        assert_eq!(
+            parse_status_marker(&connector.status_writes.borrow()[0].1)
+                .unwrap()
+                .reason,
+            StatusReason::QueuePaused
+        );
+        let sent = durable.load().unwrap().unwrap().1.coordinator.unwrap();
+        let claim = sent.session.status_comments[&7].clone();
+        let old = claim.ambiguous_create.unwrap();
+
+        let resume = PanelRequest {
+            action: PanelAction::Resume,
+            pr: Some(1),
+            permission: Permission::Admin,
+            acknowledged: true,
+            ..panel("resume")
+        };
+        assert!(matches!(
+            futures_lite_block_on(durable.panel(now + 1, identity(), resume)),
+            Ok(PanelOutcome::Accepted(_))
+        ));
+        let (rev, mut snapshot) = durable.load().unwrap().unwrap();
+        let state = snapshot.coordinator.as_mut().unwrap();
+        assert!(state.next_seq > sent.next_seq);
+        assert!(state.outbox[&old].superseded);
+        let successor = state
+            .outbox
+            .values()
+            .find(|entry| {
+                entry.command.pr == 7
+                    && !entry.superseded
+                    && crate::coordinator::is_status_comment(&entry.command.action)
+            })
+            .unwrap()
+            .command
+            .id;
+        let newer = StatusCommentIntent {
+            ambiguous_create: Some(successor),
+            ..claim
+        };
+        if preserve_newer_claim {
+            state.session.status_comments.insert(7, newer.clone());
+            durable.checkpoint(rev, &snapshot, now + 1).unwrap();
+        }
+        connector
+            .status_post_response
+            .as_ref()
+            .unwrap()
+            .set(Some(response));
+        assert_eq!(posting.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+
+        let state = durable.load().unwrap().unwrap().1.coordinator.unwrap();
+        assert!(!state.outbox.contains_key(&old));
+        assert!(state.outbox.contains_key(&successor));
+        let binding = &state.session.status_comments[&7];
+        if preserve_newer_claim {
+            assert_eq!(binding, &newer);
+        } else {
+            assert_eq!(
+                binding.ambiguous_create, None,
+                "the exact create claim is settled"
+            );
+            assert_eq!(binding.comment_id, (response == 201).then_some(501));
+            connector
+                .status_post_response
+                .as_ref()
+                .unwrap()
+                .set(Some(201));
+            for _ in 0..12 {
+                futures_lite_block_on(durable.run_slice(&connector)).unwrap();
+                if connector.status_writes.borrow().len() > 1 {
+                    break;
+                }
+            }
+            let writes = connector.status_writes.borrow();
+            assert_eq!(writes.len(), 2);
+            assert_eq!(
+                writes[1].0,
+                if response == 201 {
+                    Method::Patch
+                } else {
+                    Method::Post
+                }
+            );
+            assert_ne!(
+                parse_status_marker(&writes[1].1).unwrap().reason,
+                StatusReason::QueuePaused
+            );
+        }
+        platform::set_test_now(None);
+    }
+
+    #[test]
+    fn stale_paused_status_create_rejection_allows_the_resumed_body_to_post() {
+        resume_during_first_paused_status_post(429, false);
+    }
+
+    #[test]
+    fn stale_paused_status_create_success_makes_the_resumed_body_patch() {
+        resume_during_first_paused_status_post(201, false);
+    }
+
+    #[test]
+    fn stale_paused_status_create_cannot_replace_a_different_claim() {
+        for response in [429, 201, 503] {
+            resume_during_first_paused_status_post(response, true);
+        }
     }
 
     #[test]

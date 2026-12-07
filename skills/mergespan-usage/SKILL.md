@@ -311,3 +311,13 @@ can say `Queue manually paused: <reason>` (no new candidates, no merges) or
 `Queue frozen: <reason>` (candidates are still verified, nothing is merged).
 The pull request keeps its place. Do not remove the label or push to get around
 it. Wait, and tell the user if it blocks your task.
+
+A fail-closed safety pause is different: MergeSpan stopped itself after a
+critical command failed. The blocked pull request's `mergespan` check is a
+failure titled `Queue paused` and names the concrete reason. Every pull
+request still in the queue shows a check whose title ends with
+`(queue paused)`, and its status comment carries the same reason and a
+maintainer instruction. Do not requeue, remove the label, push, or retry the
+command. Report the reason and ask a repository maintainer to investigate and
+resume the queue. Normal checks and status comments return after the pause is
+released.

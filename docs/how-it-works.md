@@ -220,7 +220,13 @@ The console exposes:
 - **Dequeue** — removes `queue` and `urgent` from one pull request. Cannot cancel a squash merge already issued.
 - **Resume** — operator action after investigating a fail-closed pause.
 
-A paused or frozen queue shows its reason in the `mergespan` check summary or console state view. Do not remove the label or push to work around it.
+A paused or frozen queue shows its reason in the `mergespan` check summary or console state view. A fail-closed safety pause additionally publishes a `mergespan` check on the blocked pull request and on every pull request still waiting in the queue:
+
+- the blocked pull request's check is a failure naming the concrete reason;
+- every waiting pull request keeps a queued check whose title ends with `(queue paused)`;
+- the single status comment on each shows the same reason and asks a maintainer to investigate and resume the queue.
+
+Resume restores the normal checks and comments. Do not remove the label or push to work around it.
 
 ## Failure surfaces and actions at a glance
 

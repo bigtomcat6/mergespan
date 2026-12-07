@@ -390,6 +390,647 @@ fn status_comment_failure_cannot_block_the_queue() {
     );
 }
 
+fn paused_check_for(queue: &Coordinator, pr: PrNumber) -> Option<&OutboxEntry> {
+    queue
+        .state
+        .outbox
+        .values()
+        .filter(|entry| entry.command.pr == pr && is_paused_check(&entry.command.action))
+        .max_by_key(|entry| entry.command.id)
+}
+
+fn status_comment_for(queue: &Coordinator, pr: PrNumber) -> Option<&OutboxEntry> {
+    queue
+        .state
+        .outbox
+        .values()
+        .filter(|entry| entry.command.pr == pr && is_status_comment(&entry.command.action))
+        .max_by_key(|entry| entry.command.id)
+}
+
+fn drain_feedback(queue: &mut Coordinator, now: u64) -> Vec<Command> {
+    let mut commands = Vec::new();
+    while let Some(work) = queue.on_alarm(now) {
+        let command = command_of(&work);
+        assert!(
+            is_blocked_feedback(&command.action),
+            "unexpected work while paused: {command:?}"
+        );
+        assert_ne!(action_class(&command.action), ActionClass::CriticalMutation);
+        queue
+            .apply_work(now, work.key, settle(CommandOutcome::Completed))
+            .unwrap();
+        commands.push(command);
+    }
+    commands
+}
+
+#[test]
+fn blocked_critical_failure_publishes_paused_check_and_status_comment() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 800);
+    let (work, create) = next_command(&mut queue, 800);
+    assert!(matches!(create.action, Action::CreateCandidate { .. }));
+
+    queue
+        .apply_work(
+            800,
+            work.key,
+            WorkResult::Command(Ok(CommandExecution::Blocked(
+                "configuration at base differs".into(),
+            ))),
+        )
+        .unwrap();
+
+    assert!(queue.is_blocked());
+    assert_eq!(
+        queue.state.core.paused.as_ref().unwrap().reason,
+        mergespan_core::PauseReason::CommandFailure
+    );
+    let check = paused_check_for(&queue, 1).expect("blocked PR gets a paused check");
+    let Action::PublishCheckRun {
+        state,
+        title,
+        summary,
+        head_sha,
+        ..
+    } = &check.command.action
+    else {
+        unreachable!()
+    };
+    assert_eq!(state, &CheckState::Failure);
+    assert_eq!(title.as_deref(), Some("Queue paused"));
+    assert_eq!(head_sha, "head1");
+    assert!(summary.contains("configuration at base differs"));
+    assert!(summary.contains("maintainer"));
+
+    let status = status_comment_for(&queue, 1).expect("single status comment");
+    let Action::Comment { body, .. } = &status.command.action else {
+        unreachable!()
+    };
+    let marker = mergespan_core::parse_status_marker(body).expect("well-formed marker");
+    assert_eq!(marker.reason, mergespan_core::StatusReason::QueuePaused);
+    assert_eq!(marker.state, mergespan_core::StatusState::Validating);
+    assert!(body.contains("configuration at base differs"));
+    assert!(body.contains("maintainer"));
+    assert!(queue.state.has_blocked_feedback());
+
+    let before = queue.state.outbox.len();
+    let drained = drain_feedback(&mut queue, 800);
+    assert!(
+        drained.len() >= 2,
+        "check and comment are separate outbox work"
+    );
+    assert!(queue.is_blocked());
+    assert_eq!(queue.state.outbox.len(), before - drained.len());
+    assert!(queue.next_alarm_at_ms(800).is_none());
+}
+
+#[test]
+fn blocking_preserves_an_in_flight_normal_status_and_follows_with_paused() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 805);
+    let normal_status_id = status_comment_for(&queue, 1).unwrap().command.id;
+    let normal = queue.state.outbox.get_mut(&normal_status_id).unwrap();
+    normal.phase = OutboxPhase::Ambiguous;
+    normal.next_attempt_at_ms = 99_000;
+    let (work, _) = next_command(&mut queue, 805);
+    queue
+        .apply_work(
+            805,
+            work.key,
+            WorkResult::Command(Ok(CommandExecution::Blocked(
+                "configuration at base differs".into(),
+            ))),
+        )
+        .unwrap();
+
+    // The already-handed normal body is not replaced under its sender, but
+    // its replay is fenced so a late retry cannot publish it after the pause.
+    let old = queue.state.outbox.get(&normal_status_id).unwrap();
+    assert!(old.superseded);
+    let Action::Comment { body, .. } = &old.command.action else {
+        unreachable!()
+    };
+    let marker = mergespan_core::parse_status_marker(body).expect("well-formed marker");
+    assert_eq!(
+        marker.reason,
+        mergespan_core::StatusReason::CandidateCreating
+    );
+    let paused = status_comment_for(&queue, 1).unwrap();
+    let paused_status_id = paused.command.id;
+    assert_ne!(paused_status_id, normal_status_id);
+    let Action::Comment { body, .. } = &paused.command.action else {
+        unreachable!()
+    };
+    let marker = mergespan_core::parse_status_marker(body).expect("well-formed marker");
+    assert_eq!(marker.reason, mergespan_core::StatusReason::QueuePaused);
+    assert!(body.contains("configuration at base differs"));
+
+    // A stale settlement may still return after the change. It can only
+    // discard itself; it must not be backed off and replayed on top of the
+    // paused publication.
+    queue
+        .apply_work(
+            806,
+            WorkKey::Command(normal_status_id),
+            WorkResult::Command(Ok(CommandExecution::Retry(
+                "old status response lost".into(),
+            ))),
+        )
+        .unwrap();
+    assert!(!queue.state.outbox.contains_key(&normal_status_id));
+    let current = status_comment_for(&queue, 1).unwrap();
+    assert_eq!(current.command.id, paused_status_id);
+    let Action::Comment { body, .. } = &current.command.action else {
+        unreachable!()
+    };
+    assert!(body.contains("queue paused"));
+}
+
+#[test]
+fn queue_label_hint_during_pause_publishes_paused_feedback_without_critical_work() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 810);
+    let (work, _) = next_command(&mut queue, 810);
+    queue
+        .apply_work(
+            810,
+            work.key,
+            WorkResult::Command(Ok(CommandExecution::Blocked(
+                "configuration at base differs".into(),
+            ))),
+        )
+        .unwrap();
+    assert!(queue.is_blocked());
+    drain_feedback(&mut queue, 810);
+    assert!(queue.next_alarm_at_ms(810).is_none());
+
+    // A pull request tagged while the queue is paused is still discovered
+    // through the ordinary hint path. Its observation cannot start a
+    // candidate because the core is parked.
+    queue.on_webhook_hint(811, WebhookHint::PullRequest { number: 2 });
+    assert_eq!(queue.next_alarm_at_ms(811), Some(811));
+    let work = queue.on_alarm(811).expect("hint read while paused");
+    assert!(matches!(work.op, WorkOp::ObservePullRequest { number: 2 }));
+    queue
+        .apply_work(
+            811,
+            work.key,
+            WorkResult::PullRequest(PullRequestFetch::Found(pr_obs(
+                2, "head2", "base1", work.seq,
+            ))),
+        )
+        .unwrap();
+
+    assert_eq!(
+        queue.state.core.active.as_ref().map(|active| active.pr),
+        Some(1),
+        "the blocked candidate is not replaced"
+    );
+    assert!(queue.state.core.pull_requests[&2].queue.is_some());
+    assert!(
+        queue
+            .state
+            .outbox
+            .values()
+            .filter(|entry| entry.command.pr == 2)
+            .all(|entry| action_class(&entry.command.action) != ActionClass::CriticalMutation),
+        "a paused queue enqueues no critical command for the new PR"
+    );
+    let check = paused_check_for(&queue, 2).expect("newly queued PR gets a paused check");
+    let Action::PublishCheckRun {
+        state,
+        title,
+        summary,
+        ..
+    } = &check.command.action
+    else {
+        unreachable!()
+    };
+    assert_eq!(state, &CheckState::Queued { position: 1 });
+    assert!(title.as_deref().unwrap().ends_with("(queue paused)"));
+    assert!(summary.contains("configuration at base differs"));
+    assert!(summary.contains("maintainer"));
+    let status = status_comment_for(&queue, 2).expect("newly queued PR gets a status comment");
+    let Action::Comment { body, .. } = &status.command.action else {
+        unreachable!()
+    };
+    let marker = mergespan_core::parse_status_marker(body).expect("well-formed marker");
+    assert_eq!(marker.state, mergespan_core::StatusState::Queued);
+    assert_eq!(marker.reason, mergespan_core::StatusReason::QueuePaused);
+    assert!(body.contains("configuration at base differs"));
+    assert!(body.contains("maintainer"));
+}
+
+#[test]
+fn urgent_label_during_pause_cannot_preempt_the_blocked_attempt() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 812);
+    let (work, create) = next_command(&mut queue, 812);
+    queue
+        .apply_work(
+            812,
+            work.key,
+            WorkResult::Command(Ok(CommandExecution::Blocked(
+                "configuration at base differs".into(),
+            ))),
+        )
+        .unwrap();
+    drain_feedback(&mut queue, 812);
+
+    queue.on_webhook_hint(813, WebhookHint::PullRequest { number: 2 });
+    let work = queue.on_alarm(813).expect("hint read while paused");
+    assert!(matches!(work.op, WorkOp::ObservePullRequest { number: 2 }));
+    let mut urgent = pr_obs(2, "head2", "base1", work.seq);
+    urgent.labels = BTreeSet::from(["queue".to_string(), "urgent".to_string()]);
+    queue
+        .apply_work(
+            813,
+            work.key,
+            WorkResult::PullRequest(PullRequestFetch::Found(urgent)),
+        )
+        .unwrap();
+
+    assert_eq!(
+        queue.state.core.active.as_ref().map(|active| active.pr),
+        Some(1),
+        "the paused attempt is still the active one"
+    );
+    assert!(
+        queue
+            .state
+            .outbox
+            .values()
+            .all(|entry| !matches!(entry.command.action, Action::CleanupCandidate { .. })),
+        "urgent cannot emit a cleanup for the paused attempt"
+    );
+    let critical: Vec<&OutboxEntry> = queue
+        .state
+        .outbox
+        .values()
+        .filter(|entry| action_class(&entry.command.action) == ActionClass::CriticalMutation)
+        .collect();
+    assert_eq!(critical.len(), 1);
+    assert_eq!(critical[0].command.id, create.id);
+    let check = paused_check_for(&queue, 2).expect("urgent PR still gets paused feedback");
+    let Action::PublishCheckRun {
+        state,
+        title,
+        summary,
+        ..
+    } = &check.command.action
+    else {
+        unreachable!()
+    };
+    assert_eq!(state, &CheckState::Queued { position: 1 });
+    assert!(title.as_deref().unwrap().contains("urgent"));
+    assert!(title.as_deref().unwrap().ends_with("(queue paused)"));
+    assert!(summary.contains("configuration at base differs"));
+}
+
+#[test]
+fn paused_queue_never_returns_a_critical_command() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 820);
+    let (work, create) = next_command(&mut queue, 820);
+    queue
+        .apply_work(
+            820,
+            work.key,
+            WorkResult::Command(Ok(CommandExecution::Blocked("label removal failed".into()))),
+        )
+        .unwrap();
+    assert!(queue.is_blocked());
+
+    // A new observation is consumed without ever selecting the parked create
+    // or any other critical mutation.
+    let seq = queue.allocate_seq();
+    queue.apply_observation(821, pr_obs(2, "head2", "base1", seq));
+    let mut observed_hint = false;
+    loop {
+        let Some(work) = queue.on_alarm(821) else {
+            break;
+        };
+        match &work.op {
+            WorkOp::Command(command) => {
+                assert_ne!(
+                    action_class(&command.action),
+                    ActionClass::CriticalMutation,
+                    "critical command escaped the pause: {command:?}"
+                );
+                assert!(is_blocked_feedback(&command.action));
+                queue
+                    .apply_work(821, work.key, settle(CommandOutcome::Completed))
+                    .unwrap();
+            }
+            WorkOp::ObservePullRequest { number } => {
+                observed_hint = true;
+                assert_eq!(*number, 2);
+                queue
+                    .apply_work(
+                        821,
+                        work.key,
+                        WorkResult::PullRequest(PullRequestFetch::Found(pr_obs(
+                            2, "head2", "base1", work.seq,
+                        ))),
+                    )
+                    .unwrap();
+            }
+            other => panic!("unexpected work while paused: {other:?}"),
+        }
+    }
+    assert!(!observed_hint);
+    assert!(queue.next_alarm_at_ms(821).is_none());
+    let critical: Vec<&OutboxEntry> = queue
+        .state
+        .outbox
+        .values()
+        .filter(|entry| action_class(&entry.command.action) == ActionClass::CriticalMutation)
+        .collect();
+    assert_eq!(critical.len(), 1, "only the parked command remains");
+    assert_eq!(critical[0].command.id, create.id);
+    assert_eq!(critical[0].phase, OutboxPhase::Blocked);
+}
+
+#[test]
+fn resume_restores_normal_check_and_status_comment() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 830);
+    let (work, create) = next_command(&mut queue, 830);
+    queue
+        .apply_work(
+            830,
+            work.key,
+            WorkResult::Command(Ok(CommandExecution::Blocked(
+                "configuration at base differs".into(),
+            ))),
+        )
+        .unwrap();
+    let paused_check_id = paused_check_for(&queue, 1).unwrap().command.id;
+    let status_id = status_comment_for(&queue, 1).unwrap().command.id;
+
+    assert!(queue.resume(831));
+    assert!(!queue.is_blocked());
+    assert!(queue.state.core.paused.is_none());
+    assert!(paused_check_for(&queue, 1).is_none());
+    assert!(
+        !queue.state.outbox.contains_key(&paused_check_id),
+        "the normal check supersedes the paused check"
+    );
+    let normal_check = queue
+        .state
+        .outbox
+        .values()
+        .filter(|entry| {
+            entry.command.pr == 1
+                && matches!(entry.command.action, Action::PublishCheckRun { .. })
+                && !is_paused_check(&entry.command.action)
+        })
+        .max_by_key(|entry| entry.command.id)
+        .expect("normal check restored");
+    let Action::PublishCheckRun { state, summary, .. } = &normal_check.command.action else {
+        unreachable!()
+    };
+    assert_eq!(state, &CheckState::Validating);
+    assert!(summary.contains("Validating"));
+    assert!(!summary.contains("configuration at base differs"));
+    assert!(!summary.contains("maintainer"));
+
+    let status = queue.state.outbox.get(&status_id).unwrap();
+    let Action::Comment { body, .. } = &status.command.action else {
+        unreachable!()
+    };
+    let marker = mergespan_core::parse_status_marker(body).expect("well-formed marker");
+    assert_eq!(
+        marker.reason,
+        mergespan_core::StatusReason::CandidateCreating
+    );
+    assert!(!body.contains("queue paused"));
+    assert!(!body.contains("maintainer"));
+    assert_eq!(
+        queue.state.outbox[&create.id].phase,
+        OutboxPhase::Ready,
+        "the operator resume releases the parked command"
+    );
+}
+
+#[test]
+fn resume_preserves_raw_squash_refusal_and_details_link() {
+    let mut queue = coordinator();
+    let (_, _) = create_and_reach_merge(&mut queue, 200);
+    let (generation, head_sha) = {
+        let active = queue.state.core.active.as_ref().unwrap();
+        (active.generation, active.pr_head_sha.clone())
+    };
+    let raw = mergespan_core::PublishedCheck {
+        generation,
+        head_sha: head_sha.clone(),
+        state: CheckState::Validating,
+        summary: "squash refused: Required check is pending; retrying within the validation window"
+            .into(),
+        details_url: Some("https://ci.example/runs/1".into()),
+        hold: None,
+    };
+    queue
+        .state
+        .core
+        .pull_requests
+        .get_mut(&1)
+        .unwrap()
+        .last_check = Some(raw.clone());
+
+    // An unrelated critical failure parks the queue while the refusal attempt
+    // is still active.
+    let blocked_command = Command {
+        id: 900_000,
+        pr: 2,
+        generation: 1,
+        action: Action::RemoveLabel {
+            label: "queue".into(),
+        },
+    };
+    queue.block(
+        900,
+        blocked_command.id,
+        &blocked_command,
+        "label removal failed".into(),
+    );
+    assert!(queue.is_blocked());
+    assert!(paused_check_for(&queue, 1).is_some());
+
+    assert!(queue.resume(901));
+    let normal_check = queue
+        .state
+        .outbox
+        .values()
+        .filter(|entry| {
+            entry.command.pr == 1
+                && matches!(entry.command.action, Action::PublishCheckRun { .. })
+                && !is_paused_check(&entry.command.action)
+        })
+        .max_by_key(|entry| entry.command.id)
+        .expect("normal check restored");
+    let Action::PublishCheckRun {
+        summary,
+        details_url,
+        ..
+    } = &normal_check.command.action
+    else {
+        unreachable!()
+    };
+    assert!(summary.contains("squash refused:"));
+    assert!(summary.contains("retrying within the validation window"));
+    assert_eq!(
+        details_url.as_deref(),
+        Some("https://ci.example/runs/1"),
+        "the refusal details link must survive resume"
+    );
+    assert_eq!(
+        queue.state.core.pull_requests[&1].last_check.as_ref(),
+        Some(&raw),
+        "raw refusal evidence must not be overwritten by the rendered check"
+    );
+}
+
+#[test]
+fn in_flight_paused_status_is_preserved_and_a_normal_publication_follows() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 840);
+    let (work, _) = next_command(&mut queue, 840);
+    queue
+        .apply_work(
+            840,
+            work.key,
+            WorkResult::Command(Ok(CommandExecution::Blocked(
+                "configuration at base differs".into(),
+            ))),
+        )
+        .unwrap();
+    let paused_check_id = paused_check_for(&queue, 1).unwrap().command.id;
+    let paused_status_id = status_comment_for(&queue, 1).unwrap().command.id;
+    let paused_generation = queue.state.outbox[&paused_status_id].command.generation;
+    queue.state.outbox.get_mut(&paused_status_id).unwrap().phase = OutboxPhase::Sending;
+    queue.session_mut().status_comments.insert(
+        1,
+        crate::queue_api::StatusCommentIntent {
+            generation: paused_generation,
+            marker_prefix: STATUS_MARKER_PREFIX.to_owned(),
+            comment_id: Some(501),
+            body_hash: Some(77),
+            ambiguous_create: None,
+        },
+    );
+
+    assert!(queue.resume(841));
+    // The in-flight paused body is never rewritten under its sender, but its
+    // obsolete replay is fenced.
+    let old = queue.state.outbox.get(&paused_status_id).unwrap();
+    assert!(old.superseded);
+    let Action::Comment { body, .. } = &old.command.action else {
+        unreachable!()
+    };
+    assert!(body.contains("configuration at base differs"));
+    let normal = status_comment_for(&queue, 1).unwrap();
+    let normal_status_id = normal.command.id;
+    assert_ne!(normal_status_id, paused_status_id);
+    let Action::Comment { body, .. } = &normal.command.action else {
+        unreachable!()
+    };
+    let marker = mergespan_core::parse_status_marker(body).expect("well-formed marker");
+    assert_eq!(
+        marker.reason,
+        mergespan_core::StatusReason::CandidateCreating
+    );
+    assert!(!body.contains("queue paused"));
+    assert!(
+        !queue.state.outbox.contains_key(&paused_check_id),
+        "the restored check removes the stale paused check"
+    );
+    let normal_check = queue
+        .state
+        .outbox
+        .values()
+        .find(|entry| {
+            entry.command.pr == 1
+                && matches!(entry.command.action, Action::PublishCheckRun { .. })
+                && !is_paused_check(&entry.command.action)
+        })
+        .expect("normal check restored");
+    assert!(normal_check.command.id > paused_check_id);
+
+    // The old send may settle with a retry after the normal publication was
+    // enqueued. It can only remove itself; it must not be backed off and
+    // replayed behind the newer body. The confirmed comment id stays usable.
+    queue
+        .apply_work(
+            841,
+            WorkKey::Command(paused_status_id),
+            WorkResult::Command(Ok(CommandExecution::Retry(
+                "paused status response lost".into(),
+            ))),
+        )
+        .unwrap();
+    assert!(!queue.state.outbox.contains_key(&paused_status_id));
+    assert_eq!(
+        queue.session().status_comments[&1].comment_id,
+        Some(501),
+        "the legitimate in-flight comment binding survives settlement"
+    );
+    let current = status_comment_for(&queue, 1).unwrap();
+    assert_eq!(current.command.id, normal_status_id);
+    let Action::Comment { body, .. } = &current.command.action else {
+        unreachable!()
+    };
+    assert!(!body.contains("queue paused"));
+}
+
+#[test]
+fn blocked_status_comment_create_is_allowed_but_other_creates_are_not() {
+    let mut queue = coordinator();
+    boot_queued_pr(&mut queue, 850);
+    let (work, _) = next_command(&mut queue, 850);
+    queue
+        .apply_work(
+            850,
+            work.key,
+            WorkResult::Command(Ok(CommandExecution::Blocked(
+                "configuration at base differs".into(),
+            ))),
+        )
+        .unwrap();
+    let status_id = status_comment_for(&queue, 1).unwrap().command.id;
+    let work = queue.issue_command(status_id, 851, false).unwrap();
+    let generation = match &work.op {
+        WorkOp::Command(command) => command.generation,
+        _ => unreachable!(),
+    };
+    let claim = crate::queue_api::StatusCommentIntent {
+        generation,
+        marker_prefix: STATUS_MARKER_PREFIX.to_owned(),
+        comment_id: None,
+        body_hash: None,
+        ambiguous_create: Some(status_id),
+    };
+    assert!(queue.checkpoint_status_comment_create(&work, &claim));
+
+    let ordinary = queue.allocate_core_command(
+        1,
+        generation,
+        Action::Comment {
+            body: "ordinary feedback".into(),
+            reply_to: None,
+            check_failure: None,
+        },
+    );
+    queue.enqueue(ordinary.clone());
+    let work = queue.issue_command(ordinary.id, 852, false).unwrap();
+    assert!(
+        !queue.checkpoint_status_comment_create(&work, &claim),
+        "a blocked queue cannot authorize another create"
+    );
+}
+
 #[test]
 fn check_run_cache_compacts_to_the_current_attempt_and_keeps_legacy() {
     use crate::queue_api::{check_external_id, legacy_check_external_id};
@@ -931,6 +1572,32 @@ fn skipped_put_read_back_is_capped_after_gate_revocation() {
             PrState::Open
         );
         assert!(queue.state.core.pending_cleanup.is_empty());
+        // Drain the paused feedback that the block publishes; nothing else
+        // may wake this fail-closed merge.
+        while let Some(work) = queue.on_alarm(retry_at) {
+            match &work.op {
+                WorkOp::Command(command) => {
+                    assert!(is_blocked_feedback(&command.action));
+                    assert_ne!(action_class(&command.action), ActionClass::CriticalMutation);
+                    queue
+                        .apply_work(retry_at, work.key, settle(CommandOutcome::Completed))
+                        .unwrap();
+                }
+                WorkOp::ObservePullRequest { number } => {
+                    assert_eq!(*number, 2);
+                    queue
+                        .apply_work(
+                            retry_at,
+                            work.key,
+                            WorkResult::PullRequest(PullRequestFetch::Found(pr_obs(
+                                2, "head2", "base1", work.seq,
+                            ))),
+                        )
+                        .unwrap();
+                }
+                other => panic!("unexpected work while paused: {other:?}"),
+            }
+        }
         assert!(queue.next_alarm_at_ms(retry_at).is_none());
     }
 }
@@ -1117,6 +1784,24 @@ fn blocked_create_pauses_until_resume() {
 
     assert!(coordinator.is_blocked());
     assert_eq!(coordinator.blocked().unwrap().command_id, Some(command.id));
+    // The queue is parked, but its paused feedback is the one allowed wake.
+    let feedback = command_of(&coordinator.on_alarm(400).expect("paused feedback"));
+    assert!(is_blocked_feedback(&feedback.action));
+    assert_ne!(
+        action_class(&feedback.action),
+        ActionClass::CriticalMutation
+    );
+    while let Some(work) = coordinator.on_alarm(400) {
+        let feedback = command_of(&work);
+        assert!(is_blocked_feedback(&feedback.action));
+        assert_ne!(
+            action_class(&feedback.action),
+            ActionClass::CriticalMutation
+        );
+        coordinator
+            .apply_work(400, work.key, settle(CommandOutcome::Completed))
+            .unwrap();
+    }
     assert!(coordinator.on_alarm(400).is_none());
     assert_eq!(coordinator.next_alarm_at_ms(400), None);
 
@@ -2745,14 +3430,64 @@ fn a_failed_gate_revocation_keeps_the_queue_paused() {
         .expect("revocation still pending");
     assert_eq!(gate.attempts, 1);
     assert_eq!(gate.last_error.as_deref(), Some("revocation response lost"));
+    let revocation_id = gate.revocation_command_id;
+    let revocation_retry = gate.next_attempt_at_ms;
     assert!(coordinator
         .next_alarm_at_ms(212)
         .is_some_and(|at| at >= 212));
     // It was never removed from the outbox.
+    assert!(coordinator.state.outbox.contains_key(&revocation_id));
+
+    // The exact revocation remains prioritized when due, but its backoff must
+    // not starve safe feedback.
+    let feedback = coordinator
+        .on_alarm(213)
+        .expect("paused feedback runs during revocation backoff");
+    let feedback = command_of(&feedback);
+    assert!(is_blocked_feedback(&feedback.action));
+    assert_ne!(
+        action_class(&feedback.action),
+        ActionClass::CriticalMutation
+    );
+    assert_eq!(
+        coordinator.state.outbox[&revocation_id].command.id,
+        revocation_id
+    );
+    assert_eq!(
+        coordinator.state.outbox[&revocation_id].command.action,
+        Action::PublishCheckRun {
+            name: CHECK_NAME.into(),
+            head_sha: match &coordinator.state.blocked.as_ref().unwrap().gate_revocation {
+                Some(gate) => gate.head_sha.clone(),
+                None => unreachable!(),
+            },
+            state: CheckState::Failure,
+            title: None,
+            summary: "MergeSpan revoked the merge authorization before resuming the queue"
+                .to_owned(),
+            details_url: None,
+        },
+        "the exact revocation check id must not be replaced"
+    );
     assert!(coordinator
-        .state
-        .outbox
-        .contains_key(&gate.revocation_command_id));
+        .next_alarm_at_ms(213)
+        .is_some_and(|at| at <= 213 || at == revocation_retry));
+
+    // Once the feedback drains, read-only discovery of a newly tagged PR also
+    // runs while the exact revocation is in backoff.
+    drain_feedback(&mut coordinator, 213);
+    coordinator.on_webhook_hint(214, WebhookHint::PullRequest { number: 2 });
+    let discovery = coordinator
+        .on_alarm(214)
+        .expect("discovery runs during revocation backoff");
+    assert!(matches!(
+        discovery.op,
+        WorkOp::ObservePullRequest { number: 2 }
+    ));
+    assert_eq!(
+        coordinator.state.outbox[&revocation_id].command.id, revocation_id,
+        "discovery must not replace the exact revocation"
+    );
 }
 
 #[test]

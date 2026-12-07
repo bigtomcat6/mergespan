@@ -29,7 +29,7 @@ pub use events::{
     DequeueReason, EventDetail, EventKind, EventShas, EventSource, MergeExpectation,
     ObservationActor, QueueEvent, RebuildReason,
 };
-pub use machine::{Transition, reduce};
+pub use machine::{SQUASH_REFUSAL_PREFIX, Transition, reduce};
 pub use model::{
     BaseCheckFailure, CHECK_NAME, CheckConclusion, CheckObservation, CheckSource, CheckStatus,
     ChecksObservation, CommandId, Generation, HeadActor, MergeReadinessObservation, PrNumber,

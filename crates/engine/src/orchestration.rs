@@ -459,10 +459,41 @@ impl Snapshot {
             || if self.dormant {
                 self.comment_probes.is_empty()
             } else {
-                self.coordinator
-                    .as_ref()
-                    .is_some_and(|state| state.is_hard_blocked() && !state.has_blocked_feedback())
+                self.coordinator.as_ref().is_some_and(|state| {
+                    state.is_hard_blocked() && !self.blocked_slice_ready(state)
+                })
             }
+    }
+
+    /// True when a fail-closed block has work that may run without an
+    /// operator: pause repair or feedback backfill, existing feedback, or
+    /// eligible ingress for a pull request tagged during the pause.
+    pub(crate) fn blocked_slice_ready(&self, state: &CoordinatorState) -> bool {
+        state.blocked.is_some()
+            && (state.needs_blocked_pause_repair()
+                || state.needs_blocked_feedback_backfill()
+                || state.has_blocked_feedback()
+                || self.blocked_ingress_can_run(state))
+    }
+
+    /// A pending delivery may safely wake a blocked queue when it can only
+    /// lead to read-only discovery of a not-yet-active pull request. Label
+    /// changes must be for the configured queue or urgent label; a generic PR
+    /// activity is also allowed because it may be the only signal for a PR
+    /// opened with the queue label.
+    fn blocked_ingress_can_run(&self, state: &CoordinatorState) -> bool {
+        state.blocked.is_some()
+            && self.pending.iter().any(|signal| match signal {
+                Signal::Pull(number) => state.blocked_hint_discovery(*number),
+                Signal::PullLabel { number, activity } => {
+                    state.blocked_hint_discovery(*number)
+                        && activity.added
+                        && activity.label.as_deref().is_some_and(|label| {
+                            label == state.config.queue_label || label == state.config.urgent_label
+                        })
+                }
+                _ => false,
+            })
     }
 
     /// Starts the fixed retention window once. A repeat removal or a later
