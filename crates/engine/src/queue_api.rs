@@ -2190,6 +2190,18 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                         revoke_missing_candidate(context, command, &deterministic, &selected);
                         return Ok(retry_missing_candidate(&selected));
                     }
+                    // GitHub's ref read can briefly trail the merge write and
+                    // return the exact pre-write base. That is not proof the
+                    // merge was lost or the ref was tampered with: replaying
+                    // this command re-reads the ref from scratch, and the
+                    // outbox attempt cap still fails closed if it never
+                    // converges. Any other SHA remains unexpected.
+                    if ref_now.as_deref() == Some(base_sha) {
+                        return Ok(CommandExecution::Retry(format!(
+                            "merge created {candidate_sha} but ref `{selected}` still reads the \
+                             pre-merge base {base_sha}; re-reading"
+                        )));
+                    }
                     if ref_now.as_deref() != Some(candidate_sha.as_str()) {
                         return Ok(CommandExecution::Blocked(format!(
                             "ref `{selected}` is {}, expected merge commit {candidate_sha}",
@@ -2217,11 +2229,13 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                                 }
                             }
                         }
-                        _ => {
-                            return Ok(CommandExecution::Blocked(format!(
+                        // A replay can observe HTTP 204 while the ref read is
+                        // still serving the pre-write base. Re-read instead of
+                        // adopting A as the candidate or pausing the queue.
+                        Some(_) => {
+                            return Ok(CommandExecution::Retry(format!(
                                 "merge API reported already up to date while `{selected}` still \
-                                 points at {base_sha}; refusing to adopt the base commit as the \
-                                 candidate"
+                                 reads the pre-merge base {base_sha}; re-reading"
                             )));
                         }
                     }
@@ -11314,6 +11328,10 @@ mod tests {
     struct RecoveryRefFixture {
         merge_status: u16,
         deterministic: String,
+        /// Scripted reads of the deterministic ref. GitHub can serve the
+        /// pre-write SHA for a short window after a ref update, so tests pop
+        /// one entry per read; an empty script keeps serving `deterministic`.
+        deterministic_reads: std::cell::RefCell<std::collections::VecDeque<String>>,
         deterministic_missing: std::cell::Cell<bool>,
         create_ref_failure: std::cell::Cell<Option<u16>>,
         sibling: std::cell::RefCell<Option<String>>,
@@ -11329,6 +11347,7 @@ mod tests {
             Self {
                 merge_status,
                 deterministic,
+                deterministic_reads: std::cell::RefCell::new(std::collections::VecDeque::new()),
                 deterministic_missing: std::cell::Cell::new(false),
                 create_ref_failure: std::cell::Cell::new(None),
                 sibling: std::cell::RefCell::new(None),
@@ -11381,11 +11400,16 @@ mod tests {
             {
                 (404, serde_json::json!({"message": "Not Found"}))
             } else if url.ends_with("/branches/mergespan%2Fqueue%2F7") {
+                let sha = self
+                    .deterministic_reads
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or_else(|| self.deterministic.clone());
                 (
                     200,
                     serde_json::json!({
                         "name": "mergespan/queue/7",
-                        "commit": {"sha": old}
+                        "commit": {"sha": sha}
                     }),
                 )
             } else if request.method == Method::Post && url.ends_with("/git/refs") {
@@ -11412,20 +11436,44 @@ mod tests {
                     201,
                     serde_json::json!({"ref": payload["ref"], "object": {"sha": a}}),
                 )
+            } else if url.ends_with(&format!("/git/commits/{c}")) {
+                (
+                    200,
+                    serde_json::json!({
+                        "sha": c, "tree": {"sha": d},
+                        "parents": [{"sha": a}, {"sha": b}]
+                    }),
+                )
+            } else if request.method == Method::Post && url.ends_with("/merges") {
+                let payload: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().unwrap_or_default()).unwrap();
+                let base = payload["base"].as_str().unwrap_or_default();
+                if let Some(sibling) = &sibling {
+                    assert_eq!(
+                        base,
+                        sibling.as_str(),
+                        "the merge must target the recovered sibling ref"
+                    );
+                } else {
+                    assert_eq!(
+                        base, "mergespan/queue/7",
+                        "the merge must target the deterministic ref"
+                    );
+                }
+                if self.merge_status == 201 {
+                    (201, serde_json::json!({"sha": c}))
+                } else {
+                    (
+                        self.merge_status,
+                        serde_json::json!({"message": "candidate merge conflicted"}),
+                    )
+                }
             } else if let Some(sibling) = &sibling {
                 let encoded = sibling.replace('/', "%2F");
                 if url.ends_with(&format!("/branches/{encoded}")) {
                     (
                         200,
                         serde_json::json!({"name": sibling, "commit": {"sha": c}}),
-                    )
-                } else if url.ends_with(&format!("/git/commits/{c}")) {
-                    (
-                        200,
-                        serde_json::json!({
-                            "sha": c, "tree": {"sha": d},
-                            "parents": [{"sha": a}, {"sha": b}]
-                        }),
                     )
                 } else if url.ends_with("/actions/runs") {
                     (
@@ -11437,37 +11485,16 @@ mod tests {
                 {
                     *self.sibling.borrow_mut() = None;
                     (204, serde_json::json!({}))
-                } else if request.method == Method::Post && url.ends_with("/merges") {
-                    let payload: serde_json::Value =
-                        serde_json::from_slice(request.body.as_deref().unwrap_or_default())
-                            .unwrap();
-                    assert_eq!(
-                        payload["base"].as_str(),
-                        Some(sibling.as_str()),
-                        "the merge must target the recovered sibling ref"
-                    );
-                    if self.merge_status == 201 {
-                        (201, serde_json::json!({"sha": c}))
-                    } else {
-                        (
-                            self.merge_status,
-                            serde_json::json!({"message": "candidate merge conflicted"}),
-                        )
-                    }
                 } else {
                     panic!("unexpected request {url}");
                 }
-            } else if url.ends_with(&format!("/git/commits/{old}")) {
-                let (parent_base, parent_head) = if old == c {
-                    (a, b)
-                } else {
-                    ("7".repeat(40), "8".repeat(40))
-                };
+            } else if let Some(requested) = url.split_once("/git/commits/").map(|(_, sha)| sha) {
+                // Another immutable commit, such as an unrelated ref target.
                 (
                     200,
                     serde_json::json!({
-                        "sha": old, "tree": {"sha": d},
-                        "parents": [{"sha": parent_base}, {"sha": parent_head}]
+                        "sha": requested, "tree": {"sha": d},
+                        "parents": [{"sha": "7".repeat(40)}, {"sha": "8".repeat(40)}]
                     }),
                 )
             } else if url.ends_with("/branches/mergespan%2Fqueue%2F7-r4") {
@@ -12007,6 +12034,319 @@ mod tests {
             CommandExecution::Settle(CommandOutcome::CandidateCreatedOnBranch { branch, .. })
                 if branch == "mergespan/queue/7-r5"
         ));
+    }
+
+    /// A recovery fixture whose deterministic ref was already created by this
+    /// runtime, so the owned ref (not a sibling) is the merge target.
+    fn owned_recovery_session(
+        fixture: RecoveryRefFixture,
+    ) -> (
+        QueueSession<RecoveryRefFixture, NeverSign>,
+        Command,
+        SessionContext,
+        Sha,
+        Sha,
+    ) {
+        let (session, command, mut context, a, b) = recovery_session(fixture);
+        let branch = candidate_branch(7);
+        context.recovery_branches.insert(branch.clone(), branch);
+        (session, command, context, a, b)
+    }
+
+    /// Counts merge POSTs without holding a `RefCell` borrow across awaits.
+    fn merge_posts(session: &QueueSession<RecoveryRefFixture, NeverSign>) -> usize {
+        session
+            .api
+            .transport()
+            .requests
+            .borrow()
+            .iter()
+            .filter(|(method, url)| *method == Method::Post && url.ends_with("/merges"))
+            .count()
+    }
+
+    #[test]
+    fn merged_but_stale_ref_read_retries_then_reuses_the_original_branch() {
+        let auth = Auth::installation_token("test-only");
+        let (a, c, d) = ("a".repeat(40), "c".repeat(40), "d".repeat(40));
+        let fixture = RecoveryRefFixture::with_deterministic(201, a.clone());
+        // Read 1 (initial) and read 2 (after the merge) still see the
+        // pre-write base; only the replay sees the merge commit.
+        fixture
+            .deterministic_reads
+            .borrow_mut()
+            .extend([a.clone(), a.clone(), c.clone()]);
+        let (session, command, mut context, _, _) = owned_recovery_session(fixture);
+        let branch = candidate_branch(7);
+
+        let first =
+            run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, false))
+                .unwrap();
+        let CommandExecution::Retry(message) = first else {
+            panic!("a stale ref after a created merge must retry, got {first:?}");
+        };
+        assert!(
+            message.contains("pre-merge base") && message.contains(&a),
+            "{message}"
+        );
+        assert_eq!(merge_posts(&session), 1);
+        assert_eq!(
+            session
+                .api
+                .transport()
+                .requests
+                .borrow()
+                .iter()
+                .filter(|(method, _)| *method == Method::Post)
+                .count(),
+            1,
+            "a stale read must not create another ref or retry the merge"
+        );
+        assert!(context.branches[&branch].candidate_sha.is_none());
+
+        // The platform persists the context between attempts.
+        let mut context: SessionContext =
+            serde_json::from_slice(&serde_json::to_vec(&context).unwrap()).unwrap();
+        let replay =
+            run_ready(session.execute_with_recovery(&auth, &command, 2, &mut context, true))
+                .unwrap();
+        assert!(
+            matches!(
+                replay,
+                CommandExecution::Settle(CommandOutcome::CandidateCreated {
+                    ref base_sha,
+                    ref candidate_sha,
+                    ref candidate_tree_sha,
+                }) if base_sha == &a && candidate_sha == &c && candidate_tree_sha == &d
+            ),
+            "{replay:?}"
+        );
+        assert_eq!(
+            context.branches[&branch].candidate_sha.as_deref(),
+            Some(c.as_str())
+        );
+        // The replay adopted C from the original branch: no second merge and
+        // no `-r<nonce>` sibling.
+        assert_eq!(merge_posts(&session), 1);
+        assert!(
+            !session
+                .api
+                .transport()
+                .requests
+                .borrow()
+                .iter()
+                .any(|(method, url)| *method == Method::Post && url.ends_with("/git/refs")),
+            "the replay must reuse the original branch"
+        );
+    }
+
+    #[test]
+    fn already_up_to_date_with_stale_base_ref_retries() {
+        let auth = Auth::installation_token("test-only");
+        let a = "a".repeat(40);
+        let fixture = RecoveryRefFixture::with_deterministic(204, a.clone());
+        fixture
+            .deterministic_reads
+            .borrow_mut()
+            .extend([a.clone(), a.clone()]);
+        let (session, command, mut context, _, _) = owned_recovery_session(fixture);
+
+        let outcome =
+            run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, true))
+                .unwrap();
+        let CommandExecution::Retry(message) = outcome else {
+            panic!(
+                "a stale base read after an already-up-to-date merge must retry, got {outcome:?}"
+            );
+        };
+        assert!(
+            message.contains("already up to date") && message.contains("pre-merge base"),
+            "{message}"
+        );
+        assert_eq!(merge_posts(&session), 1);
+    }
+
+    #[test]
+    fn unrelated_ref_sha_after_a_merge_still_blocks() {
+        let auth = Auth::installation_token("test-only");
+        let (a, b, d) = ("a".repeat(40), "b".repeat(40), "d".repeat(40));
+        for (merge_status, reads, expected) in [
+            (201_u16, vec![a.clone(), d.clone()], d.clone()),
+            (204_u16, vec![a.clone(), b.clone()], b.clone()),
+        ] {
+            let fixture = RecoveryRefFixture::with_deterministic(merge_status, a.clone());
+            fixture.deterministic_reads.borrow_mut().extend(reads);
+            let (session, command, mut context, _, _) = owned_recovery_session(fixture);
+            let outcome =
+                run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, true))
+                    .unwrap();
+            let CommandExecution::Blocked(message) = outcome else {
+                panic!("an unrelated ref read must fail closed, got {outcome:?}");
+            };
+            assert!(message.contains(&expected), "{merge_status}: {message}");
+        }
+    }
+
+    #[test]
+    fn stale_ref_retries_are_bounded_by_the_outbox_attempt_cap() {
+        use crate::coordinator::{
+            Coordinator, OutboxPhase, PullRequestFetch, WorkOp, MAX_ATTEMPTS,
+        };
+
+        let auth = Auth::installation_token("test-only");
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let config =
+            Config::from_toml("required_checks = ['build']\nsame_repo_only = true").unwrap();
+        // Every merge creates C, but every read of the branch still returns
+        // the pre-write base: the eventually-consistent read never converges.
+        let fixture = RecoveryRefFixture::with_deterministic(201, a.clone());
+        let session = QueueSession::new(
+            GitHubApi::new(fixture, NeverSign),
+            mergespan_github::model::Repo::new("acme", "demo").unwrap(),
+            5,
+            config.clone(),
+        )
+        .unwrap();
+        let mut queue = Coordinator::new("acme/demo", config, Some(a.clone()));
+        let branch = candidate_branch(7);
+        let now0 = 100u64;
+        queue.on_webhook_hint(now0, WebhookHint::PullRequest { number: 7 });
+        let observe = queue.on_alarm(now0).expect("observe work");
+        assert!(matches!(
+            observe.op,
+            WorkOp::ObservePullRequest { number: 7 }
+        ));
+        queue
+            .apply_work(
+                now0,
+                observe.key,
+                WorkResult::PullRequest(PullRequestFetch::Found(PullRequestObservation {
+                    number: 7,
+                    state: PrState::Open,
+                    draft: false,
+                    base_ref: "main".into(),
+                    base_repo_full_name: "acme/demo".into(),
+                    head_repo_full_name: "acme/demo".into(),
+                    head_sha: b.clone(),
+                    base_sha: a.clone(),
+                    labels: BTreeSet::from(["queue".to_owned()]),
+                    head_actor: HeadActor::External,
+                    seq: observe.seq,
+                })),
+            )
+            .unwrap();
+        // The command assumes this runtime already created the deterministic
+        // ref, exactly as a prior verified create would have recorded.
+        queue
+            .session_mut()
+            .recovery_branches
+            .insert(branch.clone(), branch.clone());
+
+        let mut now = now0;
+        let create_id = loop {
+            let work = queue.on_alarm(now).expect("candidate work");
+            match &work.op {
+                WorkOp::VerifyDefaultBranch => {
+                    let bound = queue.state().config.base.clone();
+                    queue
+                        .apply_work(now, work.key, WorkResult::DefaultBranch(Ok(bound)))
+                        .unwrap();
+                }
+                WorkOp::Command(command)
+                    if matches!(command.action, Action::PublishCheckRun { .. }) =>
+                {
+                    // Display-only check publications are not what this test
+                    // exercises; settle them exactly as the real adapter does.
+                    queue
+                        .apply_work(
+                            now,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Settle(
+                                CommandOutcome::Completed,
+                            ))),
+                        )
+                        .unwrap();
+                }
+                WorkOp::Command(command)
+                    if matches!(command.action, Action::VerifyPullRequestHeadReuse { .. }) =>
+                {
+                    queue
+                        .apply_work(
+                            now,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Settle(
+                                CommandOutcome::PullRequestHeadReuseUnavailable,
+                            ))),
+                        )
+                        .unwrap();
+                }
+                WorkOp::Command(command)
+                    if matches!(command.action, Action::CreateCandidate { .. }) =>
+                {
+                    let id = command.id;
+                    let attempts = queue.state().outbox[&id].attempts;
+                    if attempts > 1 {
+                        assert!(
+                            work.recovery,
+                            "attempt {attempts} must be a read-first replay"
+                        );
+                        assert_eq!(
+                            queue.state().outbox[&id].phase,
+                            OutboxPhase::Recovering,
+                            "attempt {attempts}"
+                        );
+                    }
+                    session.record_intent(command, queue.session_mut()).unwrap();
+                    let result = run_ready(session.execute_with_recovery(
+                        &auth,
+                        command,
+                        work.seq,
+                        queue.session_mut(),
+                        work.recovery,
+                    ))
+                    .map_err(|error| error.to_string());
+                    assert!(
+                        matches!(&result, Ok(CommandExecution::Retry(_))),
+                        "attempt {attempts}: {result:?}"
+                    );
+                    queue
+                        .apply_work(now, work.key, WorkResult::Command(result))
+                        .unwrap();
+                    if attempts == 1 {
+                        let state = queue.state();
+                        assert!(
+                            state.blocked.is_none(),
+                            "the first Retry must not populate state.blocked"
+                        );
+                        let entry = &state.outbox[&id];
+                        assert_eq!(entry.phase, OutboxPhase::Ambiguous);
+                        assert!(
+                            entry
+                                .last_error
+                                .as_deref()
+                                .is_some_and(|message| message.contains("pre-merge base")),
+                            "{:?}",
+                            entry.last_error
+                        );
+                        now = entry.next_attempt_at_ms;
+                    } else if attempts >= MAX_ATTEMPTS {
+                        break id;
+                    } else {
+                        now = queue.state().outbox[&id].next_attempt_at_ms;
+                    }
+                }
+                other => panic!("unexpected work {other:?}"),
+            }
+        };
+        let state = queue.state();
+        let blocked = state
+            .blocked
+            .as_ref()
+            .expect("attempt cap must fail closed");
+        assert_eq!(blocked.command_id, Some(create_id));
+        assert_eq!(state.outbox[&create_id].attempts, MAX_ATTEMPTS);
+        assert_eq!(state.outbox[&create_id].phase, OutboxPhase::Blocked);
+        assert_eq!(merge_posts(&session), MAX_ATTEMPTS as usize);
     }
 
     #[test]
