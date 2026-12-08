@@ -122,6 +122,11 @@ pub enum Action {
         summary: String,
         details_url: Option<String>,
     },
+    /// Complete only an existing pre-fencing check owned by a restored attempt.
+    CompleteLegacyCheckRun {
+        head_sha: Sha,
+        merged: bool,
+    },
     Comment {
         body: String,
         /// Triggering issue-comment id when this is a reply to a verified
@@ -207,6 +212,7 @@ impl Action {
             } => "panel_add_labels",
             Self::AddLabels { .. } => "add_labels",
             Self::PublishCheckRun { .. } => "publish_check_run",
+            Self::CompleteLegacyCheckRun { .. } => "complete_legacy_check_run",
             Self::Comment { .. } => "comment",
             Self::React { .. } => "react",
         }

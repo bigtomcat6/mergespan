@@ -299,7 +299,10 @@ pub struct CoordinatorState {
     pub next_panel_id: CommandId,
     /// Monotonic id allocator for synthesized status-comment publications.
     #[serde(default)]
-    pub next_status_id: CommandId,
+    pub next_status_id: Option<CommandId>,
+    /// The exact validating attempt taken over from a pre-fencing checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_validating: Option<(PrNumber, Generation, Sha)>,
     /// Last rendered status content (visible summary plus the strict marker with
     /// `updated_at` zeroed) that was enqueued for each pull request. Advisory
     /// publication bookkeeping: losing it only causes one redundant,
@@ -1212,7 +1215,8 @@ impl Coordinator {
                 blocked: None,
                 default_branch_drift: None,
                 next_panel_id: PANEL_COMMAND_ID_BASE,
-                next_status_id: STATUS_COMMAND_ID_BASE,
+                next_status_id: Some(STATUS_COMMAND_ID_BASE),
+                legacy_validating: None,
                 status_published: BTreeMap::new(),
                 paused_check_published: BTreeMap::new(),
                 panel_requests: BTreeMap::new(),
@@ -1286,9 +1290,21 @@ impl Coordinator {
             .max(state.core.pruned_observations_through.unwrap_or_default());
         state.next_read_id = state.next_read_id.max(SYNTHETIC_COMMAND_ID_BASE);
         state.next_panel_id = state.next_panel_id.max(PANEL_COMMAND_ID_BASE);
-        // `next_status_id` is deliberately not repaired in place: a historical
-        // checkpoint must round-trip byte-for-byte. Allocation lifts it into the
-        // reserved range on first use instead.
+        // v0.2.2 always writes `next_status_id` (even when it is zero), and
+        // v0.2.1 never writes it. Never infer ownership from a same-head run.
+        if state.next_status_id.is_none() {
+            state.next_status_id = Some(0);
+            if let Some(active) = state.core.active.as_ref().filter(|active| {
+                matches!(
+                    active.phase,
+                    mergespan_core::CandidatePhase::Validating
+                        | mergespan_core::CandidatePhase::Verifying { .. }
+                )
+            }) {
+                state.legacy_validating =
+                    Some((active.pr, active.generation, active.pr_head_sha.clone()));
+            }
+        }
         while state.comment_denials.len() > COMMENT_DENIAL_CACHE_LIMIT {
             state.comment_denials.pop_front();
         }
@@ -4979,7 +4995,9 @@ impl Coordinator {
                 }
             }
             ActionClass::Display => {
-                if entry.attempts >= MAX_ATTEMPTS {
+                if entry.attempts >= MAX_ATTEMPTS
+                    && !matches!(entry.command.action, Action::CompleteLegacyCheckRun { .. })
+                {
                     self.state.outbox.remove(&id);
                     self.comment_label_failure(entry, &message);
                 } else if let Some(current) = self.state.outbox.get_mut(&id) {
@@ -5506,10 +5524,37 @@ impl Coordinator {
         {
             self.state.failed_panel_dequeue = None;
         }
-        self.pending_events.extend(transition.events);
         for command in transition.commands {
             self.enqueue(command);
         }
+        let ended = self
+            .state
+            .legacy_validating
+            .as_ref()
+            .is_some_and(|(pr, generation, head)| {
+                !self.state.core.active.as_ref().is_some_and(|active| {
+                    active.pr == *pr
+                        && active.generation == *generation
+                        && active.pr_head_sha == *head
+                })
+            });
+        if ended {
+            let (pr, generation, head_sha) = self.state.legacy_validating.take().unwrap();
+            // Only a verified squash may give the old required check a
+            // passing conclusion. Requeue/preemption close it as failure.
+            let merged = transition.events.iter().any(|event| {
+                event.pr == Some(pr)
+                    && event.generation == Some(generation)
+                    && matches!(event.detail, EventDetail::Merged { matched: true, .. })
+            });
+            let command = self.allocate_core_command(
+                pr,
+                generation,
+                Action::CompleteLegacyCheckRun { head_sha, merged },
+            );
+            self.enqueue(command);
+        }
+        self.pending_events.extend(transition.events);
         self.prune_outbox();
         // Core reducers do not emit status publication. The coordinator adds
         // one append-only comment command per changed PR after the step, using
@@ -5623,8 +5668,12 @@ impl Coordinator {
                 entry.superseded = true;
             }
         }
-        let id = self.state.next_status_id.max(STATUS_COMMAND_ID_BASE);
-        self.state.next_status_id = id.saturating_add(1);
+        let id = self
+            .state
+            .next_status_id
+            .unwrap_or(0)
+            .max(STATUS_COMMAND_ID_BASE);
+        self.state.next_status_id = Some(id.saturating_add(1));
         self.enqueue(Command {
             id,
             pr,
@@ -6039,8 +6088,7 @@ impl Coordinator {
         });
 
         // Attempt identity is `(pr, generation, head)`. Legacy pre-attempt IDs have
-        // no generation, so they are retained while any live attempt for the
-        // same PR head still needs them (an in-flight legacy merge).
+        // no generation and also remain while an owned retirement is pending.
         let mut check_attempts: BTreeSet<(PrNumber, Generation, &str)> = state
             .core
             .pull_requests
@@ -6059,10 +6107,15 @@ impl Coordinator {
                 _ => None,
             },
         ));
-        let legacy_check_heads: BTreeSet<(PrNumber, &str)> = check_attempts
+        let mut legacy_check_heads: BTreeSet<(PrNumber, &str)> = check_attempts
             .iter()
             .map(|(pr, _, head)| (*pr, *head))
             .collect();
+        for entry in state.outbox.values() {
+            if let Action::CompleteLegacyCheckRun { head_sha, .. } = &entry.command.action {
+                legacy_check_heads.insert((entry.command.pr, head_sha.as_str()));
+            }
+        }
         state.session.check_runs.retain(|id, _| {
             match crate::queue_api::parse_check_external_id_for_compaction(id) {
                 Some((pr, Some(generation), head)) => {
@@ -6178,7 +6231,9 @@ impl Coordinator {
             }
             // Comments/reactions are append-only and may explain a failure
             // from an older generation, so they are never fenced by generation.
-            Action::Comment { .. } | Action::React { .. } => true,
+            Action::Comment { .. }
+            | Action::React { .. }
+            | Action::CompleteLegacyCheckRun { .. } => true,
             Action::AddLabel { .. } | Action::AddLabels { .. } => true,
             Action::PublishCheckRun { .. } => {
                 match self.state.core.pull_requests.get(&command.pr) {
@@ -6479,6 +6534,7 @@ fn action_class(action: &Action) -> ActionClass {
         Action::AddLabel { .. }
         | Action::AddLabels { .. }
         | Action::PublishCheckRun { .. }
+        | Action::CompleteLegacyCheckRun { .. }
         | Action::Comment { .. }
         | Action::React { .. } => ActionClass::Display,
         Action::VerifyCandidateChecks { .. }

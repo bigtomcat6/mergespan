@@ -19,13 +19,13 @@ use crate::error::{
     ApiError, ApiErrorKind, Error, TransportError, sanitize_message, sanitize_message_with_secret,
 };
 use crate::model::{
-    BranchRule, CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage, CommitComparison,
-    CreateInstallationTokenRequest, FileContent, GITHUB_ACTIONS_APP_ID, GitCommit, GitTree,
-    InstallationToken, InstallationTokenPresence, MergeBranchRequest, MergeCommitResponse,
-    MergeOutcome, MergePullRequest, MergePullResult, PullRequest, PullRequestCommit, Repo,
-    RepositoryInstallation, RepositoryInstallationLookup, RepositoryInstallationRoute,
-    RepositorySummary, SquashExpectation, SquashReconciliation, User, WorkflowJob,
-    WorkflowJobsPage, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
+    BranchRule, CheckRun, CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage,
+    CommitComparison, CreateInstallationTokenRequest, FileContent, GITHUB_ACTIONS_APP_ID,
+    GitCommit, GitTree, InstallationToken, InstallationTokenPresence, MergeBranchRequest,
+    MergeCommitResponse, MergeOutcome, MergePullRequest, MergePullResult, PullRequest,
+    PullRequestCommit, Repo, RepositoryInstallation, RepositoryInstallationLookup,
+    RepositoryInstallationRoute, RepositorySummary, SquashExpectation, SquashReconciliation, User,
+    WorkflowJob, WorkflowJobsPage, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
 };
 use crate::validate::{is_git_sha, validate_ref_path};
 
@@ -1026,6 +1026,21 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
             )));
         }
         crate::checks::reconcile_check_run_id(&runs, identity)
+    }
+
+    /// Read one check run by id.
+    ///
+    /// The caller must already own the id through a persisted cache or an
+    /// exact external-id reconciliation; this is a read-only follow-up.
+    pub async fn get_check_run(
+        &self,
+        repo: &Repo,
+        check_run_id: u64,
+        auth: &Auth,
+    ) -> Result<CheckRun, Error> {
+        self.send::<CheckRun>(endpoints::get_check_run(repo, check_run_id)?, auth)
+            .await
+            .map(|response| response.body)
     }
 
     /// List next-page workflow runs for an exact push to the candidate branch.

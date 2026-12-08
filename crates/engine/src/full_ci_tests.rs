@@ -582,7 +582,7 @@ fn mutation_kind(action: &Action) -> Option<&'static str> {
         Action::CleanupCandidate { .. } => Some("cleanup"),
         Action::RemoveLabel { .. } => Some("remove_label"),
         Action::AddLabel { .. } | Action::AddLabels { .. } => Some("add_label"),
-        Action::PublishCheckRun { .. } => Some("check"),
+        Action::PublishCheckRun { .. } | Action::CompleteLegacyCheckRun { .. } => Some("check"),
         Action::Comment { .. } => Some("comment"),
         Action::React { .. } => Some("react"),
         Action::VerifyCandidateChecks { .. }
@@ -833,9 +833,10 @@ fn answer(
                     }
                     settle(CommandOutcome::Completed)
                 }
-                Action::PublishCheckRun { .. } | Action::Comment { .. } | Action::React { .. } => {
-                    settle(CommandOutcome::Completed)
-                }
+                Action::PublishCheckRun { .. }
+                | Action::CompleteLegacyCheckRun { .. }
+                | Action::Comment { .. }
+                | Action::React { .. } => settle(CommandOutcome::Completed),
             };
             coordinator
                 .apply_work(now, work.key, result)
