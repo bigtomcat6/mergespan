@@ -140,13 +140,15 @@ extra parent are rejected. The final squash must still have exactly one parent
 equal to the candidate's base and exactly the candidate tree.
 
 S4 and S5 capture the workflow run ID that actually entered `in_progress` for
-the candidate SHA. They later check that exact run ID and require
-`status=completed, conclusion=cancelled`. An ordinary `failure` is a different
-observation and does not satisfy cancellation.
+the candidate SHA. S4 later requires that exact run ID to end
+`status=completed, conclusion=cancelled`; an ordinary `failure` is a different
+observation. S5 requires the captured run to end `conclusion=success`: the
+active candidate must not be cancelled when urgent arrives.
 
-S5's two PRs change disjoint files, so the interrupted PR can rebuild on the
-urgent PR's new base without a fixture conflict. S6 uses a per-round conflict
-path under `.sandbox-e2e/conflicts/<run-id>.txt`.
+S5's three PRs change disjoint files, so each later candidate can rebuild on
+the base its predecessor leaves without a fixture conflict. Only the first PR
+carries the sleep control file. S6 uses a per-round conflict path under
+`.sandbox-e2e/conflicts/<run-id>.txt`.
 
 ## PR status comment contract (S8)
 
@@ -187,10 +189,11 @@ pending` before the squash, so S8 waits for a completed summary naming the
 read-back merge SHA instead of accepting the first green completion.
 
 S8 uses the trusted fixture's fail marker and sleep control without pushing a
-new head for the retry. S3 remains the single-failure scenario; S5's
-queued-position summary was optional and is not relied on. S8 requires the
-fresh same-head queued/in_progress gate, the same status-comment id, a second
-failure, then a fixed new head and merge on the same comment id.
+new head for the retry. S3 remains the single-failure scenario. S5 does rely on
+the ordinary PR's queued-position summary moving to position 2 after urgent
+joins; that is the waiting-order proof. S8 requires the fresh same-head
+queued/in_progress gate, the same status-comment id, a second failure, then a
+fixed new head and merge on the same comment id.
 
 ## Result semantics
 
@@ -219,7 +222,7 @@ not because its job is green when the summary says otherwise.
 | S2 | Recorded base/candidate, actual merge parent/tree. |
 | S3 | Required Actions check fails; unmerged, dequeued, explained. |
 | S4 | Push while the candidate check is running; dequeue, exact run cancellation, no stale green merge. |
-| S5 | Wait for the old candidate check to be `in_progress`, then `urgent`; the exact old run is cancelled, urgent merges first, interrupted PR requeues and merges. |
+| S5 | Wait for the active candidate check to be `in_progress`, queue two PRs, then mark the second `urgent`; the exact active run succeeds, the active PR merges first, urgent merges second, and the ordinary waiting PR merges last. |
 | S6 | Conflict after main advances, at a per-round unique path; unmerged, dequeued, explained. |
 | S8 | One App status comment follows queued/validating, a failed check with its job URL, a same-head requeue and second failure without a stale failure, then a fixed new head that merges; the same comment id ends at `merged` with the merge SHA. |
 | S7 | Two TOML-less sandboxes: infer merges through inferred checks; noinfer builds no candidate, publishes no gate and never merges. The refusal reason is verified only from a dedicated redacted Worker delivery record; otherwise S7 is `not_configured`. |

@@ -9112,9 +9112,11 @@ mod tests {
             assert_eq!(transport.sent.get(), 0);
         }
 
-        // The same veto through the real coordinator checkpoints: a new push
-        // or an urgent reorder observed before the handoff must revoke the old
-        // green gate and persist that revocation without ever sending a PUT.
+        // The same veto through the real coordinator checkpoints: an
+        // unprocessed new-push or urgent-label hint observed before the
+        // handoff blocks the old green gate and persists that revocation
+        // without ever sending a PUT. Once processed, an urgent label only
+        // queues behind the active candidate.
         for urgent in [false, true] {
             set_test_now(Some(302));
             let (mut queue, work, command) = ready_merge_after_unfreeze();

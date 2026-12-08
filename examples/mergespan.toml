@@ -12,8 +12,8 @@ base = "main"
 # MergeSpan removes the label when the pull request leaves the queue.
 queue_label = "queue"
 
-# Apply this label to move a queued pull request to the front of the queue and
-# interrupt the candidate currently being verified.
+# Apply this label to move a queued pull request to the front of the waiting
+# queue. A candidate currently being verified finishes uninterrupted.
 urgent_label = "urgent"
 
 # Check run names that must pass on the candidate commit before merging.

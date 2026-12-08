@@ -21,8 +21,9 @@
 //!   safety pause. Each PR/generation reaches exactly one terminal state.
 //! * I4 — dequeue reasons are the specific CI failure / conflict / external
 //!   push / timeout / closed values, not a generic failure.
-//! * I5 — an urgent reorder cancels a not-yet-issued merge but never
-//!   interrupts a handoff that has already been checkpointed.
+//! * I5 — an urgent reorder waits behind the active candidate, including a
+//!   preparing merge and an issued handoff; a new push still vetoes the old
+//!   green.
 //!
 //! The default (short) sample is part of the shared action's
 //! `cargo test --workspace`; the `#[ignore]`d long sample is the explicit
@@ -1131,9 +1132,13 @@ fn assert_case_result(
                 }
             }
             if let Some(urgent) = urgent {
-                if stats.merged_order.first() != Some(&urgent) {
+                // At promotion at most one candidate was active. The urgent PR
+                // may follow it, but every other waiting PR must follow urgent.
+                let urgent_position = stats.merged_order.iter().position(|pr| *pr == urgent);
+                if urgent_position.is_none_or(|position| position > 1) {
                     return Err(format!(
-                        "I5 violated: urgent PR {urgent} did not hand off first: {:?}",
+                        "I5 violated: urgent PR {urgent} was not at the front of the waiting \
+                         queue behind an active candidate: {:?}",
                         stats.merged_order
                     ));
                 }
@@ -2477,7 +2482,7 @@ fn full_ci_workflow_permission_budgeted_429_keeps_cleanup_check_and_comment_unbl
 }
 
 // ---------------------------------------------------------------------------
-// I5: urgent reorder cancels an unissued merge, not a handoff
+// I5: urgent waits behind the active candidate, before and after handoff
 // ---------------------------------------------------------------------------
 fn enqueue_urgent(queue: &mut Coordinator, now: u64, number: PrNumber) {
     queue.on_webhook_hint(now, WebhookHint::PullRequest { number });
@@ -2493,9 +2498,10 @@ fn enqueue_urgent(queue: &mut Coordinator, now: u64, number: PrNumber) {
 }
 
 #[test]
-fn full_ci_i5_urgent_cancels_an_unissued_merge_but_not_a_handoff() {
-    // Before the handoff checkpoint: the active candidate is requeued, its
-    // merge command is pruned, and old green authorization cannot be reused.
+fn full_ci_i5_urgent_waits_behind_the_active_candidate_before_and_after_handoff() {
+    // Before the handoff checkpoint: urgent queues behind the preparing
+    // candidate. The active merge command and old green authorization remain
+    // intact, and the original candidate still hands off and merges.
     let mut queue = coordinator();
     let (work, merge) = create_and_reach_merge(&mut queue, 200);
     record_merge_intent(&mut queue, &merge);
@@ -2505,47 +2511,74 @@ fn full_ci_i5_urgent_cancels_an_unissued_merge_but_not_a_handoff() {
         .get_mut(&merge.id)
         .unwrap()
         .gate_may_be_green = true;
+    let generation = queue.state().core.active.as_ref().unwrap().generation;
     enqueue_urgent(&mut queue, 201, 2);
     let events = queue.take_events();
     assert!(
         events
             .iter()
-            .any(|event| event.kind == EventKind::Interrupted),
-        "urgent must interrupt a preparing merge: {events:?}"
+            .all(|event| event.kind != EventKind::Interrupted),
+        "urgent cannot interrupt a preparing merge: {events:?}"
     );
-    assert!(queue.state().core.active.is_none());
-    assert!(queue
+    let active = queue
         .state()
-        .outbox
-        .values()
-        .all(|entry| !matches!(entry.command.action, Action::MergePullRequest { .. })));
+        .core
+        .active
+        .as_ref()
+        .expect("active candidate");
+    assert_eq!(active.pr, 1);
+    assert_eq!(active.generation, generation);
+    assert!(matches!(
+        active.phase,
+        mergespan_core::CandidatePhase::PreparingMerge { command_id } if command_id == merge.id
+    ));
+    assert_eq!(queue.state().core.queue, vec![2]);
+    assert!(
+        queue.state().outbox.values().any(|entry| {
+            entry.command.id == merge.id
+                && matches!(entry.command.action, Action::MergePullRequest { .. })
+        }),
+        "urgent must not prune the preparing merge command"
+    );
+
     let context = queue.session().clone();
     let pending = BTreeSet::new();
     assert!(
-        !queue.checkpoint_squash(
+        queue.checkpoint_squash(
             merge.id,
             work.seq,
             SquashCheckpoint::Handoff,
             &pending,
             &context
         ),
-        "the old merge command must not be able to checkpoint a handoff"
+        "the original preparing candidate must still hand off"
     );
-    // The ref gate waits for the interrupted candidate's cleanup before the
-    // replacement starts. There is no merge command that could use the old
-    // green in the meantime; the next candidate republishes the gate.
-    assert!(
-        !queue.state().core.pending_cleanup.is_empty()
-            || queue.state().core.active.is_some()
-            || queue.state().outbox.values().any(|entry| matches!(
-                entry.command.action,
-                Action::PublishCheckRun {
-                    state: CheckState::Validating,
-                    ..
-                }
-            )),
-        "the interrupted candidate must be cleaned up before a rebuild"
-    );
+    assert!(matches!(
+        queue.state().core.active.as_ref().unwrap().phase,
+        mergespan_core::CandidatePhase::Merging { command_id } if command_id == merge.id
+    ));
+    let Action::MergePullRequest {
+        base_sha,
+        candidate_tree_sha,
+        ..
+    } = &merge.action
+    else {
+        unreachable!()
+    };
+    queue
+        .apply_work(
+            202,
+            work.key,
+            settle(CommandOutcome::PullRequestMerged {
+                merge_sha: "merge1".into(),
+                parent_sha: base_sha.clone(),
+                tree_sha: candidate_tree_sha.clone(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(queue.state().core.pull_requests[&1].state, PrState::Merged);
+    assert!(queue.state().core.active.is_none());
+    assert_eq!(queue.state().core.queue, vec![2]);
 
     // After the handoff checkpoint: urgent waits; it never interrupts the
     // issued squash and never produces a second merge command.
@@ -2593,7 +2626,7 @@ fn full_ci_i5_urgent_cancels_an_unissued_merge_but_not_a_handoff() {
 }
 
 #[test]
-fn full_ci_i5_new_push_after_urgent_switch_vetoes_the_old_green() {
+fn full_ci_i5_urgent_keeps_the_preparing_merge_but_a_new_push_vetoes_it() {
     let mut queue = coordinator();
     let (work, merge) = create_and_reach_merge(&mut queue, 200);
     record_merge_intent(&mut queue, &merge);
@@ -2604,32 +2637,33 @@ fn full_ci_i5_new_push_after_urgent_switch_vetoes_the_old_green() {
         .unwrap()
         .gate_may_be_green = true;
 
-    // An urgent pull request requeues the preparing candidate and removes its
-    // merge command, so the old green authorization can no longer hand off.
+    // An urgent pull request queues behind the preparing candidate. It does
+    // not requeue it or remove the merge command, so the old green
+    // authorization remains usable.
     enqueue_urgent(&mut queue, 201, 2);
-    assert!(queue.state().core.active.is_none());
-    assert!(queue
-        .take_events()
-        .iter()
-        .any(|event| event.kind == EventKind::Interrupted));
-    assert!(queue
-        .state()
-        .outbox
-        .values()
-        .all(|entry| !matches!(entry.command.action, Action::MergePullRequest { .. })));
+    let events = queue.take_events();
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != EventKind::Interrupted),
+        "urgent cannot interrupt a preparing merge: {events:?}"
+    );
+    assert_eq!(active_pr(&queue), Some(1));
+    assert!(matches!(
+        queue.state().core.active.as_ref().unwrap().phase,
+        mergespan_core::CandidatePhase::PreparingMerge { command_id } if command_id == merge.id
+    ));
+    assert_eq!(queue.state().core.queue, vec![2]);
+    assert!(queue.state().outbox.values().any(|entry| {
+        entry.command.id == merge.id
+            && matches!(entry.command.action, Action::MergePullRequest { .. })
+    }));
     let context = queue.session().clone();
     let pending = BTreeSet::new();
-    assert!(!queue.checkpoint_squash(
-        merge.id,
-        work.seq,
-        SquashCheckpoint::Handoff,
-        &pending,
-        &context
-    ));
 
-    // A new push while the requeued PR is waiting dequeues it. The queued
+    // A new push while the active PR is preparing dequeues it. The queued
     // candidate is cancelled, the old merge never runs, and the old green
-    // checkpoint still cannot be reused.
+    // checkpoint can no longer be reused.
     queue.on_webhook_hint(202, WebhookHint::PullRequest { number: 1 });
     queue
         .apply_work(

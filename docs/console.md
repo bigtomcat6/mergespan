@@ -89,7 +89,7 @@ A zero-delivery repository is supported: `delivery_health` is UNKNOWN with no at
 | --- | --- | --- |
 | Reconcile | write | Initialize or re-scan. |
 | Dequeue | write | Remove `queue` and `urgent` from one PR. Cannot cancel an issued squash. |
-| Urgent | write | Move a queued PR to front and preempt active candidate. |
+| Urgent | write | Move a queued PR to the front of the waiting queue; the active candidate continues uninterrupted. |
 | Pause | write | No new candidates, no merges. Queued PRs keep their place. |
 | Freeze | write | Candidates still verified; nothing merged. |
 | Resume | admin | Release a fail-closed safety pause after investigation. |

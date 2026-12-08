@@ -155,7 +155,9 @@ pub enum EventDetail {
         base_sha: Option<Sha>,
         head_sha: Sha,
     },
-    /// An urgent pull request preempted the active candidate.
+    /// An urgent pull request preempted the active candidate in an older
+    /// version. Retained for reading historical events; current transitions
+    /// never emit it.
     Interrupted { by_pr: PrNumber, position: usize },
     /// Every required check passed on C.
     ChecksPassed { checks: Vec<String> },

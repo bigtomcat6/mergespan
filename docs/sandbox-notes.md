@@ -70,7 +70,7 @@ same_repo_only = true
 - `required_checks` are exact GitHub Actions check-run names on the tested commit: the PR head when its green checks are reused, otherwise the candidate branch and SHA. Only completed `success` counts, not `neutral` or `skipped`.
 - This runtime bootstraps from the repository's actual default branch (the sandbox repositories use `main`); its configuration is read from the exact base commit, never from the candidate.
 - `same_repo_only = true` is required in v0.1 (the parser defaults it to `false`): only PR heads from this repository are queued; fork heads are not.
-- `urgent` jumps the queue and interrupts the candidate being verified; the interrupted PR is re-queued.
+- `urgent` moves to the front of the waiting queue; the candidate being verified finishes uninterrupted and the urgent PR is built next.
 - v0.1 supports squash only; there is no merge-method option.
 
 ### Verification workflow
@@ -294,7 +294,7 @@ After U1–U3, deployment, ruleset, and config:
 1. Open a non-draft PR to `main`; add `queue`.
 2. Expect a `mergespan` check run on the PR head. In the current default `pr_and_queue` mode, green required checks on the exact PR head can be reused, so a `mergespan/queue/<n>` branch and candidate run may be absent; otherwise expect the branch and the verification workflow on the candidate SHA.
 3. On green, the gate may still be before the final freshness reads and squash: do not clean up from the check alone. Confirm GitHub shows the PR merged with the expected parent/tree and the console Merged event; if a candidate branch was created, then expect its deletion.
-4. Then exercise the v0.1 scenarios: two queued PRs, failed check, push while queued, `urgent` interruption, close while verifying, main advance before merge, merge conflict, webhook replay, and redeploy mid-check.
+4. Then exercise the v0.1 scenarios: two queued PRs, failed check, push while queued, `urgent` priority while a candidate runs, close while verifying, main advance before merge, merge conflict, webhook replay, and redeploy mid-check.
 
 ### Zero-event initialization (supersedes "first webhook required")
 
@@ -316,8 +316,8 @@ This is verified in `runtimes/native/src/service.rs` (`dashboard_reconcile_initi
 - Verification workflow missing `created == false` gate: creation push A triggers a check run; candidate C run may be cancelled.
 - Required check name mismatch: check never observed; candidate times out.
 - Push while queued: `external_push_dequeue` removes label and comments old/new head.
-- Urgent while validating: `maybe_preempt` requeues active; urgent moves to front.
-- Urgent while merging: preemption ignored; urgent waits.
+- Urgent while validating or preparing: the active candidate keeps its generation and finishes; urgent moves to the front of the waiting queue.
+- Urgent while merging: the issued squash continues; urgent waits behind it.
 - Base advances while verifying: `requeue_active` with `ReadinessChanged`.
 - Squash conflict: `settle_merge` with `FailureKind::MergeConflict` dequeues.
 - Squash parent/tree mismatch: `pause_post_merge` pauses queue and comments.
