@@ -2437,6 +2437,24 @@ fn dequeue_events_carry_the_contract_reason() {
             ..
         }
     ));
+    let retire = harness
+        .commands
+        .iter()
+        .find_map(|command| match &command.action {
+            Action::PublishCheckRun {
+                state: CheckState::Failure,
+                head_sha,
+                retire_head_sha,
+                ..
+            } if head_sha == "b40-new" => Some(retire_head_sha.clone()),
+            _ => None,
+        })
+        .expect("external push publishes its terminal failure");
+    assert_eq!(
+        retire.as_deref(),
+        Some("b40"),
+        "the terminal publication must carry the exact old attempt head"
+    );
     let _ = started;
 
     // Check failure while validating.

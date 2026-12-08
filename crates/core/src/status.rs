@@ -550,6 +550,7 @@ impl State {
                 title: Some(snapshot.title()),
                 summary: snapshot.summary(),
                 details_url: notice.details_url.clone(),
+                retire_head_sha: None,
             },
         );
         Some((check, snapshot))

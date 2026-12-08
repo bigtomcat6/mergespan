@@ -53,8 +53,8 @@ use mergespan_github::api::{
 use mergespan_github::attribution::{build_squash_attribution, BotIdentity};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::checks::{
-    evaluate_required_checks, infer_required_checks, plan_check_run_upsert, RequiredCheckState,
-    RequiredChecksInferenceError,
+    evaluate_required_checks, infer_required_checks, plan_check_run_upsert, reconcile_check_run_id,
+    RequiredCheckState, RequiredChecksInferenceError,
 };
 use mergespan_github::endpoints;
 use mergespan_github::error::{Error as GitHubError, SignerError, TransportError};
@@ -1498,6 +1498,7 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 summary,
                 title,
                 details_url,
+                ..
             } => {
                 self.publish_check(
                     auth,
@@ -3811,6 +3812,159 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         }
     }
 
+    /// Retire pre-fencing checks that the upgraded publish did not adopt.
+    ///
+    /// An in-flight run on the current head is adopted as the primary
+    /// publication target inside [`Self::publish_check`]. Any remaining legacy
+    /// key for this PR is an orphan: either a same-head run from a release that
+    /// already created a generation-scoped successor, or a run left on a head
+    /// that an external push replaced. Retire them only after the primary
+    /// publication succeeds and only while non-terminal. The current head takes
+    /// the published conclusion so a late cleanup cannot turn a successful
+    /// replacement back into a newer failure; old heads are non-passing
+    /// because neutral is passing for a required gate. `retire_head_sha` is the
+    /// exact head carried by the terminal action, so a run whose id was never
+    /// checkpointed is still found by its deterministic legacy identity.
+    async fn complete_superseded_legacy_checks(
+        &self,
+        auth: &Auth,
+        command: &Command,
+        current_head_sha: &str,
+        state: &CheckState,
+        retire_head_sha: Option<&str>,
+        context: &mut SessionContext,
+    ) -> Result<Option<CommandExecution>, QueueError> {
+        let mut heads: BTreeMap<String, bool> = BTreeMap::new();
+        for external_id in context.check_runs.keys() {
+            if let Some((pr, None, head)) = parse_check_external_id_for_compaction(external_id) {
+                if pr == command.pr
+                    && (head != current_head_sha
+                        || matches!(state, CheckState::Success | CheckState::Failure))
+                {
+                    heads.insert(head.to_owned(), head == current_head_sha);
+                }
+            }
+        }
+        if let Some(head) = retire_head_sha.filter(|head| *head != current_head_sha) {
+            heads.entry(head.to_owned()).or_insert(false);
+        }
+        for (head_sha, same_head) in heads {
+            let legacy_external_id = legacy_check_external_id(self.app_id, command.pr, &head_sha);
+            let cached = context.check_runs.get(&legacy_external_id).copied();
+            let run = if let Some(check_run_id) = cached {
+                match self.api.get_check_run(&self.repo, check_run_id, auth).await {
+                    Ok(run) => run,
+                    Err(error) if error.is_not_found() => {
+                        context.check_runs.remove(&legacy_external_id);
+                        continue;
+                    }
+                    Err(error) if is_transient(&error) => {
+                        return Ok(Some(CommandExecution::Retry(error.to_string())));
+                    }
+                    Err(error) => {
+                        return Ok(Some(settle_failed(FailureKind::Other, error.to_string())));
+                    }
+                }
+            } else {
+                let identity = CheckRunIdentity {
+                    app_id: self.app_id,
+                    name: CHECK_NAME.to_owned(),
+                    head_sha: head_sha.clone(),
+                    external_id: Some(legacy_external_id.clone()),
+                };
+                let runs = match self
+                    .api
+                    .list_check_runs_for_identity(&self.repo, &identity, auth)
+                    .await
+                {
+                    Ok(runs) => runs,
+                    Err(error) if is_transient(&error) => {
+                        return Ok(Some(CommandExecution::Retry(error.to_string())));
+                    }
+                    Err(error) => {
+                        return Ok(Some(settle_failed(FailureKind::Other, error.to_string())));
+                    }
+                };
+                match reconcile_check_run_id(&runs, &identity) {
+                    Ok(Some(check_run_id)) => {
+                        match runs.into_iter().find(|run| run.id == check_run_id) {
+                            Some(run) => run,
+                            None => continue,
+                        }
+                    }
+                    Ok(None) => continue,
+                    Err(error) if matches!(error, GitHubError::Ambiguous(_)) => {
+                        return Ok(Some(CommandExecution::Blocked(error.to_string())));
+                    }
+                    Err(error) => {
+                        return Ok(Some(settle_failed(FailureKind::Other, error.to_string())));
+                    }
+                }
+            };
+            let owned = run.id != 0
+                && run.name == CHECK_NAME
+                && run.head_sha == head_sha
+                && run.external_id.as_deref() == Some(legacy_external_id.as_str())
+                && run.app.as_ref().is_some_and(|app| app.id == self.app_id);
+            if !owned || run.status.is_completed() {
+                // A completed run is history; a mismatched cache entry is not
+                // proof that this App owns the check it points at.
+                context.check_runs.remove(&legacy_external_id);
+                continue;
+            }
+            let conclusion = if same_head && *state == CheckState::Success {
+                GitHubConclusion::Success
+            } else {
+                GitHubConclusion::Failure
+            };
+            let summary = if same_head {
+                format!(
+                    "Superseded by MergeSpan queue attempt generation {}; see the latest `mergespan` check.",
+                    command.generation
+                )
+            } else {
+                format!(
+                    "Superseded by MergeSpan queue attempt generation {} after the pull request head moved to `{current_head_sha}`.",
+                    command.generation
+                )
+            };
+            let update = UpdateCheckRun {
+                status: Some(GitHubCheckStatus::Completed),
+                conclusion: Some(conclusion),
+                details_url: Some(self.pull_request_url(command.pr)),
+                output: Some(CheckRunOutput {
+                    title: "Superseded".into(),
+                    summary,
+                    text: None,
+                }),
+                completed_at: None,
+            };
+            update.validate()?;
+            match self
+                .api
+                .send::<CheckRun>(
+                    endpoints::update_check_run(&self.repo, run.id, &update)?,
+                    auth,
+                )
+                .await
+            {
+                Ok(_) => {
+                    context.check_runs.remove(&legacy_external_id);
+                }
+                Err(error) if error.is_not_found() => {
+                    context.check_runs.remove(&legacy_external_id);
+                }
+                Err(error) if is_transient(&error) => {
+                    return Ok(Some(CommandExecution::Retry(error.to_string())));
+                }
+                Err(error) => {
+                    return Ok(Some(settle_failed(FailureKind::Other, error.to_string())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn publish_check(
         &self,
@@ -3830,12 +3984,12 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
             )));
         }
         ensure_commit_sha(head_sha, "check head sha")?;
-        let revocation = context.revocation_merges.get(&command.id);
+        let revocation = context.revocation_merges.get(&command.id).copied();
         let external_id = if let Some(merge_id) = revocation {
             // A dashboard resume revokes the exact run its merge intent
             // greened. Legacy intents own the pre-attempt key; a plain
             // attempt-scoped key here would leave the old green check behind.
-            match context.merges.get(merge_id).filter(|intent| {
+            match context.merges.get(&merge_id).filter(|intent| {
                 intent.pr == command.pr
                     && intent.generation == command.generation
                     && intent.head_sha == head_sha
@@ -3862,6 +4016,13 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 _ => check_external_id(self.app_id, command.pr, command.generation, head_sha),
             }
         };
+        let legacy_external_id = legacy_check_external_id(self.app_id, command.pr, head_sha);
+        let retire_head_sha = match &command.action {
+            Action::PublishCheckRun {
+                retire_head_sha, ..
+            } => retire_head_sha.as_deref(),
+            _ => None,
+        };
         let mut previous = context.check_runs.get(&external_id).copied();
         if previous.is_none() {
             let identity = CheckRunIdentity {
@@ -3870,20 +4031,61 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                 head_sha: head_sha.to_owned(),
                 external_id: Some(external_id.clone()),
             };
-            match self
+            let runs = match self
                 .api
-                .find_check_run_by_external_id(&self.repo, &identity, auth)
+                .list_check_runs_for_identity(&self.repo, &identity, auth)
                 .await
             {
-                Ok(id) => previous = id,
-                Err(error) if matches!(error, GitHubError::Ambiguous(_)) => {
-                    return Ok(CommandExecution::Blocked(error.to_string()));
-                }
+                Ok(runs) => runs,
                 Err(error) if is_transient(&error) => {
                     return Ok(CommandExecution::Retry(error.to_string()));
                 }
                 Err(error) => {
                     return Ok(settle_failed(FailureKind::Other, error.to_string()));
+                }
+            };
+            match reconcile_check_run_id(&runs, &identity) {
+                Ok(id) => previous = id,
+                Err(error) if matches!(error, GitHubError::Ambiguous(_)) => {
+                    return Ok(CommandExecution::Blocked(error.to_string()));
+                }
+                Err(error) => {
+                    return Ok(settle_failed(FailureKind::Other, error.to_string()));
+                }
+            }
+            // A pre-fencing release could have created its run but crashed
+            // before checkpointing the id. Adopt that exact legacy run while
+            // it is still in flight, and map it under the current attempt key
+            // so every retry keeps updating the same check. A completed
+            // legacy run is history and is never adopted.
+            if previous.is_none() && external_id != legacy_external_id {
+                let legacy_identity = CheckRunIdentity {
+                    external_id: Some(legacy_external_id.clone()),
+                    ..identity.clone()
+                };
+                match reconcile_check_run_id(&runs, &legacy_identity) {
+                    Ok(Some(check_run_id)) => {
+                        let owned = runs.iter().any(|run| {
+                            run.id == check_run_id
+                                && run.name == CHECK_NAME
+                                && run.head_sha == head_sha
+                                && !run.status.is_completed()
+                                && run.external_id.as_deref() == Some(legacy_external_id.as_str())
+                                && run.app.as_ref().is_some_and(|app| app.id == self.app_id)
+                        });
+                        if owned {
+                            previous = Some(check_run_id);
+                            context.check_runs.insert(external_id.clone(), check_run_id);
+                            context.check_runs.remove(&legacy_external_id);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) if matches!(error, GitHubError::Ambiguous(_)) => {
+                        return Ok(CommandExecution::Blocked(error.to_string()));
+                    }
+                    Err(error) => {
+                        return Ok(settle_failed(FailureKind::Other, error.to_string()));
+                    }
                 }
             }
         }
@@ -3952,7 +4154,22 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         };
         match outcome {
             Ok(run) => {
-                context.check_runs.insert(external_id, run.id);
+                context.check_runs.insert(external_id.clone(), run.id);
+                if external_id != legacy_external_id {
+                    if let Some(execution) = self
+                        .complete_superseded_legacy_checks(
+                            auth,
+                            command,
+                            head_sha,
+                            state,
+                            retire_head_sha,
+                            context,
+                        )
+                        .await?
+                    {
+                        return Ok(execution);
+                    }
+                }
                 Ok(CommandExecution::Settle(CommandOutcome::Completed))
             }
             Err(error) if is_transient(&error) => Ok(CommandExecution::Retry(error.to_string())),
@@ -9317,6 +9534,7 @@ mod tests {
                 title: None,
                 summary: summary.into(),
                 details_url: None,
+                retire_head_sha: None,
             },
         }
     }
@@ -9390,6 +9608,68 @@ mod tests {
             "a same-head requeue must not reuse the previous attempt's check"
         );
         assert_ne!(first["external_id"], second["external_id"]);
+    }
+
+    #[test]
+    fn completed_legacy_check_is_not_reused_by_a_same_head_requeue() {
+        let auth = Auth::installation_token("test-only");
+        let head = "b".repeat(40);
+        let legacy = legacy_check_external_id(5, 7, &head);
+        let transport = LabelTransport::new(vec![
+            // The pre-attempt run is already terminal. It is history: the
+            // requeue must neither PATCH it nor adopt it as its own.
+            TransportResponse {
+                status: 200,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "total_count": 1,
+                    "check_runs": [{
+                        "id": 42, "name": "mergespan", "head_sha": head,
+                        "external_id": legacy, "status": "completed",
+                        "conclusion": "success",
+                        "app": {"id": 5, "slug": "mergespan"}
+                    }]
+                }))
+                .unwrap(),
+                headers: vec![],
+            },
+            TransportResponse {
+                status: 201,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "id": 90, "name": "mergespan", "head_sha": head,
+                    "external_id": check_external_id(5, 7, 2, &head),
+                    "status": "in_progress"
+                }))
+                .unwrap(),
+                headers: vec![],
+            },
+        ]);
+        let session = label_session(transport);
+        let mut context = SessionContext {
+            check_runs: [(legacy.clone(), 42)].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_ready(session.execute(
+                &auth,
+                &publish_command(2, CheckState::Validating, "Validating merge candidate"),
+                2,
+                &mut context
+            ))
+            .unwrap(),
+            CommandExecution::Settle(CommandOutcome::Completed)
+        );
+        let requests = session.api.transport().requests.borrow();
+        assert_eq!(requests.len(), 2, "one list, then create");
+        assert_eq!(requests[0].method, Method::Get);
+        assert_eq!(requests[1].method, Method::Post);
+        let created: serde_json::Value =
+            serde_json::from_slice(requests[1].body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            created["external_id"],
+            check_external_id(5, 7, 2, &head),
+            "the requeue keeps its own generation-scoped check"
+        );
+        assert_eq!(context.check_runs[&check_external_id(5, 7, 2, &head)], 90);
     }
 
     #[test]
@@ -9748,6 +10028,7 @@ mod tests {
                 summary: "MergeSpan revoked the merge authorization before resuming the queue"
                     .into(),
                 details_url: None,
+                retire_head_sha: None,
             },
         };
         assert_eq!(
@@ -9790,6 +10071,7 @@ mod tests {
                 title: None,
                 summary: "revoked".into(),
                 details_url: None,
+                retire_head_sha: None,
             },
         };
         assert!(matches!(

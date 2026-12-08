@@ -121,6 +121,11 @@ pub enum Action {
         title: Option<String>,
         summary: String,
         details_url: Option<String>,
+        /// Pre-fencing attempt head whose exact check this terminal publication
+        /// must also retire when a removal replaced the head before publishing.
+        /// Older persisted commands omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retire_head_sha: Option<Sha>,
     },
     Comment {
         body: String,

@@ -2706,6 +2706,7 @@ impl Coordinator {
                 summary: "MergeSpan revoked the merge authorization before resuming the queue"
                     .to_owned(),
                 details_url: None,
+                retire_head_sha: None,
             },
         });
         if let Some(blocked) = self.state.blocked.as_mut() {
@@ -5718,6 +5719,7 @@ impl Coordinator {
                     title: Some(title),
                     summary,
                     details_url: None,
+                    retire_head_sha: None,
                 },
             );
             self.enqueue(command);
@@ -5827,6 +5829,7 @@ impl Coordinator {
                 title: Some(snapshot.title()),
                 summary,
                 details_url,
+                retire_head_sha: None,
             },
         );
         self.enqueue(command);
@@ -6039,8 +6042,9 @@ impl Coordinator {
         });
 
         // Attempt identity is `(pr, generation, head)`. Legacy pre-attempt IDs have
-        // no generation, so they are retained while any live attempt for the
-        // same PR head still needs them (an in-flight legacy merge).
+        // no generation, so they are retained while a live attempt or a terminal
+        // publication that must retire a run on the previous head still needs
+        // them.
         let mut check_attempts: BTreeSet<(PrNumber, Generation, &str)> = state
             .core
             .pull_requests
@@ -6059,10 +6063,19 @@ impl Coordinator {
                 _ => None,
             },
         ));
-        let legacy_check_heads: BTreeSet<(PrNumber, &str)> = check_attempts
+        let mut legacy_check_heads: BTreeSet<(PrNumber, &str)> = check_attempts
             .iter()
             .map(|(pr, _, head)| (*pr, *head))
             .collect();
+        for entry in state.outbox.values() {
+            if let Action::PublishCheckRun {
+                retire_head_sha: Some(head),
+                ..
+            } = &entry.command.action
+            {
+                legacy_check_heads.insert((entry.command.pr, head.as_str()));
+            }
+        }
         state.session.check_runs.retain(|id, _| {
             match crate::queue_api::parse_check_external_id_for_compaction(id) {
                 Some((pr, Some(generation), head)) => {

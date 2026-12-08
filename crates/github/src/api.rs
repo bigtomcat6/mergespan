@@ -19,13 +19,13 @@ use crate::error::{
     ApiError, ApiErrorKind, Error, TransportError, sanitize_message, sanitize_message_with_secret,
 };
 use crate::model::{
-    BranchRule, CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage, CommitComparison,
-    CreateInstallationTokenRequest, FileContent, GITHUB_ACTIONS_APP_ID, GitCommit, GitTree,
-    InstallationToken, InstallationTokenPresence, MergeBranchRequest, MergeCommitResponse,
-    MergeOutcome, MergePullRequest, MergePullResult, PullRequest, PullRequestCommit, Repo,
-    RepositoryInstallation, RepositoryInstallationLookup, RepositoryInstallationRoute,
-    RepositorySummary, SquashExpectation, SquashReconciliation, User, WorkflowJob,
-    WorkflowJobsPage, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
+    BranchRule, CheckRun, CheckRunIdentity, CheckRunQuery, CheckRunsAll, CheckRunsPage,
+    CommitComparison, CreateInstallationTokenRequest, FileContent, GITHUB_ACTIONS_APP_ID,
+    GitCommit, GitTree, InstallationToken, InstallationTokenPresence, MergeBranchRequest,
+    MergeCommitResponse, MergeOutcome, MergePullRequest, MergePullResult, PullRequest,
+    PullRequestCommit, Repo, RepositoryInstallation, RepositoryInstallationLookup,
+    RepositoryInstallationRoute, RepositorySummary, SquashExpectation, SquashReconciliation, User,
+    WorkflowJob, WorkflowJobsPage, WorkflowRun, WorkflowRunQuery, WorkflowRunsPage,
 };
 use crate::validate::{is_git_sha, validate_ref_path};
 
@@ -1005,6 +1005,24 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         identity: &CheckRunIdentity,
         auth: &Auth,
     ) -> Result<Option<u64>, Error> {
+        let runs = self
+            .list_check_runs_for_identity(repo, identity, auth)
+            .await?;
+        crate::checks::reconcile_check_run_id(&runs, identity)
+    }
+
+    /// List every run for this App and check name on one exact commit.
+    ///
+    /// One list lets a caller reconcile both the current generation identity
+    /// and a pre-fencing legacy identity without guessing from same-head
+    /// history. The query is filtered by app and name; every returned run still
+    /// carries the exact head for the caller's ownership check.
+    pub async fn list_check_runs_for_identity(
+        &self,
+        repo: &Repo,
+        identity: &CheckRunIdentity,
+        auth: &Auth,
+    ) -> Result<Vec<CheckRun>, Error> {
         identity.validate()?;
         let query = CheckRunQuery {
             app_id: Some(identity.app_id),
@@ -1025,7 +1043,22 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
                 runs.len()
             )));
         }
-        crate::checks::reconcile_check_run_id(&runs, identity)
+        Ok(runs)
+    }
+
+    /// Read one check run by id.
+    ///
+    /// The caller must already own the id through a persisted cache or an
+    /// exact external-id reconciliation; this is a read-only follow-up.
+    pub async fn get_check_run(
+        &self,
+        repo: &Repo,
+        check_run_id: u64,
+        auth: &Auth,
+    ) -> Result<CheckRun, Error> {
+        self.send::<CheckRun>(endpoints::get_check_run(repo, check_run_id)?, auth)
+            .await
+            .map(|response| response.body)
     }
 
     /// List next-page workflow runs for an exact push to the candidate branch.
