@@ -1054,42 +1054,6 @@ fn check_run_cache_compacts_to_the_current_attempt_and_keeps_legacy() {
 }
 
 #[test]
-fn legacy_check_survives_an_external_head_publication() {
-    use crate::queue_api::legacy_check_external_id;
-    let mut queue = coordinator();
-    boot_queued_pr(&mut queue, 720);
-    let generation = queue.state.core.pull_requests[&1].generation;
-    let legacy = legacy_check_external_id(5, 1, "head1");
-    queue.session_mut().check_runs.insert(legacy.clone(), 3);
-
-    // External push removes the queued attempt and publishes its terminal
-    // failure on the new head. The old head's legacy check id must survive
-    // until that publication can retire the exact old run.
-    let record = queue.state.core.pull_requests.get_mut(&1).unwrap();
-    record.queue = None;
-    record.head_sha = "head2".into();
-    let command = queue.allocate_core_command(
-        1,
-        generation,
-        Action::PublishCheckRun {
-            name: mergespan_core::CHECK_NAME.into(),
-            head_sha: "head2".into(),
-            state: CheckState::Failure,
-            title: None,
-            summary: "Head moved from head1 to head2 by someone other than MergeSpan".into(),
-            details_url: None,
-            retire_head_sha: Some("head1".into()),
-        },
-    );
-    queue.enqueue(command);
-    queue.compact_history();
-    assert!(
-        queue.session().check_runs.contains_key(&legacy),
-        "the old-head identity must survive until the terminal publication retires it"
-    );
-}
-
-#[test]
 fn webhook_hint_is_only_a_hint_and_dedupes() {
     let mut coordinator = coordinator();
     coordinator.on_webhook_hint(10, WebhookHint::PullRequest { number: 1 });
@@ -2312,7 +2276,6 @@ fn stale_generation_and_wrong_phase_commands_are_pruned() {
             title: None,
             summary: "stale".into(),
             details_url: None,
-            retire_head_sha: None,
         },
     };
     let stale_create = Command {
@@ -3503,7 +3466,6 @@ fn a_failed_gate_revocation_keeps_the_queue_paused() {
             summary: "MergeSpan revoked the merge authorization before resuming the queue"
                 .to_owned(),
             details_url: None,
-            retire_head_sha: None,
         },
         "the exact revocation check id must not be replaced"
     );

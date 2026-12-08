@@ -1005,24 +1005,6 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
         identity: &CheckRunIdentity,
         auth: &Auth,
     ) -> Result<Option<u64>, Error> {
-        let runs = self
-            .list_check_runs_for_identity(repo, identity, auth)
-            .await?;
-        crate::checks::reconcile_check_run_id(&runs, identity)
-    }
-
-    /// List every run for this App and check name on one exact commit.
-    ///
-    /// One list lets a caller reconcile both the current generation identity
-    /// and a pre-fencing legacy identity without guessing from same-head
-    /// history. The query is filtered by app and name; every returned run still
-    /// carries the exact head for the caller's ownership check.
-    pub async fn list_check_runs_for_identity(
-        &self,
-        repo: &Repo,
-        identity: &CheckRunIdentity,
-        auth: &Auth,
-    ) -> Result<Vec<CheckRun>, Error> {
         identity.validate()?;
         let query = CheckRunQuery {
             app_id: Some(identity.app_id),
@@ -1043,7 +1025,7 @@ impl<T: Transport, S: Signer> GitHubApi<T, S> {
                 runs.len()
             )));
         }
-        Ok(runs)
+        crate::checks::reconcile_check_run_id(&runs, identity)
     }
 
     /// Read one check run by id.

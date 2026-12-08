@@ -121,11 +121,11 @@ pub enum Action {
         title: Option<String>,
         summary: String,
         details_url: Option<String>,
-        /// Pre-fencing attempt head whose exact check this terminal publication
-        /// must also retire when a removal replaced the head before publishing.
-        /// Older persisted commands omit it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        retire_head_sha: Option<Sha>,
+    },
+    /// Complete only an existing pre-fencing check owned by a restored attempt.
+    CompleteLegacyCheckRun {
+        head_sha: Sha,
+        merged: bool,
     },
     Comment {
         body: String,
@@ -212,6 +212,7 @@ impl Action {
             } => "panel_add_labels",
             Self::AddLabels { .. } => "add_labels",
             Self::PublishCheckRun { .. } => "publish_check_run",
+            Self::CompleteLegacyCheckRun { .. } => "complete_legacy_check_run",
             Self::Comment { .. } => "comment",
             Self::React { .. } => "react",
         }

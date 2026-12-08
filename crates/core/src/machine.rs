@@ -206,20 +206,6 @@ impl Reducer {
         summary: String,
         details_url: Option<String>,
     ) {
-        self.publish_check_retiring(pr, generation, head_sha, state, summary, details_url, None);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn publish_check_retiring(
-        &mut self,
-        pr: PrNumber,
-        generation: u64,
-        head_sha: &str,
-        state: CheckState,
-        summary: String,
-        details_url: Option<String>,
-        retire_head_sha: Option<&str>,
-    ) {
         let Some(record) = self.state.pull_requests.get(&pr) else {
             return;
         };
@@ -277,7 +263,6 @@ impl Reducer {
                 title,
                 summary,
                 details_url,
-                retire_head_sha: retire_head_sha.map(str::to_owned),
             },
         );
         self.commands.push(command);
@@ -940,14 +925,13 @@ impl Reducer {
                 next_action: None,
             },
         );
-        self.publish_check_retiring(
+        self.publish_check(
             pr,
             generation,
             &check_head,
             CheckState::Failure,
             summary.clone(),
             None,
-            Some(old_head),
         );
         self.remove_queue_label(pr);
         let label = self.state.config.queue_label.clone();

@@ -17,7 +17,11 @@ use std::future::Future;
 use std::rc::Rc;
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use mergespan_core::{Action, CheckState, CiMode, Command, CommandOutcome, CHECK_NAME};
+use mergespan_core::{
+    Action, CandidatePhase, CheckConclusion, CheckObservation, CheckSource, CheckState,
+    CheckStatus, ChecksObservation, CiMode, Command, CommandOutcome, Event, EventKind, HeadActor,
+    MergeReadinessObservation, PrState, PullRequestObservation, CHECK_NAME,
+};
 use mergespan_github::api::{GitHubApi, Method, Transport, TransportRequest, TransportResponse};
 use mergespan_github::auth::{Auth, Signer};
 use mergespan_github::endpoints;
@@ -26,7 +30,10 @@ use mergespan_github::model::{
     CheckRun, CheckRunOutput, CheckStatus as GitHubCheckStatus, CreateCheckRun, Repo,
 };
 
-use crate::coordinator::{Config, Coordinator, ReconcilePlan, Signal, StateError, SCHEMA_VERSION};
+use crate::coordinator::{
+    Config, Coordinator, PullRequestFetch, ReconcilePlan, Signal, StateError, WebhookHint, WorkOp,
+    WorkResult, SCHEMA_VERSION,
+};
 use crate::orchestration::Snapshot;
 use crate::queue_api::{
     check_external_id, legacy_check_external_id, CommandExecution, QueueSession, SessionContext,
@@ -55,7 +62,7 @@ fn historical_v1_checkpoint_reads_and_preserves_pending_work() {
         "a checkpoint from before retention has no pending deletion"
     );
 
-    let state = snapshot
+    let mut state = snapshot
         .coordinator
         .expect("historical checkpoint must contain a coordinator");
     assert_eq!(state.schema, SCHEMA_VERSION);
@@ -64,6 +71,7 @@ fn historical_v1_checkpoint_reads_and_preserves_pending_work() {
 
     let coordinator = Coordinator::from_state(state.clone())
         .expect("the current release must read a v1 checkpoint");
+    state.next_status_id = Some(0); // Mark the old format as already migrated.
     assert_eq!(coordinator.state(), &state);
 
     // A read that only succeeds by dropping fields would still be a
@@ -162,16 +170,6 @@ fn drift_field_is_optional_for_same_and_older_checkpoint_reads() {
     assert!(decoded.state().default_branch_drift.is_none());
 }
 
-fn historical_context() -> SessionContext {
-    let mut snapshot: Snapshot =
-        serde_json::from_str(FIXTURE).expect("historical checkpoint fixture must parse");
-    snapshot
-        .coordinator
-        .take()
-        .expect("historical checkpoint must contain a coordinator")
-        .session
-}
-
 fn upgrade_session(
     transport: UpgradeCheckTransport,
 ) -> QueueSession<UpgradeCheckTransport, NeverSign> {
@@ -210,7 +208,6 @@ fn old_writer_creates_in_progress_check(
     let created = run_ready(api.send::<CheckRun>(request, &Auth::installation_token("test-only")))
         .unwrap()
         .body;
-    transport.requests();
     created.id
 }
 
@@ -219,16 +216,6 @@ fn upgrade_publish_command(
     head_sha: &str,
     state: CheckState,
     summary: &str,
-) -> Command {
-    upgrade_publish_command_retiring(generation, head_sha, state, summary, None)
-}
-
-fn upgrade_publish_command_retiring(
-    generation: u64,
-    head_sha: &str,
-    state: CheckState,
-    summary: &str,
-    retire_head_sha: Option<&str>,
 ) -> Command {
     Command {
         id: generation,
@@ -241,7 +228,6 @@ fn upgrade_publish_command_retiring(
             title: None,
             summary: summary.to_owned(),
             details_url: None,
-            retire_head_sha: retire_head_sha.map(str::to_owned),
         },
     }
 }
@@ -254,356 +240,384 @@ fn run_upgraded(
     run_ready(session.execute(&Auth::installation_token("test-only"), command, 1, context)).unwrap()
 }
 
-#[test]
-fn upgraded_publish_adopts_the_pre_attempt_in_progress_check() {
-    let head = "b".repeat(40);
-    let legacy = legacy_check_external_id(5, 7, &head);
-    let new = check_external_id(5, 7, 2, &head);
-
-    // The old writer's run exists on GitHub but the checkpoint never cached
-    // its id. The upgraded publish must adopt this exact in-flight run instead
-    // of creating a second same-head check.
-    let mut context = historical_context();
-    let transport = UpgradeCheckTransport::new();
-    let old_id = old_writer_creates_in_progress_check(&transport, &head, &legacy);
-    let session = upgrade_session(transport.clone());
-
-    assert_eq!(
-        run_upgraded(
-            &session,
-            &upgrade_publish_command(
-                2,
-                &head,
-                CheckState::Validating,
-                "Validating merge candidate"
-            ),
-            &mut context,
-        ),
-        CommandExecution::Settle(CommandOutcome::Completed)
-    );
-
-    assert_eq!(transport.run_status(old_id), "in_progress");
-    assert_eq!(context.check_runs.get(&new), Some(&old_id));
-    assert!(!context.check_runs.contains_key(&legacy));
-    let requests = transport.requests();
-    assert!(
-        !requests
-            .iter()
-            .any(|request| request.method == Method::Post),
-        "adoption must not create a second check on the same head"
-    );
-    let patch = requests
-        .iter()
-        .find(|request| request.method == Method::Patch)
-        .expect("the pre-attempt run is the primary publication target");
-    assert!(patch.url.ends_with(&format!("/check-runs/{old_id}")));
-    let body: serde_json::Value =
-        serde_json::from_slice(patch.body.as_ref().expect("PATCH body")).unwrap();
-    assert_eq!(body["status"], "in_progress");
-}
-
-#[test]
-fn adopted_check_retry_keeps_the_exact_run_mapping() {
-    let head = "b".repeat(40);
-    let legacy = legacy_check_external_id(5, 7, &head);
-    let new = check_external_id(5, 7, 2, &head);
-
-    let mut context = historical_context();
-    let transport = UpgradeCheckTransport::new();
-    transport.insert_run(42, &head, &legacy, "in_progress", None);
-    transport.fail_next_patch();
-    let session = upgrade_session(transport.clone());
-    let command = upgrade_publish_command(
-        2,
-        &head,
-        CheckState::Validating,
-        "Validating merge candidate",
-    );
-
+fn validating_checkpoint(
+    transport: &UpgradeCheckTransport,
+    old_format: bool,
+    cache_id: bool,
+) -> (Coordinator, u64) {
+    let mut config = Config::inferred("main", vec!["ci".into()]);
+    config.ci_mode = CiMode::QueueOnly;
+    let mut old = Coordinator::new("acme/demo", config, None);
+    observe(&mut old, 100, "b", "a");
+    old.state.next_reconcile_at_ms = 9_000_000;
+    let old_id = loop {
+        let work = old.on_alarm(101).unwrap();
+        let WorkOp::Command(command) = work.op else {
+            panic!("expected old queue command");
+        };
+        let outcome = match command.action {
+            Action::CreateCandidate { .. } => CommandOutcome::CandidateCreated {
+                base_sha: "a".repeat(40),
+                candidate_sha: "c".repeat(40),
+                candidate_tree_sha: "d".repeat(40),
+            },
+            Action::PublishCheckRun {
+                head_sha,
+                state: CheckState::Validating,
+                ..
+            } => {
+                let key = legacy_check_external_id(5, command.pr, &head_sha);
+                let id = old_writer_creates_in_progress_check(transport, &head_sha, &key);
+                if cache_id {
+                    old.session_mut().check_runs.insert(key, id);
+                    old.apply_work(101, work.key, settled(CommandOutcome::Completed))
+                        .unwrap();
+                } // Otherwise crash after POST, before settling the Sending entry.
+                break id;
+            }
+            Action::PublishCheckRun { .. } => CommandOutcome::Completed,
+            other => panic!("unexpected old queue command {other:?}"),
+        };
+        old.apply_work(101, work.key, settled(outcome)).unwrap();
+    };
     assert!(matches!(
-        run_upgraded(&session, &command, &mut context),
-        CommandExecution::Retry(_)
+        old.state.core.active.as_ref().unwrap().phase,
+        CandidatePhase::Validating
     ));
-    assert_eq!(context.check_runs.get(&new), Some(&42));
-    assert_eq!(transport.run_status(42), "in_progress");
+    let mut checkpoint = serde_json::to_value(old.state()).unwrap();
+    if old_format {
+        // The v0.2.1 writer does not serialize the status-comment allocator
+        // or outbox. All lifecycle state and the legacy check cache are kept.
+        let object = checkpoint.as_object_mut().unwrap();
+        object.remove("next_status_id");
+        object.remove("status_published");
+        checkpoint["outbox"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, entry| {
+                !matches!(
+                    entry["command"]["action"]["action"].as_str(),
+                    Some("comment")
+                )
+            });
+    }
+    (
+        Coordinator::decode(&checkpoint.to_string()).unwrap(),
+        old_id,
+    )
+}
 
-    assert_eq!(
-        run_upgraded(&session, &command, &mut context),
-        CommandExecution::Settle(CommandOutcome::Completed)
-    );
-    assert_eq!(transport.run_status(42), "in_progress");
-    assert_eq!(context.check_runs.get(&new), Some(&42));
+fn pull(head: &str, base: &str, seq: u64) -> PullRequestObservation {
+    PullRequestObservation {
+        number: 7,
+        state: PrState::Open,
+        draft: false,
+        base_ref: "main".into(),
+        base_repo_full_name: "acme/demo".into(),
+        head_repo_full_name: "acme/demo".into(),
+        head_sha: head.repeat(40),
+        base_sha: base.repeat(40),
+        labels: ["queue".into()].into(),
+        head_actor: HeadActor::External,
+        seq,
+    }
+}
+
+fn observe(queue: &mut Coordinator, now: u64, head: &str, base: &str) {
+    queue.on_webhook_hint(now, WebhookHint::PullRequest { number: 7 });
+    let work = queue.on_alarm(now).unwrap();
+    assert!(matches!(work.op, WorkOp::ObservePullRequest { number: 7 }));
+    queue
+        .apply_work(
+            now,
+            work.key,
+            WorkResult::PullRequest(PullRequestFetch::Found(pull(head, base, work.seq))),
+        )
+        .unwrap();
+}
+
+fn settled(outcome: CommandOutcome) -> WorkResult {
+    WorkResult::Command(Ok(CommandExecution::Settle(outcome)))
 }
 
 #[test]
-fn ambiguous_legacy_identity_blocks_instead_of_guessing() {
-    let head = "b".repeat(40);
-    let legacy = legacy_check_external_id(5, 7, &head);
-
-    let mut context = historical_context();
+fn current_generation_never_adopts_an_unbound_legacy_run() {
     let transport = UpgradeCheckTransport::new();
-    transport.insert_run(42, &head, &legacy, "in_progress", None);
-    transport.insert_run(43, &head, &legacy, "in_progress", None);
-    let session = upgrade_session(transport.clone());
+    let head = "b".repeat(40);
+    let old = old_writer_creates_in_progress_check(
+        &transport,
+        &head,
+        &legacy_check_external_id(5, 7, &head),
+    );
+    let mut context = SessionContext::default();
+    let command = upgrade_publish_command(2, &head, CheckState::Validating, "New attempt");
+    assert_eq!(
+        run_upgraded(&upgrade_session(transport.clone()), &command, &mut context),
+        CommandExecution::Settle(CommandOutcome::Completed)
+    );
+    assert_ne!(context.check_runs[&check_external_id(5, 7, 2, &head)], old);
+    assert_eq!(transport.run_status(old), "in_progress");
+}
 
+#[test]
+fn base_move_keeps_the_new_generation_separate_during_legacy_cleanup_outage() {
+    let transport = UpgradeCheckTransport::new();
+    let (mut queue, old_id) = validating_checkpoint(&transport, true, true);
+    let old_generation = queue.state.core.active.as_ref().unwrap().generation;
+    let seq = queue.allocate_seq();
+    queue.apply_core_event(200, Event::PullRequestObserved(pull("b", "f", seq)));
+    assert!(queue.state.core.pull_requests[&7].generation > old_generation);
+    transport.fail_patch_for.set(Some(old_id));
+    let session = upgrade_session(transport.clone());
+    for _ in 0..20 {
+        let work = queue.on_alarm(200).unwrap();
+        let WorkOp::Command(command) = work.op else {
+            panic!("expected rebuild work");
+        };
+        let result = match command.action {
+            Action::CleanupCandidate { .. } => settled(CommandOutcome::CandidateCleaned),
+            Action::CreateCandidate { .. } => settled(CommandOutcome::CandidateCreated {
+                base_sha: "f".repeat(40),
+                candidate_sha: "c".repeat(40),
+                candidate_tree_sha: "d".repeat(40),
+            }),
+            _ => WorkResult::Command(Ok(run_upgraded(&session, &command, queue.session_mut()))),
+        };
+        let new_validating = matches!(
+            command.action,
+            Action::PublishCheckRun {
+                state: CheckState::Validating,
+                ..
+            }
+        );
+        queue.apply_work(200, work.key, result).unwrap();
+        if new_validating {
+            let key = check_external_id(5, 7, command.generation, &"b".repeat(40));
+            assert_ne!(queue.session().check_runs[&key], old_id);
+            assert_eq!(transport.run_status(old_id), "in_progress");
+            transport.fail_patch_for.set(None);
+            let mut queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+            let entry = queue
+                .state
+                .outbox
+                .values()
+                .find(|e| matches!(e.command.action, Action::CompleteLegacyCheckRun { .. }))
+                .unwrap();
+            let now = entry.next_attempt_at_ms;
+            let work = queue.on_alarm(now).unwrap();
+            let WorkOp::Command(command) = work.op else {
+                panic!("expected legacy cleanup");
+            };
+            assert!(matches!(
+                command.action,
+                Action::CompleteLegacyCheckRun { .. }
+            ));
+            let result = run_upgraded(&session, &command, queue.session_mut());
+            queue
+                .apply_work(now, work.key, WorkResult::Command(Ok(result)))
+                .unwrap();
+            assert_eq!(transport.run_conclusion(old_id).as_deref(), Some("failure"));
+            return;
+        }
+    }
+    panic!("new generation did not publish validation");
+}
+
+#[test]
+fn generation_gate_revocation_cannot_fall_back_to_an_unrelated_legacy_run() {
+    use crate::queue_api::MergeIntent;
+    let transport = UpgradeCheckTransport::new();
+    let head = "b".repeat(40);
+    let old = old_writer_creates_in_progress_check(
+        &transport,
+        &head,
+        &legacy_check_external_id(5, 7, &head),
+    );
+    let mut context = SessionContext::default();
+    context.merges.insert(
+        1,
+        MergeIntent {
+            pr: 7,
+            generation: 2,
+            branch: "mergespan/queue/7".into(),
+            head_sha: head.clone(),
+            base_sha: "a".repeat(40),
+            candidate_sha: "c".repeat(40),
+            candidate_tree_sha: "d".repeat(40),
+            accepted_sha: None,
+            gate_may_be_green: true,
+            deadline_skipped_put: false,
+            attempt_check_identity: true,
+            reuse_pr_head: false,
+        },
+    );
+    let command = upgrade_publish_command(2, &head, CheckState::Failure, "Revoked");
+    context.revocation_merges.insert(command.id, 1);
     assert!(matches!(
-        run_upgraded(
-            &session,
-            &upgrade_publish_command(
-                2,
-                &head,
-                CheckState::Validating,
-                "Validating merge candidate"
-            ),
-            &mut context,
-        ),
+        run_upgraded(&upgrade_session(transport.clone()), &command, &mut context),
         CommandExecution::Blocked(_)
     ));
-    assert!(context.check_runs.is_empty());
-    let requests = transport.requests();
-    assert_eq!(requests.len(), 1, "only the ownership list was read");
-    assert_eq!(requests[0].method, Method::Get);
+    assert_eq!(transport.run_status(old), "in_progress");
+}
+
+fn finish_validation(
+    queue: &mut Coordinator,
+    session: &QueueSession<UpgradeCheckTransport, NeverSign>,
+) {
+    for _ in 0..20 {
+        let Some(work) = queue.on_alarm(200) else {
+            break;
+        };
+        let WorkOp::Command(command) = work.op else {
+            break;
+        };
+        let result = match &command.action {
+            Action::VerifyCandidateChecks { candidate_sha } => WorkResult::Command(Ok(
+                CommandExecution::Event(Event::ChecksObserved(ChecksObservation {
+                    pr: command.pr,
+                    generation: command.generation,
+                    candidate_sha: candidate_sha.clone(),
+                    checks: vec![CheckObservation {
+                        name: "ci".into(),
+                        head_sha: candidate_sha.clone(),
+                        source: CheckSource::GitHubActions,
+                        started_at_ms: 0,
+                        status: CheckStatus::Completed {
+                            conclusion: CheckConclusion::Success,
+                        },
+                        details_url: None,
+                    }],
+                    seq: work.seq,
+                })),
+            )),
+            Action::VerifyMergeReadiness {
+                candidate_sha,
+                base_sha,
+                ..
+            } => WorkResult::Command(Ok(CommandExecution::Event(Event::MergeReadinessObserved(
+                MergeReadinessObservation {
+                    request_id: command.id,
+                    pr: command.pr,
+                    generation: command.generation,
+                    pull_request: pull("b", "a", work.seq),
+                    base_sha: base_sha.clone(),
+                    candidate_ref_sha: candidate_sha.clone(),
+                    candidate_tree_sha: "d".repeat(40),
+                },
+            )))),
+            Action::MergePullRequest { .. } => {
+                assert!(queue.mark_squash_sent(command.id));
+                settled(CommandOutcome::PullRequestMerged {
+                    merge_sha: "e".repeat(40),
+                    parent_sha: "a".repeat(40),
+                    tree_sha: "d".repeat(40),
+                })
+            }
+            Action::CleanupCandidate { .. }
+            | Action::RemoveLabel { .. }
+            | Action::Comment { .. } => settled(CommandOutcome::Completed),
+            _ => WorkResult::Command(Ok(run_upgraded(session, &command, queue.session_mut()))),
+        };
+        queue.apply_work(200, work.key, result).unwrap();
+    }
 }
 
 #[test]
-fn upgraded_merged_publish_completes_the_pre_attempt_check() {
-    let head = "b".repeat(40);
-    let legacy = legacy_check_external_id(5, 7, &head);
-    let new = check_external_id(5, 7, 2, &head);
-
-    let mut context = historical_context();
+fn validating_lifecycle_merges_and_completes_the_old_numeric_id() {
     let transport = UpgradeCheckTransport::new();
-    let old_id = old_writer_creates_in_progress_check(&transport, &head, &legacy);
-    context.check_runs.insert(legacy.clone(), old_id);
-    let session = upgrade_session(transport.clone());
-
-    assert_eq!(
-        run_upgraded(
-            &session,
-            &upgrade_publish_command(
-                2,
-                &head,
-                CheckState::Success,
-                "Merged as 0123456789abcdef0123456789abcdef01234567",
-            ),
-            &mut context,
-        ),
-        CommandExecution::Settle(CommandOutcome::Completed)
-    );
-
+    let (mut queue, old_id) = validating_checkpoint(&transport, true, false);
+    assert_eq!(transport.run_status(old_id), "in_progress");
+    finish_validation(&mut queue, &upgrade_session(transport.clone()));
+    assert!(queue
+        .take_events()
+        .iter()
+        .any(|event| event.kind == EventKind::Merged));
     assert_eq!(transport.run_status(old_id), "completed");
     assert_eq!(transport.run_conclusion(old_id).as_deref(), Some("success"));
-    assert_eq!(context.check_runs.get(&new), Some(&old_id));
-    let requests = transport.requests();
-    assert!(
-        !requests
-            .iter()
-            .any(|request| request.method == Method::Post),
-        "the merged terminal publication completes the original run"
-    );
-    let patch = requests
-        .iter()
-        .find(|request| request.method == Method::Patch)
-        .expect("the exact pre-attempt run is completed");
-    assert!(patch.url.ends_with(&format!("/check-runs/{old_id}")));
-    let body: serde_json::Value =
-        serde_json::from_slice(patch.body.as_ref().expect("PATCH body")).unwrap();
-    assert_eq!(body["status"], "completed");
-    assert_eq!(body["conclusion"], "success");
 }
 
 #[test]
-fn external_push_removal_completes_the_old_head_check() {
-    let old_head = "a".repeat(40);
-    let new_head = "c".repeat(40);
-    let old_legacy = legacy_check_external_id(5, 7, &old_head);
-    let new_external = check_external_id(5, 7, 2, &new_head);
-
-    let mut context = historical_context();
+fn uncached_legacy_cleanup_does_not_guess_between_duplicate_runs() {
     let transport = UpgradeCheckTransport::new();
-    let old_id = old_writer_creates_in_progress_check(&transport, &old_head, &old_legacy);
-    context.check_runs.insert(old_legacy.clone(), old_id);
-    let session = upgrade_session(transport.clone());
-
-    assert_eq!(
-        run_upgraded(
-            &session,
-            &upgrade_publish_command_retiring(
-                2,
-                &new_head,
-                CheckState::Failure,
-                "Head moved from the tested commit",
-                Some(&old_head),
-            ),
-            &mut context,
-        ),
-        CommandExecution::Settle(CommandOutcome::Completed)
-    );
-
-    assert_eq!(transport.run_status(old_id), "completed");
-    assert_eq!(transport.run_conclusion(old_id).as_deref(), Some("failure"));
-    assert_eq!(transport.run_head(old_id), old_head);
-    let new_id = *context
-        .check_runs
-        .get(&new_external)
-        .expect("the removal still publishes a failure on the new head");
-    assert_ne!(new_id, old_id);
-    assert_eq!(transport.run_status(new_id), "completed");
-    assert_eq!(transport.run_conclusion(new_id).as_deref(), Some("failure"));
-    assert!(!context.check_runs.contains_key(&old_legacy));
-}
-
-#[test]
-fn external_push_removal_finds_an_uncached_old_head_by_exact_identity() {
-    let old_head = "a".repeat(40);
-    let new_head = "c".repeat(40);
-    let old_legacy = legacy_check_external_id(5, 7, &old_head);
-    let new_external = check_external_id(5, 7, 2, &new_head);
-
-    // v0.2.1's POST was accepted but its id never reached the checkpoint, and
-    // the head moved before replay. The terminal action still carries the
-    // exact old head, so only that deterministic legacy identity is retired.
-    let mut context = historical_context();
-    let transport = UpgradeCheckTransport::new();
-    let old_id = old_writer_creates_in_progress_check(&transport, &old_head, &old_legacy);
-    let session = upgrade_session(transport.clone());
-    let command = upgrade_publish_command_retiring(
-        2,
-        &new_head,
-        CheckState::Failure,
-        "Head moved from the tested commit",
-        Some(&old_head),
-    );
-
-    assert_eq!(
-        run_upgraded(&session, &command, &mut context),
-        CommandExecution::Settle(CommandOutcome::Completed)
-    );
-    assert_eq!(transport.run_status(old_id), "completed");
-    assert_eq!(transport.run_conclusion(old_id).as_deref(), Some("failure"));
-    let new_id = *context
-        .check_runs
-        .get(&new_external)
-        .expect("the new head still publishes its own failure");
-    assert_ne!(new_id, old_id);
-    assert_eq!(transport.run_status(new_id), "completed");
-}
-
-#[test]
-fn external_push_cleanup_retry_keeps_the_old_head_binding() {
-    let old_head = "a".repeat(40);
-    let new_head = "c".repeat(40);
-    let old_legacy = legacy_check_external_id(5, 7, &old_head);
-    let new_external = check_external_id(5, 7, 2, &new_head);
-
-    let mut context = historical_context();
-    context.check_runs.insert(old_legacy.clone(), 42);
-    let transport = UpgradeCheckTransport::new();
-    transport.insert_run(42, &old_head, &old_legacy, "in_progress", None);
-    transport.fail_next_patch();
-    let session = upgrade_session(transport.clone());
-    let command = upgrade_publish_command_retiring(
-        2,
-        &new_head,
-        CheckState::Failure,
-        "Head moved from the tested commit",
-        Some(&old_head),
-    );
-
-    assert!(matches!(
-        run_upgraded(&session, &command, &mut context),
-        CommandExecution::Retry(_)
-    ));
-    let new_id = *context
-        .check_runs
-        .get(&new_external)
-        .expect("the current-head failure is already published");
-    assert_eq!(transport.run_status(new_id), "completed");
-    assert_eq!(transport.run_status(42), "in_progress");
-    assert!(context.check_runs.contains_key(&old_legacy));
-
-    assert_eq!(
-        run_upgraded(&session, &command, &mut context),
-        CommandExecution::Settle(CommandOutcome::Completed)
-    );
-    assert_eq!(transport.run_status(42), "completed");
-    assert_eq!(transport.run_conclusion(42).as_deref(), Some("failure"));
-    assert!(!context.check_runs.contains_key(&old_legacy));
-}
-
-#[test]
-fn later_publication_retires_a_same_head_orphan_with_the_published_conclusion() {
+    let (mut queue, old_id) = validating_checkpoint(&transport, true, false);
     let head = "b".repeat(40);
-    let legacy = legacy_check_external_id(5, 7, &head);
-    let new = check_external_id(5, 7, 2, &head);
-
-    // The broken v0.2.2 path had already created its successor check and left
-    // the old pre-attempt run in progress. A later publication of the same
-    // attempt must retire that exact orphan without rewriting completed history.
-    let mut context = historical_context();
-    context.check_runs.insert(legacy.clone(), 1);
-    context.check_runs.insert(new.clone(), 2);
-    let transport = UpgradeCheckTransport::new();
-    transport.insert_run(1, &head, &legacy, "in_progress", None);
-    transport.insert_run(2, &head, &new, "completed", Some("success"));
-    let session = upgrade_session(transport.clone());
-
-    assert_eq!(
-        run_upgraded(
-            &session,
-            &upgrade_publish_command(2, &head, CheckState::Success, "Merged as 0123456789abcdef"),
-            &mut context,
-        ),
-        CommandExecution::Settle(CommandOutcome::Completed)
+    let duplicate = old_writer_creates_in_progress_check(
+        &transport,
+        &head,
+        &legacy_check_external_id(5, 7, &head),
     );
-
-    assert_eq!(transport.run_status(1), "completed");
-    assert_eq!(transport.run_conclusion(1).as_deref(), Some("success"));
-    assert_eq!(transport.run_status(2), "completed");
-    assert!(!context.check_runs.contains_key(&legacy));
-    assert_eq!(context.check_runs.get(&new), Some(&2));
+    finish_validation(&mut queue, &upgrade_session(transport.clone()));
+    assert_eq!(transport.run_status(old_id), "in_progress");
+    assert_eq!(transport.run_status(duplicate), "in_progress");
+    let queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+    assert!(queue.state.outbox.values().any(|entry| {
+        matches!(entry.command.action, Action::CompleteLegacyCheckRun { .. })
+            && entry.last_error.is_some()
+    }));
 }
 
 #[test]
-fn completed_pre_attempt_check_is_not_adopted_or_rewritten() {
-    let head = "b".repeat(40);
-    let legacy = legacy_check_external_id(5, 7, &head);
-    let new = check_external_id(5, 7, 2, &head);
-
-    let mut context = historical_context();
+fn validating_lifecycle_removal_retries_exact_old_head_after_display_retries_expire() {
     let transport = UpgradeCheckTransport::new();
-    transport.insert_run(42, &head, &legacy, "completed", Some("success"));
+    let (mut queue, old_id) = validating_checkpoint(&transport, true, true);
+    let seq = queue.allocate_seq();
+    queue.apply_core_event(200, Event::PullRequestObserved(pull("f", "a", seq)));
+    assert!(queue.state.core.active.is_none());
+    assert!(queue.state.core.pull_requests[&7].queue.is_none());
+    transport.fail_patch_for.set(Some(old_id));
     let session = upgrade_session(transport.clone());
-
+    let mut now = 200;
+    let mut failures = 0;
+    for _ in 0..100 {
+        let Some(work) = queue.on_alarm(now) else {
+            now = queue.next_alarm_at_ms(now).unwrap();
+            if now >= 9_000_000 {
+                break;
+            }
+            continue;
+        };
+        let WorkOp::Command(command) = work.op else {
+            if matches!(work.op, WorkOp::ObservePullRequest { .. }) {
+                let mut removed = pull("f", "a", work.seq);
+                removed.labels.clear();
+                queue
+                    .apply_work(
+                        now,
+                        work.key,
+                        WorkResult::PullRequest(PullRequestFetch::Found(removed)),
+                    )
+                    .unwrap();
+                continue;
+            }
+            break;
+        };
+        let result = match command.action {
+            Action::CleanupCandidate { .. }
+            | Action::RemoveLabel { .. }
+            | Action::Comment { .. } => settled(CommandOutcome::Completed),
+            _ => {
+                let result = run_upgraded(&session, &command, queue.session_mut());
+                if matches!(result, CommandExecution::Retry(_)) {
+                    failures += 1;
+                    if failures == 9 {
+                        transport.fail_patch_for.set(None);
+                    }
+                }
+                WorkResult::Command(Ok(result))
+            }
+        };
+        queue.apply_work(now, work.key, result).unwrap();
+        queue = Coordinator::decode(&queue.encode().unwrap()).unwrap();
+        if transport.run_status(old_id) == "completed" {
+            break;
+        }
+    }
     assert_eq!(
-        run_upgraded(
-            &session,
-            &upgrade_publish_command(
-                2,
-                &head,
-                CheckState::Validating,
-                "Validating merge candidate"
-            ),
-            &mut context,
-        ),
-        CommandExecution::Settle(CommandOutcome::Completed)
+        transport.run_status(old_id),
+        "completed",
+        "only {failures} retries"
     );
-
-    assert_eq!(transport.run_status(42), "completed");
-    assert_eq!(transport.run_conclusion(42).as_deref(), Some("success"));
-    let new_id = *context
-        .check_runs
-        .get(&new)
-        .expect("the requeue gets its own attempt");
-    assert_ne!(new_id, 42);
-    let requests = transport.requests();
-    assert!(
-        !requests
-            .iter()
-            .any(|request| request.method == Method::Patch
-                && request.url.ends_with("/check-runs/42")),
-        "completed history is never PATCHed"
-    );
+    assert_eq!(transport.run_conclusion(old_id).as_deref(), Some("failure"));
 }
 
 fn run_ready<F: Future>(future: F) -> F::Output {
@@ -617,52 +631,18 @@ fn run_ready<F: Future>(future: F) -> F::Output {
     }
 }
 
-struct RecordedRequest {
-    method: Method,
-    url: String,
-    body: Option<Vec<u8>>,
-}
-
 #[derive(Clone)]
 struct UpgradeCheckTransport {
     runs: Rc<RefCell<BTreeMap<u64, serde_json::Value>>>,
-    requests: Rc<RefCell<Vec<RecordedRequest>>>,
-    fail_next_patch: Rc<Cell<bool>>,
+    fail_patch_for: Rc<Cell<Option<u64>>>,
 }
 
 impl UpgradeCheckTransport {
     fn new() -> Self {
         Self {
             runs: Rc::new(RefCell::new(BTreeMap::new())),
-            requests: Rc::new(RefCell::new(Vec::new())),
-            fail_next_patch: Rc::new(Cell::new(false)),
+            fail_patch_for: Rc::new(Cell::new(None)),
         }
-    }
-
-    fn fail_next_patch(&self) {
-        self.fail_next_patch.set(true);
-    }
-
-    fn insert_run(
-        &self,
-        id: u64,
-        head_sha: &str,
-        external_id: &str,
-        status: &str,
-        conclusion: Option<&str>,
-    ) {
-        let mut run = serde_json::json!({
-            "id": id,
-            "name": "mergespan",
-            "head_sha": head_sha,
-            "external_id": external_id,
-            "status": status,
-            "app": {"id": 5, "slug": "mergespan"}
-        });
-        if let Some(conclusion) = conclusion {
-            run["conclusion"] = serde_json::json!(conclusion);
-        }
-        self.runs.borrow_mut().insert(id, run);
     }
 
     fn run_status(&self, id: u64) -> String {
@@ -679,17 +659,6 @@ impl UpgradeCheckTransport {
             .map(str::to_owned)
     }
 
-    fn run_head(&self, id: u64) -> String {
-        self.runs.borrow()[&id]["head_sha"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    }
-
-    fn requests(&self) -> Vec<RecordedRequest> {
-        std::mem::take(&mut *self.requests.borrow_mut())
-    }
-
     fn check_run_id(url: &str) -> Option<u64> {
         url.rsplit('/').next()?.parse().ok()
     }
@@ -697,11 +666,6 @@ impl UpgradeCheckTransport {
 
 impl Transport for UpgradeCheckTransport {
     async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError> {
-        self.requests.borrow_mut().push(RecordedRequest {
-            method: request.method,
-            url: request.url.clone(),
-            body: request.body.clone(),
-        });
         let body = match (request.method, request.url.as_str()) {
             (Method::Get, url) if url.contains("/check-runs?") => {
                 let runs: Vec<_> = self.runs.borrow().values().cloned().collect();
@@ -712,10 +676,10 @@ impl Transport for UpgradeCheckTransport {
                 self.runs.borrow()[&id].clone()
             }
             (Method::Patch, url) => {
-                if self.fail_next_patch.replace(false) {
+                let id = Self::check_run_id(url).expect("check run id");
+                if self.fail_patch_for.get() == Some(id) {
                     return Err(TransportError::new("patch response lost"));
                 }
-                let id = Self::check_run_id(url).expect("check run id");
                 let update: serde_json::Value =
                     serde_json::from_slice(request.body.as_deref().expect("PATCH body")).unwrap();
                 let mut runs = self.runs.borrow_mut();
