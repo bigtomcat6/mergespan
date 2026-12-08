@@ -1170,7 +1170,7 @@ fn merge_crash_replays_as_read_first_recovery() {
 }
 
 #[test]
-fn persisted_pr_hints_preempt_before_but_not_after_squash_handoff() {
+fn persisted_pr_hints_block_a_new_squash_attempt_without_preempting_the_active_merge() {
     let mut queue = coordinator();
     let (_, merge) = create_and_reach_merge(&mut queue, 200);
     let mut handed_off = Coordinator::decode(&queue.encode().unwrap()).unwrap();
@@ -1214,8 +1214,20 @@ fn persisted_pr_hints_preempt_before_but_not_after_squash_handoff() {
                 .unwrap();
             break;
         }
-        assert_eq!(queue.state.outbox.contains_key(&merge.id), sent);
-        assert_eq!(queue.state.core.pending_cleanup.is_empty(), sent);
+        assert!(
+            queue.state.outbox.contains_key(&merge.id),
+            "the active merge command must survive the urgent hint"
+        );
+        assert!(
+            queue.state.core.pending_cleanup.is_empty(),
+            "the active candidate must not be cleaned up by an urgent hint"
+        );
+        assert_eq!(
+            queue.state.core.active.as_ref().map(|active| active.pr),
+            Some(1),
+            "the active candidate must survive the urgent hint"
+        );
+        assert_eq!(queue.state.core.queue, vec![2]);
     }
 }
 

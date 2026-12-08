@@ -100,7 +100,7 @@
         </li>
       </ol>
       <div class="queue-note" id="queue-note">
-        <p><span class="kicker">urgent</span> jumps the line and interrupts the active candidate; the interrupted PR stays queued and is rebuilt later.</p>
+        <p><span class="kicker">urgent</span> jumps to the front of the waiting queue; the active candidate finishes uninterrupted.</p>
         <p><span class="kicker">new push</span> moves the head and removes the PR from the queue. Finish pushes, then add <code>queue</code> again.</p>
       </div>
     </figure>
@@ -146,8 +146,8 @@
           </tr>
           <tr>
             <th scope="row">Entry and priority</th>
-            <td data-label="Behavior">Non-draft PR with <code>queue</code>; <code>urgent</code> interrupts</td>
-            <td data-label="Why">Queueing is explicit; the interrupted PR stays queued and is rebuilt later.</td>
+            <td data-label="Behavior">Non-draft PR with <code>queue</code>; <code>urgent</code> jumps the waiting queue</td>
+            <td data-label="Why">Queueing is explicit; a running candidate always finishes first.</td>
           </tr>
           <tr>
             <th scope="row">Base compare-and-swap</th>

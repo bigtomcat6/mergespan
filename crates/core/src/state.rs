@@ -54,9 +54,11 @@ impl TrackedPullRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedPullRequest {
     pub urgent: bool,
-    /// Set when an urgent pull request preempted this entry's candidate. The
-    /// flag is display-only: ordering, eligibility and merge decisions ignore
-    /// it. A fresh enqueue clears it.
+    /// Historical flag set when an older version's urgent pull request
+    /// preempted this entry's candidate. Current transitions always leave it
+    /// false; it is retained so old state and history keep reading. The flag
+    /// is display-only: ordering, eligibility and merge decisions ignore it.
+    /// A fresh enqueue clears it.
     #[serde(default)]
     pub interrupted: bool,
     /// A green pull request-head reuse proof was discarded after the base or

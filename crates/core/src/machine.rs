@@ -26,8 +26,6 @@ use crate::status::{RemovalEvidence, StatusReason, StatusState};
 /// Why an active candidate is being returned to the queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequeueCause {
-    /// An urgent pull request arrived while this candidate was active.
-    Preempted { by_pr: PrNumber },
     /// The base branch head moved away from the candidate's base.
     BaseMoved,
     /// MergeSpan itself pushed a new pull request head.
@@ -490,9 +488,6 @@ impl Reducer {
                 position,
             },
         );
-        if urgent {
-            self.maybe_preempt(pr);
-        }
     }
 
     fn set_queued_urgent(&mut self, pr: PrNumber, urgent: bool) {
@@ -529,7 +524,6 @@ impl Reducer {
             },
             EventDetail::Urgent { position: 1 },
         );
-        self.maybe_preempt(pr);
     }
 
     fn is_urgent(&self, pr: PrNumber) -> bool {
@@ -538,25 +532,6 @@ impl Reducer {
             .get(&pr)
             .and_then(|record| record.queue)
             .is_some_and(|entry| entry.urgent)
-    }
-
-    fn maybe_preempt(&mut self, urgent_pr: PrNumber) {
-        // A fail-closed pause protects the exact active attempt until an
-        // operator resumes. A new urgent label must queue behind it instead of
-        // emitting a cleanup that would invalidate the paused command.
-        if self.state.paused.is_some() {
-            return;
-        }
-        let Some(active) = self.state.active.as_ref() else {
-            return;
-        };
-        if active.pr == urgent_pr {
-            return;
-        }
-        if matches!(active.phase, CandidatePhase::Merging { .. }) {
-            return;
-        }
-        self.requeue_active(RequeueCause::Preempted { by_pr: urgent_pr });
     }
 
     fn requeue_active(&mut self, cause: RequeueCause) {
@@ -594,7 +569,7 @@ impl Reducer {
             record.generation = generation;
             record.queue = Some(QueuedPullRequest {
                 urgent,
-                interrupted: matches!(cause, RequeueCause::Preempted { .. }),
+                interrupted: false,
                 reuse_pr_head_disallowed,
             });
         } else {
@@ -607,20 +582,7 @@ impl Reducer {
             .position(|queued| !self.is_urgent(*queued))
             .unwrap_or(self.state.queue.len());
         self.state.queue.insert(insert_at, active.pr);
-        let position = insert_at + 1;
         match cause {
-            RequeueCause::Preempted { by_pr } => {
-                self.events.push(QueueEvent::system(
-                    EventKind::Interrupted,
-                    Some(active.pr),
-                    Some(active.generation),
-                    EventShas {
-                        b: Some(head_sha),
-                        ..EventShas::default()
-                    },
-                    EventDetail::Interrupted { by_pr, position },
-                ));
-            }
             RequeueCause::BaseMoved => {
                 self.events.push(QueueEvent::system(
                     EventKind::CandidateRebuilt,

@@ -74,8 +74,9 @@ the same label.
   latest base plus your change. This overrides any general rule to enable
   auto-merge after opening a pull request.
 - Fork pull requests are never queued. Do not merge them; tell the user.
-- Use `urgent` only when the user asks for it: it interrupts whoever is being
-  verified.
+- Use `urgent` only when the user asks for it: it moves the pull request to
+  the front of the waiting queue, and a candidate already being verified
+  finishes uninterrupted.
 
 ## 3. Prepare the branch
 
@@ -241,13 +242,12 @@ gh pr view <number> --json state,mergedAt,mergeCommit,labels
 - `state` is `MERGED`: done. Clean up your local branch and worktree as the
   repository asks.
 - A current `queued` or `validating` marker: keep waiting. The candidate may
-  be rebuilt because the base moved or an urgent pull request went first.
+  be rebuilt because the base moved.
 - A current `removed` marker (`updated_at` at or above `queued_at`): act on
   its links and next step. If no marker is available, use a current legacy
   removal comment as evidence; label absence alone is not a removal result.
   - Still open and still labelled `queue`: it is waiting, or its validation is
-    being rebuilt because the base moved or an urgent pull request went first.
-    Keep waiting.
+    being rebuilt because the base moved. Keep waiting.
   - In `queue_only`, "repeat step 4" below means push and queue again without a
     pull request wait.
   - In `pr_and_queue` mode, the same required check may also have failed on a

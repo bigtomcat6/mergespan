@@ -5541,7 +5541,8 @@ impl Coordinator {
         if ended {
             let (pr, generation, head_sha) = self.state.legacy_validating.take().unwrap();
             // Only a verified squash may give the old required check a
-            // passing conclusion. Requeue/preemption close it as failure.
+            // passing conclusion. Requeue or invalidation closes it as
+            // failure.
             let merged = transition.events.iter().any(|event| {
                 event.pr == Some(pr)
                     && event.generation == Some(generation)

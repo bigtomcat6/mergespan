@@ -717,7 +717,7 @@ expect_eq "a skipped one-time scenario stays visible" passed_with_skips "$(full_
 FULL_CI_STARTED_AT=$(full_ci_now_iso)
 export FULL_CI_STARTED_AT
 full_ci_record S2 "Normal merge" passed "$start" "merged" "" '{}' '{}'
-full_ci_record S5 "Urgent" passed "$start" "preempted" "" '{}' '{}' '["C1 not verified"]'
+full_ci_record S5 "Urgent" passed "$start" "merged second" "" '{}' '{}' '["C1 not verified"]'
 expect_eq "a caveat is not silent" passed_with_caveats "$(full_ci_overall)"
 : >"$FULL_CI_RESULTS_JSONL"
 FULL_CI_STARTED_AT=$(full_ci_now_iso)
@@ -1261,23 +1261,25 @@ else
     ok "preflight is limited to the dedicated allowlist"
 fi
 
-# Scenario fixtures use the real hidden fixture directory, S5's two PRs do not
-# share the sleep control file, and S6 uses a per-round conflict path.
+# Scenario fixtures use the real hidden fixture directory, only S5's active PR
+# carries the sleep control file, and S6 uses a per-round conflict path.
 if grep -R '"sandbox-e2e/' -n "$suite_dir/scenarios" >/dev/null 2>&1; then
     fail "a scenario writes outside the .sandbox-e2e fixture directory"
 else
     ok "scenario fixture paths use .sandbox-e2e"
 fi
-[ "$(grep -c '\.sandbox-e2e/sleep' "$suite_dir/scenarios/s5-urgent-preempt.sh")" -eq 1 ] ||
-    fail "S5's two PRs share the sleep control file"
+[ "$(grep -c '\.sandbox-e2e/sleep' "$suite_dir/scenarios/s5-urgent-behind-active.sh")" -eq 1 ] ||
+    fail "only S5's active PR should carry the sleep control file"
 grep -q '\.sandbox-e2e/conflicts/$(full_ci_run_id).txt' "$suite_dir/scenarios/s6-merge-conflict.sh" ||
     fail "S6 uses a per-round unique conflict path"
 grep -q 'full_ci_wait_workflow_run_sha_status' "$suite_dir/scenarios/s4-push-while-running.sh" &&
     grep -q 'full_ci_run_was_cancelled' "$suite_dir/scenarios/s4-push-while-running.sh" ||
     fail "S4 saves the in_progress run and requires a real cancellation"
-grep -q 'full_ci_wait_workflow_run_sha_status' "$suite_dir/scenarios/s5-urgent-preempt.sh" &&
-    grep -q 'full_ci_run_was_cancelled' "$suite_dir/scenarios/s5-urgent-preempt.sh" ||
-    fail "S5 saves the in_progress run and requires a real cancellation"
+grep -q 'full_ci_wait_workflow_run_sha_status' "$suite_dir/scenarios/s5-urgent-behind-active.sh" &&
+    grep -q 'full_ci_run_was_cancelled' "$suite_dir/scenarios/s5-urgent-behind-active.sh" &&
+    grep -q 'run_conclusion" != success' "$suite_dir/scenarios/s5-urgent-behind-active.sh" &&
+    grep -q '!= in_progress' "$suite_dir/scenarios/s5-urgent-behind-active.sh" ||
+    fail "S5 saves the in_progress run, keeps it in_progress through urgent promotion, rejects cancellation, and requires success"
 grep -q 'run_one S8 ' "$suite_dir/bin/run-suite.sh" ||
     fail "S8 is registered in the suite runner"
 grep -q 'full_ci_wait_status_comment' "$suite_dir/scenarios/s8-status-comment-lifecycle.sh" &&

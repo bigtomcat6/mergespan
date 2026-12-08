@@ -1779,18 +1779,31 @@ fn two_pull_requests_are_validated_serially() {
 }
 
 #[test]
-fn urgent_enqueue_preempts_and_reorders_behind_urgent() {
+fn urgent_enqueue_waits_behind_the_active_candidate_without_preemption() {
     let mut harness = Harness::new();
-    let first = start_candidate(&mut harness, 30, "b30", "c30", "t30");
+    let active = start_candidate(&mut harness, 30, "b30", "c30", "t30");
+    let generation = harness.active().generation;
 
-    let commands = harness.observe(with_labels(pr_obs(31, "b31", 1), &["queue", "urgent"]));
-    let cleanups = cleanup_commands(&commands);
-    assert_eq!(cleanups.len(), 1);
-    assert_eq!(cleanups[0].pr, 30);
-    assert!(harness.state.active.is_none());
-    assert_eq!(harness.state.queue, vec![31, 30]);
-    assert!(harness.record(30).generation > first.generation);
-    assert!(harness.state.pending_cleanup.len() == 1);
+    let commands = harness.observe(pr_obs(31, "b31", 1));
+    assert!(create_command_or_none(&commands).is_none());
+    assert_eq!(harness.state.queue, vec![31]);
+
+    let commands = harness.observe(with_labels(pr_obs(32, "b32", 1), &["queue", "urgent"]));
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(harness.state.pending_cleanup.is_empty());
+    assert!(
+        harness
+            .events
+            .iter()
+            .all(|event| event.kind != EventKind::Interrupted)
+    );
+    assert_eq!(harness.active().pr, active.pr);
+    assert_eq!(harness.active().generation, generation);
+    assert_eq!(harness.active().candidate_sha.as_deref(), Some("c30"));
+    assert!(harness.record(30).queue.is_none());
+    assert_eq!(harness.state.queue, vec![32, 31]);
+    assert!(harness.record(32).queue.unwrap().urgent);
+    assert!(!harness.record(32).queue.unwrap().interrupted);
     assert!(create_command_or_none(&commands).is_none());
     assert_eq!(
         check_states(&commands),
@@ -1802,32 +1815,137 @@ fn urgent_enqueue_preempts_and_reorders_behind_urgent() {
     let summaries = check_summaries(&commands);
     assert!(summaries.iter().any(|summary| summary.contains("urgent")));
 
-    let cleanup_id = *harness.state.pending_cleanup.keys().next().unwrap();
-    let commands = harness.settle(cleanup_id, 2_000, CommandOutcome::CandidateCleaned);
-    let create = create_command(&commands);
-    assert_eq!(create.pr, 31);
-    assert_eq!(create.generation, 2);
-    assert_eq!(harness.state.queue, vec![30]);
+    // The active candidate finishes normally and the urgent wait starts next.
+    let request_id = pass_checks(&mut harness, &active, 2).expect("verify");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &active, request_id, 3,
+    )));
+    let merge = merge_command(&commands).expect("merge").clone();
+    let commands = merge_success(&mut harness, &active, &merge);
+    assert_eq!(cleanup_commands(&commands).len(), 1);
+    let started_next = acknowledge_cleanup(&mut harness, &commands);
+    let create = create_command(&started_next);
+    assert_eq!(create.pr, 32);
+    assert_eq!(create.generation, harness.record(32).generation);
+}
+
+#[test]
+fn urgent_label_added_to_a_queued_pr_moves_it_behind_the_active_candidate() {
+    let mut harness = Harness::new();
+    let active = start_candidate(&mut harness, 40, "b40", "c40", "t40");
+    let generation = harness.active().generation;
+    let commands = harness.observe(pr_obs(41, "b41", 1));
+    assert!(create_command_or_none(&commands).is_none());
+    let commands = harness.observe(pr_obs(42, "b42", 1));
+    assert!(create_command_or_none(&commands).is_none());
+    assert_eq!(harness.state.queue, vec![41, 42]);
+
+    let commands = harness.observe(with_labels(pr_obs(42, "b42", 2), &["queue", "urgent"]));
+    assert!(cleanup_commands(&commands).is_empty());
+    assert!(harness.state.pending_cleanup.is_empty());
+    assert!(
+        harness
+            .events
+            .iter()
+            .all(|event| event.kind != EventKind::Interrupted)
+    );
+    assert_eq!(harness.active().pr, active.pr);
+    assert_eq!(harness.active().generation, generation);
+    assert!(harness.record(40).queue.is_none());
+    assert_eq!(harness.state.queue, vec![42, 41]);
+    assert!(harness.record(42).queue.unwrap().urgent);
+    assert!(!harness.record(42).queue.unwrap().interrupted);
+    assert!(create_command_or_none(&commands).is_none());
     assert_eq!(
         check_states(&commands),
-        vec![CheckState::Validating, CheckState::Queued { position: 1 }]
+        vec![
+            CheckState::Queued { position: 1 },
+            CheckState::Queued { position: 2 }
+        ]
     );
 }
 
 #[test]
-fn urgent_label_added_to_a_queued_pr_preempts_the_active_candidate() {
+fn promoted_urgent_merges_after_the_active_candidate_and_before_the_other_waiting_pr() {
     let mut harness = Harness::new();
-    let first = start_candidate(&mut harness, 40, "b40", "c40", "t40");
-    let commands = harness.observe(pr_obs(41, "b41", 1));
-    assert_eq!(harness.state.queue, vec![41]);
-    assert!(create_command_or_none(&commands).is_none());
+    let active = start_candidate(&mut harness, 50, "b50", "c50", "t50");
+    harness.observe(pr_obs(51, "b51", 1));
+    harness.observe(pr_obs(52, "b52", 1));
+    assert_eq!(harness.state.queue, vec![51, 52]);
+    harness.observe(with_labels(pr_obs(52, "b52", 2), &["queue", "urgent"]));
+    assert_eq!(harness.state.queue, vec![52, 51]);
 
-    let commands = harness.observe(with_labels(pr_obs(41, "b41", 2), &["queue", "urgent"]));
-    assert_eq!(cleanup_commands(&commands).len(), 1);
+    // A validates and merges without interruption.
+    let request_id = pass_checks(&mut harness, &active, 2).expect("verify A");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &active, request_id, 3,
+    )));
+    let merge_a = merge_command(&commands).expect("merge A").clone();
+    let commands = merge_success(&mut harness, &active, &merge_a);
+    let started_next = acknowledge_cleanup(&mut harness, &commands);
+    let create_c = create_command(&started_next).clone();
+    assert_eq!(create_c.pr, 52);
+    let generation_c = create_c.generation;
+    harness.settle(
+        create_c.id,
+        2_500,
+        CommandOutcome::CandidateCreated {
+            base_sha: BASE.into(),
+            candidate_sha: "c52".into(),
+            candidate_tree_sha: "t52".into(),
+        },
+    );
+    let urgent = Started {
+        pr: 52,
+        head_sha: "b52".into(),
+        generation: generation_c,
+        base_sha: BASE.into(),
+        candidate_sha: "c52".into(),
+        candidate_tree_sha: "t52".into(),
+        create_id: create_c.id,
+    };
+
+    // C (promoted urgent) validates and merges next.
+    let request_id = pass_checks(&mut harness, &urgent, 4).expect("verify C");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &urgent, request_id, 5,
+    )));
+    let merge_c = merge_command(&commands).expect("merge C").clone();
+    let commands = merge_success(&mut harness, &urgent, &merge_c);
+    let started_next = acknowledge_cleanup(&mut harness, &commands);
+    let create_b = create_command(&started_next).clone();
+    assert_eq!(create_b.pr, 51);
+    let generation_b = create_b.generation;
+    harness.settle(
+        create_b.id,
+        3_500,
+        CommandOutcome::CandidateCreated {
+            base_sha: BASE.into(),
+            candidate_sha: "c51".into(),
+            candidate_tree_sha: "t51".into(),
+        },
+    );
+    let ordinary = Started {
+        pr: 51,
+        head_sha: "b51".into(),
+        generation: generation_b,
+        base_sha: BASE.into(),
+        candidate_sha: "c51".into(),
+        candidate_tree_sha: "t51".into(),
+        create_id: create_b.id,
+    };
+
+    // B (ordinary) validates and merges last.
+    let request_id = pass_checks(&mut harness, &ordinary, 6).expect("verify B");
+    let commands = harness.apply(Event::MergeReadinessObserved(ready_observation(
+        &ordinary, request_id, 7,
+    )));
+    let merge_b = merge_command(&commands).expect("merge B").clone();
+    let commands = merge_success(&mut harness, &ordinary, &merge_b);
+    assert!(cleanup_commands(&commands).len() == 1);
+    acknowledge_cleanup(&mut harness, &commands);
     assert!(harness.state.active.is_none());
-    assert_eq!(harness.state.queue, vec![41, 40]);
-    assert!(harness.record(40).generation > first.generation);
-    assert!(harness.state.pending_cleanup.len() == 1);
+    assert!(harness.state.queue.is_empty());
 }
 
 #[test]
@@ -2281,12 +2399,10 @@ fn duplicate_and_out_of_order_observations_emit_no_events() {
     let mut urgent = pr_obs(1, "b1", 2);
     urgent.labels = labels(&["queue", "urgent"]);
     let events = harness.apply_events(Event::PullRequestObserved(urgent.clone()));
-    assert_eq!(
-        kinds(&events),
-        vec![EventKind::Urgent, EventKind::Interrupted]
-    );
+    assert_eq!(kinds(&events), vec![EventKind::Urgent]);
     let events = harness.apply_events(Event::PullRequestObserved(urgent));
     assert!(events.is_empty());
+    assert!(harness.state.active.is_some());
 }
 
 #[test]
@@ -2380,24 +2496,21 @@ fn self_echoed_label_changes_emit_no_label_event() {
 }
 
 #[test]
-fn urgent_preempts_and_reports_interrupted_and_rebuilt_candidates() {
+fn urgent_promotion_keeps_the_active_candidate_and_rebuilds_a_moved_head() {
     let mut harness = Harness::new();
     let started = start_candidate(&mut harness, 30, "b30", "c30", "t30");
+    let generation = harness.active().generation;
     harness.observe(pr_obs(31, "b31", 1));
 
     let mut urgent = pr_obs(31, "b31", 2);
     urgent.labels = labels(&["queue", "urgent"]);
     let events = harness.apply_events(Event::PullRequestObserved(urgent));
-    assert_eq!(
-        kinds(&events),
-        vec![EventKind::Urgent, EventKind::Interrupted]
-    );
-    assert_eq!(events[1].pr, Some(30));
-    assert!(matches!(
-        events[1].detail,
-        EventDetail::Interrupted { by_pr: 31, .. }
-    ));
-    assert!(harness.state.pull_requests[&30].queue.unwrap().interrupted);
+    assert_eq!(kinds(&events), vec![EventKind::Urgent]);
+    assert_eq!(harness.active().pr, 30);
+    assert_eq!(harness.active().generation, generation);
+    assert!(harness.state.pull_requests[&30].queue.is_none());
+    assert!(harness.state.pull_requests[&31].queue.unwrap().urgent);
+    assert!(!harness.state.pull_requests[&31].queue.unwrap().interrupted);
 
     // MergeSpan moving its own head rebuilds without a label event.
     let mut moved = pr_obs(31, "b31-new", 3);

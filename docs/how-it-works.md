@@ -45,7 +45,7 @@ The pull request must be open, not draft, target the configured base, and carry 
 
 - Add the label with `gh pr edit <number> --add-label queue`.
 - Or comment `@mergespan queue`.
-- Urgent: comment `@mergespan urgent`. It adds `urgent` and `queue` if missing, then moves the pull request to the front. See Urgent preemption below.
+- Urgent: comment `@mergespan urgent`. It adds `urgent` and `queue` if missing, then moves the pull request to the front of the waiting queue. See Urgent priority below.
 
 MergeSpan records a `Queued` event with position. With `urgent`, the position is `1`.
 
@@ -146,14 +146,14 @@ jobs:
 
 `created == false` excludes the branch-creation push A. Including `created` in the concurrency group gives A its own group, so a late A run cannot cancel the C run; a later C push still cancels the obsolete C run. `pr_and_queue` adds a same-repository `pull_request` run; it is pre-queue feedback and also the source of reusable head checks when the head already contains the current base. See [Configuration → Verification workflow requirements](configuration.md#verification-workflow-requirements). Pull request check runs do not satisfy the candidate fallback unless they are on exactly C. Tags, releases, and other workflows are unaffected.
 
-## Urgent preemption
+## Urgent priority
 
-The `urgent` label moves a pull request to position `1` and interrupts the candidate being verified, unless the active candidate is already in `Merging` phase or belongs to the urgent pull request itself.
+The `urgent` label moves a pull request to position `1` of the waiting queue, directly behind the active candidate. It never interrupts that candidate, whether it is preparing, running checks, merging, or paused.
 
-- The interrupted pull request stays queued.
-- It is rebuilt later on the current base.
+- The active candidate finishes and merges normally.
+- The urgent pull request is built and verified next, on the base the active merge leaves.
 - Urgent cannot cancel a squash merge already issued.
-- Use only when the user asks for it: it interrupts whoever is being verified.
+- Use only when the user asks for it: it moves ahead of the other waiting pull requests, not the active candidate.
 
 ## What removes a pull request from the queue
 

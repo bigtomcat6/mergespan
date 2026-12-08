@@ -6,7 +6,7 @@
 #
 #   smoke       hosted-runner availability, no queue mutation
 #   primary     S2 normal merge, S3 required failure, S4 push while running,
-#               S5 urgent preemption, S6 conflict, S8 status-comment lifecycle
+#               S5 urgent waits behind active, S6 conflict, S8 status-comment lifecycle
 #   s7          infer and noinfer fileless sandboxes
 #   coldstart   the one-time S1 acceptance (never part of nightly)
 #
@@ -134,7 +134,7 @@ case "$suite" in
         run_one S2 "$root/scenarios/s2-normal-merge.sh"
         run_one S3 "$root/scenarios/s3-required-check-failure.sh"
         run_one S4 "$root/scenarios/s4-push-while-running.sh"
-        run_one S5 "$root/scenarios/s5-urgent-preempt.sh"
+        run_one S5 "$root/scenarios/s5-urgent-behind-active.sh"
         run_one S6 "$root/scenarios/s6-merge-conflict.sh"
         run_one S8 "$root/scenarios/s8-status-comment-lifecycle.sh"
         ;;

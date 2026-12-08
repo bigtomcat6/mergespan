@@ -280,8 +280,9 @@ Labels are the source of truth. Commands only change labels; removing the
 5. If the base moved first, MergeSpan starts the ordinary candidate flow on
    the new base and verifies again. No action is needed.
 
-An `urgent` pull request goes to the front and interrupts the validation being
-run. The interrupted pull request stays queued and is verified again later.
+An `urgent` pull request goes to the front of the waiting queue, directly
+behind the active candidate. The candidate that is already being verified
+finishes normally, and the urgent pull request is built and verified next.
 
 ## What removes a pull request from the queue
 
