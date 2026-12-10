@@ -2750,22 +2750,47 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
         }
 
         let pull = fetch_pull_request(&self.api, &self.repo, command.pr, auth).await;
-        if recovery
-            && !pull
-                .as_ref()
-                .is_ok_and(|pull| pull.number == command.pr && pull.merged)
-        {
-            return self
-                .revoke_merge_gate(
-                    auth,
-                    command,
-                    head_sha,
-                    context,
-                    CommandExecution::Retry(
-                        "Squash outcome unknown; only read-back is allowed".into(),
-                    ),
-                )
-                .await;
+        if recovery {
+            match &pull {
+                // A merged read must still be verified below.
+                Ok(pull) if pull.number == command.pr && pull.merged => {}
+                // A successful read proving the PR is still open and unmerged,
+                // with no acknowledged merge SHA, is conclusive once the gate
+                // revocation is confirmed. Return to validation instead of
+                // looping read-backs until the attempt cap pauses the queue:
+                // fresh checks and reads must authorize the next safe PUT.
+                Ok(pull)
+                    if pull.number == command.pr
+                        && pull.state == "open"
+                        && !pull.merged
+                        && intent.accepted_sha.is_none() =>
+                {
+                    if context.merges[&command.id].gate_may_be_green {
+                        if let Err(outcome) = self
+                            .revoke_gate_first(auth, command, head_sha, context)
+                            .await
+                        {
+                            return Ok(outcome);
+                        }
+                    }
+                    return Ok(CommandExecution::Settle(CommandOutcome::RevalidateChecks));
+                }
+                // Failed or inconclusive reads, a different or closed PR, and
+                // an acknowledged-but-unmerged merge stay fail-closed.
+                _ => {
+                    return self
+                        .revoke_merge_gate(
+                            auth,
+                            command,
+                            head_sha,
+                            context,
+                            CommandExecution::Retry(
+                                "Squash outcome unknown; only read-back is allowed".into(),
+                            ),
+                        )
+                        .await;
+                }
+            }
         }
         let pull = pull?;
         if pull.number != command.pr {
@@ -6460,6 +6485,8 @@ mod tests {
         queued: bool,
         optional_failure: bool,
         merged_base: Option<&'static str>,
+        /// Pull request state served when it is not merged; defaults to open.
+        pr_state: Option<&'static str>,
         lose_response: bool,
         sent: std::cell::Cell<u32>,
         rerun: std::cell::Cell<bool>,
@@ -6844,7 +6871,7 @@ mod tests {
                 } else {
                     b.clone()
                 };
-                serde_json::json!({"number": 7, "state": if base.is_some() { "closed" } else { "open" },
+                serde_json::json!({"number": 7, "state": if base.is_some() { "closed" } else { self.pr_state.unwrap_or("open") },
                     "merged": base.is_some(), "merge_commit_sha": base.map(|_| &merge),
                     "mergeable": self.mergeable,
                     "title": "Test PR", "commits": self.pr_commit_count.unwrap_or(1),
@@ -8956,9 +8983,445 @@ mod tests {
                 },
             ))
             .unwrap();
-            assert!(matches!(result, CommandExecution::Retry(_)));
+            // No PUT can be repeated, but a conclusive open/unmerged read
+            // returns to validation instead of burning the retry cap.
+            assert_eq!(
+                result,
+                CommandExecution::Settle(CommandOutcome::RevalidateChecks)
+            );
         }
         assert_eq!(transport.sent.get(), 1);
+    }
+
+    #[test]
+    fn five_xx_read_back_returns_to_real_validation_then_next_put_merges() {
+        use crate::coordinator::{OutboxPhase, PullRequestFetch, WorkOp};
+
+        set_test_now(Some(302));
+        let (mut queue, work, merge) = ready_merge_after_unfreeze();
+        crate::coordinator::coordinator_tests::record_merge_intent(&mut queue, &merge);
+        let auth = Auth::installation_token("test-only");
+        let (session, mut context) = merge_session(
+            &merge,
+            MergeFixture {
+                attempt: 1,
+                merged_base: Some("main"),
+                refuse_puts: std::cell::Cell::new(1),
+                refuse_status: std::cell::Cell::new(500),
+                refuse_message: std::cell::Cell::new("temporary server failure"),
+                ..Default::default()
+            },
+        );
+        let transport = session.api.transport();
+        let pending = BTreeSet::new();
+
+        // The real first attempt reaches Gate and Handoff, then the PUT
+        // returns 5xx. The coordinator persists the ambiguous result exactly
+        // as production does.
+        let first = run_ready(session.execute_guarded(
+            &auth,
+            &merge,
+            work.seq,
+            &mut context,
+            false,
+            async |stage, checkpoint_context| {
+                queue.checkpoint_squash(merge.id, work.seq, stage, &pending, checkpoint_context)
+            },
+        ))
+        .unwrap();
+        assert!(matches!(first, CommandExecution::Retry(_)));
+        assert_eq!(transport.sent.get(), 0);
+        assert_eq!(transport.merge_puts.borrow().len(), 1);
+        assert_eq!(*transport.gate_writes.borrow(), ["success", "failure"]);
+        assert!(!context.merges[&merge.id].gate_may_be_green);
+        queue.merge_squash_result_context(&merge, &context);
+        queue.session_mut().branches.clone_from(&context.branches);
+        queue
+            .session_mut()
+            .check_runs
+            .clone_from(&context.check_runs);
+        queue
+            .apply_work(302, work.key, WorkResult::Command(Ok(first)))
+            .unwrap();
+        assert_eq!(
+            queue.state().outbox[&merge.id].phase,
+            OutboxPhase::Ambiguous
+        );
+
+        // The next alarm issues the real read-first recovery. Its real
+        // queue_api result is applied to the same coordinator.
+        let mut at = 302;
+        let (recovery_work, recovery_command) = loop {
+            let Some(work) = queue.on_alarm(at) else {
+                at = queue
+                    .next_alarm_at_ms(at)
+                    .expect("recovery work must stay wakeable");
+                continue;
+            };
+            match &work.op {
+                WorkOp::Command(command) if command.id == merge.id => {
+                    assert!(work.recovery);
+                    let command = command.clone();
+                    break (work, command);
+                }
+                WorkOp::Command(_) => {
+                    queue
+                        .apply_work(
+                            at,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Settle(
+                                CommandOutcome::Completed,
+                            ))),
+                        )
+                        .unwrap();
+                }
+                WorkOp::VerifyDefaultBranch => {
+                    let bound = queue.state().config.base.clone();
+                    queue
+                        .apply_work(at, work.key, WorkResult::DefaultBranch(Ok(bound)))
+                        .unwrap();
+                }
+                WorkOp::ObserveQueue => {
+                    queue
+                        .apply_work(at, work.key, WorkResult::Queue(Ok(Vec::new())))
+                        .unwrap();
+                }
+                WorkOp::ObservePullRequest { number } => {
+                    let active = queue.state().core.active.as_ref().expect("active PR");
+                    let observation = PullRequestObservation {
+                        number: *number,
+                        state: PrState::Open,
+                        draft: false,
+                        base_ref: queue.state().config.base.clone(),
+                        base_repo_full_name: "acme/demo".into(),
+                        head_repo_full_name: "acme/demo".into(),
+                        head_sha: active.pr_head_sha.clone(),
+                        base_sha: active.base_sha.clone().unwrap_or_default(),
+                        labels: BTreeSet::from(["queue".to_owned()]),
+                        head_actor: HeadActor::External,
+                        seq: work.seq,
+                    };
+                    queue
+                        .apply_work(
+                            at,
+                            work.key,
+                            WorkResult::PullRequest(PullRequestFetch::Found(observation)),
+                        )
+                        .unwrap();
+                }
+                other => panic!("unexpected work while awaiting recovery: {other:?}"),
+            }
+        };
+        let mut context = queue.session().clone();
+        let replayed = run_ready(session.execute_guarded(
+            &auth,
+            &recovery_command,
+            recovery_work.seq,
+            &mut context,
+            true,
+            async |stage, checkpoint_context| {
+                queue.checkpoint_squash(
+                    recovery_command.id,
+                    recovery_work.seq,
+                    stage,
+                    &pending,
+                    checkpoint_context,
+                )
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            replayed,
+            CommandExecution::Settle(CommandOutcome::RevalidateChecks)
+        );
+        assert_eq!(transport.sent.get(), 0, "recovery must not repeat the PUT");
+        assert_eq!(transport.merge_puts.borrow().len(), 1);
+        queue.merge_squash_result_context(&recovery_command, &context);
+        queue
+            .apply_work(at, recovery_work.key, WorkResult::Command(Ok(replayed)))
+            .unwrap();
+        assert!(!queue.is_blocked());
+        assert!(queue.state().core.paused.is_none());
+        assert!(matches!(
+            queue.state().core.active.as_ref().unwrap().phase,
+            mergespan_core::CandidatePhase::Validating
+        ));
+        assert!(!queue.state().outbox.contains_key(&merge.id));
+
+        // Fresh validation must issue its own command. Drive the real
+        // coordinator phases; the read commands only deliver synthetic
+        // observations because their queue_api counterparts are covered
+        // separately.
+        let tree = "d".repeat(40);
+        let (next_work, next) = loop {
+            let Some(work) = queue.on_alarm(at) else {
+                at = queue
+                    .next_alarm_at_ms(at)
+                    .expect("validation work must stay wakeable");
+                continue;
+            };
+            match &work.op {
+                WorkOp::Command(command)
+                    if matches!(command.action, Action::MergePullRequest { .. }) =>
+                {
+                    assert_ne!(
+                        command.id, merge.id,
+                        "validation must issue a fresh merge command"
+                    );
+                    let command = command.clone();
+                    break (work, command);
+                }
+                WorkOp::Command(command)
+                    if matches!(&command.action, Action::VerifyCandidateChecks { .. }) =>
+                {
+                    let Action::VerifyCandidateChecks { candidate_sha } = &command.action else {
+                        unreachable!("matched verify candidate checks")
+                    };
+                    let event = Event::ChecksObserved(ChecksObservation {
+                        pr: command.pr,
+                        generation: command.generation,
+                        candidate_sha: candidate_sha.clone(),
+                        checks: vec![CheckObservation {
+                            name: "build".into(),
+                            head_sha: candidate_sha.clone(),
+                            source: CheckSource::GitHubActions,
+                            started_at_ms: 0,
+                            status: CoreCheckStatus::Completed {
+                                conclusion: CoreConclusion::Success,
+                            },
+                            details_url: None,
+                        }],
+                        seq: work.seq,
+                    });
+                    queue
+                        .apply_work(
+                            at,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Event(event))),
+                        )
+                        .unwrap();
+                }
+                WorkOp::Command(command)
+                    if matches!(&command.action, Action::VerifyMergeReadiness { .. }) =>
+                {
+                    let Action::VerifyMergeReadiness {
+                        head_sha,
+                        base_sha,
+                        candidate_sha,
+                        ..
+                    } = &command.action
+                    else {
+                        unreachable!("matched verify merge readiness")
+                    };
+                    let observation = PullRequestObservation {
+                        number: command.pr,
+                        state: PrState::Open,
+                        draft: false,
+                        base_ref: "main".into(),
+                        base_repo_full_name: "acme/demo".into(),
+                        head_repo_full_name: "acme/demo".into(),
+                        head_sha: head_sha.clone(),
+                        base_sha: base_sha.clone(),
+                        labels: BTreeSet::from(["queue".to_owned()]),
+                        head_actor: HeadActor::External,
+                        seq: work.seq,
+                    };
+                    let event = Event::MergeReadinessObserved(MergeReadinessObservation {
+                        request_id: command.id,
+                        pr: command.pr,
+                        generation: command.generation,
+                        pull_request: observation,
+                        base_sha: base_sha.clone(),
+                        candidate_ref_sha: candidate_sha.clone(),
+                        candidate_tree_sha: tree.clone(),
+                    });
+                    queue
+                        .apply_work(
+                            at,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Event(event))),
+                        )
+                        .unwrap();
+                }
+                WorkOp::Command(_) => {
+                    queue
+                        .apply_work(
+                            at,
+                            work.key,
+                            WorkResult::Command(Ok(CommandExecution::Settle(
+                                CommandOutcome::Completed,
+                            ))),
+                        )
+                        .unwrap();
+                }
+                WorkOp::VerifyDefaultBranch => {
+                    let bound = queue.state().config.base.clone();
+                    queue
+                        .apply_work(at, work.key, WorkResult::DefaultBranch(Ok(bound)))
+                        .unwrap();
+                }
+                WorkOp::ObserveQueue => {
+                    queue
+                        .apply_work(at, work.key, WorkResult::Queue(Ok(Vec::new())))
+                        .unwrap();
+                }
+                WorkOp::ObservePullRequest { number } => {
+                    let active = queue.state().core.active.as_ref().expect("active PR");
+                    let observation = PullRequestObservation {
+                        number: *number,
+                        state: PrState::Open,
+                        draft: false,
+                        base_ref: queue.state().config.base.clone(),
+                        base_repo_full_name: "acme/demo".into(),
+                        head_repo_full_name: "acme/demo".into(),
+                        head_sha: active.pr_head_sha.clone(),
+                        base_sha: active.base_sha.clone().unwrap_or_default(),
+                        labels: BTreeSet::from(["queue".to_owned()]),
+                        head_actor: HeadActor::External,
+                        seq: work.seq,
+                    };
+                    queue
+                        .apply_work(
+                            at,
+                            work.key,
+                            WorkResult::PullRequest(PullRequestFetch::Found(observation)),
+                        )
+                        .unwrap();
+                }
+                other => panic!("unexpected work during validation: {other:?}"),
+            }
+        };
+
+        // The fresh command from the real coordinator publishes the gate,
+        // re-reads PR/refs, and sends the successful PUT.
+        assert_eq!(transport.sent.get(), 0);
+        assert_eq!(transport.merge_puts.borrow().len(), 1);
+        let requests_before = transport.requests.borrow().len();
+        session.record_intent(&next, queue.session_mut()).unwrap();
+        let mut next_context = queue.session().clone();
+        let merged = run_ready(session.execute_guarded(
+            &auth,
+            &next,
+            next_work.seq,
+            &mut next_context,
+            false,
+            async |stage, checkpoint_context| {
+                queue.checkpoint_squash(next.id, next_work.seq, stage, &pending, checkpoint_context)
+            },
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                merged,
+                CommandExecution::Settle(CommandOutcome::PullRequestMerged {
+                    ref merge_sha,
+                    ref parent_sha,
+                    ref tree_sha,
+                }) if merge_sha == &"e".repeat(40)
+                    && parent_sha == &"a".repeat(40)
+                    && tree_sha == &"d".repeat(40)
+            ),
+            "{merged:?}"
+        );
+        assert_eq!(transport.sent.get(), 1);
+        assert_eq!(transport.merge_puts.borrow().len(), 2);
+        assert_eq!(
+            *transport.gate_writes.borrow(),
+            ["success", "failure", "success"]
+        );
+        // The gate PATCH is immediately followed by the PR, candidate-ref and
+        // base freshness reads, and only then by the replayed PUT.
+        let requests = transport.requests.borrow();
+        let fresh = &requests[requests_before..];
+        let put = fresh
+            .iter()
+            .position(|(method, _)| *method == Method::Put)
+            .expect("fresh command must send a PUT");
+        assert_eq!(fresh[put - 5].0, Method::Patch);
+        assert!(fresh[put - 5].1.ends_with("/check-runs/99"));
+        assert_eq!(fresh[put - 4].0, Method::Get);
+        assert!(fresh[put - 4].1.ends_with("/pulls/7"));
+        assert_eq!(fresh[put - 3].0, Method::Get);
+        assert!(fresh[put - 3]
+            .1
+            .ends_with("/branches/mergespan%2Fqueue%2F7"));
+        assert_eq!(fresh[put - 2].0, Method::Get);
+        assert!(fresh[put - 2].1.ends_with("/branches/main"));
+        assert_eq!(fresh[put - 1].0, Method::Get);
+        assert!(fresh[put - 1].1.ends_with("/repos/acme/demo"));
+        *queue.session_mut() = next_context;
+        queue
+            .apply_work(at, next_work.key, WorkResult::Command(Ok(merged)))
+            .unwrap();
+        assert!(queue.state().core.active.is_none());
+        assert_eq!(queue.state().core.pull_requests[&7].state, PrState::Merged);
+        assert!(!queue.is_blocked());
+        set_test_now(None);
+    }
+
+    #[test]
+    fn recovery_read_back_that_is_not_conclusive_stays_read_back_only() {
+        let auth = Auth::installation_token("test-only");
+
+        // An acknowledged merge SHA with the PR still unmerged can converge.
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            merged_base: Some("main"),
+            ..Default::default()
+        });
+        context.merges.get_mut(&command.id).unwrap().accepted_sha = Some("f".repeat(40));
+        let transport = session.api.transport();
+        let result =
+            run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, true))
+                .unwrap();
+        assert!(
+            matches!(result, CommandExecution::Retry(ref message) if message.contains("only read-back"))
+        );
+        assert_eq!(transport.sent.get(), 0);
+
+        // A closed but unmerged PR is not proof that a new squash is safe.
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            pr_state: Some("closed"),
+            ..Default::default()
+        });
+        let transport = session.api.transport();
+        let result =
+            run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, true))
+                .unwrap();
+        assert!(
+            matches!(result, CommandExecution::Retry(ref message) if message.contains("only read-back"))
+        );
+        assert_eq!(transport.sent.get(), 0);
+
+        // A possibly green gate must be revoked before a conclusive read can
+        // return to validation; an unconfirmed revocation stays fail-closed.
+        let (session, command, mut context) = merge_fixture(MergeFixture {
+            fail_revoke: std::cell::Cell::new(true),
+            ..Default::default()
+        });
+        context
+            .merges
+            .get_mut(&command.id)
+            .unwrap()
+            .gate_may_be_green = true;
+        let transport = session.api.transport();
+        let result =
+            run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, true))
+                .unwrap();
+        assert!(
+            matches!(result, CommandExecution::Retry(ref message) if message.contains("Could not confirm"))
+        );
+        assert_eq!(transport.sent.get(), 0);
+
+        // A failed read cannot rule out a merge by another actor.
+        let (session, command, mut context) = merge_fixture(MergeFixture::default());
+        session.api.transport().fail_next_pull.set(true);
+        let result =
+            run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, true))
+                .unwrap();
+        assert!(
+            matches!(result, CommandExecution::Retry(ref message) if message.contains("only read-back"))
+        );
+        assert_eq!(session.api.transport().sent.get(), 0);
     }
 
     #[test]
@@ -9236,6 +9699,12 @@ mod tests {
             .check_runs
             .insert(check_external_id(5, 7, 2, &b), 99);
         session.record_intent(&command, &mut context).unwrap();
+        // The lost Handoff checkpoint left the intent possibly green.
+        context
+            .merges
+            .get_mut(&command.id)
+            .unwrap()
+            .gate_may_be_green = true;
         let auth = Auth::installation_token("test-only");
         let result = {
             use std::future::Future;
@@ -9255,7 +9724,10 @@ mod tests {
             };
             result.unwrap()
         };
-        assert!(matches!(result, CommandExecution::Retry(_)));
+        assert_eq!(
+            result,
+            CommandExecution::Settle(CommandOutcome::RevalidateChecks)
+        );
         assert_eq!(
             *session.api.transport().0.borrow(),
             vec![Method::Get, Method::Patch]
@@ -9391,7 +9863,10 @@ mod tests {
         let result =
             run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, true))
                 .unwrap();
-        assert!(matches!(result, CommandExecution::Retry(_)));
+        assert_eq!(
+            result,
+            CommandExecution::Settle(CommandOutcome::RevalidateChecks)
+        );
         assert_eq!(
             *session.api.transport().0.borrow(),
             vec![Method::Get, Method::Patch],
@@ -10733,8 +11208,12 @@ mod tests {
             async |_, _| panic!("handed-off PUT must not be repeated"),
         ))
         .unwrap();
-        assert!(
-            matches!(replayed, CommandExecution::Retry(ref message) if message.contains("only read-back"))
+        // The read-back is conclusive (open, unmerged, no acknowledged SHA)
+        // and the gate revocation is confirmed, so this attempt returns to
+        // validation instead of spending the retry cap on more read-backs.
+        assert_eq!(
+            replayed,
+            CommandExecution::Settle(CommandOutcome::RevalidateChecks)
         );
         assert_eq!(transport.sent.get(), 0);
     }
@@ -10999,8 +11478,11 @@ mod tests {
             async |_, _| panic!("ambiguous handoff must stay read-only"),
         ))
         .unwrap();
-        assert!(
-            matches!(replayed, CommandExecution::Retry(ref message) if message.contains("only read-back"))
+        // The older refusal proof stays unused, but a conclusive successful
+        // read now returns to validation rather than another read-back retry.
+        assert_eq!(
+            replayed,
+            CommandExecution::Settle(CommandOutcome::RevalidateChecks)
         );
         assert_eq!(transport.sent.get(), 0);
     }
@@ -11203,8 +11685,11 @@ mod tests {
         ))
         .unwrap();
         set_test_now(None);
-        assert!(
-            matches!(resumed, CommandExecution::Retry(ref message) if message.contains("only read-back"))
+        // The conclusive read allows fresh validation; the core's existing
+        // validation deadline still owns the timeout, so no PUT is sent here.
+        assert_eq!(
+            resumed,
+            CommandExecution::Settle(CommandOutcome::RevalidateChecks)
         );
         assert_eq!(transport.sent.get(), 0);
         assert_eq!(
