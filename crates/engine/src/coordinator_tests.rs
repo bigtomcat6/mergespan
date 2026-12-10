@@ -3384,7 +3384,7 @@ fn resume_of_a_blocked_merge_revokes_the_exact_gate_before_releasing() {
         .unwrap();
     assert!(!coordinator.is_blocked());
     assert!(!coordinator.session().merges[&merge.id].gate_may_be_green);
-    // The ambiguous squash stays read-back only.
+    // The ambiguous squash stays read-back only until the read is conclusive.
     assert_eq!(
         coordinator.state.outbox[&merge.id].phase,
         OutboxPhase::Ambiguous
@@ -3392,6 +3392,23 @@ fn resume_of_a_blocked_merge_revokes_the_exact_gate_before_releasing() {
     // The confirmation only changes state; the one panel event was already
     // written when the request was accepted.
     assert!(coordinator.take_events().is_empty());
+
+    // A successful open/unmerged read with no acknowledged SHA returns to
+    // validation instead of spending the retry cap on more read-backs and
+    // pausing again. This is the existing post-handoff refusal transition.
+    let (read, command) = next_command(&mut coordinator, 213);
+    assert_eq!(command.id, merge.id);
+    assert!(read.recovery);
+    coordinator
+        .apply_work(213, read.key, settle(CommandOutcome::RevalidateChecks))
+        .unwrap();
+    assert!(!coordinator.is_blocked());
+    assert!(coordinator.state.core.paused.is_none());
+    assert!(matches!(
+        coordinator.state.core.active.as_ref().unwrap().phase,
+        mergespan_core::CandidatePhase::Validating
+    ));
+    assert!(!coordinator.state.outbox.contains_key(&merge.id));
 }
 
 #[test]
