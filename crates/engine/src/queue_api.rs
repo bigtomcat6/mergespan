@@ -2281,6 +2281,32 @@ impl<T: Transport, S: Signer> QueueSession<T, S> {
                     return Ok(CommandExecution::Retry(error.to_string()));
                 }
                 Err(error) => {
+                    // Right after a confirmed ref create, the merge endpoint
+                    // can briefly answer `Base does not exist` for that ref.
+                    // Re-read it: still at the exact base means the endpoint
+                    // is trailing the create, so replay instead of removing
+                    // the pull request. The outbox attempt cap still fails
+                    // closed if it never converges.
+                    if error.status() == Some(404) {
+                        match fetch_branch_head(&self.api, &self.repo, &selected, auth).await? {
+                            None => {
+                                revoke_missing_candidate(
+                                    context,
+                                    command,
+                                    &deterministic,
+                                    &selected,
+                                );
+                                return Ok(retry_missing_candidate(&selected));
+                            }
+                            Some(sha) if sha == base_sha => {
+                                return Ok(CommandExecution::Retry(format!(
+                                    "candidate merge into `{selected}` returned HTTP 404 while \
+                                     the ref reads the exact base {base_sha}; retrying"
+                                )));
+                            }
+                            Some(_) => {}
+                        }
+                    }
                     let message = format!(
                         "candidate merge failed (HTTP {}): {}",
                         error.status().unwrap_or(0),
@@ -12011,6 +12037,11 @@ mod tests {
         deterministic_reads: std::cell::RefCell<std::collections::VecDeque<String>>,
         deterministic_missing: std::cell::Cell<bool>,
         create_ref_failure: std::cell::Cell<Option<u16>>,
+        /// Scripted merge statuses, one per merge POST; an empty script keeps
+        /// answering `merge_status`.
+        merge_script: std::cell::RefCell<std::collections::VecDeque<u16>>,
+        /// A scripted 404 merge also deletes the deterministic ref.
+        missing_after_merge_404: std::cell::Cell<bool>,
         sibling: std::cell::RefCell<Option<String>>,
         requests: std::cell::RefCell<Vec<(Method, String)>>,
     }
@@ -12027,6 +12058,8 @@ mod tests {
                 deterministic_reads: std::cell::RefCell::new(std::collections::VecDeque::new()),
                 deterministic_missing: std::cell::Cell::new(false),
                 create_ref_failure: std::cell::Cell::new(None),
+                merge_script: std::cell::RefCell::new(std::collections::VecDeque::new()),
+                missing_after_merge_404: std::cell::Cell::new(false),
                 sibling: std::cell::RefCell::new(None),
                 requests: std::cell::RefCell::new(Vec::new()),
             }
@@ -12137,11 +12170,21 @@ mod tests {
                         "the merge must target the deterministic ref"
                     );
                 }
-                if self.merge_status == 201 {
+                let status = self
+                    .merge_script
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or(self.merge_status);
+                if status == 201 {
                     (201, serde_json::json!({"sha": c}))
+                } else if status == 404 {
+                    if self.missing_after_merge_404.get() {
+                        self.deterministic_missing.set(true);
+                    }
+                    (404, serde_json::json!({"message": "Base does not exist"}))
                 } else {
                     (
-                        self.merge_status,
+                        status,
                         serde_json::json!({"message": "candidate merge conflicted"}),
                     )
                 }
@@ -12841,6 +12884,116 @@ mod tests {
             "{message}"
         );
         assert_eq!(merge_posts(&session), 1);
+    }
+
+    #[test]
+    fn candidate_merge_404_on_a_fresh_base_ref_retries_then_creates_the_candidate() {
+        let auth = Auth::installation_token("test-only");
+        let (a, c, d) = ("a".repeat(40), "c".repeat(40), "d".repeat(40));
+        let fixture = RecoveryRefFixture::with_deterministic(201, a.clone());
+        // GitHub just confirmed the ref at A, but the merge endpoint cannot
+        // see it yet. Reads: initial, after the 404, replay, after the merge.
+        fixture.merge_script.borrow_mut().push_back(404);
+        fixture.deterministic_reads.borrow_mut().extend([
+            a.clone(),
+            a.clone(),
+            a.clone(),
+            c.clone(),
+        ]);
+        let (session, command, mut context, _, _) = owned_recovery_session(fixture);
+        let branch = candidate_branch(7);
+
+        let first =
+            run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, false))
+                .unwrap();
+        let CommandExecution::Retry(message) = first else {
+            panic!("a 404 merge into a ref still at the base must retry, got {first:?}");
+        };
+        assert!(
+            message.contains("HTTP 404") && message.contains(&a),
+            "{message}"
+        );
+        assert_eq!(merge_posts(&session), 1);
+        assert_eq!(
+            context.recovery_branches.get(&branch),
+            Some(&branch),
+            "the verified create keeps its ownership across the retry"
+        );
+
+        let mut context: SessionContext =
+            serde_json::from_slice(&serde_json::to_vec(&context).unwrap()).unwrap();
+        let replay =
+            run_ready(session.execute_with_recovery(&auth, &command, 2, &mut context, true))
+                .unwrap();
+        assert!(
+            matches!(
+                replay,
+                CommandExecution::Settle(CommandOutcome::CandidateCreated {
+                    ref base_sha,
+                    ref candidate_sha,
+                    ref candidate_tree_sha,
+                }) if base_sha == &a && candidate_sha == &c && candidate_tree_sha == &d
+            ),
+            "{replay:?}"
+        );
+        assert_eq!(merge_posts(&session), 2);
+        assert!(
+            !session
+                .api
+                .transport()
+                .requests
+                .borrow()
+                .iter()
+                .any(|(method, url)| *method == Method::Post && url.ends_with("/git/refs")),
+            "the replay must merge into the original ref"
+        );
+    }
+
+    #[test]
+    fn candidate_merge_404_with_the_ref_gone_revokes_ownership_and_retries() {
+        let auth = Auth::installation_token("test-only");
+        let a = "a".repeat(40);
+        let fixture = RecoveryRefFixture::with_deterministic(404, a.clone());
+        fixture.missing_after_merge_404.set(true);
+        let (session, command, mut context, _, _) = owned_recovery_session(fixture);
+        let branch = candidate_branch(7);
+
+        let outcome =
+            run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, false))
+                .unwrap();
+        let CommandExecution::Retry(message) = outcome else {
+            panic!("a 404 merge into a vanished ref must retry, got {outcome:?}");
+        };
+        assert!(message.contains("is missing"), "{message}");
+        assert!(!context.recovery_branches.contains_key(&branch));
+        assert_eq!(merge_posts(&session), 1);
+    }
+
+    #[test]
+    fn candidate_merge_404_with_the_ref_moved_still_fails() {
+        let auth = Auth::installation_token("test-only");
+        let (a, e) = ("a".repeat(40), "e".repeat(40));
+        let fixture = RecoveryRefFixture::with_deterministic(404, a.clone());
+        fixture
+            .deterministic_reads
+            .borrow_mut()
+            .extend([a.clone(), e]);
+        let (session, command, mut context, _, _) = owned_recovery_session(fixture);
+
+        let outcome =
+            run_ready(session.execute_with_recovery(&auth, &command, 1, &mut context, false))
+                .unwrap();
+        match outcome {
+            CommandExecution::Settle(CommandOutcome::Failed { kind, message }) => {
+                assert_eq!(kind, FailureKind::Other);
+                assert!(
+                    message.contains("candidate merge failed (HTTP 404)"),
+                    "{message}"
+                );
+                assert!(message.contains("Base does not exist"), "{message}");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 
     #[test]
