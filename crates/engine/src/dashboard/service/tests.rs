@@ -411,6 +411,25 @@ fn state_and_events_read_paths_work_for_read_users() {
         &entropy,
     ));
     assert_eq!(response.status, 400);
+
+    // SHA-1 repositories use 40-hex commit IDs, SHA-256 repositories 64.
+    for (q, status) in [
+        ("abcdef1".to_owned(), 200),
+        ("a".repeat(40), 200),
+        ("b".repeat(64), 200),
+        ("c".repeat(65), 400),
+    ] {
+        let response = block_on(dashboard.handle(
+            request(
+                "GET",
+                &format!("/api/v1/repos/acme/demo/events?q={q}"),
+                Some(("alice", "csrf")),
+            ),
+            NOW,
+            &entropy,
+        ));
+        assert_eq!(response.status, status, "q has {} characters", q.len());
+    }
 }
 
 #[test]
@@ -1027,7 +1046,8 @@ fn diagnostics_reports_build_metadata_for_initialized_and_uninitialized_reposito
         assert_eq!(commit, crate::build_info::GIT_COMMIT, "missing={missing}");
         assert!(
             commit == "unknown"
-                || (commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())),
+                || (matches!(commit.len(), 40 | 64)
+                    && commit.bytes().all(|byte| byte.is_ascii_hexdigit())),
             "commit must be a full lowercase Git SHA or unknown, got {commit:?}"
         );
     }

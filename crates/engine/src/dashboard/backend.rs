@@ -632,7 +632,7 @@ pub fn parse_event_query(request: &super::http::Request) -> Result<EventQuery, R
                     return Err(RequestError::InvalidQuery);
                 }
                 Some(EventQueryNeedle::PullRequest(pr))
-            } else if (7..=40).contains(&value.len())
+            } else if (7..=crate::queue_api::MAX_COMMIT_SHA_LEN).contains(&value.len())
                 && value.chars().all(|ch| ch.is_ascii_hexdigit())
             {
                 Some(EventQueryNeedle::Sha(value.to_ascii_lowercase()))
