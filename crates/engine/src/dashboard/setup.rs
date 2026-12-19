@@ -241,10 +241,7 @@ pub fn recent_candidate_shas<B: SqlExecutor>(
         let Some(sha) = row.optional_text(0)? else {
             continue;
         };
-        if sha.len() == 40
-            && sha.chars().all(|ch| ch.is_ascii_hexdigit())
-            && !shas.iter().any(|s| s == sha)
-        {
+        if crate::queue_api::is_commit_sha(sha) && !shas.iter().any(|s| s == sha) {
             shas.push(sha.to_owned());
         }
     }
@@ -1998,6 +1995,58 @@ fn encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_candidate_shas_keep_sha1_and_sha256_commit_ids() {
+        use mergespan_core::{EventDetail, EventKind, EventShas, QueueEvent};
+        let store = SqlStore::open(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        store
+            .commit_inbound(crate::store::InboundCommit {
+                delivery_id: "seed".into(),
+                received_at_ms: 1,
+                expected_generation: None,
+                new_generation: 1,
+                state_json: "{}".into(),
+                outbox: vec![],
+            })
+            .unwrap();
+        let sha1 = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        let candidate = |c: &str| {
+            QueueEvent::system(
+                EventKind::CandidateCreated,
+                Some(7),
+                Some(1),
+                EventShas {
+                    c: Some(c.to_owned()),
+                    ..EventShas::default()
+                },
+                EventDetail::CandidateCreated {
+                    base_sha: c.to_owned(),
+                    head_sha: c.to_owned(),
+                    candidate_sha: c.to_owned(),
+                    candidate_tree_sha: c.to_owned(),
+                },
+            )
+        };
+        let events = [candidate(&sha1), candidate(&sha256), candidate("not-a-sha")];
+        let rows = crate::events::rows_for(&events, 100).unwrap();
+        store
+            .checkpoint_with_events(
+                crate::store::StateRecord {
+                    generation: 2,
+                    state_json: "{}".into(),
+                    updated_at_ms: 200,
+                },
+                &rows,
+            )
+            .unwrap();
+        assert_eq!(
+            recent_candidate_shas(&store, 5).unwrap(),
+            vec![sha256, sha1],
+            "newest first; malformed IDs dropped"
+        );
+    }
 
     #[test]
     fn summary_prefers_failure_then_unknown_then_restricted_then_pass() {

@@ -5780,8 +5780,14 @@ fn ensure_commit_sha(value: &str, field: &str) -> Result<(), QueueError> {
     Ok(())
 }
 
-fn is_commit_sha(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+/// Longest Git object ID: SHA-256 repositories use 64 hex characters, SHA-1
+/// repositories 40. Search prefixes may be any length up to this.
+pub const MAX_COMMIT_SHA_LEN: usize = 64;
+
+/// Whether `value` is a full SHA-1 (40) or SHA-256 (64) hex commit ID.
+pub(crate) fn is_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | MAX_COMMIT_SHA_LEN)
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(crate) fn is_transient_queue(error: &QueueError) -> bool {

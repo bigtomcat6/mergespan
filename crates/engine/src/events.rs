@@ -892,6 +892,49 @@ mod tests {
     }
 
     #[test]
+    fn sha256_commit_ids_are_searchable_in_full_and_by_prefix() {
+        let store = store();
+        let sha256 = "0123456789abcdef".repeat(4);
+        let events = vec![
+            event(EventKind::Enqueued, Some(7), 0, "a"),
+            QueueEvent::system(
+                EventKind::Merged,
+                Some(7),
+                Some(1),
+                EventShas {
+                    c: Some(sha256.clone()),
+                    ..EventShas::default()
+                },
+                mergespan_core::EventDetail::Urgent { position: 1 },
+            ),
+        ];
+        let rows = rows_at(&events, &[100, 200]);
+        store
+            .checkpoint_with_events(
+                crate::store::StateRecord {
+                    generation: 2,
+                    state_json: "{}".into(),
+                    updated_at_ms: 300,
+                },
+                &rows,
+            )
+            .unwrap();
+        for needle in [sha256.clone(), sha256[..7].to_owned()] {
+            let found = load_events(
+                &store,
+                &EventQuery {
+                    sha: Some(needle.clone()),
+                    ..Default::default()
+                },
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!(found.events.len(), 1, "needle {needle}");
+            assert_eq!(found.events[0].kind, "merged");
+        }
+    }
+
+    #[test]
     fn search_parses_pr_numbers_and_sha_prefixes() {
         assert_eq!(parse_search("127"), (Some(127), None));
         assert_eq!(

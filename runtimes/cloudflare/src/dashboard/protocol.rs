@@ -215,7 +215,9 @@ fn parse_search(value: &str) -> Option<EventQueryNeedle> {
         let pr: u64 = value.parse().ok()?;
         return (pr != 0).then_some(EventQueryNeedle::PullRequest(pr));
     }
-    if (7..=40).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if (7..=mergespan_engine::queue_api::MAX_COMMIT_SHA_LEN).contains(&value.len())
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Some(EventQueryNeedle::Sha(value.to_ascii_lowercase()));
     }
     None
@@ -481,6 +483,15 @@ mod tests {
         sha.q = Some(EventQueryNeedle::Sha("abcdef0".into()));
         let wire = WireEventQuery::from_query(&sha);
         assert_eq!(wire.into_query().unwrap().q, sha.q);
+
+        // A full SHA-256 commit ID (64 hex) is a valid search; longer is not.
+        let mut sha256 = query.clone();
+        sha256.q = Some(EventQueryNeedle::Sha("d".repeat(64)));
+        let wire = WireEventQuery::from_query(&sha256);
+        assert_eq!(wire.into_query().unwrap().q, sha256.q);
+        let mut too_long = WireEventQuery::from_query(&query);
+        too_long.q = Some("e".repeat(65));
+        assert!(too_long.into_query().is_none());
 
         let invalid = WireEventQuery {
             kinds: Vec::new(),
