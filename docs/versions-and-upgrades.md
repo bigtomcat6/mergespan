@@ -2,9 +2,9 @@
 
 ## Release status
 
-Check the [tags page](https://github.com/bigtomcat6/mergespan/tags) and the [releases page](https://github.com/bigtomcat6/mergespan/releases) for the current list, or run `git ls-remote --tags origin` and `gh release list --limit 100`. Until a release tag exists, non-production deployments may pin a specific commit SHA and record the version and commit reported by the console diagnostics page. Both `mergespan-prod` and `mergespan-prod-ingress` must wait for a stable release tag, never an RC. The tag-driven release workflow is present on `main`; the first published tag will be the first release. This tree's workspace version is `0.1.0`; a release tag for this tree is `v0.1.0`, and its release candidates are `v0.1.0-rc.1`, `v0.1.0-rc.2`, and so on.
+Published versions are on the [releases page](https://github.com/bigtomcat6/mergespan/releases). Run a stable `vX.Y.Z` release in production: the `mergespan-prod` and `mergespan-prod-ingress` Workers never run a release candidate or an untagged commit. A non-production deployment may pin a commit SHA; the console diagnostics page reports the version and commit it runs.
 
-This documentation describes the code at `main`. It does not invent version numbers or release dates beyond the workspace version checked into this tree.
+This documentation describes the code at `main`, which can be ahead of the newest release. Where a feature needs a minimum release, the page says so.
 
 ## Version and build identity
 
@@ -485,7 +485,7 @@ if state.schema != SCHEMA_VERSION {
 }
 ```
 
-There is no automatic migration between schema versions in v0.1. A future version that bumps `SCHEMA_VERSION` will need either:
+There is no automatic migration between schema versions. A future version that bumps `SCHEMA_VERSION` will need either:
 
 - a documented manual migration path (export/import), or
 - an in-place migration function added to `from_state`.
@@ -587,7 +587,7 @@ A successful purge removes only MergeSpan's own logical store for that repositor
 
 ## Upgrade procedure
 
-These steps apply whether you deploy a verified release asset or, for a non-production target, a pinned commit. Because there is no automatic schema migration in v0.1:
+These steps apply whether you deploy a verified release asset or, for a non-production target, a pinned commit. Because there is no automatic schema migration:
 
 1. **Back up** the durable state:
    - Cloudflare Worker: export the Durable Object's SQLite storage or rely on Cloudflare's backup policy.
@@ -694,7 +694,7 @@ Before any downgrade attempt:
 5. **Skip rollback if any step cannot be guaranteed.** Re-upgrading recovers
    nothing that the old writer already dropped or silently rewrote.
 
-Downgrading to an older version that expects a lower `SCHEMA_VERSION` will fail on load with `StateError::Schema`. There is no downgrade path in v0.1. If you must downgrade across a schema version, restore from backup.
+Downgrading to an older version that expects a lower `SCHEMA_VERSION` will fail on load with `StateError::Schema`. There is no downgrade path. If you must downgrade across a schema version, restore from backup.
 
 Rolling a stable release back to the exact RC it was qualified from is a code
 no-op: both tags point at the same commit and therefore the same storage

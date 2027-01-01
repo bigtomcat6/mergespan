@@ -1,0 +1,164 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Privacy notice — MergeSpan</title>
+<meta name="description" content="How the maintainer's own MergeSpan instance handles account and repository data, how long it keeps it, and how to request deletion.">
+<meta name="theme-color" content="#f5f5f3">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/landing.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="/" aria-label="MergeSpan home">
+      <svg class="brand-mark" viewBox="0 0 512 512" aria-hidden="true" focusable="false">
+        <rect x="32" y="32" width="448" height="448" rx="64" fill="#f1e7d5" stroke="none"/>
+        <path fill="#212120" stroke="none" d="M114 165H142Q148.4 165 152.6 169.6L212 234.5L276.6 169.4Q281 165 285.4 165H399A13 13 0 0 1 412 178V203.5A7 7 0 0 1 405 210.5H306Q302 210.5 298 214.5L206 306.5L140 230.5V353Q140 355.5 137 355.5H108A13 13 0 0 1 95.5 342.5V183A18 18 0 0 1 113.5 165Z"/>
+        <path fill="#212120" stroke="none" d="M288 241H381A36 36 0 0 1 417 277V320A36 36 0 0 1 381 356H244A8 8 0 0 1 236 348V319A8 8 0 0 1 244 311H365Q373.5 310.5 373.5 302V293Q373.5 284.5 365 284.5H269Q259 284.5 259 272Z"/>
+      </svg>
+      <span>MergeSpan</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/docs/">Docs</a>
+      <a href="https://github.com/bigtomcat6/mergespan">GitHub
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M13 5h6v6M19 5l-8 8"/><path d="M17 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h5"/></svg>
+      </a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <header class="legal-head">
+    <p class="eyebrow">Legal · Privacy</p>
+    <h1>Privacy notice</h1>
+    <p class="legal-meta">Effective 2 January 2027 · English</p>
+  </header>
+
+  <div class="legal-body">
+    <section aria-labelledby="scope">
+      <h2 id="scope">Scope and operator</h2>
+      <p>This notice covers the MergeSpan instance that <a href="https://github.com/bigtomcat6">@bigtomcat6</a> on GitHub runs for their own repositories: the console at <a href="https://console.mergespan.dev/">console.mergespan.dev</a>, the GitHub App named <code>mergespan</code>, and the public site at <a href="https://mergespan.dev/">mergespan.dev</a>. “This instance” below means all three.</p>
+      <p>This instance is not a public service. Its console and App page can be reached by anyone, so this notice also describes what happens if you sign in or install the App anyway. To use MergeSpan, <a href="/docs/self-hosting.html">run your own</a>.</p>
+      <p>A self-hosted MergeSpan deployment is operated by the person or organization that deploys it. That operator decides what it collects and how long it keeps it; this notice does not describe a self-hosted deployment.</p>
+      <p>MergeSpan uses GitHub OAuth for sign-in. There is no separate MergeSpan username or password. Signing in with GitHub creates a console session.</p>
+    </section>
+
+    <section aria-labelledby="data-we-process">
+      <h2 id="data-we-process">Data this instance processes</h2>
+      <h3>Account and session data</h3>
+      <ul>
+        <li>Your GitHub numeric user ID and GitHub login name, returned by GitHub after OAuth authorization. The console uses them to re-authorize requests and to attribute dashboard actions.</li>
+        <li>The OAuth authorization code and state value during sign-in. The GitHub user access token is used once to read the GitHub identity and is discarded after the OAuth callback; the queue state is designed not to store it.</li>
+        <li>A <code>mergespan_session</code> cookie. It is signed and contains your numeric GitHub user ID, login name, a per-session CSRF token, and an expiry. The cookie is <code>HttpOnly</code>, <code>Secure</code>, and <code>SameSite=Lax</code>, lasts up to 12 hours, and is cleared by logout.</li>
+        <li>A short-lived <code>mergespan_oauth_state</code> cookie (up to 10 minutes) that binds the OAuth callback to the browser that started the login.</li>
+      </ul>
+
+      <h3>Repository and queue data</h3>
+      <ul>
+        <li>Repository identity and configuration: owner and repository name, numeric repository and installation identifiers used to route webhooks and authorize requests, the base branch, queue labels, and the effective <code>.github/mergespan.toml</code> values or checks inferred from the base rulesets.</li>
+        <li>Pull request metadata: number, title, author login, state, draft flag, base and head refs, commit SHAs, and labels.</li>
+        <li>Candidate and check metadata: the temporary candidate branch and commit, tree SHA, check-run names, status, conclusions, details URLs, and workflow run identifiers.</li>
+        <li>Queue event logs: event type, timestamp, pull request number, generation, source, actor login when known, request ID, commit SHAs, and bounded detail such as a reason, result, or error message.</li>
+        <li>Dashboard and comment-command records: recent accepted action receipts (actor, permission, action, result, time), pending comment commands, and short-lived permission-denial and pull-request observation caches.</li>
+      </ul>
+      <p>Raw webhook payloads, installation tokens, and GitHub user tokens are not written to the queue's Durable Object state. Comment commands are parsed at the edge; only the signed author identity and the bounded mention and command tokens are carried forward, not the full comment body.</p>
+
+      <h3>Service logs and provider data</h3>
+      <p>Cloudflare hosts this instance. Workers observability is enabled for the application Worker, which emits a small number of structured log records, such as a fixed installation-token success marker and dashboard GitHub failure step and status. The application is designed not to log tokens, headers, or request bodies.</p>
+      <p>Cloudflare also processes its own platform data as the hosting provider, such as request metadata (IP address, user agent, timestamps) and error information, under Cloudflare's own terms and retention. Those Cloudflare platform logs are separate from the repository data described in this notice and are not controlled by the project. The project does not operate a separate analytics pipeline or advertising tracker for the public site, and the landing and legal pages load no third-party assets.</p>
+    </section>
+
+    <section aria-labelledby="where">
+      <h2 id="where">Where data is stored</h2>
+      <p>Queue state, event history, delivery records, and bounded operational caches are stored in Cloudflare Durable Objects with SQLite-backed storage, one object per repository. The console and static site are served through Cloudflare Workers and Workers Static Assets. GitHub is the identity provider and the source of repository, pull request, check, and comment data. Those providers process data under their own terms and retention settings.</p>
+    </section>
+
+    <section aria-labelledby="retention">
+      <h2 id="retention">Retention and deletion</h2>
+      <p>While the App is installed, this instance keeps the data it needs to run and explain the queue. The periods below apply while the App is installed. When the App is uninstalled or a repository is removed from the installation, the repository's stored data is deleted 30 days after that uninstall or removal, as described under <a href="#deleting">Deleting repository data</a>.</p>
+      <p>History pruning is best-effort and not guaranteed to run: it runs only when the queue's alarm fires, in bounded batches, and an alarm can fail, be delayed, or stop. Pruning is maintenance while the App is installed; it does not extend the 30-day deletion period after uninstall or removal.</p>
+
+      <dl class="legal-data">
+        <div>
+          <dt>Session cookie</dt>
+          <dd>Up to 12 hours from sign-in, unless you log out first. The OAuth state cookie lasts up to 10 minutes.</dd>
+        </div>
+        <div>
+          <dt>Queue events and delivery attempts</dt>
+          <dd>Events and delivery attempts older than 90 days are eligible for best-effort pruning. A pruning pass is attempted only when the queue's alarm fires, nominally about every 6 hours, and removes at most 500 rows from each table per pass. Pruning can fail, be skipped, or stop, so records older than 90 days can remain while the App is installed. Metadata for an active or tracked pull request can outlive the 90-day age while the queue still needs it. After uninstall or removal, all repository data is deleted 30 days after that event.</dd>
+        </div>
+        <div>
+          <dt>Delivery receipts</dt>
+          <dd>Retained while the App is installed on the repository. They are the webhook deduplication source of truth. Deleted 30 days after uninstall or removal from the installation.</dd>
+        </div>
+        <div>
+          <dt>Repository queue state and configuration</dt>
+          <dd>Retained while the App is installed on the repository. It includes the queue snapshot, configuration, session intents, and recent action records. Deleted 30 days after uninstall or removal from the installation.</dd>
+        </div>
+        <div>
+          <dt>Bounded operational caches</dt>
+          <dd>At most 256 dashboard request receipts, 64 pending comment commands, 1,000 confirmed comment-permission denials (each up to 10 minutes), and 16 observed pull requests (each up to 15 minutes) are retained per repository while the App is installed. Older entries are evicted by count or expiry. Deleted 30 days after uninstall or removal from the installation.</dd>
+        </div>
+        <div>
+          <dt>Cloudflare platform logs</dt>
+          <dd>Cloudflare's own platform logs and request metadata are governed by Cloudflare's terms and retention, not by this notice. The 30-day deletion applies to repository data stored by this instance, not to Cloudflare's independent platform logs.</dd>
+        </div>
+      </dl>
+
+      <h3 id="deleting">Deleting repository data</h3>
+      <p>When the App is uninstalled, or a repository is removed from the installation, this instance deletes that repository's stored data 30 days after the uninstall or removal. This covers the repository's queue state and configuration, event history, delivery receipts, pending comment commands, cached pull-request display data, and other repository-scoped records in this instance's storage.</p>
+      <p>If this instance cannot confirm the uninstall or removal with GitHub when the 30-day period ends, it deletes the repository's data once it can confirm the uninstall or removal.</p>
+      <p>Uninstalling stops new webhook deliveries and revokes the installation's access to the repository, but deletion is not immediate. If the App is reinstalled, or the repository is added back to the installation, within those 30 days, the scheduled deletion is cancelled and the existing data is preserved. A new 30-day period starts only after a later uninstall or removal.</p>
+      <p>Data held independently by GitHub or Cloudflare under their own terms, including Cloudflare's own platform logs, is outside this instance's repository storage and is not covered by the 30-day deletion.</p>
+
+      <h3>Privacy and deletion requests</h3>
+      <p>To make a deletion request, ask a privacy question, or exercise a privacy right, email <a href="mailto:privacy@mergespan.dev">privacy@mergespan.dev</a>. The operator reads this address for privacy and deletion matters. You do not need to post a repository name, installation ID, token, secret, or other private identifier in a public place. You can also uninstall the App, which starts the deletion period described above.</p>
+    </section>
+
+    <section aria-labelledby="security">
+      <h2 id="security">Security</h2>
+      <p>Report a vulnerability only through the <a href="https://github.com/bigtomcat6/mergespan/security/advisories/new">GitHub security advisory form</a>. Do not report a vulnerability in a public issue or by email. The advisory form is for security reports only, not for deletion or general privacy requests; use the privacy email above for those.</p>
+    </section>
+
+    <section aria-labelledby="changes">
+      <h2 id="changes">Changes to this notice</h2>
+      <p>We may update this notice. The effective date at the top of this page identifies the current version. For a material change, we will also post a notice on the <a href="https://mergespan.dev/">MergeSpan homepage</a> before or when the change takes effect.</p>
+    </section>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-top">
+    <div class="footer-brand">
+      <a class="brand" href="/" aria-label="MergeSpan home">
+        <svg class="brand-mark" viewBox="0 0 512 512" aria-hidden="true" focusable="false">
+          <rect x="32" y="32" width="448" height="448" rx="64" fill="#f1e7d5" stroke="none"/>
+          <path fill="#212120" stroke="none" d="M114 165H142Q148.4 165 152.6 169.6L212 234.5L276.6 169.4Q281 165 285.4 165H399A13 13 0 0 1 412 178V203.5A7 7 0 0 1 405 210.5H306Q302 210.5 298 214.5L206 306.5L140 230.5V353Q140 355.5 137 355.5H108A13 13 0 0 1 95.5 342.5V183A18 18 0 0 1 113.5 165Z"/>
+          <path fill="#212120" stroke="none" d="M288 241H381A36 36 0 0 1 417 277V320A36 36 0 0 1 381 356H244A8 8 0 0 1 236 348V319A8 8 0 0 1 244 311H365Q373.5 310.5 373.5 302V293Q373.5 284.5 365 284.5H269Q259 284.5 259 272Z"/>
+        </svg>
+        <span>MergeSpan</span>
+      </a>
+      <p>A free, open-source GitHub merge queue that you host yourself.</p>
+    </div>
+    <nav class="footer-nav" aria-label="Footer">
+      <a href="/docs/">Docs</a>
+      <a href="https://github.com/bigtomcat6/mergespan">GitHub</a>
+      <a href="https://github.com/bigtomcat6/mergespan/releases">Releases</a>
+      <a href="https://github.com/bigtomcat6/mergespan/security/advisories/new">Report a vulnerability</a>
+      <a href="/privacy/" aria-current="page">Privacy</a>
+      <a href="/terms/">Terms</a>
+    </nav>
+  </div>
+  <div class="wrap footer-license">
+    <p>MergeSpan is <a href="https://github.com/bigtomcat6/mergespan/blob/main/LICENSE">AGPL-3.0-only</a>. Documentation and site content are <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>; illustrative code snippets are <a href="https://opensource.org/license/0BSD">0BSD</a>. Bundled third-party assets keep their own licenses.</p>
+    <p>© 2026 bigtomcat</p>
+  </div>
+</footer>
+</body>
+</html>

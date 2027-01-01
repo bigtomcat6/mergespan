@@ -1,6 +1,6 @@
 # Migrate from Mergify
 
-This guide maps a Mergify merge-queue setup to MergeSpan v0.1. It is intentionally conservative: only behavior that exists in MergeSpan is mapped as an equivalent. Everything else is marked **not supported** and must stay in GitHub branch protection, rulesets, or CI rather than being translated into a queue feature that does not exist.
+This guide maps a Mergify merge-queue setup to MergeSpan. It is intentionally conservative: only behavior that exists in MergeSpan is mapped as an equivalent. Everything else is marked **not supported** and must stay in GitHub branch protection, rulesets, or CI rather than being translated into a queue feature that does not exist.
 
 > **Installing the App on the repository is the cutover.** MergeSpan has no separate enable switch: installation starts queue processing. Do not install it while Mergify is still merging. Prepare the verification workflow, labels, and rulesets first, drain Mergify, and clear its labels. A repository with no `.github/mergespan.toml` and no queue labels is **not** a safe staging state: fileless MergeSpan infers defaults and starts from the active base rulesets as soon as it is installed.
 
@@ -12,7 +12,7 @@ This guide maps a Mergify merge-queue setup to MergeSpan v0.1. It is intentional
 | --- | --- | --- |
 | One queue for a base branch | Optional `.github/mergespan.toml` with `base` | One repository/base per queue. The base is the repository's default branch; without the file it is inferred, and an explicit `base` must equal it. |
 | Queue entry label / condition | `queue_label` (default `queue`) | MergeSpan uses a label, not a condition expression. Fileless setups use `queue`. |
-| `merge_method: squash` | Always squash | v0.1 has no merge-method setting. |
+| `merge_method: squash` | Always squash | There is no merge-method setting. |
 | Required checks after the PR is up to date | `required_checks`, or inferred from active base rulesets | Exact GitHub Actions check names on the exact tested commit: PR head B when its green checks are reused because it already contains the current base, otherwise candidate C. Without a config file, MergeSpan takes the required status check contexts from the active rulesets on `main`, excluding its own `mergespan` gate. |
 | Queue priority via label | `urgent_label` (default `urgent`) | Only a binary urgent label; no priority rule engine. Fileless setups use `urgent`. |
 | Queue timeout | `timeout_minutes` | Applies to candidate validation, not queue wait; a reused PR-head proof needs no candidate run. Fileless default is 60 minutes. |
@@ -50,9 +50,9 @@ same_repo_only = true
 
 The `merge_method: squash` line has no equivalent because squash is the only method. Do not copy `queue_conditions` expressions; only the label maps. Reviews, file-path conditions, author conditions, and other expressions do not map.
 
-## What does not map (v0.1)
+## What does not map
 
-| Mergify feature | Status in MergeSpan v0.1 | What to do instead |
+| Mergify feature | Status in MergeSpan | What to do instead |
 | --- | --- | --- |
 | Multiple `queue_rules` per repository | **Not supported** | Use one repository/base per queue, or split repositories. |
 | Multiple target bases in one installation | **Not supported** | One queue per repository/base. |

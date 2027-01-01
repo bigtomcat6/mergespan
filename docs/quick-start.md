@@ -1,12 +1,12 @@
 # Quick Start
 
-This guide takes one repository from a fresh GitHub App and runtime to a queued pull request. It is written to be delegated verbally: run the steps in order. No webhook delivery is required at any point; **Reconcile** initializes a repository with zero config history and zero deliveries.
+This guide takes one repository from a fresh GitHub App and runtime to a queued pull request. You run both yourself: there is no public hosted service to sign up for. It is written to be delegated verbally: run the steps in order. No webhook delivery is required at any point; **Reconcile** initializes a repository with zero config history and zero deliveries.
 
 **Installing the App on the repository is the enable/cutover action.** Prepare the verification workflow, labels, and rulesets in step 2 first. If another merge queue is active, stop it before the installation in step 3; do not run two queues against the same base branch.
 
 ## 1. Deploy the runtime and create the GitHub App
 
-1. Create the GitHub App with the permissions and event subscriptions in [GitHub App](github-app.md). Set its webhook URL to `https://<worker-host>/webhook` (active, JSON) and use the same secret as `GITHUB_WEBHOOK_SECRET`.
+1. Create your own GitHub App with the permissions and event subscriptions in [GitHub App](github-app.md). Set its webhook URL to `https://<worker-host>/webhook` (active, JSON) and use the same secret as `GITHUB_WEBHOOK_SECRET`.
 2. Deploy the runtime from [Self-Hosting](self-hosting.md). For the default Cloudflare Worker set:
    - `GITHUB_APP_ID` as a plain var;
    - `GITHUB_APP_PRIVATE_KEY` and `GITHUB_WEBHOOK_SECRET` as secrets;
