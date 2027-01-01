@@ -1,24 +1,27 @@
 # Comparison
 
-This page compares MergeSpan v0.1 with Mergify and GitHub's native merge queue. It is written for readers evaluating the options, not for marketing. Where MergeSpan lacks a feature, it says so.
+This page compares MergeSpan with Mergify and GitHub's native merge queue. It is written for readers evaluating the options, not for marketing. Where MergeSpan lacks a feature, it says so.
 
 ## At a glance
 
-| Capability | MergeSpan v0.1 | GitHub native merge queue | Mergify |
+| Capability | MergeSpan | GitHub native merge queue | Mergify |
 | --- | --- | --- | --- |
 | Squash merge | Yes (only method) | Yes (merge, rebase, squash) | Yes (merge, rebase, squash, fast-forward, merge-batch) |
 | Batched / grouped pull requests | **No** | Yes (merge groups) | Yes (configurable batches) |
 | Parallel speculative candidates | **No** | Yes (up to the build-concurrency limit) | Yes |
 | Multiple target bases in one configuration | **No** (one repository/base; bound to the default branch) | Per repository/branch setup | Multiple queue rules per repository |
-| Priority / urgent handling | Binary `urgent` label, manual | Not a queue feature | Priority rules |
+| Priority / urgent handling | Binary `urgent` label, manual | Manual jump to the top of the queue | Priority rules |
 | Two-step / custom CI | Repository CI only; no queue-injected workflow | `merge_group` CI required | Two-step CI support |
 | Pause / freeze from a UI | Yes (console) | Repository rules/settings | Yes (dashboard, CLI, API) |
 | Fork pull requests | **Never queued** (`same_repo_only = true`) | Repository setting | Configurable |
-| Self-hosting | Workers, ingress Worker, native systemd/Docker | GitHub-hosted only | Cloud SaaS |
-| Hosted offer / install button | **No** | Built into GitHub | Commercial SaaS |
+| Queue tests open a draft pull request | No, a temporary branch | No, a temporary branch | By default; can be turned off |
+| Private repositories | Yes | Organizations on GitHub Enterprise Cloud only | Yes |
+| Self-hosting | Yes: Workers, ingress Worker, native systemd/Docker | No | Enterprise Server plan |
+| Public hosted service | **No** | Built into GitHub | Yes |
+| Price and license | Free, AGPL-3.0-only | Part of the GitHub plan | Commercial, with a free tier |
 | Atomic merge guarantee | **No** | No atomic compare-and-swap either | Not claimed here |
 
-## MergeSpan v0.1 in detail
+## MergeSpan in detail
 
 MergeSpan is deliberately narrower than both alternatives:
 
@@ -29,7 +32,7 @@ MergeSpan is deliberately narrower than both alternatives:
 - **No speculative parallel checks.** The queue serializes: one active validation or candidate at a time. This trades throughput for simplicity and predictable resource use on small queues.
 - **No general rule engine.** Labels and comment commands are the only triggers. There are no `pull_request_rules`, path filters, author conditions, review requirements, or merge-protection expressions.
 - **Not atomic.** GitHub's merge API does not provide compare-and-swap on the base branch. MergeSpan re-reads the PR and base immediately before merging, and reconciles the squash commit's parent and tree against the tested commit. A concurrent merge can still land first; a mismatch pauses the queue and is never reported as success.
-- **No hosted service.** MergeSpan is self-hosted. There is no install button and no hosted queue to sign up for.
+- **No public hosted service.** You run MergeSpan yourself, with your own GitHub App. The instance at `console.mergespan.dev` runs the maintainer's own repositories.
 - **Console is read-mostly.** It offers Reconcile, dequeue, urgent, pause, freeze, and resume. It is not a general dashboard for repository automation.
 
 ### What MergeSpan does well
@@ -44,12 +47,12 @@ MergeSpan is deliberately narrower than both alternatives:
 
 - It does not claim atomicity or a CAS primitive.
 - It does not claim to replace Mergify's rule engine, batching, or multi-repository workflows.
-- It does not claim a hosted service or a one-click install.
-- It does not claim performance numbers in v0.1. The sandbox record contains measurements for the ingress Worker only, not a general throughput benchmark.
+- It does not claim a public hosted service or a one-click install.
+- It does not claim performance numbers. The sandbox record contains measurements for the ingress Worker only, not a general throughput benchmark.
 
 ## GitHub's native merge queue
 
-GitHub's native merge queue is built into repository settings and rulesets. It supports merge groups, configurable merge methods (merge, rebase, squash), build concurrency, and "only merge non-failing pull requests" behavior. It requires CI workflows to trigger on `merge_group`, and it cannot be enabled with branch protection patterns that use wildcard characters.
+GitHub's native merge queue is built into repository settings and rulesets. It supports merge groups, configurable merge methods (merge, rebase, squash), build concurrency, and "only merge non-failing pull requests" behavior. It is available in public repositories owned by an organization, and in private repositories only on GitHub Enterprise Cloud. It requires CI workflows to trigger on `merge_group`, and it cannot be enabled with branch protection patterns that use wildcard characters.
 
 See GitHub's official documentation:
 
@@ -60,7 +63,7 @@ MergeSpan differs in that it is an App and can run on self-hosted infrastructure
 
 ## Mergify
 
-Mergify is a commercial merge-queue and automation service. Its queue supports queue rules, merge methods, batching, priority rules, two-step CI, and parallel checks. It also has a general rule engine for pull-request automation. These capabilities come with a hosted service and configuration surface that MergeSpan v0.1 does not replicate.
+Mergify is a commercial merge-queue and automation service. Its queue supports queue rules, merge methods, batching, priority rules, two-step CI, and parallel checks. It also has a general rule engine for pull-request automation. It can also test one pull request at a time, and can test a queue branch without opening a draft pull request. These capabilities come with a hosted service and configuration surface that MergeSpan does not replicate.
 
 See Mergify's official documentation:
 
@@ -74,11 +77,11 @@ MergeSpan's migration guide describes which Mergify concepts map and which must 
 
 | Situation | Fit |
 | --- | --- |
-| You need a self-hosted queue with commit-pinned checks and a small serial workload | MergeSpan v0.1 |
+| You need a self-hosted queue with commit-pinned checks and a small serial workload | MergeSpan |
 | You need batches, multiple merge methods, or multi-branch queues | GitHub native or Mergify |
 | You need fork pull requests in the queue | GitHub native or Mergify (MergeSpan never queues forks) |
-| You need a hosted queue with priority rules and analytics | Mergify or GitHub native |
-| You need to avoid a hosted dependency and can run Workers or a Linux process | MergeSpan v0.1 |
+| You want a hosted queue that someone else runs | Mergify or GitHub native |
+| You need to avoid a hosted dependency and can run Workers or a Linux process | MergeSpan |
 | You need atomic merge semantics | None of the three provide a base compare-and-swap; verify behavior with your own integration test |
 
 ## Official sources
@@ -89,3 +92,4 @@ MergeSpan's migration guide describes which Mergify concepts map and which must 
 - Mergify: [Using Queue Rules](https://docs.mergify.com/merge-queue/rules)
 - Mergify: [Merge Strategies](https://docs.mergify.com/merge-queue/merge-strategies/)
 - Mergify: [Queue Setup](https://docs.mergify.com/merge-queue/setup)
+- Mergify: [Run CI on a Batch](https://docs.mergify.com/merge-queue/batches/ci) (with or without a draft pull request)

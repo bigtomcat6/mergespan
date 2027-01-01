@@ -1,6 +1,6 @@
 # GitHub App
 
-MergeSpan requires a GitHub App installed on the target repository. This page documents the exact permissions, event subscriptions, webhook contract, and secrets.
+MergeSpan requires a GitHub App that you create and install on the target repository. Do not install the public `mergespan` App: it belongs to the maintainer's own instance. This page documents the exact permissions, event subscriptions, webhook contract, and secrets.
 
 ## Permissions
 
@@ -86,7 +86,7 @@ The native runtime reads both secrets from files via systemd `LoadCredential=` (
 
 ## Installation scope
 
-Install the App on exactly one repository per queue. The sandbox installation lists only `mergespan-sandbox`. The console discovers repositories through the App's installations and lists only those the App is installed on and the user has access to. Do not install on the ModelRouter organization or all repositories; the cutover is a separate step (U6 in the sandbox record).
+Each repository has its own queue, and one App can serve several repositories. Installing the App enables the queue, so choose **Only select repositories** and add a repository only after you have prepared it. The console discovers repositories through the App's installations and lists only those the App is installed on and the user has access to.
 
 ## Source map
 

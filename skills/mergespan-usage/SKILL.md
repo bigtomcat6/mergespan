@@ -115,9 +115,9 @@ that release; an aware older build then fails closed instead of ignoring the
 key. v0.1.0 and older reject `min_version` itself. Do not infer the deployed
 build from release notes.
 
-The App answers to `@<app-slug>`. For the hosted MergeSpan App that is
-`@mergespan`; its comments come from `mergespan[bot]`. A self-hosted deployment
-may use another slug: use the login of its `[bot]` account without `[bot]`.
+The App answers to `@<app-slug>`. For the maintainer's own App that is
+`@mergespan`; its comments come from `mergespan[bot]`. Any other deployment
+has its own slug: use the login of its `[bot]` account without `[bot]`.
 The rest of this skill says `queue` and `urgent`; use the configured names when
 an explicit file changes them.
 
@@ -202,13 +202,13 @@ gh api "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" \
   the verified App has not acted yet: wait for the queue to publish them; do
   not use another App's comment.
 - Only when the ruleset has no App ID, use the check run's `login` without
-  `[bot]`, or the deployment's login if there is no run (sandbox/Mux:
-  `mergespan-nightly[bot]`; self-hosted: its `<slug>[bot]`). Read the latest
+  `[bot]`, or the deployment's login if there is no run (sandbox:
+  `mergespan-nightly[bot]`; any other: its `<slug>[bot]`). Read the latest
   actionable status or removal comment from that exact login, skipping help
   and replies:
 
 ```sh
-slug=mergespan-nightly   # sandbox/Mux; use the verified App slug
+slug=mergespan-nightly   # sandbox; use the verified App slug
 owner=$(gh repo view --json owner --jq .owner.login)
 repo=$(gh repo view --json name --jq .name)
 gh api graphql -f owner="$owner" -f name="$repo" -F number=<number> -f query='

@@ -1,0 +1,154 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Terms of use — MergeSpan</title>
+<meta name="description" content="Terms for the maintainer's own MergeSpan instance. It is not a public service; self-host MergeSpan to use it.">
+<meta name="theme-color" content="#f5f5f3">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/landing.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap header-inner">
+    <a class="brand" href="/" aria-label="MergeSpan home">
+      <svg class="brand-mark" viewBox="0 0 512 512" aria-hidden="true" focusable="false">
+        <rect x="32" y="32" width="448" height="448" rx="64" fill="#f1e7d5" stroke="none"/>
+        <path fill="#212120" stroke="none" d="M114 165H142Q148.4 165 152.6 169.6L212 234.5L276.6 169.4Q281 165 285.4 165H399A13 13 0 0 1 412 178V203.5A7 7 0 0 1 405 210.5H306Q302 210.5 298 214.5L206 306.5L140 230.5V353Q140 355.5 137 355.5H108A13 13 0 0 1 95.5 342.5V183A18 18 0 0 1 113.5 165Z"/>
+        <path fill="#212120" stroke="none" d="M288 241H381A36 36 0 0 1 417 277V320A36 36 0 0 1 381 356H244A8 8 0 0 1 236 348V319A8 8 0 0 1 244 311H365Q373.5 310.5 373.5 302V293Q373.5 284.5 365 284.5H269Q259 284.5 259 272Z"/>
+      </svg>
+      <span>MergeSpan</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/docs/">Docs</a>
+      <a href="https://github.com/bigtomcat6/mergespan">GitHub
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M13 5h6v6M19 5l-8 8"/><path d="M17 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h5"/></svg>
+      </a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <header class="legal-head">
+    <p class="eyebrow">Legal · Terms</p>
+    <h1>Terms of use</h1>
+    <p class="legal-meta">Effective 2 January 2027 · English</p>
+  </header>
+
+  <div class="legal-body">
+    <section aria-labelledby="scope">
+      <h2 id="scope">Scope and operator</h2>
+      <p>These terms cover the MergeSpan instance that <a href="https://github.com/bigtomcat6">@bigtomcat6</a> on GitHub runs for their own repositories: the console at <a href="https://console.mergespan.dev/">console.mergespan.dev</a>, the GitHub App named <code>mergespan</code>, and the public site at <a href="https://mergespan.dev/">mergespan.dev</a>. “This instance” below means all three.</p>
+      <p>This instance is not a public service, and there is nothing to sign up for. To use MergeSpan, <a href="/docs/self-hosting.html">run your own</a>.</p>
+      <p>These terms do not govern a self-hosted deployment. A self-hosted deployment is controlled by the person or organization that runs it, and that operator is responsible for its terms, configuration, data, and availability.</p>
+    </section>
+
+    <section aria-labelledby="acceptance">
+      <h2 id="acceptance">Acceptance</h2>
+      <p>If you sign in to this console or install this GitHub App anyway, you agree to these terms. If you do not agree, do not use this instance. There is no separate MergeSpan account or password.</p>
+    </section>
+
+    <section aria-labelledby="eligibility">
+      <h2 id="eligibility">Eligibility</h2>
+      <p>You must have a GitHub account and be at least 13 years old, the minimum age in the <a href="https://docs.github.com/en/site-policy/github-terms/github-terms-of-service">GitHub Terms of Service</a>, or older if the law where you live requires a higher age. If you are below the age of majority where you live, you may use this instance only with the involvement of a parent or guardian.</p>
+      <p>You must be authorized to install the App and configure the repository.</p>
+    </section>
+
+    <section aria-labelledby="service">
+      <h2 id="service">What this instance does</h2>
+      <p>MergeSpan is a GitHub App merge queue for one repository and one base branch. When a non-draft pull request carries the configured queue label, MergeSpan verifies the commit that will be merged: it reuses green required checks on the pull request head when that head already contains the current base, and otherwise creates a temporary candidate branch and runs the configured checks on that exact commit. It squash-merges the pull request only if the tested commit is green and the base has not moved. Installing the App on a repository is the enable action; there is no separate on switch.</p>
+      <p>Immediately before squashing, the App re-reads the pull request, base, and candidate and proceeds only while the queue conditions still hold. A concurrent merge can still land first; the App reconciles the squash commit's parent and tree and detects and pauses on a later mismatch. That recheck and reconciliation is detection and recovery behavior, not a compare-and-swap or an atomicity guarantee.</p>
+      <p>MergeSpan is early software. This instance has no support, no service-level agreement, and no commitment to serve any repository other than the maintainer's. Installations on other accounts may be ignored or removed.</p>
+      <p>No payment is involved, and no payment information is collected.</p>
+    </section>
+
+    <section aria-labelledby="accounts">
+      <h2 id="accounts">Accounts and authority</h2>
+      <ul>
+        <li>Installing the App grants it the documented permissions on that repository. You must be authorized to grant those permissions.</li>
+        <li>You authorize MergeSpan to read repository, pull request, check, workflow, and comment data and to create candidate branches and commits, publish checks, comment on pull requests, remove labels, cancel candidate workflow runs, and squash-merge when the queue conditions are met.</li>
+        <li>You are responsible for the repository configuration, verification workflow, labels, rulesets, required checks, and for reviewing what the queue will merge. Do not use MergeSpan as the only control for irreversible or high-risk changes.</li>
+        <li>You must not attempt to access a repository you are not authorized to use, probe another installation, bypass GitHub permissions, or use this instance to violate GitHub's terms or applicable law.</li>
+        <li>Do not put secrets, tokens, private keys, or sensitive personal data in pull request titles, comments, commit messages, labels, or issue reports. This instance processes repository content as part of running the queue.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="data">
+      <h2 id="data">Data and privacy</h2>
+      <p>The <a href="/privacy/">privacy notice</a> describes the data this instance processes, including GitHub login identity, the session cookie, repository and pull request metadata, check metadata, event logs, and Cloudflare Durable Object storage. It also describes deletion 30 days after uninstall or removal from the installation, the rule for when GitHub status cannot be confirmed at that point, the preservation of data on reinstall or re-add within 30 days, and the distinction between repository data and Cloudflare's own platform logs.</p>
+      <p>To make a deletion request, ask a privacy question, or exercise a privacy right, email <a href="mailto:privacy@mergespan.dev">privacy@mergespan.dev</a>. Uninstalling the App also starts the 30-day deletion period. Do not post repository names, installation IDs, tokens, secrets, or other private identifiers in a public place.</p>
+    </section>
+
+    <section aria-labelledby="third-parties">
+      <h2 id="third-parties">Third-party services</h2>
+      <p>This instance depends on GitHub for authentication, repository data, checks, and merge operations, and on Cloudflare for compute, storage, and static delivery. Your use of those services is governed by their own terms and privacy policies. MergeSpan does not control their availability, retention, or changes, and their independent platform logs and copies are not covered by the 30-day deletion. The public site loads no third-party fonts, scripts, or images; the console bundles its own assets.</p>
+    </section>
+
+    <section aria-labelledby="open-source">
+      <h2 id="open-source">Open source and content licensing</h2>
+      <p>The MergeSpan source code is available under <a href="https://github.com/bigtomcat6/mergespan/blob/main/LICENSE">AGPL-3.0-only</a>. Documentation and site content are licensed <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>; illustrative code snippets are <a href="https://opensource.org/license/0BSD">0BSD</a>. Those licenses govern the corresponding material. They do not replace these terms for use of this instance, and they do not create a warranty or service commitment for this instance.</p>
+    </section>
+
+    <section aria-labelledby="availability">
+      <h2 id="availability">Availability, changes, and suspension</h2>
+      <p>This instance is provided on an as-is and as-available basis. There is no SLA, uptime commitment, or guarantee that a queue run, check observation, or merge will complete. The service may change, pause, or be discontinued, and access may be suspended to address abuse, security, legal, or operational risk.</p>
+    </section>
+
+    <section aria-labelledby="termination">
+      <h2 id="termination">Termination</h2>
+      <p>You may stop using this instance at any time by uninstalling the App and signing out of the console. Uninstalling stops new deliveries and revokes the installation's repository access. It does not delete stored data immediately, but the repository's stored data is scheduled for deletion 30 days after uninstall or removal, as described in the <a href="/privacy/#deleting">privacy notice</a>.</p>
+      <p>We may suspend or terminate your access to this instance at any time, with or without cause or notice, including to address abuse, security, legal, or operational risk. If we terminate access for a repository, the same 30-day deletion schedule applies to that repository's stored data. Sections that by their nature should survive termination, including disclaimers, limitation of liability, and licensing, survive.</p>
+    </section>
+
+    <section aria-labelledby="disclaimers">
+      <h2 id="disclaimers">Disclaimers and liability</h2>
+      <p>To the maximum extent permitted by applicable law, this instance is provided without warranties of any kind, express or implied, including warranties of merchantability, fitness for a particular purpose, and non-infringement. MergeSpan does not warrant that checks are complete, that a merge is atomic, or that the service will be uninterrupted or error-free.</p>
+      <p>To the maximum extent permitted by applicable law, the project and its operators will not be liable for indirect, incidental, special, consequential, or punitive damages, or for lost profits, data, or business opportunity, arising from use of or inability to use this instance. Nothing in these terms excludes liability that cannot be excluded under applicable law.</p>
+    </section>
+
+    <section aria-labelledby="changes">
+      <h2 id="changes">Changes to these terms</h2>
+      <p>We may update these terms. The effective date at the top of this page identifies the current version. For a material change, we will also post a notice on the <a href="https://mergespan.dev/">MergeSpan homepage</a> before or when the change takes effect. Continued use of this instance after the effective date means you accept the updated terms.</p>
+    </section>
+
+    <section aria-labelledby="contact">
+      <h2 id="contact">Contact and reports</h2>
+      <p>For general product questions, see the <a href="/docs/">MergeSpan documentation</a>. For a deletion request or any privacy matter, email <a href="mailto:privacy@mergespan.dev">privacy@mergespan.dev</a>. For a vulnerability, use the <a href="https://github.com/bigtomcat6/mergespan/security/advisories/new">GitHub security advisory form</a> only; do not report a vulnerability in a public issue or by email.</p>
+    </section>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-top">
+    <div class="footer-brand">
+      <a class="brand" href="/" aria-label="MergeSpan home">
+        <svg class="brand-mark" viewBox="0 0 512 512" aria-hidden="true" focusable="false">
+          <rect x="32" y="32" width="448" height="448" rx="64" fill="#f1e7d5" stroke="none"/>
+          <path fill="#212120" stroke="none" d="M114 165H142Q148.4 165 152.6 169.6L212 234.5L276.6 169.4Q281 165 285.4 165H399A13 13 0 0 1 412 178V203.5A7 7 0 0 1 405 210.5H306Q302 210.5 298 214.5L206 306.5L140 230.5V353Q140 355.5 137 355.5H108A13 13 0 0 1 95.5 342.5V183A18 18 0 0 1 113.5 165Z"/>
+          <path fill="#212120" stroke="none" d="M288 241H381A36 36 0 0 1 417 277V320A36 36 0 0 1 381 356H244A8 8 0 0 1 236 348V319A8 8 0 0 1 244 311H365Q373.5 310.5 373.5 302V293Q373.5 284.5 365 284.5H269Q259 284.5 259 272Z"/>
+        </svg>
+        <span>MergeSpan</span>
+      </a>
+      <p>A free, open-source GitHub merge queue that you host yourself.</p>
+    </div>
+    <nav class="footer-nav" aria-label="Footer">
+      <a href="/docs/">Docs</a>
+      <a href="https://github.com/bigtomcat6/mergespan">GitHub</a>
+      <a href="https://github.com/bigtomcat6/mergespan/releases">Releases</a>
+      <a href="https://github.com/bigtomcat6/mergespan/security/advisories/new">Report a vulnerability</a>
+      <a href="/privacy/">Privacy</a>
+      <a href="/terms/" aria-current="page">Terms</a>
+    </nav>
+  </div>
+  <div class="wrap footer-license">
+    <p>MergeSpan is <a href="https://github.com/bigtomcat6/mergespan/blob/main/LICENSE">AGPL-3.0-only</a>. Documentation and site content are <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>; illustrative code snippets are <a href="https://opensource.org/license/0BSD">0BSD</a>. Bundled third-party assets keep their own licenses.</p>
+    <p>© 2026 bigtomcat</p>
+  </div>
+</footer>
+</body>
+</html>
