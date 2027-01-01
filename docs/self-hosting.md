@@ -1,12 +1,12 @@
 # Self-Hosting
 
-MergeSpan has three runtime shapes:
+MergeSpan is free to run on your own infrastructure, and self-hosting is the only way to use it. There are three runtime shapes:
 
 1. **Cloudflare Worker** (default) with SQLite-backed Durable Objects.
 2. **Ingress-only Worker** (optional split) that receives webhooks in front of the main Worker.
 3. **Native Linux process** via systemd or Docker, with one SQLite WAL database per repository.
 
-All shapes expose only `GET /health` and `POST /webhook` publicly. Put a TLS proxy or Cloudflare Tunnel in front of the native listener; it never terminates TLS itself.
+Each shape serves `GET /health` and `POST /webhook`. The Worker and the native process also serve the [console](console.md); the ingress-only Worker does not. Put a TLS proxy or Cloudflare Tunnel in front of the native listener; it never terminates TLS itself.
 
 ## Cloudflare Workers
 

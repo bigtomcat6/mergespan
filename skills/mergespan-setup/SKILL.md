@@ -1,6 +1,6 @@
 ---
 name: mergespan-setup
-description: Step-by-step workflow for onboarding one repository to MergeSpan v0.1 — decide whether .github/mergespan.toml is needed, choose the default PR-plus-queue CI or explicit queue-only CI, discover the exact candidate checks, prepare labels and rulesets, install the GitHub App, and verify the first queued pull request. Use when the user asks to enable or repair MergeSpan in a repository with no working gate, or when only the mergespan check is required and no configuration file exists.
+description: Step-by-step workflow for onboarding one repository to MergeSpan — decide whether .github/mergespan.toml is needed, choose the default PR-plus-queue CI or explicit queue-only CI, discover the exact candidate checks, prepare labels and rulesets, install the GitHub App, and verify the first queued pull request. Use when the user asks to enable or repair MergeSpan in a repository with no working gate, or when only the mergespan check is required and no configuration file exists.
 license: 0BSD
 ---
 
@@ -9,7 +9,7 @@ license: 0BSD
 # Setting up MergeSpan
 
 MergeSpan is a GitHub App merge queue for one repository and one base branch.
-This skill covers v0.1: squash, same-repository pull requests, and GitHub Actions
+It covers squash, same-repository pull requests, and GitHub Actions
 check runs on one repository and its base branch — the repository's actual
 default branch (commonly `main`). Another explicit `base` is not supported
 at initialization; renaming the default later fails closed until restored.
@@ -44,7 +44,7 @@ quietly:
     silently edit a live gate;
   - publish the first commit of an empty repository, when the task did not
     already include publishing the code (section 1);
-  - change a ruleset owned by an organization, or anything outside v0.1.
+  - change a ruleset owned by an organization, or anything MergeSpan does not support.
 - Finish with one or two sentences: MergeSpan is on and pull request #N was
   merged by the queue, or the one thing that blocks it and what the user must
   do. If you changed rules that already existed, add one line naming them.
@@ -604,7 +604,7 @@ the label again. Do not requeue repeatedly without changing anything.
 | PR blocked as not up to date | Base ruleset still has strict up-to-date | Set `strict_required_status_checks_policy` to `false`. |
 | Inference fails with "only MergeSpan's own gate" | Base ruleset requires only `mergespan` | Add an explicit `required_checks` list. |
 | Inference fails on a foreign integration | A required check is bound to another App | Keep it as a PR-only gate or migrate it to GitHub Actions. |
-| User wants a base other than `main` | Unsupported in v0.1 | Stop; do not write `base = "<other>"`. |
+| User wants a base other than `main` | Unsupported | Stop; do not write `base = "<other>"`. |
 
 Do not clear a pause, delete repository state, reinstall the App, or remove a
 ruleset as a troubleshooting shortcut. Read the newest App comment and the

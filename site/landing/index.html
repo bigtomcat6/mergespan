@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>MergeSpan — a self-hosted GitHub merge queue</title>
-<meta name="description" content="MergeSpan verifies the commit that will be merged: it reuses green required checks on the exact PR head when that head already contains the current base, and otherwise builds a candidate and runs the checks there, then squash-merges one pull request at a time.">
+<title>MergeSpan — a free, self-hosted GitHub merge queue</title>
+<meta name="description" content="Free, open-source GitHub merge queue that you host yourself. MergeSpan verifies the commit that will be merged: it reuses green required checks on the exact PR head when that head already contains the current base, and otherwise builds a candidate and runs the checks there, then squash-merges one pull request at a time.">
 <meta name="theme-color" content="#f5f5f3">
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/landing.css">
@@ -36,9 +36,9 @@
 <main id="main">
   <section class="hero wrap" aria-labelledby="hero-title">
     <div class="hero-copy">
-      <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span> Self-hosted GitHub merge queue</p>
+      <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span> Free, open-source GitHub merge queue</p>
       <h1 id="hero-title">Merge the commit you <em>actually</em> tested.</h1>
-      <p class="lede">MergeSpan verifies the commit that will be merged. It reuses green required checks on the exact PR head when that head already contains the current base; otherwise it builds a candidate and runs them there. Then it squash-merges one pull request at a time. No hosted queue subscription. One Worker or one Linux binary.</p>
+      <p class="lede">MergeSpan verifies the commit that will be merged. It reuses green required checks on the exact PR head when that head already contains the current base; otherwise it builds a candidate and runs them there. Then it squash-merges one pull request at a time. You host it yourself, on one Cloudflare Worker or one Linux binary.</p>
       <div class="actions">
         <a class="button button-primary" href="/docs/">Read the docs
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
@@ -48,7 +48,7 @@
       <ul class="hero-facts" aria-label="Project facts">
         <li>AGPL-3.0-only</li>
         <li>Workers or Linux</li>
-        <li>v0.1</li>
+        <li>Free to self-host</li>
       </ul>
     </div>
 
@@ -66,23 +66,23 @@
           <span class="flow-num" aria-hidden="true">1</span>
           <div class="flow-body">
             <h3>Admit the PR <span class="chip chip-accent">queue</span></h3>
-            <p>Non-draft, same repository, targeting <code>main</code>.</p>
+            <p>Non-draft, same repository, targeting the default branch.</p>
           </div>
           <span class="flow-tag">entry</span>
         </li>
         <li class="flow-step">
           <span class="flow-num" aria-hidden="true">2</span>
           <div class="flow-body">
-            <h3>Build the candidate</h3>
-            <p><code>mergespan/queue/42</code> from the base tip and the PR head.</p>
+            <h3>Pick the commit to test</h3>
+            <p>The PR head if its checks can be reused, otherwise <code>mergespan/queue/42</code>.</p>
           </div>
-          <span class="flow-tag">build</span>
+          <span class="flow-tag">pick</span>
         </li>
         <li class="flow-step">
           <span class="flow-num" aria-hidden="true">3</span>
           <div class="flow-body">
             <h3>Check the exact SHA</h3>
-            <p>Only a completed <code>success</code> on the candidate commit counts — not <code>neutral</code> or <code>skipped</code>.</p>
+            <p>Only a completed <code>success</code> on that commit counts — not <code>neutral</code> or <code>skipped</code>.</p>
             <div class="check-row" role="group" aria-label="Illustrative required checks">
               <span class="check-pill"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12.5 4.2 4L19 7"/></svg> ci / fast</span>
               <span class="check-pill"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12.5 4.2 4L19 7"/></svg> ci / integration</span>
@@ -94,7 +94,7 @@
           <span class="flow-num" aria-hidden="true">4</span>
           <div class="flow-body">
             <h3>Re-read, then squash</h3>
-            <p>Parent must be the pre-merge base and the tree must equal the candidate. A moved base rebuilds the candidate.</p>
+            <p>Parent must be the pre-merge base and the tree must equal the tested commit. A moved base means a new check.</p>
           </div>
           <span class="flow-tag">merge</span>
         </li>
@@ -110,16 +110,16 @@
     <div class="section-head">
       <p class="eyebrow">Why it is narrow</p>
       <h2 id="limits-title">Small on purpose.</h2>
-      <p>MergeSpan v0.1 is not a general-purpose queue. The limits are the safety model, and they are documented before you install it.</p>
+      <p>MergeSpan is not a general-purpose queue. The limits are the safety model, and they are documented before you install it.</p>
     </div>
 
     <div class="table-shell">
       <table>
-        <caption class="sr-only">MergeSpan v0.1 constraints and their reasons</caption>
+        <caption class="sr-only">MergeSpan constraints and their reasons</caption>
         <thead>
           <tr>
             <th scope="col">Constraint</th>
-            <th scope="col">v0.1 behavior</th>
+            <th scope="col">Behavior</th>
             <th scope="col">Why</th>
           </tr>
         </thead>
@@ -181,32 +181,32 @@
         <li class="step">
           <span class="step-num" aria-hidden="true">01</span>
           <div class="step-body">
-            <h3>Self-host and install the App</h3>
-            <p>Deploy the Worker or one static Linux binary, configure the documented App permissions and events, then install it on the single repository you will queue.</p>
+            <h3>Deploy it and create your App</h3>
+            <p>Run the Worker or one static Linux binary, and create your own GitHub App with the documented permissions and events. Do not install the App yet.</p>
             <a class="text-link" href="/docs/self-hosting.html">Self-hosting <span aria-hidden="true">→</span></a>
           </div>
         </li>
         <li class="step">
           <span class="step-num" aria-hidden="true">02</span>
           <div class="step-body">
-            <h3>Sign in with write access</h3>
-            <p>Enable console auth with the OAuth client ID and secret plus a session secret, then sign in with a GitHub account that has write access to the repository.</p>
-            <a class="text-link" href="/docs/console.html">Console <span aria-hidden="true">→</span></a>
+            <h3>Prepare the base branch</h3>
+            <p>Run required checks on <code>push</code> to <code>mergespan/queue/**</code>, create the <code>queue</code> and <code>urgent</code> labels, and add the base ruleset (squash-only, <code>mergespan</code> required) plus the App-only candidate ruleset. Add <code>.github/mergespan.toml</code> only if you need overrides.</p>
+            <a class="text-link" href="/docs/configuration.html">Configuration <span aria-hidden="true">→</span></a>
           </div>
         </li>
         <li class="step">
           <span class="step-num" aria-hidden="true">03</span>
           <div class="step-body">
-            <h3>Commit config, CI, labels, and rulesets</h3>
-            <p>Commit <code>.github/mergespan.toml</code> to the base, run required checks on <code>push</code> to <code>mergespan/queue/**</code>, create the <code>queue</code> and <code>urgent</code> labels, and add the base ruleset (squash-only, <code>mergespan</code> required) plus the App-only candidate ruleset.</p>
-            <a class="text-link" href="/docs/configuration.html">Configuration <span aria-hidden="true">→</span></a>
+            <h3>Install the App on the repository</h3>
+            <p>Installing is the enable action; there is no separate switch. Stop any other merge queue on that branch first.</p>
+            <a class="text-link" href="/docs/quick-start.html">Quick start <span aria-hidden="true">→</span></a>
           </div>
         </li>
         <li class="step">
           <span class="step-num" aria-hidden="true">04</span>
           <div class="step-body">
-            <h3>Reconcile and confirm the config</h3>
-            <p>Open the repository in the console and choose <code>Reconcile</code>. Confirm setup reports the config loaded; a fresh installation needs no prior webhook delivery.</p>
+            <h3>Sign in and reconcile</h3>
+            <p>Open the repository in your console with a GitHub account that has write access and choose <code>Reconcile</code>. Confirm setup reports the configuration loaded or inferred; no webhook delivery is needed first.</p>
             <a class="text-link" href="/docs/console.html">Console <span aria-hidden="true">→</span></a>
           </div>
         </li>
@@ -215,7 +215,7 @@
           <div class="step-body">
             <h3>Label a test pull request</h3>
             <p>Add <code>queue</code> to a non-draft same-repository pull request, then watch the pull request itself until it is squash-merged. Passing PR checks alone is not the finish line.</p>
-            <a class="text-link" href="/docs/quick-start.html">Quick start <span aria-hidden="true">→</span></a>
+            <a class="text-link" href="/docs/how-it-works.html">How it works <span aria-hidden="true">→</span></a>
           </div>
         </li>
       </ol>
@@ -228,6 +228,7 @@
           <li><a href="/docs/how-it-works.html">How it works</a></li>
           <li><a href="/docs/configuration.html">Configuration</a></li>
           <li><a href="/docs/self-hosting.html">Self-hosting</a></li>
+          <li><a href="/docs/comparison.html">Comparison</a></li>
           <li><a href="/docs/migrate-from-mergify.html">Migrate from Mergify</a></li>
         </ul>
         <a class="button button-secondary button-block" href="/docs/">Browse all docs</a>
@@ -247,13 +248,15 @@
         </svg>
         <span>MergeSpan</span>
       </a>
-      <p>A self-hosted merge queue for one GitHub repository and one base branch.</p>
+      <p>A free, open-source GitHub merge queue that you host yourself.</p>
     </div>
     <nav class="footer-nav" aria-label="Footer">
       <a href="/docs/">Docs</a>
       <a href="https://github.com/bigtomcat6/mergespan">GitHub</a>
       <a href="https://github.com/bigtomcat6/mergespan/releases">Releases</a>
       <a href="https://github.com/bigtomcat6/mergespan/security/advisories/new">Report a vulnerability</a>
+      <a href="/privacy/">Privacy</a>
+      <a href="/terms/">Terms</a>
     </nav>
   </div>
   <div class="wrap footer-license">

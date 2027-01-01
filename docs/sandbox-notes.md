@@ -1,11 +1,11 @@
 # Sandbox Notes
 
-This page preserves the historical sandbox deployment record that was originally embedded in the project README. It is kept because the exact ordering, App contract, repository configuration, ruleset, and validation steps are still useful when standing up a new sandbox. It is **not** a hosted-service offer and does not imply a published release.
+This page preserves the historical sandbox deployment record that was originally embedded in the project README. It is kept because the exact ordering, App contract, repository configuration, ruleset, and validation steps are still useful when standing up a new sandbox. It is history, not setup instructions: for those, use [Self-Hosting](self-hosting.md) and the [Quick Start](quick-start.md).
 
 The original README's project-status paragraph is obsolete in two respects:
 
-- v0.1 now has a console **Reconcile** path that initializes a repository with zero webhook deliveries; the first webhook is no longer mandatory (`86ebfc2`, "fix(dashboard): let Reconcile initialize a repository").
-- No standalone product status or hosted offer is claimed here. This page records sandbox scenarios only.
+- MergeSpan now has a console **Reconcile** path that initializes a repository with zero webhook deliveries; the first webhook is no longer mandatory (`86ebfc2`, "fix(dashboard): let Reconcile initialize a repository").
+- This page records sandbox scenarios only. Product status is in [Versions and Upgrades](versions-and-upgrades.md).
 
 Items originally marked **pending T2 / T3** are preserved verbatim for provenance. They were historical verification gates; re-verify before relying on them.
 

@@ -203,8 +203,8 @@ gh api "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" \
 - Only when the ruleset has no App ID, use the check run's `login` without
   `[bot]`, or the deployment's login if there is no run. Read the latest
   actionable status or removal comment from that exact login, skipping help
-  and replies; `mergespan-usage` shows the command. Sandbox/Mux use
-  `mergespan-nightly[bot]`; self-hosted deployments use `<slug>[bot]`.
+  and replies; `mergespan-usage` shows the command. The sandbox uses
+  `mergespan-nightly[bot]`; any other deployment uses `<slug>[bot]`.
 - The status describes MergeSpan's latest attempt. If its head is not the pull
   request's current head, do not act on that result: finish any push, then
   queue the current head.

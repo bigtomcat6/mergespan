@@ -7,7 +7,7 @@
 
 [book]
 title = "MergeSpan"
-description = "Self-hosted GitHub merge queue for one repository and one base branch."
+description = "Free, open-source GitHub merge queue that you host yourself."
 authors = ["bigtomcat"]
 language = "en"
 src = "docs"
