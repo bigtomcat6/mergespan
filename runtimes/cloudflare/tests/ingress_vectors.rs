@@ -12,10 +12,12 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use mergespan_engine::coordinator::Signal;
 use mergespan_engine::hint::{HintData, MAX_INSTALLATION_FANOUT};
 use mergespan_engine::internal::InternalSigner;
 use mergespan_github::webhook::webhook_signature_256;
 use mergespan_runtime_cloudflare::ingress::{verified_hint, verified_hints, Unrouted};
+use mergespan_runtime_cloudflare::owners::AllowedOwners;
 use serde::Deserialize;
 
 const MAX_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
@@ -26,8 +28,17 @@ struct Vectors {
     secret: String,
     timestamp_ms: u64,
     internal_path: String,
+    allowed_owners: Vec<OwnerCase>,
     templates: BTreeMap<String, String>,
     cases: Vec<Case>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OwnerCase {
+    name: String,
+    value: Option<String>,
+    owner: String,
+    allowed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -402,4 +413,38 @@ fn every_case_has_one_expected_set() {
             case.name
         );
     }
+}
+
+#[test]
+fn allowed_owner_vectors() {
+    let vectors = load_vectors();
+    assert!(!vectors.allowed_owners.is_empty());
+    for case in &vectors.allowed_owners {
+        let owners = AllowedOwners::parse(case.value.as_deref().unwrap_or_default());
+        assert_eq!(owners.allows(&case.owner), case.allowed, "{}", case.name);
+    }
+}
+
+#[test]
+fn an_unlisted_owner_gets_no_queue_but_its_removal_still_passes() {
+    let vectors = load_vectors();
+    let secret = vectors.secret.as_bytes();
+    let hint_for = |event: &str, body: &str| {
+        let signature = webhook_signature_256(secret, body.as_bytes()).unwrap();
+        verified_hint(secret, event, "delivery-owner", &signature, body.as_bytes()).unwrap()
+    };
+    let queued = hint_for("pull_request", &vectors.templates["minimal_pull_request"]);
+    let removed = hint_for(
+        "installation",
+        r#"{"action":"deleted","installation":{"id":456},"sender":{"login":"alice"},"repositories":[{"id":123,"full_name":"acme/demo","name":"demo","owner":{"login":"acme"}}]}"#,
+    );
+    let queued_signal = Signal::from_hint(&queued).unwrap();
+    let removed_signal = Signal::from_hint(&removed).unwrap();
+
+    let listed = AllowedOwners::parse(&queued.repository_owner);
+    assert!(listed.admits(&queued_signal, &queued));
+
+    let unlisted = AllowedOwners::parse("somebody-else");
+    assert!(!unlisted.admits(&queued_signal, &queued));
+    assert!(unlisted.admits(&removed_signal, &removed));
 }

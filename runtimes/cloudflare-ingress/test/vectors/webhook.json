@@ -3,6 +3,16 @@
   "secret": "{{SECRET_3mdqfwchao7kza2qyr7doc2xae}}",
   "timestamp_ms": 1700000000000,
   "internal_path": "/internal/notify",
+  "allowed_owners": [
+    {"name": "unset_serves_every_owner", "value": null, "owner": "acme", "allowed": true},
+    {"name": "blank_serves_every_owner", "value": "  ", "owner": "acme", "allowed": true},
+    {"name": "listed_owner", "value": "acme,octo-org", "owner": "octo-org", "allowed": true},
+    {"name": "login_case_and_spaces_are_ignored", "value": " Acme , octo-org ", "owner": "aCME", "allowed": true},
+    {"name": "unlisted_owner", "value": "acme,octo-org", "owner": "stranger", "allowed": false},
+    {"name": "prefix_is_not_a_match", "value": "acme", "owner": "acme-labs", "allowed": false},
+    {"name": "separators_without_a_login_serve_nobody", "value": ",", "owner": "acme", "allowed": false},
+    {"name": "empty_owner_never_matches_a_list", "value": "acme,,", "owner": "", "allowed": false}
+  ],
   "templates": {
     "minimal_pull_request": "{\"action\":\"labeled\",\"pull_request\":{\"number\":1,\"state\":\"open\",\"head\":{\"sha\":\"1111111111111111111111111111111111111111\",\"ref\":\"topic\"},\"base\":{\"sha\":\"0000000000000000000000000000000000000000\",\"ref\":\"main\"}},\"repository\":{\"id\":1,\"full_name\":\"a/b\"},\"installation\":{\"id\":2},\"sender\":{\"login\":\"s\"}}",
     "empty_object": "{}"

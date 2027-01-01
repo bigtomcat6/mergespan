@@ -27,6 +27,9 @@ name = "REPOSITORY"
 class_name = "RepositoryObject"
 script_name = "mergespan"
 
+# Optional: ALLOWED_OWNERS, with the same value as the existing Worker, limits
+# which accounts get a queue. See docs/self-hosting.md.
+#
 # Only the webhook secret is needed by the ingress. Set the SAME value as the
 # existing Worker with `wrangler secret put GITHUB_WEBHOOK_SECRET` in this
 # directory. Do not add GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, SESSION_SECRET,

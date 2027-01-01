@@ -17,6 +17,10 @@ pub const GITHUB_APP_CLIENT_SECRET: &str = "GITHUB_APP_CLIENT_SECRET";
 /// Dashboard session HMAC secret, at least 32 bytes. Secret.
 pub const SESSION_SECRET: &str = "SESSION_SECRET";
 
+/// Optional comma-separated GitHub logins this deployment serves. Plaintext
+/// `var` or secret; absent or blank means every account. See [`crate::owners`].
+pub const ALLOWED_OWNERS: &str = "ALLOWED_OWNERS";
+
 /// Durable Object namespace binding name (matches `wrangler.toml`).
 pub const REPOSITORY_BINDING: &str = "REPOSITORY";
 /// Durable Object class name (matches `wrangler.toml`).

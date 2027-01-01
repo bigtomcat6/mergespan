@@ -17,6 +17,8 @@ use crate::hint::HintEnvelope;
 #[cfg(target_arch = "wasm32")]
 use crate::internal::{InternalSigner, HEADER_SIGNATURE, HEADER_TIMESTAMP};
 #[cfg(target_arch = "wasm32")]
+use crate::owners::AllowedOwners;
+#[cfg(target_arch = "wasm32")]
 use crate::runtime::body::{read_bounded, BodyError, MAX_WEBHOOK_BODY_BYTES};
 use mergespan_github::error::WebhookError;
 use mergespan_github::webhook::{verify_and_parse_webhook, WebhookEvent};
@@ -143,9 +145,14 @@ pub async fn handle_webhook(req: &mut Request, env: &Env) -> Result<Response> {
         return Ok(Response::empty()?.with_status(202));
     }
 
+    let owners = AllowedOwners::from_env(env);
     for hint in &hints {
-        // An unroutable hint must not spend a DO subrequest.
-        if Signal::from_hint(hint).is_none() {
+        // An unroutable hint, or one for an account this deployment does not
+        // serve, must not spend a DO subrequest or create a queue.
+        let Some(signal) = Signal::from_hint(hint) else {
+            continue;
+        };
+        if !owners.admits(&signal, hint) {
             continue;
         }
         match notify_queue(env, hint, &secret).await {

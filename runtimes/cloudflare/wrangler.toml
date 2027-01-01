@@ -49,6 +49,12 @@ new_sqlite_classes = ["RepositoryObject"]
 #                                dashboard relay key from it with the fixed
 #                                purpose label `mergespan/dashboard-do/v1`.
 #                                The webhook key is never used for that relay.
+#
+# Optional, when the GitHub App is public:
+#   ALLOWED_OWNERS               comma-separated user or organization logins to
+#                                serve; absent or blank serves every account.
+#                                Set the same value on the ingress Worker.
+#
 # The public origin is derived from the incoming HTTPS request URL, so the
 # GitHub App callback must be https://<this host>/auth/callback.
 #

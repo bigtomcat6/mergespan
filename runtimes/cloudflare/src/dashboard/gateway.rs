@@ -53,6 +53,7 @@ use crate::dashboard::classify::{
 use crate::dashboard::config::DashboardSettings;
 use crate::dashboard::local;
 use crate::http::{github_once, FetchClient, FetchPolicy, HttpError, HttpMethod, HttpRequest};
+use crate::owners::AllowedOwners;
 
 /// Maximum OAuth/client JSON body.
 const MAX_OAUTH_BODY_BYTES: usize = 64 * 1024;
@@ -154,6 +155,7 @@ pub struct CloudflareGateway {
     client_id: String,
     client_secret: SecretString,
     callback_url: String,
+    allowed_owners: AllowedOwners,
     oauth: FetchClient,
 }
 
@@ -177,18 +179,25 @@ impl CloudflareGateway {
             settings.app_id(),
             settings.private_key_pem(),
             settings.config(),
+            settings.allowed_owners().clone(),
         )
     }
 
     /// Build the gateway from its individual values. The configuration must
     /// already be validated; callers normally use [`Self::new`].
-    pub fn from_parts(app_id: u64, private_key_pem: &str, config: &DashboardConfig) -> Self {
+    pub fn from_parts(
+        app_id: u64,
+        private_key_pem: &str,
+        config: &DashboardConfig,
+        allowed_owners: AllowedOwners,
+    ) -> Self {
         Self {
             app_id,
             private_key_pem: private_key_pem.to_owned(),
             client_id: config.client_id().to_owned(),
             client_secret: SecretString::new(config.client_secret().to_owned()),
             callback_url: config.callback_url(),
+            allowed_owners,
             oauth: FetchClient::new(FetchPolicy {
                 max_redirects: 0,
                 max_response_bytes: MAX_OAUTH_BODY_BYTES,
@@ -337,7 +346,12 @@ impl CloudflareGateway {
                 .await
                 .map_err(failure("app_installations"))?;
             for installation in response.body {
-                if installation.id != 0 && !state.installations.contains(&installation.id) {
+                // An account this deployment does not serve is skipped before
+                // it can spend the call budget.
+                if installation.id != 0
+                    && self.allowed_owners.allows(installation.owner())
+                    && !state.installations.contains(&installation.id)
+                {
                     state.installations.push(installation.id);
                 }
             }
@@ -478,6 +492,11 @@ impl CloudflareGateway {
             return Err(GatewayError::Unauthorized);
         }
         if !valid_segment(&repo.owner) || !valid_segment(&repo.repo) {
+            return Err(GatewayError::NotFound);
+        }
+        // Every repository request passes here before its Durable Object, so
+        // the console cannot create a queue for an account that is not served.
+        if !self.allowed_owners.allows(&repo.owner) {
             return Err(GatewayError::NotFound);
         }
         let api = self.api().await?;
@@ -736,6 +755,24 @@ impl CloudflareGateway {
 #[derive(Deserialize)]
 struct Installation {
     id: u64,
+    #[serde(default)]
+    account: Option<InstallationAccount>,
+}
+
+#[derive(Deserialize)]
+struct InstallationAccount {
+    #[serde(default)]
+    login: String,
+}
+
+impl Installation {
+    /// Login of the account the App is installed on. Empty when GitHub gives
+    /// none, which a limited deployment does not serve.
+    fn owner(&self) -> &str {
+        self.account
+            .as_ref()
+            .map_or("", |account| account.login.as_str())
+    }
 }
 
 #[derive(Deserialize)]

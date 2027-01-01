@@ -303,7 +303,16 @@ export async function handleWebhook(request, env, now = Date.now) {
   const hints = parsed.kind === "hints" ? parsed.hints : [parsed.hint];
   try {
     for (const hint of hints) {
-      if (signalFromHint(hint) === null) {
+      const signal = signalFromHint(hint);
+      if (signal === null) {
+        continue;
+      }
+      // A removal only starts the deletion of stored data, so it always goes
+      // through, also for an account that was taken off the list.
+      if (
+        signal.type !== "removal" &&
+        !ownerAllowed(env.ALLOWED_OWNERS, hint.repository_owner)
+      ) {
         continue;
       }
       const status = await notifyQueue(env, hint, secret, now());
@@ -617,6 +626,28 @@ function parseIssueComment(delivery, root) {
       command: parsed.command,
     },
   };
+}
+
+/**
+ * Whether this deployment serves repositories of `owner`. Mirrors
+ * `AllowedOwners` in the Rust Worker: absent or blank means no limit, and a
+ * binding that is not text serves nobody.
+ */
+export function ownerAllowed(allowedOwners, owner) {
+  if (allowedOwners === undefined || allowedOwners === null) {
+    return true;
+  }
+  if (typeof allowedOwners !== "string") {
+    return false;
+  }
+  if (allowedOwners.trim() === "") {
+    return true;
+  }
+  const login = owner.toLowerCase();
+  return allowedOwners
+    .split(",")
+    .map((allowed) => allowed.trim().toLowerCase())
+    .some((allowed) => allowed !== "" && allowed === login);
 }
 
 export async function notifyQueue(env, hint, secret, timestampMs) {

@@ -50,6 +50,23 @@ The Worker also hosts the console: Workers Static Assets stores `web/`, while `/
 
 The OAuth callback is `https://<host>/auth/callback`. The App uses only its mandatory Metadata repository permission (read) for the collaborator-permission check; no Administration permission.
 
+#### Limit which accounts are served
+
+By default the Worker serves every account that installs your App. A private GitHub App can be installed only on the account that owns it, so most deployments need no limit. If your App is public, for example to serve an organization as well, anyone can install it. Set `ALLOWED_OWNERS` to the user or organization logins you serve:
+
+```sh
+cd runtimes/cloudflare
+wrangler secret put ALLOWED_OWNERS   # for example: acme,octo-org
+```
+
+- Use the same value on every Worker that receives webhooks, including the ingress-only Worker, and add `-e production` for the production Workers. It is not sensitive, but `wrangler deploy` keeps secrets, while it deletes a plain var that is missing from `wrangler.toml`.
+- Names are comma-separated and case-insensitive. An unset or blank value means no limit. A value that is not text, such as a TOML array, serves nobody.
+- For any other account, webhook deliveries are answered with 202 and dropped, and the console does not show the repository. No queue is created.
+- Removing the App is always processed, so stored data is still deleted after 30 days.
+- The limit does not stop a queue that is already running. Remove the App from that repository first.
+
+`ALLOWED_OWNERS` applies to the Workers. The native runtime does not read it. Releases up to v0.2.5 ignore it.
+
 ### Ingress-only Worker (optional split)
 
 The split exists because the Rust/Wasm webhook path exceeded 10 ms CPU on fresh isolates. The JS entry has had no 1102 errors in live runs on Workers Free; measurements and acceptance rules are in [`runtimes/cloudflare-ingress/README.md`](https://github.com/bigtomcat6/mergespan/blob/main/runtimes/cloudflare-ingress/README.md).
@@ -65,7 +82,7 @@ wrangler deploy
 curl -fsS "https://<ingress-host>/health"
 ```
 
-Only `GITHUB_WEBHOOK_SECRET` is needed; no App ID or private key. Deploy the existing `mergespan` Worker first, because the binding targets it. For production, use `wrangler deploy -e production` (and `wrangler secret put GITHUB_WEBHOOK_SECRET -e production`); its value must match `mergespan-prod`'s, not the default Worker's. Rollback: delete the ingress Worker and point the App webhook back at the existing Worker's `/webhook`; no data migration is involved.
+Only `GITHUB_WEBHOOK_SECRET` is needed, plus `ALLOWED_OWNERS` if you [limit the accounts served](#limit-which-accounts-are-served); no App ID or private key. Deploy the existing `mergespan` Worker first, because the binding targets it. For production, use `wrangler deploy -e production` (and `wrangler secret put GITHUB_WEBHOOK_SECRET -e production`); its value must match `mergespan-prod`'s, not the default Worker's. Rollback: delete the ingress Worker and point the App webhook back at the existing Worker's `/webhook`; no data migration is involved.
 
 The DO alarm transport emits one non-secret marker `{"event":"installation_token","result":"ok"}` only when an App-JWT installation-token response passes the GitHub client's acceptance checks. Failures emit no marker. It is observable with `wrangler tail`, contains no token/header/body data, and does not enable paid features or change quotas/backstop.
 
