@@ -19,6 +19,7 @@ use crate::config::{
     GITHUB_APP_CLIENT_ID, GITHUB_APP_CLIENT_SECRET, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY,
     SESSION_SECRET,
 };
+use crate::owners::AllowedOwners;
 
 /// A validated dashboard configuration plus the App credentials the gateway
 /// needs. Secret values are only reachable through accessors, and `Debug`
@@ -28,6 +29,7 @@ pub struct DashboardSettings {
     config: DashboardConfig,
     app_id: u64,
     private_key_pem: String,
+    allowed_owners: AllowedOwners,
     fingerprint: u64,
 }
 
@@ -61,6 +63,7 @@ impl DashboardSettings {
             .ok_or(SettingsError::InvalidAppId)?;
         let private_key_pem = secret_binding(env, GITHUB_APP_PRIVATE_KEY)
             .ok_or(SettingsError::Missing(GITHUB_APP_PRIVATE_KEY))?;
+        let allowed_owners = AllowedOwners::from_env(env);
 
         // Cache key for the per-isolate dashboard service. Values are never
         // exposed; only a local hash is retained.
@@ -71,6 +74,7 @@ impl DashboardSettings {
         session_secret.hash(&mut hasher);
         app_id.hash(&mut hasher);
         private_key_pem.hash(&mut hasher);
+        allowed_owners.hash(&mut hasher);
         let fingerprint = hasher.finish();
 
         let config =
@@ -80,6 +84,7 @@ impl DashboardSettings {
             config,
             app_id,
             private_key_pem,
+            allowed_owners,
             fingerprint,
         })
     }
@@ -97,6 +102,11 @@ impl DashboardSettings {
     /// GitHub App private key PEM. Only the gateway needs this value.
     pub fn private_key_pem(&self) -> &str {
         &self.private_key_pem
+    }
+
+    /// Accounts this deployment serves.
+    pub fn allowed_owners(&self) -> &AllowedOwners {
+        &self.allowed_owners
     }
 
     /// Local-only cache key for the composed dashboard service.

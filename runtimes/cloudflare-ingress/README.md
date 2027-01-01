@@ -21,7 +21,8 @@ its own `/webhook` as the fallback.
   fresh isolates. That build has been removed; the Rust webhook handler now
   exists only inside the default Worker.
 - The ingress Worker needs only `GITHUB_WEBHOOK_SECRET` (same value as the
-  existing Worker). It must not receive the App private key or
+  existing Worker). If the existing Worker sets `ALLOWED_OWNERS`, set the same
+  value here too. It must not receive the App private key or
   `SESSION_SECRET`.
 
 ## Wire contract

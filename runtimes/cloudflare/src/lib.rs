@@ -13,6 +13,7 @@
 //! * [`dashboard`] — authenticated GitHub login/API, Workers Static Assets
 //!   fallback, and the signed Worker -> repository DO dashboard relay.
 //! * [`config`] — binding/secret names and public route paths.
+//! * [`owners`] — optional limit on the accounts this deployment serves.
 //!
 //! The coordinator, GitHub command adapter, hint envelope, internal signer and
 //! durable persistence live in the runtime-neutral `mergespan-engine` crate and
@@ -28,6 +29,7 @@ pub mod config;
 pub mod crypto;
 pub mod dashboard;
 pub mod http;
+pub mod owners;
 pub mod routes;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod token_marker;

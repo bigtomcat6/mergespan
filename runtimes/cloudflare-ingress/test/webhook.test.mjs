@@ -11,6 +11,7 @@ import test from "node:test";
 
 import {
   handleRequest,
+  ownerAllowed,
   parseWebhook,
   readBounded,
   signInternalRequest,
@@ -911,4 +912,54 @@ test("safe integers are required before any routing value is used", async () => 
   assert.throws(
     () => parseWebhook("pull_request", "delivery-unsafe", body),
   );
+});
+
+test("allowed owner vectors", () => {
+  assert.ok(vectors.allowed_owners.length > 0);
+  for (const { name, value, owner, allowed } of vectors.allowed_owners) {
+    assert.equal(ownerAllowed(value ?? undefined, owner), allowed, name);
+  }
+  // A binding that is not text, such as a TOML array, serves nobody.
+  assert.equal(ownerAllowed(["acme"], "acme"), false);
+});
+
+test("an unlisted owner gets no queue but its removal still passes", async () => {
+  const pullRequest = vectors.templates.minimal_pull_request;
+  const [owner] = JSON.parse(pullRequest).repository.full_name.split("/");
+  const removal = JSON.stringify({
+    action: "deleted",
+    installation: { id: 456 },
+    sender: { login: "alice" },
+    repositories: [
+      { id: 123, full_name: `${owner}/demo`, name: "demo", owner: { login: owner } },
+    ],
+  });
+  for (const [event, text, allowedOwners, calls] of [
+    ["pull_request", pullRequest, undefined, 1],
+    ["pull_request", pullRequest, owner.toUpperCase(), 1],
+    ["pull_request", pullRequest, "somebody-else", 0],
+    ["installation", removal, "somebody-else", 1],
+  ]) {
+    const body = new TextEncoder().encode(text);
+    const repository = new FakeRepository();
+    const response = await handleRequest(
+      new Request("https://ingress.test/webhook", {
+        method: "POST",
+        headers: {
+          "x-github-event": event,
+          "x-github-delivery": "delivery-owner",
+          "x-hub-signature-256": await signature256(vectors.secret, body),
+        },
+        body,
+      }),
+      {
+        GITHUB_WEBHOOK_SECRET: vectors.secret,
+        REPOSITORY: repository,
+        ALLOWED_OWNERS: allowedOwners,
+      },
+      () => vectors.timestamp_ms,
+    );
+    assert.equal(response.status, 202, `${event} ${allowedOwners}`);
+    assert.equal(repository.calls.length, calls, `${event} ${allowedOwners}`);
+  }
 });

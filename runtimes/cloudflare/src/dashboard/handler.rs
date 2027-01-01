@@ -32,7 +32,8 @@ type CloudflareDashboard = Dashboard<CloudflareRepository, CloudflareGateway, No
 
 thread_local! {
     /// One composed dashboard per isolate. The fingerprint covers the origin,
-    /// OAuth client/session secrets and App credentials; a rotation rebuilds.
+    /// OAuth client/session secrets, App credentials and allowed owners; a
+    /// change rebuilds.
     static DASHBOARD: RefCell<Option<(u64, Rc<CloudflareDashboard>)>> = const { RefCell::new(None) };
 }
 
